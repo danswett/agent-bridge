@@ -20,7 +20,7 @@ static class MainRedCommand
         var script = Path.GetFullPath(Path.Combine("quality", "quarantine-pr.ps1"));
         var eventJson = Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME") == "workflow_run"
             ? File.ReadAllText(Environment.GetEnvironmentVariable("GITHUB_EVENT_PATH") ?? throw new ArgumentException("Missing event path.")) : null;
-        return Run(args, output, Gh, (id, test, repo) =>
+        return Run(args, output, a => GhCli.RunProcess(a, null), (id, test, repo) =>
         {
             var start = new ProcessStartInfo("pwsh") { UseShellExecute = false };
             foreach (var a in new[] { "-NoProfile", "-File", script, "-RunId", id.ToString(CultureInfo.InvariantCulture),
@@ -31,7 +31,7 @@ static class MainRedCommand
             summaryPath: Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY"), eventJson: eventJson);
     }
 
-    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, string> gh,
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
         Func<long, string, string, bool> request, string? enabled = null, bool generatorExists = false,
         string catalogPath = "quality/catalog.yml", string? summaryPath = null, string? eventJson = null)
     {
@@ -46,7 +46,7 @@ static class MainRedCommand
         if (!long.TryParse(options.GetValueOrDefault("--run-id"), out var id) || id <= 0) throw new ArgumentException("Give a positive --run-id.");
         var repo = options.GetValueOrDefault("--repository") ?? Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") ?? "";
         var dry = options.ContainsKey("--dry-run");
-        var github = new GhCli((a, _) => (0, gh(a), ""));
+        var github = new GhCli((a, _) => gh(a));
         var reader = new MainRedEvidence(github, repo, output);
         var trigger = eventJson is null ? reader.ReadRun(id) : EventRun(eventJson);
         if (trigger.Id != id) throw new ArgumentException("The completed event does not match RunId.");
@@ -57,7 +57,8 @@ static class MainRedCommand
         string Write(params string[] a)
         {
             if (dry) { output.WriteLine("dry run: gh " + string.Join(' ', a)); return $"https://github.com/{repo}/issues/1"; }
-            return gh(a).TrimEnd('\r', '\n');
+            var result = gh(a);
+            return result.Exit == 0 ? result.Out.TrimEnd('\r', '\n') : throw new InvalidOperationException($"gh {a[0]} failed ({result.Exit}); no retry was attempted.");
         }
         foreach (var run in selection.Publish)
         {
@@ -218,10 +219,5 @@ static class MainRedCommand
         }
         catch (Exception e) when (e is InvalidOperationException or JsonException or KeyNotFoundException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         { return $"suspects: unavailable ({failure})"; }
-    }
-    static string Gh(IReadOnlyList<string> args)
-    {
-        var result = GhCli.RunProcess(args, null);
-        return result.Exit == 0 ? result.Out : throw new InvalidOperationException($"gh {args[0]} failed ({result.Exit}); no retry was attempted.");
     }
 }

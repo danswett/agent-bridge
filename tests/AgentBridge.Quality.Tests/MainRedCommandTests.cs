@@ -14,11 +14,13 @@ public class MainRedCommandTests
         Assert.Contains("--dry-run", output.ToString());
     }
 
-    [Fact]
-    public void Opens_the_incident_with_legacy_text_and_renames_a_blocking_recurrence()
+    [Theory]
+    [InlineData("unknown flag: --allow-escape-sequences")] [InlineData("unexpected EOF")]
+    public void Opens_the_incident_with_legacy_text_and_renames_a_blocking_recurrence(string readFailure)
     {
-        var fake = new Fake();
+        var fake = new Fake { ReadFailure = readFailure };
         fake.Run();
+        Assert.Equal(2, fake.ReadFailures);
         Assert.Equal(new[] { "label create", "issue create" }, fake.Writes.Select(a => a[0] + " " + a[1]));
         var body = fake.Field(fake.Writes[^1], "--body");
         Assert.Equal("main-red: run=100 attempt=1 sha=abcdef01\nCI on main: https://github.com/o/r/actions/runs/100\n\n```\n" +
@@ -27,7 +29,7 @@ public class MainRedCommandTests
         fake = new Fake { Incident = new(9, "github-actions", "old", Title: "Main red, post-merge tier only (old)") };
         fake.Run();
         Assert.Equal(new[] { "issue edit", "issue comment" }, fake.Writes.Select(a => a[0] + " " + a[1]));
-        fake = new Fake { Attempt = 2, Log = "  Failed A.B.Test [1 ms]",
+        fake = new Fake { Attempt = 2, Log = "  Failed A.B.Test [1 ms]", ReadFailure = readFailure,
             Incident = new(9, "github-actions", "main-red: run=100 attempt=1 sha=abcdef01\n```\nJob: product\n  A.B.Test\n```", "CLOSED") };
         fake.Run();
         Assert.Contains("FLAKE-REPEATED", fake.Field(fake.Writes[^1], "--body"));
@@ -59,6 +61,7 @@ public class MainRedCommandTests
         if (requested) Assert.Equal("quarantine-completed: test=A.B.Test run=100 attempt=2", fake.Field(fake.Writes[^1], "--body"));
         fake = Repeated(); fake.FailWrite = true;
         Assert.Throws<InvalidOperationException>(() => fake.Run(flag: "on", exists: true));
+        Assert.Equal(1, fake.FailedWrites);
         Assert.Equal(0, fake.Requests);
         fake = Repeated(); fake.GeneratorResult = false;
         fake.Run(flag: "on", exists: true);
@@ -84,7 +87,7 @@ public class MainRedCommandTests
         fake.Run(); Assert.Empty(fake.Writes);
         foreach (var args in new string[][] { [], ["--run-id", "0"], ["--run-id", "1", "--repository", "bad\nrepo"],
             ["--run-id", "1", "--run-id", "2"], ["--wat"] })
-            Assert.Throws<ArgumentException>(() => MainRedCommand.Run(args, TextWriter.Null, fake.Gh, (_, _, _) => false));
+            Assert.Throws<ArgumentException>(() => MainRedCommand.Run(args, TextWriter.Null, fake.Execute, (_, _, _) => false));
     }
 
     [Fact]
@@ -136,7 +139,8 @@ public class MainRedCommandTests
         internal Issue? Incident;
         internal Comment[] Comments = [];
         internal string Conclusion = "failure", Log = "Build FAILED.", Flaky = """[{"number":7,"user":{"login":"github-actions"},"body":"A.B.Test","state":"open","title":"flake"}]""";
-        internal int Attempt = 1, Requests;
+        internal int Attempt = 1, Requests, ReadFailures, FailedWrites;
+        internal string? ReadFailure;
         internal bool PostMerge, FailWrite, GeneratorResult = true;
         internal readonly List<string[]> Writes = [];
         internal readonly List<string> Reads = [];
@@ -144,11 +148,17 @@ public class MainRedCommandTests
         internal readonly StringWriter Output = new();
         internal string Field(string[] args, string name) => args[Array.IndexOf(args, name) + 1];
         internal string RunJson() => $$$"""{"id":100,"run_number":100,"run_attempt":{{{Attempt}}},"conclusion":"{{{Conclusion}}}","head_sha":"abcdef0123456789","status":"completed","path":".github/workflows/ci.yml","event":"push","head_branch":"main","head_repository":{"full_name":"o/r"}}""";
+        internal (int Exit, string Out, string Err) Execute(IReadOnlyList<string> args)
+        {
+            if (FailWrite && (args[0] != "api" || args.Contains("-X"))) { FailedWrites++; return (1, "", "unexpected EOF"); }
+            if (ReadFailure is not null && args.Contains(ReadFailure == "unexpected EOF" ? "repos/o/r/actions/runs/100" : "repos/o/r/actions/jobs/1/logs") && ReadFailures++ == 0)
+                return (1, "", ReadFailure);
+            return (0, Gh(args), "");
+        }
         internal string Gh(IReadOnlyList<string> args)
         {
             if (args[0] != "api" || args.Contains("-X"))
             {
-                if (FailWrite) throw new InvalidOperationException("write failed");
                 Writes.Add(args.ToArray());
                 if (args[0] == "issue" && args[1] == "create") Incident = new(9, "github-actions", Field(args.ToArray(), "--body"));
                 if (args[0] == "issue" && args[1] == "comment") Comments = [.. Comments, new("github-actions", Field(args.ToArray(), "--body"))];
@@ -177,7 +187,7 @@ public class MainRedCommandTests
             try
             {
                 File.WriteAllText(catalog, "suites:\n  - id: pwa\n    tier: post-merge\n    tier_jobs: [pwa]");
-                MainRedCommand.Run(["--run-id", "100", "--repository", "o/r", .. dry ? new[] { "--dry-run" } : []], Output, Gh,
+                MainRedCommand.Run(["--run-id", "100", "--repository", "o/r", .. dry ? new[] { "--dry-run" } : []], Output, Execute,
                     (_, _, _) => { Assert.NotEmpty(Writes); Requests++; return GeneratorResult; }, flag, exists, catalog, summary, eventJson);
             }
             finally { File.Delete(catalog); }
