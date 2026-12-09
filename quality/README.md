@@ -967,16 +967,53 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      nothing. Bot-only threads, which would still block the ruleset's 0-unresolved-threads
      requirement, are resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>`.
    - A pull request can't loosen its own gate (#487, Finding 1): every trigger
-     (`pull_request_target`, `status`, `workflow_run` of every other workflow, `check_suite`, a
+     (`pull_request_target`, `status`, completed `workflow_run` of the verdict's inputs, `check_suite`, a
      30-minute `schedule`, `workflow_dispatch`) runs main's copy of the workflow, which checks out
-     and builds main and reads the pull request only through the API. Each run judges every open
-     pull request, one run at a time, so a run starting turns a head pending, a late red flips the
-     verdict, and no stale read lands last.
+     and builds main and reads the pull request only through the API. Events normally judge their
+     current head; main sweeps and recovery judge every open pull request. Writers serialize,
+     so an older writer cannot overwrite a newer writer's verdict.
      Changing the rule means changing `quality/`, `.github/` or the tool,
      all sensitive, so it takes an independent review and only applies once merged. Reviews reach
      it through a relay workflow (`merge-rule-review.yml`), since `pull_request_review` runs the
      pull request's copy. The schedule is a backstop only, Dependabot's pull requests included.
      This slows the same timer; it adds no new timer and does not replace event-driven evaluation.
+     `workflow_run` listens only for `completed`, including reruns
+     ([trigger reduction](https://github.com/danswett/agent-bridge/issues/6326)).
+     Removing `in_progress` removes start-triggered evaluations, not any evaluator check.
+     A run starting or rerunning can leave an earlier verdict standing until completion or another
+     admitted event/backstop; start-time revocation is no longer guaranteed. Completion still
+     re-reads current facts and revokes a late failure. No deployed runs/hour or wait-time saving
+     is claimed by this trigger change.
+
+     The required workflow list is **not just CI's `quality-gate`**. `MergeRuleCommand.ReadChecks`
+     counts every latest head workflow's result/jobs except configured `ignore_workflows`
+     (`Merge rule` only); `MergeRule.Evaluate` rejects failed or pending checks and separately
+     requires CodeQL. The existing event-table pins still require all these sources:
+
+     | Workflow | Why completion can change the required verdict |
+     |---|---|
+     | Apple clients | `apple.yml` runs native-client checks on matching PRs; their results count outside `quality-gate`. |
+     | CI | `ci.yml` supplies PR checks and the required `quality-gate`; completed pushes on main also change `main_green`. |
+     | CodeQL | Explicitly required by `quality/merge-rule.yml`'s `codeql`; its scanning check also has `check_suite`. |
+     | Dependencies | `dependencies.yml` runs on PRs; its check results are not ignored. |
+     | HA contract drift | `ha-contract-drift.yml` runs on matching PRs; failed or pending checks block. |
+     | IaC scan | `iac-scan.yml` runs on matching PRs; advisory findings do not exempt scan/tool failures. |
+     | Merge rule review relay | `merge-rule-review.yml` completes after submitted/dismissed reviews, waking main's trusted evaluator. |
+     | Perf | `perf.yml` is main/manual, but a dispatch on a PR branch can fail on its head. Timing numbers do not gate; broken benchmark/hook checks still do. |
+     | Relay deploy | `relay.yml` runs checks on matching PRs; their results are outside `quality-gate`. |
+     | Weekly quality report | `weekly-report.yml` runs PR dry-runs for reporter changes; their check results count. |
+     | Workflow lint | `workflow-lint.yml` runs blocking checks on matching workflow changes. |
+
+     Copilot Code Review is not in this workflow list; optional reviews need no new workflow
+     trigger. Removing any listed input would defer its failure/review update until another event.
+     Main-only and operations-only exclusions retain their separately pinned event table.
+     The evaluate job keeps global `group: merge-rule`, `cancel-in-progress: false`, `queue: max`.
+     A PR/SHA-scoped invocation can promote itself into an all-head recovery drain and shares
+     main's generation checkpoints with sweeps. Per-PR/SHA job locks would therefore overlap
+     writers of the same head/checkpoint. Final re-reads/probes are not an atomic compare-and-post:
+     an older read could post success after another writer revoked it. Workflow-only partitioning
+     cannot prove ordering safety. No arming is added; exact-head publication, main-only evaluator,
+     existing admission slots, kill switch and serialized writer queue remain unchanged.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
      A CodeQL run that ended `skipped` (a pull request opened seconds before `ready_for_review`,
@@ -1162,16 +1199,20 @@ $env:AGENT_BRIDGE_NUGET_SOURCE = 'https://<mirror>/nuget/v3/index.json'
 pwsh quality/run.ps1 -Explain
 ```
 
-run.ps1 then writes `tools/AgentBridge.Quality/obj/nuget.mirror.config` (git ignores `obj/`),
+run.ps1 then uses the package-free native Quality bootstrap to write a new
+`tools/AgentBridge.Quality/obj/nuget.mirror.<unique-id>.config` (git ignores `obj/`),
 with the mirror as the only package source and the only audit source, and every restore it does
 uses that file: the selector's build and each suite's. NuGet's vulnerability audit stays on and
 reads the mirror. Overriding only the package sources (`--source`) isn't enough: audit still
 tries nuget.org from `nuget.config`, and its NU1900 warning is an error here. Unset, nothing
-changes, and the committed `nuget.config`, which CI uses, keeps nuget.org.
+changes, and the committed `nuget.config`, which CI uses, keeps nuget.org. The local
+runner deletes its generated config on exit, including failure; native/build diagnostics
+are shown on failure without leaking the source into arguments.
 
-**Additive offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
-[--mode generic|ab-ci] [--source-file FILE]` reads source text verbatim from stdin or a
-fixture file, never a source-valued argument. It writes only a new, explicitly supplied
+**Offline native generator:** `agent-bridge-quality nuget-mirror-config --out FILE
+[--mode generic|ab-ci] [--source-file FILE | --source-env AGENT_BRIDGE_NUGET_SOURCE]` reads source
+text verbatim from stdin, a fixture file or the allow-listed environment variable,
+never a source-valued argument. It writes only a new, explicitly supplied
 owned output, refusing overwrite; it does not apply settings or restore packages.
 Generic mode preserves the raw absolute URI/folder as the sole package and audit source.
 `ab-ci` permits only HTTPS `packagefeedproxy.microsoft.io` without userinfo, any explicit
@@ -1182,8 +1223,10 @@ Quality delivery action verifies the signed executable for the exact checked-out
 Source-build fallback is forbidden there: a restore cannot bootstrap the tool before its
 mirror config exists. A missing/invalid signed artifact fails the smoke; it must be available
 from that commit's `quality-tool.yml` main push before running the self-hosted smoke.
-Hosted smoke legs are unchanged. `ci.yml` and `quality/run.ps1` still use the retained
-PowerShell builders; their callers and the legacy parity tests remain active.
+Hosted smoke legs are unchanged. `ci.yml` and `quality/run.ps1` use the dependency-free
+`tools/AgentBridge.QualityBootstrap` project, which compiles the same native generator
+before package restore. The legacy mirror script is deleted; in-process native tests
+retain its package/audit/signature assertions and bootstrap byte-parity cases.
 
 ### CI: speed, runners and what gates main
 
@@ -1434,7 +1477,7 @@ adapter evidence only.
 * **NuGet on an ab-ci leg goes through the runner's mirror, and only nuget.org's signed bytes.** The ab-ci machines
   can't reach nuget.org. Each runner's `.env` names `AGENT_BRIDGE_NUGET_SOURCE=https://packagefeedproxy.microsoft.io/nuget/v3/index.json`
   (set, with the PATH the jobs need, by the owner's `setup/fix-abci-env.ps1`, #4104). On a self-hosted leg only,
-  `ci.yml`'s product writes its restore config with `New-AbCiNuGetConfig` (`quality/nuget-mirror.ps1`,
+  `ci.yml`'s product writes its restore config with native `nuget-mirror-config --mode ab-ci` (Quality bootstrap,
   `NuGetMirrorTests`, `CiNuGetMirrorTests`):
   - that host alone, https, with no user info, port or query, as the only package and audit source;
   - no fallback folder;

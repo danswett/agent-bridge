@@ -39,9 +39,9 @@ internal sealed partial class MailboxStore
     readonly ConcurrentDictionary<string, object> sessions = new(StringComparer.Ordinal);
     readonly HashSet<Guid> trimmed = [];
 
-    internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, MailboxCaps? caps = null)
+    internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
         : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
-            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, caps: caps) { }
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps) { }
 
     internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
         Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
@@ -127,7 +127,10 @@ internal sealed partial class MailboxStore
     internal void Trim() { lock (store) { Trim(0); } }
 
     // A reader's fences, page and commit run under the session lock that every mailbox transition takes.
-    internal T Locked<T>(string session, Func<T> read) { lock (sessions.GetOrAdd(session, _ => new())) { return read(); } }
+    internal T Locked<T>(string session, Func<T> read) { try { lock (sessions.GetOrAdd(session, _ => new())) { return read(); } } finally { Doubt(); } }
+    // #6191: the reader's and the sweep's journal writes latch the host's delivery gate before they return, as the lane's do.
+    internal Action? Doubted { get; init; }
+    void Doubt() { if (journal.Uncertain) { Doubted?.Invoke(); } }
 
     // Retained terminal blobs go after 7 days, or earlier, oldest first, while over the store cap.
     // Unread blobs are never removed to make room; journal metadata always stays.
