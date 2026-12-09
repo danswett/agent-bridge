@@ -289,6 +289,7 @@ static partial class MergeRuleCommand
         /// <summary>The catalog's post-merge job names (quality/README.md §4.9): shown, never counted.</summary>
         public IReadOnlySet<string> PostMerge { get; init; } = new HashSet<string>();
         public HashSet<string> MainEvidence { get; } = [];
+        public HashSet<string> MainPlanFallbacks { get; } = [];
         readonly object gate = new();
         public int GraphQLPoints { get; private set; }
         public int? GraphQLRemaining { get; private set; }
@@ -447,6 +448,7 @@ static partial class MergeRuleCommand
 
         session.Main = ReadMain(session, out var mainLog);
         output.WriteLine(mainLog);
+        foreach (var fallback in session.MainPlanFallbacks) { output.WriteLine(fallback); }
         output.WriteLine($"Timing main-ready elapsed_ms={clock.ElapsedMilliseconds} state={session.Main.State}");
         if (session.Main.State == "error")
             problems++;
@@ -1313,6 +1315,10 @@ static partial class MergeRuleCommand
     {
         var config = session.Config;
         var seen = 0;
+        HashSet<string>? planCommits = null;
+        string? missingPlan = null;
+        var yielded = false;
+        const int PlanLookback = 10;
         for (var page = 1; ; page++)
         {
             var doc = session.RestOnce($"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&per_page=20&page={page}", RunsCompleted);
@@ -1326,9 +1332,12 @@ static partial class MergeRuleCommand
             var ahead = new JobsRead?[ordered.Count];
             for (var at = 0; at < ordered.Count; at++)
             {
+                if (planCommits is not null && !planCommits.Contains(ordered[at].GetProperty("head_sha").GetString() ?? ""))
+                    throw new InvalidOperationException("CI job list has no plan");
                 if (ahead[at] is null)
                     for (var next = at; next < Math.Min(ordered.Count, at + (at == 0 ? 1 : RunsAtOnce)); next++)
                     {
+                        if (planCommits is not null && !planCommits.Contains(ordered[next].GetProperty("head_sha").GetString() ?? "")) { break; }
                         started.Add(ahead[next] = RunJobsTask(session, ordered[next]));
                     }
                 var run = ordered[at];
@@ -1337,6 +1346,35 @@ static partial class MergeRuleCommand
                 if (unreadable)
                 {
                     skipped?.Add(id);
+                    continue;
+                }
+                // A startup failure can create no jobs at all. Bound discovery by actual commits,
+                // not runs: commits without a CI run must consume the lookback too.
+                if (!yielded && jobs.Count == 0
+                    && run.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "completed"
+                    && run.TryGetProperty("conclusion", out var conclusion) && conclusion.ValueKind == JsonValueKind.String
+                    && conclusion.GetString() is "startup_failure" or "success")
+                {
+                    if (!run.TryGetProperty("created_at", out var created) || created.ValueKind != JsonValueKind.String
+                        || !DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _))
+                        throw new InvalidOperationException("CI job list has no plan");
+                    if (planCommits is null)
+                    {
+                        // The newest run can trail main: newer commits may have no run or only a skipped one.
+                        var tip = session.RestOnce($"repos/{session.Slug}/git/ref/heads/{Uri.EscapeDataString(config.Base)}", _ => true);
+                        var sha = tip.GetProperty("object").GetProperty("sha").GetString();
+                        if (!IsCommitSha(sha)) { throw new InvalidOperationException("Main branch has no valid commit SHA"); }
+                        var commits = session.RestOnce($"repos/{session.Slug}/commits?sha={sha}&per_page={PlanLookback}", _ => true);
+                        if (commits.ValueKind != JsonValueKind.Array || commits.GetArrayLength() is 0 or > PlanLookback)
+                            throw new InvalidOperationException("CI job list has no plan");
+                        var shas = commits.EnumerateArray().Select(c => c.GetProperty("sha").GetString()).ToArray();
+                        if (shas.Any(s => !IsCommitSha(s)) || shas[0] != sha || shas.Distinct(StringComparer.Ordinal).Count() != shas.Length)
+                            throw new InvalidOperationException("CI job list has no plan");
+                        planCommits = shas.Select(s => s!).ToHashSet(StringComparer.Ordinal);
+                        missingPlan = run.GetProperty("head_sha").GetString();
+                    }
+                    if (!planCommits.Contains(run.GetProperty("head_sha").GetString() ?? ""))
+                        throw new InvalidOperationException("CI job list has no plan");
                     continue;
                 }
                 if (jobs.Any(j => !j.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
@@ -1353,6 +1391,14 @@ static partial class MergeRuleCommand
                         latest.Remove(placeholder.Key);
                 if (!latest.TryGetValue("plan", out var plan))
                     throw new InvalidOperationException("CI job list has no plan");
+                if (missingPlan is not null)
+                {
+                    var sha = run.GetProperty("head_sha").GetString();
+                    session.MainPlanFallbacks.Add($"Main: no plan on commit {missingPlan}; using CI plan from commit {sha} ({PlanLookback}-commit lookback).");
+                    session.MainEvidence.Add(JsonSerializer.Serialize(new { PlanFallbackFrom = missingPlan, PlanFallbackTo = sha }));
+                    missingPlan = null;
+                    planCommits = null;
+                }
                 var planPending = Incomplete(plan);
                 var planConclusion = plan.GetProperty("conclusion").GetString();
                 if (!planPending && planConclusion is null)
@@ -1374,11 +1420,15 @@ static partial class MergeRuleCommand
                 usable = usable && !latest.Any(j => (config.MainGreen.Jobs.Any(n => n.Split(" (", StringSplitOptions.None)[0] == j.Key.Split(" (", StringSplitOptions.None)[0])
                     || config.MainGreen.LegFamilies.Any(f => f.Contains(j.Key, StringComparer.Ordinal)))
                     && Incomplete(j.Value) && !session.PostMerge.Contains(j.Key));
+                yielded = true;
                 yield return (run.Clone(), latest, jobs, usable);
             }
             seen += runs.GetArrayLength();
             if (seen >= doc.GetProperty("total_count").GetInt32())
+            {
+                if (missingPlan is not null) { throw new InvalidOperationException("CI job list has no plan"); }
                 yield break;
+            }
             if (runs.GetArrayLength() == 0 || page >= 5)
                 throw new InvalidOperationException("CI run history is incomplete (100-run window)");
         }

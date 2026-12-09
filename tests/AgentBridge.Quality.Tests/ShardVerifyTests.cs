@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using AgentBridge.Quality;
 using Xunit;
 
@@ -54,7 +55,12 @@ public sealed class ShardVerifyTests
         using var process = Process.Start(start)!;
         var output = process.StandardOutput.ReadToEndAsync();
         var errors = process.StandardError.ReadToEndAsync();
-        Assert.True(process.WaitForExit(180_000), "dotnet test --list-tests took over 3 minutes");
+        var minutes = OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 10 : 3;
+        if (!process.WaitForExit(minutes * 60_000))
+        {
+            process.Kill(entireProcessTree: true);
+            Assert.Fail($"dotnet test --list-tests took over {minutes} minutes");
+        }
         var lines = output.Result.Split('\n').Select(l => l.Trim()).SkipWhile(l => !l.StartsWith("The following Tests are available", StringComparison.Ordinal)).Skip(1).ToArray();
         Assert.True(lines.Length > 0, $"no tests listed: {output.Result}{errors.Result}");
         // Dropped here: a theory's arguments and a generic method's type arguments ("(value: 1)", "<Int32>") follow the method name, and a term ends in a dot after a CLASS name.
