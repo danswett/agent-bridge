@@ -982,16 +982,53 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      nothing. Bot-only threads, which would still block the ruleset's 0-unresolved-threads
      requirement, are resolved with `dotnet run --project tools/AgentBridge.Quality -c Release -- resolve-bot-threads --pr <n>`.
    - A pull request can't loosen its own gate (#487, Finding 1): every trigger
-     (`pull_request_target`, `status`, `workflow_run` of every other workflow, `check_suite`, a
+     (`pull_request_target`, `status`, completed `workflow_run` of the verdict's inputs, `check_suite`, a
      30-minute `schedule`, `workflow_dispatch`) runs main's copy of the workflow, which checks out
-     and builds main and reads the pull request only through the API. Each run judges every open
-     pull request, one run at a time, so a run starting turns a head pending, a late red flips the
-     verdict, and no stale read lands last.
+     and builds main and reads the pull request only through the API. Events normally judge their
+     current head; main sweeps and recovery judge every open pull request. Writers serialize,
+     so an older writer cannot overwrite a newer writer's verdict.
      Changing the rule means changing `quality/`, `.github/` or the tool,
      all sensitive, so it takes an independent review and only applies once merged. Reviews reach
      it through a relay workflow (`merge-rule-review.yml`), since `pull_request_review` runs the
      pull request's copy. The schedule is a backstop only, Dependabot's pull requests included.
      This slows the same timer; it adds no new timer and does not replace event-driven evaluation.
+     `workflow_run` listens only for `completed`, including reruns
+     ([trigger reduction](https://github.com/danswett/agent-bridge/issues/6326)).
+     Removing `in_progress` removes start-triggered evaluations, not any evaluator check.
+     A run starting or rerunning can leave an earlier verdict standing until completion or another
+     admitted event/backstop; start-time revocation is no longer guaranteed. Completion still
+     re-reads current facts and revokes a late failure. No deployed runs/hour or wait-time saving
+     is claimed by this trigger change.
+
+     The required workflow list is **not just CI's `quality-gate`**. `MergeRuleCommand.ReadChecks`
+     counts every latest head workflow's result/jobs except configured `ignore_workflows`
+     (`Merge rule` only); `MergeRule.Evaluate` rejects failed or pending checks and separately
+     requires CodeQL. The existing event-table pins still require all these sources:
+
+     | Workflow | Why completion can change the required verdict |
+     |---|---|
+     | Apple clients | `apple.yml` runs native-client checks on matching PRs; their results count outside `quality-gate`. |
+     | CI | `ci.yml` supplies PR checks and the required `quality-gate`; completed pushes on main also change `main_green`. |
+     | CodeQL | Explicitly required by `quality/merge-rule.yml`'s `codeql`; its scanning check also has `check_suite`. |
+     | Dependencies | `dependencies.yml` runs on PRs; its check results are not ignored. |
+     | HA contract drift | `ha-contract-drift.yml` runs on matching PRs; failed or pending checks block. |
+     | IaC scan | `iac-scan.yml` runs on matching PRs; advisory findings do not exempt scan/tool failures. |
+     | Merge rule review relay | `merge-rule-review.yml` completes after submitted/dismissed reviews, waking main's trusted evaluator. |
+     | Perf | `perf.yml` is main/manual, but a dispatch on a PR branch can fail on its head. Timing numbers do not gate; broken benchmark/hook checks still do. |
+     | Relay deploy | `relay.yml` runs checks on matching PRs; their results are outside `quality-gate`. |
+     | Weekly quality report | `weekly-report.yml` runs PR dry-runs for reporter changes; their check results count. |
+     | Workflow lint | `workflow-lint.yml` runs blocking checks on matching workflow changes. |
+
+     Copilot Code Review is not in this workflow list; optional reviews need no new workflow
+     trigger. Removing any listed input would defer its failure/review update until another event.
+     Main-only and operations-only exclusions retain their separately pinned event table.
+     The evaluate job keeps global `group: merge-rule`, `cancel-in-progress: false`, `queue: max`.
+     A PR/SHA-scoped invocation can promote itself into an all-head recovery drain and shares
+     main's generation checkpoints with sweeps. Per-PR/SHA job locks would therefore overlap
+     writers of the same head/checkpoint. Final re-reads/probes are not an atomic compare-and-post:
+     an older read could post success after another writer revoked it. Workflow-only partitioning
+     cannot prove ordering safety. No arming is added; exact-head publication, main-only evaluator,
+     existing admission slots, kill switch and serialized writer queue remain unchanged.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
      A CodeQL run that ended `skipped` (a pull request opened seconds before `ready_for_review`,

@@ -1678,18 +1678,14 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void Started_and_completed_workflow_runs_dispatch_but_the_completed_only_trigger_fails_the_regression()
+    public void Only_completed_workflow_runs_dispatch_and_start_events_fail_the_pin()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        const string CompletedOnlyAtF7c29898 = """
-            on:
-              workflow_run:
-                types: [completed]
-            """;
-        Assert.Throws<Xunit.Sdk.EqualException>(() => RequireStartAndCompletion(CompletedOnlyAtF7c29898));
-        RequireStartAndCompletion(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
+        foreach (var types in new[] { "in_progress, completed", "requested, completed", "requested, in_progress, completed" })
+            Assert.Throws<Xunit.Sdk.EqualException>(() => RequireCompletionOnly($"on:\n  workflow_run:\n    types: [{types}]\n"));
+        RequireCompletionOnly(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml")));
 
-        static void RequireStartAndCompletion(string yaml)
+        static void RequireCompletionOnly(string yaml)
         {
             var stream = new YamlStream();
             stream.Load(new StringReader(yaml));
@@ -1697,7 +1693,7 @@ public partial class MergeRuleTests
             var trigger = (YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")];
             var types = ((YamlSequenceNode)trigger.Children[new YamlScalarNode("types")]).Children.Select(n => n.ToString());
 
-            Assert.Equal(["in_progress", "completed"], types);
+            Assert.Equal(["completed"], types);
         }
     }
 
