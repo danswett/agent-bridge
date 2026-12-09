@@ -10,7 +10,7 @@ static class MainRed
         string Branch = "main", string Repository = "o/r");
     internal sealed record Job(string Name, string? Conclusion, IReadOnlyList<string> Tests, bool LogReadable = true);
     internal sealed record Issue(int Number, string Author, string Body, string State = "OPEN", string Title = "");
-    internal sealed record Comment(string Author, string Body, DateTimeOffset? CreatedAt = null);
+    internal sealed record Comment(string Author, string Body, DateTimeOffset? CreatedAt = null, long Id = 0);
     internal sealed record Selection(Run? MissingAttempt, IReadOnlyList<Run> Publish, Run? Recovery);
     internal enum Step { Done, Issues, Comments, Jobs, Create, Comment, Close }
     internal sealed record Evidence(IReadOnlyList<Issue>? Issues = null, IReadOnlyList<Comment>? Comments = null,
@@ -21,7 +21,7 @@ static class MainRed
     static bool Eq(string? a, string? b) => IgnoreCase.Equals(a, b);
     static bool Bot(string author) => new[] { "github-actions[bot]", "app/github-actions", "github-actions" }.Contains(author, IgnoreCase);
     static bool Red(string? conclusion) => new[] { "failure", "timed_out", "startup_failure" }.Contains(conclusion, IgnoreCase);
-    static bool MainPush(Run r, string repo) => Eq(r.Path, ".github/workflows/ci.yml") && Eq(r.Event, "push") &&
+    internal static bool MainPush(Run r, string repo) => Eq(r.Path, ".github/workflows/ci.yml") && Eq(r.Event, "push") &&
         Eq(r.Branch, "main") && Eq(r.Repository, repo) && r.Attempt >= 1;
     static bool After(long id, long attempt, Run? recovery) => recovery is null || id > recovery.Id || id == recovery.Id && attempt > recovery.Attempt;
     static readonly Regex Marker = new(@"^main-red: (green again, )?run=(\d+) attempt=(\d+),? sha=", RegexOptions.Multiline);
