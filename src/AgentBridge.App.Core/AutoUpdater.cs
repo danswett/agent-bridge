@@ -1082,7 +1082,7 @@ public sealed class AutoUpdater
     }
 
     // The relay probed at most every PollEvery between checks, never before the first: true when its list moved,
-    // until a check asks the feed (an Install retrying the known download does not), as the relay reports each once.
+    // until a check asks the feed (an Install retrying the known download does not); unadopted lists recur next poll.
     async Task<bool> PolledAsync(DateTimeOffset now)
     {
         if (relayChanged) { return true; }
@@ -1339,6 +1339,8 @@ public sealed class AutoUpdater
     // unless a press is being answered, which ends with it.
     string HoldChecks(DateTimeOffset now, DateTimeOffset? retryAt, string failure)
     {
+        // A relay retry that re-reads the same active hold is not a new refusal.
+        if (checksHeldUntil is { } held && now < held && retryAt == held && checksHeld is { } remembered) { return remembered; }
         rateLimited++;
         var backoff = TimeSpan.FromTicks(CheckEvery.Ticks * (1L << Math.Min(rateLimited, 8)));
         var until = retryAt is { } r && r > now && r - now <= CheckHintAtMost ? r

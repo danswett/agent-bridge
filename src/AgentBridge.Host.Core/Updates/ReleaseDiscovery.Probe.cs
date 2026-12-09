@@ -5,13 +5,13 @@ using System.Text.Json;
 namespace AgentBridge.Host.Core.Updates;
 
 // What a probe of the relay found (#6366): Changed when its list differs from the one the last check here read
-// (told once per new list), else CurrentAsOf, as of when the relay's copy says that list was still current.
+// (until a check adopts it), else CurrentAsOf, as of when the relay's copy says that list was still current.
 public readonly record struct ReleaseProbe(bool Changed, DateTimeOffset? CurrentAsOf);
 
 public sealed partial class ReleaseDiscovery
 {
-    // The relay's ETag and its list as last read, the new list last told, and the list the last check read (memory's).
-    string? probeTag, probeList, seen, served;
+    // The relay's ETag and its list as last read, and the list the last check adopted (memory's).
+    string? probeTag, probeList, served;
     State? probed;
     bool refreshRelay;
 
@@ -56,8 +56,7 @@ public sealed partial class ReleaseDiscovery
             }
             else { return null; }
             var now = time.GetUtcNow();
-            var changed = relay != served && relay != seen;
-            seen = relay;
+            var changed = relay != served;
             refreshRelay |= changed;
             var age = response.Headers.Age + time.GetElapsedTime(received);
             return new(changed, !changed && relay == served && age is { } old && old <= CdnFreshFor ? now - old : null);

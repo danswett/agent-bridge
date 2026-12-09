@@ -2096,6 +2096,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     }
 
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_relay_change_is_checked_during_a_hold_but_an_old_copy_does_not_end_the_hold(bool old)
@@ -2109,16 +2110,20 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         updater.CheckFails = Limited(refused + TimeSpan.FromHours(1));
         await auto.TickAsync();
         time.Advance(AutoUpdater.PollEvery);
+        updater.Probe = () => new(true, null);
+        await auto.TickAsync();
+        Assert.Single(log, line => line.Contains("checks held until", StringComparison.Ordinal));
+        time.Advance(AutoUpdater.PollEvery);
         updater.CheckFails = null;
         updater.Found = "0.3.0";
         updater.DiscoveredAt = old ? refused - TimeSpan.FromMinutes(1) : time.GetUtcNow();
         updater.Probe = () => new(true, null);
         await auto.TickAsync();
-        Assert.Equal((3, "0.3.0"), (updater.Checks, auto.Pending));
+        Assert.Equal((4, "0.3.0"), (updater.Checks, auto.Pending));
         updater.Probe = () => new(false, null);
         time.Advance(AutoUpdater.CheckEvery);
         await auto.TickAsync();
-        Assert.Equal(old ? 3 : 4, updater.Checks);
+        Assert.Equal(old ? 4 : 5, updater.Checks);
     }
 
     [Fact]
@@ -2168,6 +2173,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     }
 
     [Fact]
+    [Trait("Category", "Network")]
     public async Task A_probe_answered_from_the_old_copy_does_not_postpone_the_backstop()
     {
         shared = new ObservedUpdater(updater, time);
