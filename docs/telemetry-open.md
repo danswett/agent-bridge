@@ -4,11 +4,9 @@ Part of [native telemetry retirement](https://github.com/danswett/agent-bridge/i
 `agent-bridge-quality telemetry-open --repo OWNER/REPO --exclude-author LOGIN`
 ports the open-PR projections of Fleet `telemetry/github_kpis.ps1` into the
 [repo-side blueprint pack](design/f-chain-native-retirement.md).
-The excluded login is explicit caller policy, never a hard-coded person;
-managed user logins containing an underscore are supported.
-Authentication uses the caller's existing GitHub environment/login.
-Collection is read-only GraphQL, at most three pages of 100 PRs and one label
-page per PR; it reads no Actions data and writes no provider or host state.
+Exclusion is caller policy: underscores work, and `service[bot]` also matches
+GraphQL's `service` login. Existing GitHub authentication is used for read-only
+collection: at most three 100-PR pages, one label page per PR; no Actions or state writes.
 
 Output includes `repo`, `generated_at_utc`, `excluded_author`, `truncated`,
 `open_prs`, `open_agent_prs`, `open_agent_ready_not_held`,

@@ -96,7 +96,8 @@ static class TelemetryOpenCommand
                 var held = names.EnumerateArray().Select(label => CiSpeedCommand.Text(label, "name", true)!)
                     .ToArray().Contains("hold", StringComparer.OrdinalIgnoreCase);
                 if (login is null) { authorsKnown = false; continue; }
-                if (string.Equals(login, excluded, StringComparison.OrdinalIgnoreCase)) continue;
+                if (string.Equals(login, excluded, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(login + "[bot]", excluded, StringComparison.OrdinalIgnoreCase)) continue;
                 agents++;
                 conflictsKnown &= mergeable != "UNKNOWN";
                 if (mergeable == "CONFLICTING") conflicts++;
