@@ -233,7 +233,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Empty(f.Sent);
         f.Screen = (true, true);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError);
+        Assert.Null(f.Scheduler.ReadDeferral("target")?.LaneError); // #6335: the box read empty, so no draft warning remains
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal(new[] { first.ToString(), second.ToString() }, f.Sent.Select(h => h.Id));
     }
@@ -269,6 +269,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // draft. The lane says busy, never "lane-parked; clear the input box", and delivers once the box reads idle and empty.
     [Theory]
     [InlineData(false, true, false), InlineData(false, null, false), InlineData(null, null, false), InlineData(false, true, true)]
+    [InlineData(false, null, true)]
     public async Task A_busy_or_unread_empty_box_is_never_reported_as_a_draft(bool? idle, bool? empty, bool textFirst)
     {
         using var f = new Fake(dispatch: true) { Screen = textFirst ? (false, false) : (idle, empty) };
@@ -282,6 +283,21 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.Screen = (true, true);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Single(f.Sent);
+    }
+
+    // #6335: a draft seen once, then a box read idle and empty that takes the next send, leaves no draft warning on the rest of the queue.
+    [Fact]
+    public async Task A_box_read_empty_and_ready_after_a_draft_clears_the_draft_warning_for_the_items_still_queued()
+    {
+        using var f = new Fake(dispatch: true) { Screen = (false, false) };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "a", () => true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "b", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError);
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Single(f.Sent);
+        Assert.Null(f.Scheduler.ReadDeferral("target")?.LaneError);
     }
 
     [Fact]

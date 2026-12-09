@@ -79,6 +79,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal Func<string?>? ReceivingAccount { get; init; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
+    // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
+    internal Func<bool>? MailboxOff { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -314,7 +316,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         if (status == LaneStatus.Off) { return MessageRoute.Typed; }
         MailboxDelivery? mail; bool gone;
         lock (sync) { (mail, gone) = (mailbox, disposed); }
-        if (status != LaneStatus.Ready || gone) { return MessageRoute.Refused; }
+        // A lane stopped before it first resolved never opened its mailbox, so the setting decides: off types, on refuses.
+        if (status != LaneStatus.Ready || gone) { return mail is null && !gone && MailboxOff?.Invoke() == true ? MessageRoute.Typed : MessageRoute.Refused; }
         // A mailbox that failed to open leaves the lane typed (LiteReplyGate.Mailbox), as the setting off does.
         if (mail is null || mail.Off) { return MessageRoute.Typed; }
         // Resolve says Ready once the scheduler is built, even after the pump stops, so the pump and journal are asked again.

@@ -71,8 +71,12 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (mode == "foreign") { console.Text = "later draft"; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
             Assert.Equal("foreign-draft", scheduler.ReadDeferral(id)!.LaneError); console.Text = ""; await screens.RefreshAsync(id); }
         fixture.Time.Advance(TimeSpan.FromSeconds(11)); await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, NotificationClass.NeedsYou), (source.Get(id)!.Status, source.Get(id)!.Class));
+        var third = Guid.NewGuid(); if (mode == "foreign") scheduler.Offer(third, id, sender, "third body", () => true);
         await screens.RefreshAsync(id); Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
         Assert.Equal((DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered), (scheduler.Query(original, id, sender).State, scheduler.Query(fresh, id, sender).State));
+        // A parked error stays through the drain after an empty reading; only the episode's drain clears it (#6335 review).
+        if (mode == "foreign") { Assert.Equal(("foreign-draft", 1), (scheduler.ReadDeferral(id)?.LaneError, scheduler.ReadDeferral(id)?.PendingCount));
+            console.Text = ""; await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(third, id, sender).State); }
         await source.RefreshAsync(); Assert.Null(source.Get(id)!.QueueDeferral); Assert.NotEqual(SessionStatus.Errored, source.Get(id)!.Status);
     }
 

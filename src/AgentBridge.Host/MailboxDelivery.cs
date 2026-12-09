@@ -38,7 +38,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
     internal string[] RingingSessions() => journal.RingingSessions();
     // Whether messageDelivery.mailbox is off, so every offer keeps the typed route; any mode string this host lacks is off.
-    internal bool Off => mode() is not (MessageDeliverySettings.All or MessageDeliverySettings.Fleet);
+    internal bool Off => IsOff(mode());
+    internal static bool IsOff(string mode) => mode is not (MessageDeliverySettings.All or MessageDeliverySettings.Fleet);
 
     // #5865: the transcript's latest user message and turn position (null unknown), #6191 that incarnation's only; and the clear-window clock.
     internal Func<DoorbellTarget, (string? Text, long Position)?>? Seen { get; init; }

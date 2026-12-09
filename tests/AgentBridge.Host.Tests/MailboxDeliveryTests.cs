@@ -239,14 +239,16 @@ public sealed class MailboxDeliveryTests : IDisposable
 
     // #6335: the person paths' submit seam. Off (or a mode this host lacks, even stopped), unwired, failed to open, lane off or
     // an unproven reader keeps 6191's typed route, even over a full store; a proven reader is mailed, and so is a store refusal
-    // the lane records with its code; a stopped live mailbox refuses.
+    // the lane records with its code; a stopped live mailbox refuses. A pump stopped before the lane first resolved never opened
+    // the mailbox, so the setting alone decides: off types, on refuses.
     [Theory]
     [InlineData("off", "Typed"), InlineData("unknown-mode", "Typed"), InlineData("unwired", "Typed")]
     [InlineData("lane-off", "Typed"), InlineData("unproven", "Typed"), InlineData("all", "Mailbox")]
     [InlineData("full", "Mailbox"), InlineData("failed-open", "Typed"), InlineData("off-stopped", "Typed"), InlineData("stopped", "Refused")]
+    [InlineData("off-unstarted", "Typed"), InlineData("unstarted", "Refused")]
     public void A_person_reply_is_mailed_only_for_a_covered_proven_reader_and_otherwise_keeps_the_typed_route(string why, string route)
     {
-        mode = why switch { "off" or "off-stopped" => MessageDeliverySettings.Off, "unknown-mode" => "later", _ => MessageDeliverySettings.All };
+        mode = why switch { "off" or "off-stopped" or "off-unstarted" => MessageDeliverySettings.Off, "unknown-mode" => "later", _ => MessageDeliverySettings.All };
         if (why == "unproven") { doors.Close(target); }
         var gate = new DeliveryGate(time);
         using var lane = new AgentBridge.Host.Lite.LaneComposition(() => new() { LaneDelivery = why != "lane-off" }, () => true, gate, new NoReplies(),
@@ -261,8 +263,10 @@ public sealed class MailboxDeliveryTests : IDisposable
                 return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate),
                     journal, _ => ++position, _ => null, _ => new HashSet<Guid>());
             },
+            MailboxOff = () => MailboxDelivery.IsOff(mode),
         };
         if (why.EndsWith("stopped")) { lane.Resolve(); lane.ObservePump(() => false); }
+        if (why.EndsWith("unstarted")) { lane.ObservePump(() => false); }
         var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new DeliverySender("me", Owner: true), "private words", "account",
             new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
         Assert.Equal(route, ((AgentBridge.Host.Lite.IPersonMailbox)lane).PersonRoute(item).ToString());
