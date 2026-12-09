@@ -6,6 +6,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Windows;
 using Xunit;
+using Result = System.Threading.Tasks.Task<AgentBridge.Host.Delivery.InjectionResult>;
 
 public sealed class InjectorArchitectureTests
 {
@@ -15,13 +16,13 @@ public sealed class InjectorArchitectureTests
     static readonly MethodInfo PlanInjection = typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.InjectAsync),
         [typeof(int), typeof(KeyPlan), typeof(CancellationToken)])!;
 
+    static readonly Type[] Sizing = [typeof(int), typeof(DateTimeOffset), typeof(int), typeof(CancellationToken)];
+
     static readonly MethodInfo[] ReadOnly =
     [
         typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.ReadScreenAsync), [typeof(int), typeof(CancellationToken)])!,
-        typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.WidenAsync),
-            [typeof(int), typeof(DateTimeOffset), typeof(int), typeof(CancellationToken)])!,
-        typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.SizeForLaunchAsync),
-            [typeof(int), typeof(DateTimeOffset), typeof(int), typeof(CancellationToken)])!,
+        typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.WidenAsync), Sizing)!,
+        typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.SizeForLaunchAsync), Sizing)!,
         // --identity reads the console title and sends no keys.
         typeof(WorkerInjector).GetMethod(nameof(WorkerInjector.CaptureIdentityAsync), Declared,
             [typeof(int), typeof(DateTimeOffset), typeof(CancellationToken)])!,
@@ -56,16 +57,10 @@ public sealed class InjectorArchitectureTests
 
     sealed record Call(MethodBase Caller, MethodBase Target, int Offset)
     {
-        public Type Owner
-        {
-            get
-            {
-                var type = Caller.DeclaringType!;
-                while (type.Name.StartsWith('<') && type.DeclaringType is { } parent)
-                { type = parent; }
-                return type;
-            }
-        }
+        // Compiler-generated closures and state machines belong to the type that declared them.
+        public Type Owner => Unwrap(Caller.DeclaringType!);
+
+        static Type Unwrap(Type type) => type.Name.StartsWith('<') && type.DeclaringType is { } parent ? Unwrap(parent) : type;
 
         public string Method => Owner.GetMethods(Declared).FirstOrDefault(method =>
             method.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType == Caller.DeclaringType)?.Name
@@ -101,17 +96,10 @@ public sealed class InjectorArchitectureTests
     }
 
     [Theory]
-    [InlineData(typeof(FakeOffender))]
-    [InlineData(typeof(FakeAsyncOffender))]
-    [InlineData(typeof(FakeLambdaOffender))]
-    [InlineData(typeof(FakeDelegateOffender))]
-    [InlineData(typeof(FakeWorkerOffender))]
-    [InlineData(typeof(FakeTrackedOffender))]
-    [InlineData(typeof(FakeNewApiOffender))]
-    [InlineData(typeof(FakeInternalApiOffender))]
-    [InlineData(typeof(Lookalikes.ReplyService))]
-    [InlineData(typeof(FakeConstructorOffender))]
-    [InlineData(typeof(FakeSecondInterfaceOffender))]
+    [InlineData(typeof(FakeOffender)), InlineData(typeof(FakeAsyncOffender)), InlineData(typeof(FakeLambdaOffender))]
+    [InlineData(typeof(FakeDelegateOffender)), InlineData(typeof(FakeWorkerOffender)), InlineData(typeof(FakeTrackedOffender))]
+    [InlineData(typeof(FakeNewApiOffender)), InlineData(typeof(FakeInternalApiOffender)), InlineData(typeof(Lookalikes.ReplyService))]
+    [InlineData(typeof(FakeConstructorOffender)), InlineData(typeof(FakeSecondInterfaceOffender))]
     public void A_new_body_injector_outside_the_allow_list_is_rejected(Type offender)
     {
         var findings = Unexpected(TypesWithin(offender).SelectMany(InjectionCalls)).ToArray();
@@ -124,8 +112,7 @@ public sealed class InjectorArchitectureTests
         => Assert.Empty(TypesWithin(typeof(FakeScreenReader)).SelectMany(InjectionCalls));
 
     [Theory]
-    [InlineData(typeof(GateTrackedInjector), nameof(IConsoleInjector.InjectAsync))]
-    [InlineData(typeof(StopService), "EndProcessAsync")]
+    [InlineData(typeof(GateTrackedInjector), nameof(IConsoleInjector.InjectAsync)), InlineData(typeof(StopService), "EndProcessAsync")]
     public void Exempt_callers_cannot_switch_to_a_string_typing_api(Type owner, string method)
     {
         var call = Assert.Single(InjectionCalls(typeof(FakeStringApiOffender)));
@@ -136,8 +123,7 @@ public sealed class InjectorArchitectureTests
     }
 
     [Theory]
-    [InlineData(nameof(IConsoleInjector.ReadScreenAsync))]
-    [InlineData(nameof(IConsoleInjector.WidenAsync))]
+    [InlineData(nameof(IConsoleInjector.ReadScreenAsync)), InlineData(nameof(IConsoleInjector.WidenAsync))]
     [InlineData(nameof(IConsoleInjector.SizeForLaunchAsync))]
     public void A_typing_overload_cannot_inherit_a_read_only_exemption(string method) =>
         Assert.Single(InjectionCalls(typeof(FakeReadOnlyOverloads)), call => call.Method == method);
@@ -177,9 +163,7 @@ public sealed class InjectorArchitectureTests
     }
 
     [Theory]
-    [InlineData(typeof(FakeStopParameter))]
-    [InlineData(typeof(FakeStopArray))]
-    [InlineData(typeof(FakeStopCast))]
+    [InlineData(typeof(FakeStopParameter)), InlineData(typeof(FakeStopArray)), InlineData(typeof(FakeStopCast))]
     public void Stop_cannot_receive_body_plans_through_another_source(Type offender) =>
         Assert.NotEmpty(PlanSources(TypesWithin(offender)));
 
@@ -356,210 +340,116 @@ public sealed class InjectorArchitectureTests
     }
 
     // Inspected IL only: these bodies never execute or start an injector/host.
-    sealed class FakeOffender
-    {
-        public static Task<InjectionResult> Type(IConsoleInjector injector, string body) =>
-            injector.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
-    }
+    static KeyPlan Body(string body) => new([new KeySend(body, true, 0, 0)]);
+    static NotSupportedException Stub => new("IL-only fixture");
 
+    sealed class FakeOffender { public static Result Type(IConsoleInjector injector, string body) => injector.InjectAsync(1, Body(body)); }
     sealed class FakeAsyncOffender
-    {
-        public static async Task Type(IConsoleInjector injector, string body)
-        {
-            await Task.Yield();
-            await injector.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
-        }
-    }
-
+    { public static async Task Type(IConsoleInjector injector, string body) { await Task.Yield(); await injector.InjectAsync(1, Body(body)); } }
     sealed class FakeDelegateOffender
     {
-        public static Task<InjectionResult> Type(IConsoleInjector injector, string body)
-        {
-            Func<int, KeyPlan, CancellationToken, Task<InjectionResult>> send = injector.InjectAsync;
-            return send(1, new KeyPlan([new KeySend(body, true, 0, 0)]), default);
-        }
+        public static Result Type(IConsoleInjector injector, string body)
+        { Func<int, KeyPlan, CancellationToken, Result> send = injector.InjectAsync; return send(1, Body(body), default); }
     }
-
     sealed class FakeLambdaOffender
-    {
-        public static Func<Task<InjectionResult>> Capture(IConsoleInjector injector, string body) =>
-            () => injector.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
-    }
+    { public static Func<Result> Capture(IConsoleInjector injector, string body) => () => injector.InjectAsync(1, Body(body)); }
+    sealed class FakeWorkerOffender { public static Result Type(WorkerInjector injector, string body) => injector.InjectAsync(1, Body(body)); }
+    sealed class FakeTrackedOffender { public static Result Type(GateTrackedInjector injector, string body) => injector.InjectAsync(1, Body(body)); }
+    sealed class FakeNewApiOffender { public static Result Type(FakeNewInjector injector, KeyPlan plan) => injector.PasteBody(plan); }
 
-    sealed class FakeWorkerOffender
+    abstract class FakeInjector : IConsoleInjector
     {
-        public static Task<InjectionResult> Type(WorkerInjector injector, string body) =>
-            injector.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
-    }
-
-    sealed class FakeTrackedOffender
-    {
-        public static Task<InjectionResult> Type(GateTrackedInjector injector, string body) =>
-            injector.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
-    }
-
-    sealed class FakeNewApiOffender
-    {
-        public static Task<InjectionResult> Type(FakeNewInjector injector, KeyPlan plan) => injector.PasteBody(plan);
-    }
-
-    sealed class FakeNewInjector : IConsoleInjector
-    {
-        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<InjectionResult> PasteBody(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
-        public Task<InjectionResult> PasteBody(string body) => throw new NotSupportedException("IL-only fixture");
-        internal Task<InjectionResult> PasteInternal(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
+        public Result InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) => throw Stub;
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => throw Stub;
         public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
+            throw Stub;
         public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<InjectionResult> ReadScreenAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
-        public Task<InjectionResult> WidenAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
-        public Task<InjectionResult> SizeForLaunchAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+            throw Stub;
+    }
+
+    sealed class FakeNewInjector : FakeInjector
+    {
+        public Result PasteBody(KeyPlan plan) => throw Stub;
+        public Result PasteBody(string body) => throw Stub;
+        internal Result PasteInternal(KeyPlan plan) => throw Stub;
+        public Result ReadScreenAsync(KeyPlan plan) => throw Stub;
+        public Result WidenAsync(KeyPlan plan) => throw Stub;
+        public Result SizeForLaunchAsync(KeyPlan plan) => throw Stub;
     }
 
     // Services share the Delivery assembly with WorkerInjector, so internal members are reachable too.
-    sealed class FakeInternalApiOffender
-    {
-        public static Task<InjectionResult> Type(FakeNewInjector injector, KeyPlan plan) => injector.PasteInternal(plan);
-    }
-
-    sealed class FakeStringApiOffender
-    {
-        public static Task<InjectionResult> Type(FakeNewInjector injector, string body) => injector.PasteBody(body);
-    }
+    sealed class FakeInternalApiOffender { public static Result Type(FakeNewInjector injector, KeyPlan plan) => injector.PasteInternal(plan); }
+    sealed class FakeStringApiOffender { public static Result Type(FakeNewInjector injector, string body) => injector.PasteBody(body); }
 
     sealed class FakeReadOnlyOverloads
     {
-        public static Task<InjectionResult> ReadScreenAsync(FakeNewInjector injector, KeyPlan plan) => injector.ReadScreenAsync(plan);
-        public static Task<InjectionResult> WidenAsync(FakeNewInjector injector, KeyPlan plan) => injector.WidenAsync(plan);
-        public static Task<InjectionResult> SizeForLaunchAsync(FakeNewInjector injector, KeyPlan plan) => injector.SizeForLaunchAsync(plan);
+        public static Result ReadScreenAsync(FakeNewInjector injector, KeyPlan plan) => injector.ReadScreenAsync(plan);
+        public static Result WidenAsync(FakeNewInjector injector, KeyPlan plan) => injector.WidenAsync(plan);
+        public static Result SizeForLaunchAsync(FakeNewInjector injector, KeyPlan plan) => injector.SizeForLaunchAsync(plan);
     }
-
     static class Lookalikes
-    {
-        public sealed class ReplyService
-        {
-            public static Task<InjectionResult> Type(IConsoleInjector injector, string body) =>
-                injector.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
-        }
-    }
+    { public sealed class ReplyService { public static Result Type(IConsoleInjector injector, string body) => injector.InjectAsync(1, Body(body)); } }
 
     sealed class FakeScreenReader
     {
         public static void Read(IConsoleInjector injector, FakeNewInjector concrete, WorkerInjector worker, IFakePaster paster)
         {
-            _ = paster.ReadScreenAsync(1);
-            _ = worker.CaptureIdentityAsync(1, default);
-            _ = injector.ReadScreenAsync(1);
-            _ = injector.WidenAsync(1, default, 120);
-            _ = injector.SizeForLaunchAsync(1, default, 120);
-            _ = concrete.ReadScreenAsync(1);
-            _ = concrete.WidenAsync(1, default, 120);
-            _ = concrete.SizeForLaunchAsync(1, default, 120);
+            _ = paster.ReadScreenAsync(1); _ = worker.CaptureIdentityAsync(1, default);
+            _ = injector.ReadScreenAsync(1); _ = injector.WidenAsync(1, default, 120);
+            _ = injector.SizeForLaunchAsync(1, default, 120); _ = concrete.ReadScreenAsync(1);
+            _ = concrete.WidenAsync(1, default, 120); _ = concrete.SizeForLaunchAsync(1, default, 120);
         }
     }
 
-    sealed class FakeStopParameter
-    {
-        public static Task<InjectionResult> Type(IConsoleInjector injector, KeyPlan body) => injector.InjectAsync(1, body);
-    }
-
+    sealed class FakeStopParameter { public static Result Type(IConsoleInjector injector, KeyPlan body) => injector.InjectAsync(1, body); }
     sealed class FakeStopArray
-    {
-        public static Task<InjectionResult> Type(IConsoleInjector injector) => injector.InjectAsync(1, Plans()[0]);
-        static KeyPlan[] Plans() => throw new NotSupportedException("IL-only fixture");
-    }
-
-    sealed class FakeStopCast
-    {
-        public static Task<InjectionResult> Type(IConsoleInjector injector, object body) => injector.InjectAsync(1, (KeyPlan)body);
-    }
+    { public static Result Type(IConsoleInjector injector) => injector.InjectAsync(1, Plans()[0]); static KeyPlan[] Plans() => throw Stub; }
+    sealed class FakeStopCast { public static Result Type(IConsoleInjector injector, object body) => injector.InjectAsync(1, (KeyPlan)body); }
 
     // The plan arrives only through a local's address, so no field, return or parameter shows it.
     sealed class FakeOutHelperOffender
     {
-        public static Task<InjectionResult> Type(IConsoleInjector injector, string body)
-        {
-            FakePlanHelper.BuildPlan(body, out var plan);
-            return injector.InjectAsync(1, plan);
-        }
+        public static Result Type(IConsoleInjector injector, string body)
+        { FakePlanHelper.BuildPlan(body, out var plan); return injector.InjectAsync(1, plan); }
     }
 
     sealed class FakeRefHelperOffender
     {
-        public static Task<InjectionResult> Type(IConsoleInjector injector, string body)
-        {
-            KeyPlan plan = null!;
-            FakePlanHelper.ReplacePlan(ref plan, body);
-            return injector.InjectAsync(1, plan);
-        }
+        public static Result Type(IConsoleInjector injector, string body)
+        { KeyPlan plan = null!; FakePlanHelper.ReplacePlan(ref plan, body); return injector.InjectAsync(1, plan); }
     }
 
     // A by-value helper can still edit the list behind Sends before the plan is typed.
     sealed class FakeValueHelperOffender
     {
-        public static Task<InjectionResult> Type(IConsoleInjector injector, KeyPlan plan, string body)
-        {
-            FakePlanHelper.RewritePlan(plan, body);
-            return injector.InjectAsync(1, plan);
-        }
+        public static Result Type(IConsoleInjector injector, KeyPlan plan, string body)
+        { FakePlanHelper.RewritePlan(plan, body); return injector.InjectAsync(1, plan); }
     }
 
     // Outside the inspected offenders, like a helper in another production type.
     static class FakePlanHelper
     {
-        public static void BuildPlan(string body, out KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
-        public static void ReplacePlan(ref KeyPlan plan, string body) => throw new NotSupportedException("IL-only fixture");
-        public static void RewritePlan(KeyPlan plan, string body) => throw new NotSupportedException("IL-only fixture");
+        public static void BuildPlan(string body, out KeyPlan plan) => throw Stub;
+        public static void ReplacePlan(ref KeyPlan plan, string body) => throw Stub;
+        public static void RewritePlan(KeyPlan plan, string body) => throw Stub;
     }
 
     // Constructing it types: the public constructor runs the injector's own private plumbing on the caller's plan.
-    sealed class FakeConstructorOffender
-    {
-        public static IConsoleInjector Type(string body) =>
-            new FakeConstructorInjector(new KeyPlan([new KeySend(body, true, 0, 0)]));
-    }
+    sealed class FakeConstructorOffender { public static IConsoleInjector Type(string body) => new FakeConstructorInjector(Body(body)); }
 
     // The injector's typing method is also reachable through an unrelated interface that never names IConsoleInjector.
     interface IFakePaster
     {
-        Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default);
+        Result InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default);
         Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default);
     }
 
-    sealed class FakeSecondInterfaceOffender
-    {
-        public static Task<InjectionResult> Type(IFakePaster paster, string body) =>
-            paster.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
-    }
+    sealed class FakeSecondInterfaceOffender { public static Result Type(IFakePaster paster, string body) => paster.InjectAsync(1, Body(body)); }
+    sealed class FakeSecondInterfaceInjector : FakeInjector, IFakePaster;
 
-    sealed class FakeSecondInterfaceInjector : IConsoleInjector, IFakePaster
-    {
-        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-    }
-
-    sealed class FakeConstructorInjector : IConsoleInjector
+    sealed class FakeConstructorInjector : FakeInjector
     {
         public FakeConstructorInjector(KeyPlan plan) => _ = Paste(plan);
-        Task<InjectionResult> Paste(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
-        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
-        public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException("IL-only fixture");
+        Result Paste(KeyPlan plan) => throw Stub;
     }
 }
