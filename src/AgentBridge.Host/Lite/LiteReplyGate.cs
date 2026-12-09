@@ -60,13 +60,14 @@ public static class LiteComposition
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
+        IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings)];
+        // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
+        // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
         // #6392: restrictions come from the fence's one settings snapshot, not a config.json read per member.
         Func<bool> open = () => fenceSettings().RestrictionsOff;
-        IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings), new RestrictionsOffGate(open, currentSettings)];
-        // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
-        // wakes on the composition's Offered event, and S6 owns stopping it.
+        gates = [.. gates, new RestrictionsOffGate(open, currentSettings)];
         var targetFence = TargetFence(launches, fenceSettings, modeOn, open);
         InboxReadOps? inbox = null;
         if (gate is not null)

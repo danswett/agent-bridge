@@ -83,7 +83,6 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (context.Ungranted)
         {
             context = context with { Offered = await launcher.OptionsAsync() };
-            // allowAll stays the owner's explicit opt-in even with restrictions off.
             Admission(context, session);
             return context with { Request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent,
                 Workspace = input.Workspace, FleetName = input.Name, Model = input.Model, Effort = input.Effort, Context = input.Context,
@@ -211,8 +210,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     {
         if (context.Ungranted)
         {
-            // Registered only on the same process-bound terminal audit row the granted path requires; a started session whose
-            // process discovery has not resolved yet is not proven.
+            // Registered only on the same process-bound terminal audit row the granted path requires; an unresolved process is not proven.
             var principal = Principal(context.Subject);
             var sourceRequest = AgentPipeLaunch.LaunchId(principal, context.Input.Request.ToString("D")).ToString("D");
             var target = result is { Outcome: LaunchOutcome.Started, Session: { } id }
