@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Text;
 
 namespace AgentBridge.App;
 
@@ -10,22 +11,28 @@ namespace AgentBridge.App;
 // Read only, from the host beside the app (SendHistoryModel); it never shows message text.
 public sealed class SendHistoryView : UserControl
 {
-    readonly StackPanel rows = new() { Spacing = 4 };
+    readonly SettingsListView list;
     readonly TextBlock status = new() { TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
     readonly Button refresh = new() { Content = "Refresh" };
+    readonly TextBox sender = new() { Header = "Sender", PlaceholderText = "Filter by session or machine name" };
+    readonly TextBox receiver = new() { Header = "Receiver", PlaceholderText = "Filter by session or machine name" };
+    readonly CheckBox refused = new() { Content = "Refused only" };
     SettingsViewModel? viewModel;
     bool working;
 
     public SendHistoryView()
     {
         AutomationProperties.SetName(refresh, "Refresh agent send history");
-        var panel = new StackPanel { Spacing = 8 };
-        var heading = new TextBlock { Text = "Agent send history", Style = (Style)Application.Current.Resources["AbTypeRow"] };
-        AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
-        var note = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "Who sent to whom from this PC and how each send ended. Message text is never kept." };
-        foreach (var element in new UIElement[] { heading, note, refresh, status, rows }) { panel.Children.Add(element); }
-        Content = panel;
+        list = new SettingsListView { Title = "Agent send history", RowFactory = value => Row((SendHistoryPair)value) };
+        AutomationProperties.SetHeadingLevel(list, AutomationHeadingLevel.Level2);
+        var note = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "Last 24 hours on this PC. Send attempts and refusals are audit outcome counts, not unique messages. Message text is never kept." };
+        foreach (var element in new UIElement[] { note, refresh, status, sender, receiver, refused }) { list.BeforeList.Children.Add(element); }
+        Content = list;
         refresh.Click += (_, _) => Opened();
+        sender.TextChanged += (_, _) => Draw();
+        receiver.TextChanged += (_, _) => Draw();
+        refused.Checked += (_, _) => Draw();
+        refused.Unchecked += (_, _) => Draw();
     }
 
     public void Attach(SettingsViewModel? model)
@@ -48,19 +55,28 @@ public sealed class SendHistoryView : UserControl
         refresh.IsEnabled = viewModel is not null;
         AutomationProperties.SetItemStatus(refresh, working ? "Reading the send history..." : "");
         var model = viewModel?.SendHistory;
-        rows.Children.Clear();
         status.Text = model is null ? "" : working ? "Reading the send history…"
-            : model.Notice ?? (!model.Read ? "" : model.Pairs.Count == 0 ? "No agent sends on this PC yet."
-                : $"{model.Pairs.Count} sender-receiver pair{(model.Pairs.Count == 1 ? "" : "s")}.");
+            : model.Notice ?? (!model.Read ? "" : model.Pairs.Count == 0 ? "No agent sends on this PC in the last 24h."
+                : model.Summary);
+        list.Summary = !working && model is { Read: true } ? $"{model.Summary}{(model.Notice is null ? "" : $". {model.Notice}")}" : status.Text;
         ReceiptMarkView.SetAnnouncement(status, status.Text);
-        if (model is null) { return; }
-        foreach (var pair in model.Pairs)
+        list.ItemsSource = model?.Pairs.Where(p => (refused.IsChecked != true || p.Count("refused") > 0)
+            && Matches(p.Principal, sender.Text) && Matches(p.Target, receiver.Text)).ToArray();
+    }
+
+    bool Matches(string? identity, string filter) => filter.Trim().Length == 0
+        || viewModel!.SendHistory.NameFor(identity).Contains(filter.Trim(), StringComparison.OrdinalIgnoreCase);
+
+    UIElement Row(SendHistoryPair pair)
+    {
+        var text = new TextBlock
         {
-            rows.Children.Add(new TextBlock
-            {
-                TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
-                Text = $"{pair.Summary}. First {pair.First.LocalDateTime:g}, last {pair.Last.LocalDateTime:g}",
-            });
-        }
+            TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
+            FontWeight = pair.Count("refused") > 0 ? FontWeights.Bold : FontWeights.Normal,
+            Text = $"{(pair.Count("refused") > 0 ? "REFUSED - " : "")}{viewModel!.SendHistory.NameFor(pair.Principal)} to {viewModel.SendHistory.NameFor(pair.Target)}: "
+                + $"{string.Join(", ", pair.Counts.Select(c => $"{c.Key} {c.Value}"))}. First {pair.First.LocalDateTime:g}, last {pair.Last.LocalDateTime:g}",
+        };
+        ToolTipService.SetToolTip(text, $"{pair.Principal} to {pair.Target ?? "(target not recorded)"}");
+        return text;
     }
 }

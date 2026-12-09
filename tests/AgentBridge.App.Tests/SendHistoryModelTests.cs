@@ -1,5 +1,6 @@
 using AgentBridge.App.Core;
 using AgentBridge.Host.Core.Usage;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // Settings > Agent send history (#5413): this PC's per sender-receiver pair history, read from the host beside the app
@@ -33,17 +34,34 @@ public sealed class SendHistoryModelTests
     public async Task Reads_this_PCs_pairs_from_the_host_beside_the_app_most_recent_first()
     {
         var commands = new FakeCommands(new CommandResult(true, false, 0, Report));
-        var model = new SendHistoryModel(commands, Layout);
+        var now = new DateTimeOffset(2026, 12, 8, 20, 0, 0, TimeSpan.FromHours(-8));
+        var model = new SendHistoryModel(commands, Layout, new FakeTimeProvider(now));
 
         await model.RefreshAsync();
 
         Assert.Equal(Layout.HostExe, commands.Program);
-        Assert.Equal(["sends", "list", "--json", "--profile", "work"], commands.Arguments);
+        Assert.Equal(["sends", "list", "--json", "--profile", "work", "--since", now.ToUniversalTime().AddHours(-24).ToString("O")], commands.Arguments);
         Assert.Null(model.Notice);
         Assert.Equal(["lead to builder-a: delivered 1", "builder-a to lead: attempted 2, delivered 2", "builder-b (target not recorded): refused 1"],
             model.Pairs.Select(p => p.Summary));
         Assert.Equal(DateTimeOffset.Parse("2026-12-06T10:00:00-08:00"), model.Pairs[0].First);
         Assert.Equal(DateTimeOffset.Parse("2026-12-07T11:00:00-08:00"), model.Pairs[0].Last);
+    }
+
+    [Fact]
+    public void Names_use_the_machine_and_session_together_and_follow_the_current_roster()
+    {
+        var model = new SendHistoryModel(new FakeCommands(new(false, false, -1, "")), Layout)
+        {
+            Roster = () => [new("m1", "same-node", "Builder", "Build PC"), new("m2", "same-node", "Lead", "Other PC")],
+        };
+        Assert.Equal("Builder on Build PC", model.NameFor("agent:m1/same-node"));
+        Assert.Equal("Lead on Other PC", model.NameFor("m2/same-node"));
+        Assert.Equal("Session no longer in roster on Build PC", model.NameFor("m1/ended"));
+        Assert.Equal("Target not recorded", model.NameFor(null));
+        Assert.Equal("Script dispatcher", model.NameFor("script:dispatcher"));
+        model.Roster = () => [];
+        Assert.Equal("Session no longer in roster on an unknown machine", model.NameFor("agent:m1/same-node"));
     }
 
     [Fact]

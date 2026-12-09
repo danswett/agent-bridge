@@ -55,6 +55,13 @@ public sealed partial class MainViewModel : Observable
         restoreSelection = recovery is not null;
         Usage = usage;
         Settings = settings;
+        if (settings is not null)
+        {
+            settings.SendHistory.Roster = () => machines.SelectMany(m =>
+                new[] { new SendHistoryIdentity(m.Host.Hello?.Machine.Id ?? m.Key, "", "", m.Name) }
+                    .Concat(m.Host.Sessions.All.Select(s => new SendHistoryIdentity(m.Host.Hello?.Machine.Id ?? m.Key,
+                        s.Id, s.DisplayTitle ?? s.Title ?? "Untitled session", m.Name))));
+        }
         Order = order ?? new SessionOrder(null);
         toldSort = Order.Sort;
         Machines.Add(new MachineChoice(null, "All machines"));

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Globalization;
 using AgentBridge.Host.Core.Usage;
 
 namespace AgentBridge.App.Core;
@@ -6,15 +7,18 @@ namespace AgentBridge.App.Core;
 // One sender to receiver line of this PC's send history: counts per outcome and the first and last time the pair was seen.
 public sealed record SendHistoryPair(string Principal, string? Target, IReadOnlyList<KeyValuePair<string, int>> Counts, DateTimeOffset First, DateTimeOffset Last)
 {
+    public int Count(string outcome) => Counts.Where(c => c.Key == outcome).Sum(c => c.Value);
     public string Summary =>
         (Target is { } target ? $"{Principal} to {target}" : $"{Principal} (target not recorded)")
         + ": " + string.Join(", ", Counts.Select(c => $"{c.Key} {c.Value}"));
 }
 
+public sealed record SendHistoryIdentity(string Machine, string Session, string Title, string MachineName);
+
 // Settings > Agent send history (#5413). The page reads this PC's per pair history from the host beside the app with
 // `sends list --json --profile <profile>`, the same audit reader as the command line, so the two never disagree. It shows who sent to whom
 // and how each send ended, never message text (the audit log does not hold any). A failed read shows a fixed notice, never the host's output.
-public sealed class SendHistoryModel(ICommandRunner commands, InstallLayout layout)
+public sealed class SendHistoryModel(ICommandRunner commands, InstallLayout layout, TimeProvider? time = null)
 {
     public const string NoHost = "The host is not beside the app, so the send history cannot be read.";
     public const string TooSlow = "Reading the send history took too long. Try Refresh.";
@@ -27,10 +31,23 @@ public sealed class SendHistoryModel(ICommandRunner commands, InstallLayout layo
     public string? Notice { get; private set; }
     // False until the first read finishes, so the page can tell "not read yet" from "no sends".
     public bool Read { get; private set; }
+    public Func<IEnumerable<SendHistoryIdentity>> Roster { get; set; } = () => [];
+    public string Summary => $"{Pairs.Count} {(Pairs.Count == 1 ? "pair" : "pairs")}, {Pairs.Sum(p => p.Count("attempted"))} send attempts, {Pairs.Sum(p => p.Count("refused"))} refusals in the last 24h";
+
+    public string NameFor(string? identity)
+    {
+        if (identity is null) { return "Target not recorded"; }
+        if (identity.StartsWith("script:", StringComparison.Ordinal)) { return $"Script {identity[7..]}"; }
+        var parts = (identity.StartsWith("agent:", StringComparison.Ordinal) ? identity[6..] : identity).Split('/', 2);
+        var machine = Roster().Where(r => r.Machine == parts[0]).ToArray();
+        var session = parts.Length == 2 ? machine.FirstOrDefault(r => r.Session == parts[1]) : null;
+        return $"{(session is null ? "Session no longer in roster" : session.Title)} on {machine.FirstOrDefault()?.MachineName ?? "an unknown machine"}";
+    }
 
     public async Task RefreshAsync(CancellationToken cancellationToken = default)
     {
-        var result = await commands.RunAsync(layout.HostExe, ["sends", "list", "--json", "--profile", layout.Profile], Timeout, cancellationToken);
+        var since = (time ?? TimeProvider.System).GetUtcNow().ToUniversalTime().AddHours(-24).ToString("O", CultureInfo.InvariantCulture);
+        var result = await commands.RunAsync(layout.HostExe, ["sends", "list", "--json", "--profile", layout.Profile, "--since", since], Timeout, cancellationToken);
         (Pairs, Notice) = Interpret(result);
         Read = true;
     }
