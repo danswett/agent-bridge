@@ -666,10 +666,11 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"reply delivery to {Short(session.Id)} is uncertain after an injector failure; no background recovery will type further keys", e), null, KeysWent: true);
             }
             finally { timeline.InjectEnd(); }
-            // A Ctrl+Q send is never resumed with Enter; it stays unconfirmed with no recovery keys.
-            if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted && sent != SubmitKey.Queue)
+            // A Ctrl+Q attempt may reclaim a proven unsent paste, but must never recover with Enter.
+            if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted)
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; the interrupted lane will verify the composer at safe points")
-                    with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable"), () => Recorded()) }, null, KeysWent: true);
+                    with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable"), () => Recorded(),
+                        clearOnly: sent == SubmitKey.Queue) }, null, KeysWent: true);
             if (stillCurrent is null && result.Status == InjectionStatus.Interrupted
                 && !result.Detail.Contains("console closed", StringComparison.Ordinal))
             {
