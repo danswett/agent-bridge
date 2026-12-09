@@ -185,6 +185,25 @@ public sealed partial class FleetStopTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Self_end_rechecks_the_bridge_after_screen_reads_and_at_each_final_key_boundary(bool enter, bool final)
+    {
+        void Activate() { if (injector.Calls == (enter ? 1 : 0)) { probe.Running = true; } }
+        if (final) { injector.BeforeFinal = Activate; }
+        else { injector.BeforeRead = Activate; }
+        var result = await SelfEndDelivery();
+        Assert.Equal(StopOutcome.Refused, result.Outcome);
+        Assert.Equal(probe.Active(), result.Reason);
+        Assert.Equal((enter ? 1 : 0, 0), (injector.Calls, control.Terminations));
+        var rows = GateAuditProjection.Load(Folder).Rows.Where(r => r.Action == Ops.SessionStop).ToArray();
+        Assert.Equal(["intent", "terminal"], rows.Select(r => r.Gate!.Phase));
+        Assert.Equal("refused", rows[1].Outcome);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Self_end_rechecks_authority_before_the_enter_key(bool final)

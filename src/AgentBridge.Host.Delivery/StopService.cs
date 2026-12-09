@@ -342,6 +342,8 @@ public sealed class StopService : ISessionStopper
                     string? Proceed()
                     {
                         fenceRefusal = Revoked() ? NoLongerAllowed() : personConfirmation ? null : CheckAgent();
+                        if (fenceRefusal is null && personConfirmation && stillAllowed is not null && probe.Active() is { } bridge)
+                        { fenceRefusal = Refused(bridge); }
                         // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
                         if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
                         { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }

@@ -1454,7 +1454,7 @@ public sealed partial class FleetStopTests : IDisposable
         public int Calls;
         public Exception? Failure;
         public Func<Task>? BeforeSlot;
-        public Action? BeforeFinal;
+        public Action? BeforeFinal, BeforeRead;
         public InjectionResult? Result;
         public InjectionResult? SubmitResult;
         public Exception? SubmitFailure;
@@ -1462,7 +1462,11 @@ public sealed partial class FleetStopTests : IDisposable
         public IReadOnlyList<string>? Screen = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
         // What the screen shows once keys are typed without a submit.
         public IReadOnlyList<string>? Typed = ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"];
-        public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "fixture" : null));
+        public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default)
+        {
+            BeforeRead?.Invoke();
+            return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "fixture" : null));
+        }
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             if (BeforeSlot is not null) { await BeforeSlot(); }
