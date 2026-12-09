@@ -92,6 +92,7 @@ public sealed class KeepAwakeOptions
     // nobody is connected to may have a stop already pending.
     public TimeSpan FirstPass { get; init; } = TimeSpan.FromSeconds(30);
     public TimeProvider Time { get; init; } = TimeProvider.System;
+    public TimeProvider DeadlineTime { get; init; } = TimeProvider.System;
 }
 
 // The keep-awake inside the host (design §6.1 Host.DevBox: agent-ha-bridge's behaviour, scheduled
@@ -291,7 +292,7 @@ public sealed class KeepAwakeService : IAsyncDisposable
         }
         using (held)
         {
-            var result = await KeepAwakePass.RunAsync(identity, options.Token, options.Http, options.Time.GetUtcNow(), dryRun, log, cancellationToken);
+            var result = await KeepAwakePass.RunAsync(identity, options.Token, options.Http, options.Time.GetUtcNow(), dryRun, log, cancellationToken, options.DeadlineTime);
             return Record(result, dryRun);
         }
     }

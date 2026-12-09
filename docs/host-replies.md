@@ -53,6 +53,18 @@ no ownership or keys survive its uncertain receipt. Logs never contain reply tex
 The cleanup key sequence has fake-injector regression coverage only; there is no
 live-CLI proof yet.
 
+**Interrupted lane handoffs ([#6266](https://github.com/danswett/agent-bridge/issues/6266)).**
+An interrupted Ctrl+Q attempt now offers clear-only recovery at safe points. Native
+count/hash proof that no submit key went is still required: uncertain submission
+or a person's edited draft gets no recovery key. A proven partial paste is cleared
+even after the session becomes idle, never submitted as a truncated message.
+Only a complete paste from the Enter path remains eligible for a recovery Enter.
+Removal uses the existing fenced Ctrl+End, Ctrl+U path, with the same exact-own-text,
+visible-row-cap, footer, authority, question and worker checks; a generating turn
+waits. Nothing is retyped, and the original send stays unconfirmed unless recorded.
+Fake-console tests verify that a following person reply is no longer refused as
+occupied after the owned text is removed; no live-host test or restart is claimed.
+
 Ported from agent-ha-bridge (`hooks/decision-inject.ps1`, `Send-CopilotSessionPrompt`):
 the words as one burst, 300 ms, then a submit key of its own. The CLI takes a burst
 as a paste. Enter submits as before; #2468's queue path uses Ctrl+Q while working.
@@ -626,6 +638,31 @@ never message text. An allowed gate ends evaluation; otherwise every refusal is 
 That is the unchanged AP5-lite contract, not the mode-capable queue-reply v1 path.
 #2468's Q35 supersession does not remove `RequireIdle`; Lite queueing exists only behind `agentMessaging.copilotBusyQueue` (#6154).
 
+
+## Native `send` outcomes
+
+`agent-bridge-host send` prints exactly one JSON receipt to stdout. Its `outcome`
+and process exit code are paired, for both `--session-id` and the explicit
+`--machine` / `--session` form:
+
+| Outcome | Exit | Meaning |
+|---|---|---|
+| `acknowledged` | 0 | The host returned `delivered`, confirming delivery, not completion of the recipient's work |
+| `queued` | 6 | The host returned `queued` or `pending`; accepted but not confirmed delivered. Do not resend |
+| `refused` | 1 | The host returned `refused`, `off` or `undeliverable`, or validation/authentication failed before sending; inspect `code` |
+| `unconfirmed` | 2 | Delivery is uncertain, including a lost or malformed answer after sending. Do not resend |
+
+These are CLI words only: `agent.send`, MCP, the journal and protocol retain their
+existing outcomes. Request/correlation IDs and public codes are preserved. A
+terminal `discarded` result is reported conservatively as `unconfirmed`, with no
+private discard code and no resend.
+
+All argument refusals now exit 1, including the explicit-machine form that
+previously used 2. A vouched `busy` refusal retains the existing bounded retries
+only when the host proves `nothingSent`; exhausted retries keep code
+`busyExhausted` but now exit 1, not 8. `unconfirmed`, `queued` and unknown or
+lost send results never start another send or fall back to another route.
+Diagnostics go to stderr, not additional stdout receipts.
 
 ## Agent replies (#720 slice 4, #1335)
 
