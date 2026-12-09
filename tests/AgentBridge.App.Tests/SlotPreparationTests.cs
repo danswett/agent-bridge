@@ -51,12 +51,12 @@ public sealed partial class SlotPreparationTests
         finally { acl.SetSecurityDescriptorBinaryForm(before, AccessControlSections.Access); Set(); }
     }
 
-    [Fact]
-    public void Excessive_archive_nesting_is_refused_before_any_extraction()
+    [Theory, InlineData(30), InlineData(33)]
+    public void Archive_nesting_is_bounded_before_any_extraction(int depth)
     {
-        MakePackage(extra: "lib/app/" + string.Concat(Enumerable.Repeat("a/", 33)) + "file");
-        Assert.Throws<InvalidDataException>(() => Prepare());
-        Assert.False(Directory.Exists(Root));
+        MakePackage(extra: "lib/app/" + string.Concat(Enumerable.Repeat("a/", depth)) + "file");
+        if (depth == 30) { Prepare(); Assert.True(Directory.Exists(Slot)); }
+        else { Assert.Throws<InvalidDataException>(() => Prepare()); Assert.False(Directory.Exists(Root)); }
     }
     [Theory, MemberData(nameof(InvalidVersions))]
     public void Invalid_or_mismatched_release_identities_are_rejected_before_writing(string version)

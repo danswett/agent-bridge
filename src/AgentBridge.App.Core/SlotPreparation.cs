@@ -1,7 +1,9 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
@@ -27,7 +29,7 @@ public static class SlotPreparation
 
     internal static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity, Action<string> secureStaging)
     {
-        if (!Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z")
+        if (!Regex.IsMatch(version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z", RegexOptions.NonBacktracking)
             || version.Split('-')[0].Split('+')[0] == "0.0.0"
             || !Regex.IsMatch(digest.Hex, digest.Algorithm switch { PackageDigest.Sha256 => @"\A[0-9a-fA-F]{64}\z", PackageDigest.Sha1 => @"\A[0-9a-fA-F]{40}\z", _ => @"\b\B" }))
         { throw new InvalidDataException("A slot requires a known relative release identity and release package digest."); }
@@ -35,9 +37,9 @@ public static class SlotPreparation
         using var held = DownloadMark.Hold(package, digest)
             ?? throw new PackageMismatchException("Slot preparation refused: package bytes do not match the release digest.");
         var sha256 = digest.Algorithm == PackageDigest.Sha256 ? digest.Hex : Convert.ToHexString(SHA256.HashData(held));
-        var relative = Path.Combine("slots", $"{version}-{sha256.ToLowerInvariant()}");
+        var relative = Path.Combine("slots", $"{version.ToLowerInvariant()}-{sha256.ToLowerInvariant()}");
         var destination = Path.Combine(Path.GetFullPath(root), relative);
-        NoLinks(destination);
+        NoLinks(destination, custody: true);
         BoundArchive(held);
         using var zip = new ZipArchive(held, ZipArchiveMode.Read);
         var (files, manifestIdentity, runtime, bundledHostw, requiredPaths) = Payload(zip, version, releaseIdentity);
@@ -51,6 +53,7 @@ public static class SlotPreparation
         var slots = Path.GetDirectoryName(destination)!;
         NoLinks(slots);
         Directory.CreateDirectory(slots);
+        NoLinks(slots, custody: true);
         var staging = Path.Combine(slots, ".preparing-" + Guid.NewGuid().ToString("N"));
         ClaimStaging(staging);
         try
@@ -67,7 +70,7 @@ public static class SlotPreparation
                 output.Flush(flushToDisk: true);
             }
             Validate(staging, files, runtime, bundledHostw, requiredPaths);
-            NoLinks(destination);
+            NoLinks(destination, custody: true);
             try { Directory.Move(staging, destination); }
             catch (IOException) when (Directory.Exists(destination)) { return Winner(); }
             return new(relative, version, digest, manifestIdentity);
@@ -154,7 +157,7 @@ public static class SlotPreparation
                 throw new InvalidDataException("Slot archive exceeds the expanded size limits.");
             expanded += entry.Length;
             var path = entry.FullName.TrimEnd('/');
-            if (!SlotPayloadRules.SafeRelative(path) || !names.Add(path)
+            if (!SlotPayloadRules.SafeRelative(path) || path.Count(c => c == '/') > 32 || !names.Add(path)
                 || path.EndsWith(".__symlink", StringComparison.OrdinalIgnoreCase)
                 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0
                 || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
@@ -173,11 +176,6 @@ public static class SlotPreparation
         foreach (var required in Required) Require(files, required, requiredPaths);
         var separateHelper = sidecars.Any(files.ContainsKey);
         if (separateHelper) foreach (var name in sidecars) Require(files, name, requiredPaths);
-        if (separateHelper)
-        {
-            using var helper = new PayloadStream(files["agent-bridge-hostw.exe"]);
-            if (HostwBundle.HasEmbeddedBundle(helper)) { throw new InvalidDataException("Slot helper mixes embedded and sidecar layouts."); }
-        }
         var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (manifests.Length != 1 || manifests[0].Length > 4 * 1024 * 1024)
             throw new InvalidDataException("Slot package requires one bounded release manifest.");
@@ -192,6 +190,8 @@ public static class SlotPreparation
         foreach (var executable in separateHelper ? new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" }
             : new[] { "AgentBridge", "agent-bridge-host" })
         {
+            using var image = new PayloadStream(files[executable + ".exe"]);
+            if (HostwBundle.HasEmbeddedBundle(image)) { throw new InvalidDataException("Slot executable mixes embedded and sidecar layouts."); }
             using var configStream = Metadata(files[executable + ".runtimeconfig.json"]);
             using var config = JsonDocument.Parse(configStream, new() { AllowDuplicateProperties = false });
             HostwBundle.RequireSelfContained(config.RootElement);
@@ -224,10 +224,10 @@ public static class SlotPreparation
         var paths = expected.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray();
         while (pending.TryPop(out var folder))
         {
-            NoLinks(folder);
+            NoLinks(folder, custody: true);
             foreach (var path in Directory.EnumerateFileSystemEntries(folder))
             {
-                NoLinks(path); // Check before descending: recursive enumeration would follow a junction.
+                NoLinks(path, custody: true); // Check before descending: recursive enumeration would follow a junction.
                 var name = Path.GetRelativePath(directory, path);
                 if (Directory.Exists(path))
                 {
@@ -280,7 +280,7 @@ public static class SlotPreparation
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
-    internal static void NoLinks(string path)
+    internal static void NoLinks(string path, bool custody = false)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
         {
@@ -290,6 +290,28 @@ public static class SlotPreparation
             catch (DirectoryNotFoundException) { continue; }
             if ((attributes & FileAttributes.ReparsePoint) != 0)
             { throw new InvalidDataException($"Slot preparation refuses reparse points: {current}"); }
+            if (!custody || !OperatingSystem.IsWindows()) continue;
+            using var identity = WindowsIdentity.GetCurrent();
+            bool Trusted(SecurityIdentifier? sid) => sid is not null && (identity.User is { } me && sid.Equals(me)
+                || sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)
+                || sid.Value == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"); // Windows servicing owner.
+            FileSystemSecurity security = (attributes & FileAttributes.Directory) != 0
+                ? new DirectoryInfo(current).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner)
+                : new FileInfo(current).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+            var descriptor = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
+            if (!Trusted(descriptor.Owner) || descriptor.DiscretionaryAcl is not { } acl)
+                throw new InvalidDataException($"Slot has unsafe write custody: {current}");
+            // Ancestors may allow adding siblings, but never replacing this subtree.
+            var writes = (int)(FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles
+                | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership) | 0x10000000;
+            if (current == path) writes |= (int)FileSystemRights.Write | 0x40000000;
+            foreach (GenericAce entry in acl)
+            {
+                if ((entry.AceFlags & AceFlags.InheritOnly) != 0) continue;
+                if (entry is not CommonAce ace || ace.AceQualifier == AceQualifier.AccessAllowed
+                    && (ace.AccessMask & writes) != 0 && !Trusted(ace.SecurityIdentifier))
+                    throw new InvalidDataException($"Slot has unsafe write custody: {current}");
+            }
         }
     }
 }

@@ -8,6 +8,7 @@ Payload file paths are unique case-insensitively; no payload file may also be an
 ancestor directory of another payload file.
 
 Archives permit at most 10,000 entries, 512 MiB per entry and 1 GiB expanded total.
+Archive paths have at most 32 separators. Release slot keys are lowercase, including prerelease identifiers with internal hyphens; receipts retain the requested version. On Windows, preparation rejects untrusted owners or write/delete/permission grants on slot contents and replace-capable ancestry, without repairing existing ACLs.
 Release and dependency manifests are bounded at 4 MiB; XML DTDs and duplicate JSON
 properties are refused. Streamed bytes must match declared lengths.
 The helper can retain its three sidecars or be a sidecar-free closed bundle; the
