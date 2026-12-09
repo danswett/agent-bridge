@@ -417,7 +417,7 @@ export class UpdateControl {
   // update there ended, kept once a later result (a check's) replaced it on the machine, else null.
   stateOf(id) {
     const m = this.#all?.machines.get(id);
-    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: m?.phase === 'queued', locked: !!(this.#all?.running && m), outcome: m?.result && this.fleet.update(id)?.last?.request !== m.request ? lastLine({ last: m.result }, this.now(), { updateNow: true }) : null };
+    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: m?.phase === 'queued', locked: !!(this.#all?.running && m), outcome: m?.refusal ?? (m?.result && this.fleet.update(id)?.last?.request !== m.request ? lastLine({ last: m.result }, this.now(), { updateNow: true }) : null) };
   }
 
   // Whether this device can offer Update now at all (it has a key to sign with).
@@ -625,7 +625,6 @@ export class UpdateControl {
     });
   }
 
-  // Each machine gets its own signed person press, past the window, with confirmation in its turn.
   async updateAll(ids, { nameOf = () => null, confirm = null } = {}) {
     if (!this.signs || this.#all?.running) { return; }
     const machines = new Map(ids.filter((id) => canUpdateNow(this.state(id))).map((id) => [id, { phase: 'queued', request: null }]));
@@ -642,7 +641,7 @@ export class UpdateControl {
       const request = await this.pressNow(id, { machine: nameOf(id) ?? 'this machine', confirm });
       if (this.#all !== run) { return; }
       const note = this.#notes.get(id);
-      if (!m.result) { Object.assign(m, { request, phase: note === NO_ANSWER ? 'no answer' : request ? 'sent' : note ? 'refused' : 'not sent' }); }
+      if (!m.result) { Object.assign(m, { request, phase: note === NO_ANSWER ? 'no answer' : request ? 'sent' : note ? 'refused' : 'not sent', refusal: !request && note !== NO_ANSWER ? note : null }); }
       this.#emit();
     }
     run.running = false;

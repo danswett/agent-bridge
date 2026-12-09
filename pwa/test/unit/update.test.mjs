@@ -585,8 +585,8 @@ test('Update all machines follows its own press, not a row\'s Update now that is
   assert.equal(control.allSummary(), 'Update all machines: 1 updated.');
 });
 
-test('Update all machines says which were not sent, refused or unanswered, and needs a person', async () => {
-  const fleet = allFleet([{ outcome: 'refused', code: 'restart-cap' }, { outcome: 'accepted' }]);
+for (const code of ['release-changed', 'restart-cap', 'rate-limited']) test(`Update all machines keeps ${code} after a check, distinguishes unsent and unanswered presses, and needs a person`, async () => {
+  const fleet = allFleet([{ outcome: 'refused', code, reason: 'untrusted remote detail', state: { ...ready, updateNowAt: '2026-11-02T18:30:00Z' }, retryAt: '2026-11-02T18:30:00Z' }, { outcome: 'accepted' }]);
   for (const id of ['e', 'f']) { fleet.states.set(id, { ...ready }); }
   const control = new UpdateControl({ fleet, sign: fakeSign });
   // b asks and is cancelled; f's answer never comes.
@@ -595,9 +595,10 @@ test('Update all machines says which were not sent, refused or unanswered, and n
   await control.updateAll(['a', 'b', 'c', 'e', 'f'], { nameOf: (id) => id, confirm: async () => false });
   assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'c', 'e']);
   assert.equal(control.allSummary(), 'Update all machines: 2 under way, 1 not updated, 1 not sent, 1 no answer.');
-  assert.match(control.stateOf('a').note, /^Not updated: Update now has used its restarts/);
+  assert.equal(control.stateOf('a').note, notUpdated(code, { at: '2026-11-02T18:30:00Z', retryAt: '2026-11-02T18:30:00Z' }));
+  await control.press('a', 'check');
+  assert.equal(control.stateOf('a').outcome, notUpdated(code, { at: '2026-11-02T18:30:00Z', retryAt: '2026-11-02T18:30:00Z' }));
 
-  // No key to sign with: nothing is offered and nothing goes.
   const unsigned = new UpdateControl({ fleet: allFleet(), sign: null });
   assert.ok(!unsigned.canUpdateAll(['a', 'b', 'c']));
   await unsigned.updateAll(['a', 'b', 'c'], { confirm: async () => true });
