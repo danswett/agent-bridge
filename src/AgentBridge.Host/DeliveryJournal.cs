@@ -37,7 +37,7 @@ public sealed partial class DeliveryJournal : IDisposable
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile)), HeadAnchor(diagnosticsFile), time: time) { }
+            Reservations(JournalFile(diagnosticsFile), log), HeadAnchor(diagnosticsFile), time: time) { }
 
     // HostKey has already required Windows and made this folder private.
     static IPriorityAnchor HeadAnchor(string diagnosticsFile) => OperatingSystem.IsWindows()
@@ -106,9 +106,66 @@ public sealed partial class DeliveryJournal : IDisposable
 
     static string JournalFile(string diagnosticsFile) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.jsonl");
-    static IEnumerable<DeliveryJournalRecord> Reservations(string file) => !File.Exists(file) ? [] :
-        File.ReadLines(file).Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)
-            ?? throw new InvalidDataException("Invalid delivery journal reservation."));
+    // #6403: power loss, a full disk or an interrupted write can leave the last append without its newline. Append
+    // flushes only after the newline and Write acknowledges only after Append, so that record was never acknowledged
+    // or acted on, and dropping it equals crashing just before it. Before, opening threw on it (or replayed an
+    // unterminated record) and every restart failed the same way, stranding accepted traffic. Only bytes after the
+    // last newline are cut, and only once every complete line has parsed: a damaged complete line or a tail longer
+    // than one record still refuses and leaves the file as found.
+    static IEnumerable<DeliveryJournalRecord> Reservations(string file, Action<string> log)
+    {
+        if (!File.Exists(file)) { return []; }
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        var torn = TornTail(stream);
+        var complete = stream.Length - torn;
+        stream.Position = 0;
+        var records = new List<DeliveryJournalRecord>();
+        // Split on LF over the measured prefix only, so no byte of the cut tail is ever parsed.
+        var line = new MemoryStream();
+        var buffer = new byte[64 * 1024];
+        for (long read = 0; read < complete;)
+        {
+            var n = stream.Read(buffer, 0, (int)Math.Min(buffer.Length, complete - read));
+            if (n == 0) { throw new EndOfStreamException("Delivery journal shrank while it was read."); }
+            read += n;
+            var start = 0;
+            for (var i = Array.IndexOf(buffer, (byte)'\n', 0, n); i >= 0; i = Array.IndexOf(buffer, (byte)'\n', start, n - start))
+            {
+                line.Write(buffer, start, i - start);
+                records.Add(JsonSerializer.Deserialize<DeliveryJournalRecord>(Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length),
+                    ProtocolJson.Options) ?? throw new InvalidDataException("Invalid delivery journal reservation."));
+                line.SetLength(0);
+                start = i + 1;
+            }
+            line.Write(buffer, start, n - start);
+        }
+        if (torn > 0)
+        {
+            stream.SetLength(complete);
+            stream.Flush(true);
+            log($"delivery journal torn tail dropped (bytes={torn}); every complete record is kept");
+        }
+        return records;
+    }
+
+    // Far above any metadata record; a longer unterminated tail is damage, not one cut append.
+    const int MaxTornTail = 64 * 1024;
+
+    static int TornTail(FileStream stream)
+    {
+        var length = stream.Length;
+        if (length == 0) { return 0; }
+        stream.Seek(-1, SeekOrigin.End);
+        if (stream.ReadByte() == '\n') { return 0; }
+        var window = (int)Math.Min(length, MaxTornTail + 1);
+        var buffer = new byte[window];
+        stream.Seek(-window, SeekOrigin.End);
+        stream.ReadExactly(buffer);
+        var last = Array.LastIndexOf(buffer, (byte)'\n');
+        if (last < 0 && length > MaxTornTail)
+        { throw new InvalidDataException("Delivery journal tail is longer than one record; it is not cut."); }
+        return window - last - 1;
+    }
 
     internal DeliveryHeader ReserveHandoff(string session, DeliveryHeader header, string body, char lane)
     {
