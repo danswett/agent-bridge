@@ -109,8 +109,10 @@ an unsigned record is only a display hint, like presence is today: clients may s
 it labelled "unverified"; outside the own-account messaging exception, name lookup never returns "found"
 or routes a message from it. When #1776's signing and trusted readers land, a forged
 or altered record is rejected. Even then the relay can still read the list, hold it back, or show
-a copy up to 60 seconds old. The list is kept in relay memory only: never in the stored roster,
-never in logs, never in metrics.
+a copy up to 60 seconds old. The list is held in relay memory; Azure backends also
+checkpoint it in a separate registry blob, not the machine roster. Recovered rows
+remain stale until host confirmation and retain their original receipt deadline
+across restarts. Session payloads never enter logs or metrics.
 
 **Names are not trusted text.** Enrollment is person-only, but a same-user process can tamper
 with host state; caller classification is a safety rail, not proof of identity. A name is
@@ -361,6 +363,54 @@ do not fetch, wait for a single flight or take the writer's parse/cache lock.
 advertising `registryStreamV1` must be deployed before host activation. Without it,
 `fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
 refuse with `unsupported`; there is no per-query registry-get fallback.
+
+## Incremental roster reducer (#6440)
+
+Phase 1 of [6308](https://github.com/danswett/agent-bridge/issues/6308), implementing
+[6440](https://github.com/danswett/agent-bridge/issues/6440). A
+registry or presence change used to parse every row, reserialize every frame and
+rebuild the machine index. ENG290 measured p99 710 ms at 5,000 rows × 100 columns.
+The publication now touches only the rows that changed:
+
+- **Per-row memo.** Refresh keeps the last `FleetMachine` per registry row with its
+  frame. A row whose frame bytes and presence fields (name, live, lastSeen) are
+  unchanged reuses that machine. Within a changed row, a session whose bytes match
+  the same index of the last parse keeps its `FleetSession`. If every session is
+  reused, the list instance is kept, so its cached `FleetSessionIndex` is too. The
+  memo is held under the cache lock. It is cleared when the relay or registry goes
+  away, and kept (still byte-checked) across a refused publication. Membership is
+  checked before the memo. Health is read lazily, so memoized rows stay current.
+- **No reserialize.** A registry row is read in place with a small header (machine,
+  name, online, lastSeen, stale) instead of `Frame()` re-encoding the record. Recovered
+  stale rows retain sessions but no live, messaging, launch or health authority. Presence-only
+  rows still use `Frame()`.
+- **Incremental machine index.** `FleetMachineIndex` takes the previous
+  publication's index. If the machine ids match in order and both old and new
+  session lists are immutable, only machines whose list reference changed are
+  re-indexed. Otherwise the index is rebuilt. Truncated online machines still join
+  every lookup, so the unknown-id refusal is unchanged.
+- **Cached live ids.** `FleetSessionIndex.LiveIds` is computed once per immutable
+  session list.
+
+Tests: `RosterReducerTests` (red-first p99 target, row/session reuse, presence and
+freshness) and an index-equivalence test in `FleetFindTests.Indexed`. The timing
+benchmark is skipped in ordinary local and CI runs. Only on an approved Azure
+performance worker dedicated to this measurement, set the process-only opt-in
+`AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK=1` and select
+`FullyQualifiedName~RosterReducerTests.A_single_field_update_at_5000_rows_and_100_columns_reads_back_under_100_ms_at_p99`
+with `dotnet test tests/AgentBridge.Host.Tests --filter <selector>`. Never set the
+opt-in globally, on an owner machine or on shared CI runners. Its non-parallel
+xunit collection prevents same-process contention, not contention from other
+processes. Deterministic reuse, presence, freshness and index-equivalence tests
+remain in the default suite.
+
+Historical measurements carried from [PR 6467](https://github.com/danswett/agent-bridge/pull/6467),
+not rerun or claimed as new consolidation-head performance evidence:
+
+| 5,000 × 100, one-field update | p50 | p95 | p99 | bytes/op |
+|---|---|---|---|---|
+| Before (VM6) | 258 ms | 344 ms | 352 ms | ~101 MB |
+| After (VM6) | 10 ms | 25 ms | 31 ms | 2.3 MB |
 
 ## Native local roster projection
 
@@ -692,7 +742,7 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |
 | Attention kind, open-ask count, observed time (owner decision A1) | Never | Relay sees, and agents with read scope through `fleet.list` | Closed shapes from existing state only; no question text, composer length or keyed hash; negotiated with `rosterEvidence` |
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
-| Storage | Machine blob, 30 s writes | Registry is **not** in the blob | Memory only; lost on relay restart, rebuilt from host heartbeats within 20 s |
+| Storage | Machine blob, 30 s writes | Registry is **not** in the machine blob | Memory, with an azure-backend snapshot blob a restarted relay rehydrates as stale rows until each host puts again ([roster.md](../protocol/roster.md#session-registry-each-machines-sessions), #6420) |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
 
 ## Per client change
@@ -956,7 +1006,7 @@ The former is now `rosterEvidence`; the current A1 producer emits no `approval` 
 
 * The allow-list and its pinning test (host and relay both), including that a prompt and a folder
   name can never become a name.
-* That the registry is memory-only and absent from the blob, logs and metrics.
+* That the registry is absent from the machine blob, logs and metrics (its own snapshot blob aside, #6420).
 * Same-account fan-out, host-only put, and refusal of cross-account requests.
 * The name rules, the "untrusted display text" marking, that `fleet.find`'s exact-ID branch never
   echoes a session name (display-role discovery exposes names only with `include: "content"`), and

@@ -14,7 +14,8 @@ public sealed partial class FleetFindTests
         ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
         : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { })))).Message;
 
-    FleetList OwnAccount(LiteFleetRoster own) => new(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
+    FleetList OwnAccount(LiteFleetRoster own) => new(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+    { LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
 
     static void NamesBothRedacted(string message)
     {
@@ -88,6 +89,92 @@ public sealed partial class FleetFindTests
         Assert.Equal(2, reads);
     }
 
+    [Fact]
+    public async Task An_initial_reconnect_gap_pins_the_signed_in_account_before_the_first_connection_arrives()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (who, reads, delays) = (AccountA, 0, 0);
+        var connected = false;
+        var link = new LiteLink { Account = AccountA };
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountB) { Reading = () => reads++ };
+        var own = new LiteFleetRoster(() => connected ? link.Capture(frames) : null, new LiteKill(root), () => who, new());
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        {
+            LogLookup = _ => { }, LookupRetryDelay = (_, _) =>
+            { delays++; who = link.Account = AccountB; connected = true; return Task.CompletedTask; },
+        };
+        NamesBothRedacted(await Refusal(op, find: true));
+        Assert.Equal(1, delays);
+        Assert.Equal(0, reads);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Signed_in_lookup_retries_initial_and_mid_backoff_reconnect_gaps(bool ioFirst)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (connected, reads, delays) = (ioFirst, 0, 0);
+        var link = new LiteLink { Account = AccountA };
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA)
+        { Reading = () => { if (++reads == 1 && ioFirst) { throw new IOException("blip"); } } };
+        var own = new LiteFleetRoster(() => connected ? link.Capture(frames) : null, new LiteKill(root), () => AccountA, new());
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        {
+            LogLookup = _ => { }, LookupRetryDelay = (_, _) =>
+            { delays++; connected = !ioFirst || delays > 1; return Task.CompletedTask; },
+        };
+        Assert.Equal("found", (await Find(op, new { sessionId = Node })).GetProperty("result").GetString());
+        Assert.Equal(ioFirst ? 2 : 1, reads);
+        Assert.Equal(ioFirst ? 2 : 1, delays);
+    }
+
+    [Theory, InlineData("sign-out"), InlineData("kill"), InlineData("unsupported"), InlineData("revoke")]
+    public async Task Reconnect_backoff_does_not_retry_permanent_authority_or_capability_refusals(string fence)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (connected, reads, delays) = (false, 0, 0);
+        string? who = AccountA;
+        var mode = new LiteKill(root);
+        var link = new LiteLink { Account = AccountA };
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA)
+        { Reading = () => { reads++; throw new InvalidOperationException("refused: local fleet registry unavailable: unsupported"); } };
+        var own = new LiteFleetRoster(() => connected ? link.Capture(frames) : null, mode, () => who, new());
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        {
+            LogLookup = _ => { }, LookupRetryDelay = (_, _) =>
+            {
+                delays++;
+                if (fence == "sign-out") { who = null; }
+                else if (fence == "kill") { mode.Kill(); }
+                else if (fence == "revoke") { store.RevokeSession("sess-1", "test"); }
+                else { connected = true; }
+                return Task.CompletedTask;
+            },
+        };
+        var message = await Refusal(op, find: true);
+        Assert.Contains(fence switch
+        {
+            "sign-out" => "notSameAccount", "kill" => "off:",
+            "revoke" => "credential is no longer live", _ => "unsupported",
+        }, message);
+        Assert.Equal(1, delays);
+        Assert.Equal(fence == "unsupported" ? 1 : 0, reads);
+    }
+
+    [Fact]
+    public async Task A_lookup_retry_after_backoff_that_finds_another_account_refuses_naming_both()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var link = new LiteLink { Account = AccountA };
+        var (who, reads) = (AccountA, 0);
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountB) { Reading = () => { if (++reads == 1) { throw new IOException("blip"); } } };
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: LiteRoster(frames, new LiteKill(root), link, () => who))
+        { LogLookup = _ => { }, LookupRetryDelay = (_, _) => { who = link.Account = AccountB; link.Connection = new(); return Task.CompletedTask; } };
+        var message = await Refusal(op, find: true);
+        NamesBothRedacted(message);
+        Assert.Contains("reconnected", message);
+        Assert.Equal(1, reads);
+    }
+
     [Theory, InlineData(true), InlineData(false)]
     public async Task A_sign_in_change_after_the_read_refuses_naming_both_before_the_registry_completion_guard(bool find)
     {
@@ -135,13 +222,16 @@ public sealed partial class FleetFindTests
     }
 
     [Theory, InlineData(true), InlineData(false)]
-    public async Task No_relay_connection_is_refused_as_notConnected_never_as_another_account(bool find)
+    public async Task No_relay_connection_exhausts_signed_in_lookup_retries_but_listing_still_reports_notConnected(bool find)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var message = await Refusal(OwnAccount(new LiteFleetRoster(() => null, new LiteKill(root), () => AccountA, new())), find);
-        Assert.Contains("refused: notConnected:", message);
+        Assert.Contains(find ? "refused: lookupUnavailable" : "refused: notConnected:", message);
         Assert.DoesNotContain("notSameAccount", message);
-        Assert.Contains("account ...aaaa", message);
-        Assert.Contains("agent-bridge whoami", message);
+        if (!find)
+        {
+            Assert.Contains("account ...aaaa", message);
+            Assert.Contains("agent-bridge whoami", message);
+        }
     }
 }

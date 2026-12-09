@@ -21,6 +21,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     readonly ConcurrentDictionary<string, ConcurrentDictionary<string, Connection>> accounts = new();
     readonly SessionRegistry registry = new(options.Roster.Time);
+    internal SessionRegistry Registry => registry;
     readonly ConcurrentDictionary<string, TokenBucket> registryReads = new();
     readonly LogSampler socketLog = new(log, options.LogLinesPerMinute, options.LogTime);
     long presenceVersion;
@@ -33,7 +34,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             return Stream(account).Capture((_, _) =>
             {
-                var records = registry.Read(account);
+                // A rehydrated row no host has confirmed yet is not a current count.
+                var records = registry.Read(account).Select(r => registry.IsStale(account, r.Machine) ? r with { Fresh = false } : r).ToList();
                 var now = options.Roster.Time.GetUtcNow();
                 return (PublicFleetStats.Reduce(records, now), now);
             });
@@ -551,8 +553,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
                 {
                     var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
-                    var online = host is not null && fresh;
+                    // A rehydrated row reads online until its host is back or a quiet minute ends it (#6420).
+                    var stale = registry.IsStale(account, machine);
+                    var online = (host is not null || stale) && fresh;
                     parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
+                    if (stale && online) { parts[^1]["stale"] = true; }
                 }
                 known = (roster.Known(account, _ => false) ?? [])
                     .Select(k => (object)new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) }).ToArray();
@@ -647,7 +652,15 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             lock (devices)
             {
                 error = roster.Forget(conn.Account.Id, machine, devices.ContainsKey);
-                if (error is null) { lock (RegistryGate(conn.Account.Id)) { NotifyRegistry(conn.Account.Id, new { t = "registry-changed", machine = machine!.ToLowerInvariant(), removed = true }); } }
+                if (error is null)
+                {
+                    lock (RegistryGate(conn.Account.Id))
+                    {
+                        // A rehydrated row has no socket to drop it; forgetting the machine does.
+                        registry.Drop(conn.Account.Id, machine!.ToLowerInvariant());
+                        NotifyRegistry(conn.Account.Id, new { t = "registry-changed", machine = machine!.ToLowerInvariant(), removed = true });
+                    }
+                }
             }
         }
         log.LogInformation("forget {Conn} {Kind}: {Outcome}", conn.Tag, conn.Kind, error ?? "ok");
