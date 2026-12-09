@@ -392,6 +392,115 @@ public sealed class ReleaseEligibilityTests : IDisposable
         Assert.Equal(4, handler.Requests.Count(uri => uri.AbsoluteUri == GitHubHaltListSource.Releases));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_failed_policy_renewal_keeps_verified_halts_and_retries_after_its_own_backoff_across_readers(bool rejected)
+    {
+        var original = Encoding.UTF8.GetBytes("""{"v":1,"halted":["0.1.2349"]}""");
+        var replacement = Encoding.UTF8.GetBytes("""{"v":1,"halted":["0.1.2350"]}""");
+        var failing = false;
+        var recovered = false;
+        var handler = new ReplyHandler(request =>
+        {
+            if (request.RequestUri!.AbsoluteUri != GitHubHaltListSource.Releases)
+            {
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(recovered ? replacement : original) };
+            }
+            if (failing && rejected)
+            {
+                return new(HttpStatusCode.Forbidden) { Headers = { RetryAfter = new(TimeSpan.FromMinutes(2)) } };
+            }
+            var bytes = recovered ? replacement : original;
+            return new(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(Metadata(failing ? "2350" : recovered ? "2351" : "2349",
+                    failing ? replacement : bytes)),
+            };
+        });
+        var source = Policy(handler);
+        await source.ReadSnapshotAsync(default);
+        var verifiedAt = source.Snapshot.At;
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        failing = true;
+
+        var pending = await source.ReadSnapshotAsync(default);
+
+        Assert.Equal(verifiedAt, pending.At);
+        Assert.Equal(["0.1.2349"], pending.Policy!.Halted);
+        Assert.Equal(Encoding.UTF8.GetString(original), pending.Policy.Body);
+        var retry = rejected ? TimeSpan.FromMinutes(2) : ReleaseDiscovery.FirstBackoff;
+        Assert.Equal(HaltPolicyPhase.RetryPending, pending.Phase);
+        Assert.Equal(time.GetUtcNow() + retry, pending.RetryAt);
+        time.Advance(retry - TimeSpan.FromSeconds(1));
+        var resumed = Policy(handler);
+        await resumed.ReadSnapshotAsync(default);
+        Assert.Equal(2, handler.Requests.Count(uri => uri.AbsoluteUri == GitHubHaltListSource.Releases));
+        Assert.Equal(["0.1.2349"], resumed.Snapshot.Policy!.Halted);
+        Assert.Equal(HaltPolicyPhase.RetryPending, resumed.Snapshot.Phase);
+
+        (failing, recovered) = (false, true);
+        time.Advance(TimeSpan.FromSeconds(1));
+        var renewed = await resumed.ReadSnapshotAsync(default);
+
+        Assert.Equal(3, handler.Requests.Count(uri => uri.AbsoluteUri == GitHubHaltListSource.Releases));
+        Assert.Equal(["0.1.2350"], renewed.Policy!.Halted);
+        Assert.True(renewed.Fresh);
+        Assert.Equal(time.GetUtcNow(), renewed.At);
+        Assert.Equal(HaltPolicyPhase.Verified, renewed.Phase);
+        Assert.Null(renewed.RetryAt);
+    }
+
+    [Fact]
+    public async Task Repeated_policy_failures_back_off_to_an_hour_and_success_resets_the_retry_delay()
+    {
+        var body = Encoding.UTF8.GetBytes("""{"v":1,"halted":[]}""");
+        var failing = true;
+        var handler = new ReplyHandler(request => failing ? new(HttpStatusCode.ServiceUnavailable)
+            : new(HttpStatusCode.OK) { Content = new ByteArrayContent(request.RequestUri!.AbsoluteUri == GitHubHaltListSource.Releases ? Metadata("2349", body) : body) });
+        var source = Policy(handler);
+        foreach (var minutes in new[] { 1, 2, 4, 8, 16, 32, 60 })
+        {
+            var pending = await source.ReadSnapshotAsync(default);
+            Assert.Equal(HaltPolicyPhase.RetryPending, pending.Phase);
+            Assert.Equal(time.GetUtcNow().AddMinutes(minutes), pending.RetryAt);
+            Assert.False(pending.Fresh);
+            time.Advance(TimeSpan.FromMinutes(minutes));
+        }
+        Assert.Equal(7, handler.Requests.Count);
+        failing = false;
+        Assert.Equal(HaltPolicyPhase.Verified, (await source.ReadSnapshotAsync(default)).Phase);
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        failing = true;
+        Assert.Equal(time.GetUtcNow() + ReleaseDiscovery.FirstBackoff, (await source.ReadSnapshotAsync(default)).RetryAt);
+    }
+
+    [Fact]
+    public async Task A_reader_that_observed_an_in_flight_reservation_cannot_postpone_the_completed_retry()
+    {
+        var body = Encoding.UTF8.GetBytes("""{"v":1,"halted":["0.1.2349"]}""");
+        var handler = ByteReplies(uri => uri.AbsoluteUri == GitHubHaltListSource.Releases ? Metadata("2349", body) : body);
+        await Policy(handler).ReadSnapshotAsync(default);
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        using var renewal = new ReleaseDiscovery(folder, handler, time, random: () => 0);
+        using var observer = new ReleaseDiscovery(folder, handler, time, random: () => 0);
+        var open = observer.OpenLock;
+        observer.OpenLock = _ => throw new IOException("the lock cannot be opened");
+
+        await renewal.ReadHaltPolicyAsync(async (_, _) =>
+        {
+            var inFlight = await observer.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("no unlocked network read"));
+            Assert.Equal(HaltPolicyPhase.Renewing, inFlight.Phase);
+            throw new IOException("policy asset read interrupted");
+        });
+        observer.OpenLock = open;
+        var resumed = await observer.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("retry is not due"));
+
+        Assert.Equal(HaltPolicyPhase.RetryPending, resumed.Phase);
+        Assert.Equal(time.GetUtcNow() + ReleaseDiscovery.FirstBackoff, resumed.RetryAt);
+        Assert.Equal(["0.1.2349"], resumed.Policy!.Halted);
+    }
+
     static byte[] Metadata(string run, byte[] body, string asset = "halts.json") => JsonSerializer.SerializeToUtf8Bytes(new[] {
         new { tag_name = "v0.1." + run, draft = false, assets = new[] { new { name = asset,
                 browser_download_url = $"https://github.com/danswett/agent-bridge/releases/download/v0.1.{run}/{asset}",

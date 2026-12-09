@@ -43,7 +43,9 @@ before exposing a release; `halts-upload.yml` can replace the newest release's
 asset after a reviewed halt edit without building a new app. An older release's
 embedded policy alone therefore cannot report a new emergency halt.
 
-The shared cache/lock reserves an hourly policy attempt durably. Direct 200 or
+The shared cache/lock reserves a policy attempt durably. Successful renewals remain hourly;
+failed renewals retry after one minute, doubling to an hour with up to a minute of jitter,
+never before a shared GitHub rate-limit deadline. Direct 200 or
 usable 304 renews its observation; freshness is strictly less than six hours.
 Known halts survive failure and older policy releases. Shared discovery backoff
 can suppress this policy request too. Both calls are anonymous API requests;
@@ -98,11 +100,16 @@ release list here, or from a rate-limit bootstrap, so a machine GitHub has never
 is in the shared state file `%LOCALAPPDATA%\AgentBridge\app\release-discovery.json` (the app folder under the product's data root,
 beside its lock file), under the key `haltPolicy`: `policy` (the verified release and its `halted` list), `at` (the time the policy
 counts from; fresh for six hours after it, never past the relay grace), `notBefore` (the next ask), `attemptedAt`, `attempt`,
-`verified` and `eTag`; `gitHubAnsweredAt` beside it is when GitHub last answered the release list here. Every successful renewal
+`verified`, `phase` and `eTag`; `gitHubAnsweredAt` beside it is when GitHub last answered the release list here.
+The typed snapshot exposes `Unknown`, `Renewing`, `Verified` or `RetryPending`, and a pending renewal's `RetryAt`.
+Failure retains the last verified body, halts and observation time without renewing freshness; the next existing
+update check after the persisted deadline retries, including in another process. Invalid replacement bytes never
+become the last-good policy. These phases describe acquisition, not permission to install or cancel an update.
+Every successful renewal
 also logs ONE line: `update policy: renewed from GitHub, release 0.1.N, At=<ISO time>` (`GitHub (not modified)` for a 304, and
 `the relay's list, its copy <age> old; <what GitHub answered>` for the relay path). A read that does not renew logs the
 `GitHub policy unavailable (<what GitHub answered>); stored policy was not renewed` line instead. Either can appear on a healthy
-machine (one failed attempt during an outage, with the relay or the next hourly try renewing it), so read a machine by its renewal
+machine (one failed attempt during an outage, with the relay or a later retry renewing it), so read a machine by its renewal
 lines: a policy that is current has a renewal line within the last six hours, and one with only `not renewed` lines for longer than
 that is the stale case.
 
