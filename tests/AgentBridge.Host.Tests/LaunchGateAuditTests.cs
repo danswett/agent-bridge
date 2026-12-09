@@ -336,6 +336,7 @@ public sealed class LaunchGateAuditTests : LaunchFlowFixture
     [Theory]
     [InlineData(true, false)]
     [InlineData(true, true)]
+    [InlineData(false, false)]
     [InlineData(false, true)]
     public async Task A_Codex_grant_keeps_the_process_observation_that_accepted_its_registration(bool known, bool replaced)
     {
@@ -365,7 +366,7 @@ public sealed class LaunchGateAuditTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
         var terminal = Assert.Single(GateAuditProjection.Load(GateProfile).Rows, row => row.Gate?.Phase == "terminal");
         var recovered = GateLaunchAudit.Started(GateProfile, request.Request, ingress.Principal, ingress.Grant!, starter.CodexId);
-        if (replaced)
+        if (replaced || !known)
         {
             Assert.Null(terminal.Gate!.LaunchProcess);
             Assert.Null(recovered);
