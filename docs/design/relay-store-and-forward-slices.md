@@ -157,6 +157,18 @@ refusal, and nothing rotates silently. This is an inert cut of
 [5576](https://github.com/danswett/agent-bridge/issues/5576): the production roster
 binding, socket registration and advertisement wait for X1.
 
+S4's inert host `RelayMessageOutbox` persists the full binding, request ID, body
+digest, target key version and independently sealed capsule before returning it.
+It reuses the private-folder/write-through file primitives with CurrentUser
+DPAPI protection and one exclusive writer. Restart before or after a put, or a
+lost acceptance receipt, retains those exact bytes; a conflicting retry fails
+before key lookup or resealing. Damaged storage and failed/uncertain local writes
+throw rather than claim queued acceptance. Records are retained, not retired by
+a socket receipt. This completes the bounded outbox seam in
+[5577](https://github.com/danswett/agent-bridge/issues/5577), not authentication,
+O1 proof packaging, production sender routing, outcome retirement or X2 wiring.
+The DPAPI outbox tests execute on Windows and report skipped elsewhere.
+
 S5's queue entries carry only relay outer evidence (account, socket device and the
 `host-socket+roster-enforce/1` profile), written in the same conditional write as
 the capsule. A failed, uncertain or lost commit answers `unavailable` and a same-ID
