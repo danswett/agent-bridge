@@ -48,7 +48,7 @@ internal sealed partial class DeliveryLaneScheduler
                 // stale unconfirmed receipt that invites a duplicate resend.
                 Deliver(session, delivered ? entry.Sent : []);
                 if (reason == ReplyResult.ResumeWatching) { watched.Add((session, entry, time.GetUtcNow() + WatchFor)); }
-                if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral) }; }
+                if (Head(session) is not null) { deferrals[session] = new() { Snapshot = Pending(session, entry.Deferral), Parked = true }; }
                 foreach (var (header, _) in entry.Sent) { fences.Remove((session, header.Id)); }
                 parked.Remove(session); return LaneResult.HandedOff;
             }
