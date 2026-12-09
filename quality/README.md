@@ -1232,6 +1232,7 @@ filter language would misread, and every filter under 24,000 characters (Windows
 **Product shards (hosted activation).** `agent-bridge-quality product-test-shards --target FILE --shard I --of N` uses the existing
 `shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
 bounded child processes (four hosted, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
+publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Each child
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
 whole process tree; a forced termination of the parent cannot run that cleanup. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.

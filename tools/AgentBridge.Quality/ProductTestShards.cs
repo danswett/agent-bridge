@@ -23,7 +23,7 @@ internal static class ProductTestShards
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, string?> env,
         Func<ProcessStartInfo, (int Exit, string Output)> execute, bool windows, Func<int>? physicalCores = null)
     {
-        if (args.Count == 1 && args[0] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
+        if (args.Count == 1 && args[0] is ("--help" or "-h")) { output.WriteLine(Usage); return 0; }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i++)
             if (args[i] is not ("--target" or "--shard" or "--of" or "--plan" or "--filter" or "--results") ||
@@ -60,6 +60,7 @@ internal static class ProductTestShards
             File.WriteAllText(Path.Combine(results, "shard.json"), JsonSerializer.Serialize(new
                 { shard, of = plan.Shards, selectedProjects = projects.Keys, runningProjects = jobs.Count }));
             var failed = 0;
+            var summaryLock = new object();
             var coverage = new System.Collections.Concurrent.ConcurrentBag<string>();
             Parallel.ForEach(Partitioner.Create(jobs, EnumerablePartitionerOptions.NoBuffering),
                 new ParallelOptions { MaxDegreeOfParallelism = cap == 0 ? 4 : cap }, job =>
@@ -74,15 +75,24 @@ internal static class ProductTestShards
                         if (ChildEnv("GITHUB_STEP_SUMMARY") is { } path) start.Environment["GITHUB_STEP_SUMMARY"] = path;
                         return execute(start);
                     }
-                    var code = windows ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
-                        output, ChildEnv, Execute, physicalCores) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
-                    if (code != 0) Interlocked.Increment(ref failed);
-                    var rows = ProductTrx.Read(job.Results, allowEmpty: true).ToArray();
-                    Require(rows.Length > 0 && rows.All(r => r.Empty || r.Assembly.Equals(job.Assembly, StringComparison.OrdinalIgnoreCase)),
-                        $"Missing or unexpected TRX evidence for {job.Assembly}.");
-                    var report = Path.Combine(job.Results, "coverage.cobertura.xml");
-                    Require(File.Exists(report), $"Missing shard coverage: {report}");
-                    coverage.Add(report);
+                    try
+                    {
+                        var code = windows ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
+                            output, ChildEnv, Execute, physicalCores) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
+                        if (code != 0) Interlocked.Increment(ref failed);
+                        var rows = ProductTrx.Read(job.Results, allowEmpty: true).ToArray();
+                        Require(rows.Length > 0 && rows.All(r => r.Empty || r.Assembly.Equals(job.Assembly, StringComparison.OrdinalIgnoreCase)),
+                            $"Missing or unexpected TRX evidence for {job.Assembly}.");
+                        var report = Path.Combine(job.Results, "coverage.cobertura.xml");
+                        Require(File.Exists(report), $"Missing shard coverage: {report}");
+                        coverage.Add(report);
+                    }
+                    finally
+                    {
+                        lock (summaryLock)
+                            if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } destination && File.Exists(summary))
+                                File.AppendAllText(destination, File.ReadAllText(summary));
+                    }
                 }
                 catch (Exception e) when (EvidenceError(e))
                 {
@@ -90,10 +100,6 @@ internal static class ProductTestShards
                     Interlocked.Increment(ref failed);
                 }
             });
-            if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } destination)
-                foreach (var job in jobs)
-                    if (File.Exists(Path.Combine(job.Results, "summary.md")))
-                        File.AppendAllText(destination, File.ReadAllText(Path.Combine(job.Results, "summary.md")));
             Require(coverage.Count == jobs.Count, "Missing or invalid project evidence; shard remains failed.");
             if (jobs.Count > 0)
             {

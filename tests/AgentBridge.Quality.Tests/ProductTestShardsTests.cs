@@ -27,7 +27,7 @@ public sealed class ProductTestShardsTests : IDisposable
         var plan = Path.Combine(root, "plan.json");
         File.WriteAllText(plan, """{"shards":4,"projects":{"Example.Tests":{"1":["Example.Cases"]}},"whole":{"1":["Whole.Tests"],"2":["Empty.Tests"]}}""");
         if (scenario == "stale") Directory.CreateDirectory(Results);
-        string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? Summary :
+        string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? (scenario == "summary" ? root : Summary) :
             name == "RUNNER_ENVIRONMENT" && scenario == "cap" ? "self-hosted" :
             name == "AB_TEST_THREADS" && scenario == "cap" ? "1" : null;
         return ProductTestShards.Run(["--target", scenario == "solution" ? solution : target, "--plan", plan, "--shard", shard.ToString(),
@@ -154,6 +154,17 @@ public sealed class ProductTestShardsTests : IDisposable
     }
 
     [Theory]
+    [InlineData("coverage")]
+    [InlineData("foreign")]
+    [InlineData("summary")]
+    public void Worker_summaries_survive_evidence_failure_and_publication_errors_fail_the_shard(string scenario)
+    {
+        Assert.Equal(1, Run(windows: true, scenario: scenario));
+        if (scenario == "summary") Assert.Contains("product-test-shards:", output.ToString());
+        else Assert.Equal(2, File.ReadAllLines(Summary).Length);
+    }
+
+    [Theory]
     [InlineData(false, 0, 4)]
     [InlineData(true, 0, 4)]
     [InlineData(true, 1, 1)]
@@ -173,7 +184,7 @@ public sealed class ProductTestShardsTests : IDisposable
         var peak = 0;
         ThreadPool.GetMinThreads(out var threads, out var io);
         Assert.True(ThreadPool.SetMinThreads(Math.Max(32, threads), io));
-        string? Env(string name) => name == "RUNNER_ENVIRONMENT" && cap > 0 ? "self-hosted" :
+        string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? Summary : name == "RUNNER_ENVIRONMENT" && cap > 0 ? "self-hosted" :
             name == "AB_TEST_THREADS" && cap > 0 ? cap.ToString() : null;
         var run = Task.Factory.StartNew(() => ProductTestShards.Run(
             ["--target", solution, "--plan", plan, "--shard", "1", "--of", "4", "--results", Results],
@@ -195,6 +206,7 @@ public sealed class ProductTestShardsTests : IDisposable
                 var directory = command[Array.IndexOf(command, "--results-directory") + 1];
                 Trx(directory, assembly, "");
                 File.WriteAllText(Path.Combine(directory, "coverage.cobertura.xml"), "<coverage />");
+                File.WriteAllText(start.Environment["GITHUB_STEP_SUMMARY"]!, assembly + "\n");
                 return (0, "");
             }, windows, () => 32), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         string Next()
@@ -215,8 +227,10 @@ public sealed class ProductTestShardsTests : IDisposable
             var fast = running[^1];
             for (var count = expected * 4; count < names.Length; count++)
             {
+                var completed = fast;
                 gates[fast].Set();
                 fast = Next();
+                Assert.Contains(completed, File.ReadAllText(Summary));
             }
             gates[fast].Set();
             Assert.Equal(expected, peak);
@@ -227,6 +241,7 @@ public sealed class ProductTestShardsTests : IDisposable
             try
             {
                 Assert.Equal(0, await run.WaitAsync(TimeSpan.FromSeconds(10)));
+                Assert.Equal(names.Order(), File.ReadAllLines(Summary).Order());
             }
             finally
             {
