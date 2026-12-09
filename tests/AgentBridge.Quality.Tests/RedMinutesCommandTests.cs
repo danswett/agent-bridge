@@ -6,6 +6,11 @@ public class RedMinutesCommandTests : IDisposable
 {
     const string Now = "2026-11-09T08:00:00Z";
     readonly string cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
+    sealed class AcquisitionClock(Func<TimeSpan> elapsed) : TimeProvider
+    {
+        public override long GetTimestamp() => elapsed().Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
     public void Dispose() => File.Delete(cache);
     static object Run(string conclusion, string at, string sha = "first", string? branch = "main", string trigger = "push") =>
         new { conclusion, updated_at = at, head_sha = sha, html_url = $"https://example.test/{sha}", head_branch = branch, @event = trigger };
@@ -123,14 +128,15 @@ public class RedMinutesCommandTests : IDisposable
         Assert.Equal(2, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--cache-file", cache],
             output, (_, _) => ++calls <= fullPages || fullPages >= 6
                 ? Page(Enumerable.Repeat(Run("failure", Now), 100).ToArray(), total: fullPages >= 6 ? secondTotal : 101) : Page([], total: secondTotal)));
-        Assert.Equal(fullPages == 20 ? 20 : fullPages + 1, calls);
-        if (fullPages == 20) Assert.Contains("20-page acquisition budget", output.ToString());
+        Assert.Equal(fullPages + 1, calls);
         Assert.DoesNotContain("red_minutes", output.ToString());
         Assert.False(File.Exists(cache));
     }
 
-    [Fact]
-    public void Acquisition_budget_exhaustion_preserves_an_existing_cache_without_a_partial_report()
+    [Theory]
+    [InlineData(2000)]
+    [InlineData(2001)]
+    public void Acquisition_budget_exhaustion_preserves_an_existing_cache_without_a_partial_report(int total)
     {
         string[] args = ["--repository", "owner/repo", "--now", Now, "--cache-file", cache];
         using var output = new StringWriter();
@@ -138,10 +144,11 @@ public class RedMinutesCommandTests : IDisposable
         var saved = File.ReadAllText(cache);
         output.GetStringBuilder().Clear();
         var calls = 0;
+        var clock = new AcquisitionClock(() => TimeSpan.FromSeconds(calls * 30));
         Assert.Equal(2, RedMinutesCommand.Run(args, output, (_, _) =>
-            Page(Enumerable.Repeat(Run("success", Now), ++calls <= 20 ? 100 : 1).ToArray(), total: 2001)));
+            Page(Enumerable.Repeat(Run("success", Now), ++calls <= 20 ? 100 : 1).ToArray(), total: total), clock));
         Assert.Equal(20, calls);
-        Assert.Contains("20-page acquisition budget", output.ToString());
+        Assert.Contains("10-minute acquisition budget", output.ToString());
         Assert.DoesNotContain("red_minutes", output.ToString());
         Assert.Equal(saved, File.ReadAllText(cache));
     }
@@ -151,14 +158,16 @@ public class RedMinutesCommandTests : IDisposable
     [InlineData(600, 6)]
     [InlineData(1001, 11)]
     [InlineData(2000, 20)]
+    [InlineData(11936, 120)]
     public void Complete_history_includes_an_old_created_run_finishing_in_a_small_window(int total, int expectedCalls)
     {
         using var output = new StringWriter();
         var calls = 0;
+        var clock = new AcquisitionClock(() => TimeSpan.FromSeconds(calls * 4));
         Assert.Equal(0, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--hours", "1", "--cache-file", cache],
             output, (_, _) => { var offset = calls++ * 100;
                 return Page(Enumerable.Range(offset, Math.Min(100, total - offset)).Select(i =>
-                    Run(i == total - 1 ? "failure" : "success", i == total - 1 ? "2026-11-09T07:00:00Z" : "2026-11-08T07:00:00Z")).ToArray(), total: total); }));
+                    Run(i == total - 1 ? "failure" : "success", i == total - 1 ? "2026-11-09T07:00:00Z" : "2026-11-08T07:00:00Z")).ToArray(), total: total); }, clock));
         Assert.Equal(expectedCalls, calls);
         Assert.True(File.Exists(cache));
         Assert.Equal(60, Number(JsonSerializer.Deserialize<JsonElement>(output.ToString()), "red_minutes"));
@@ -211,11 +220,8 @@ public class RedMinutesCommandTests : IDisposable
     {
         using var output = new StringWriter();
         Assert.Equal(2, RedMinutesCommand.Run(["--repository", "owner/repo", "--cache-file", cache], output,
-            (_, _) =>
-            {
-                if (timeout) throw new TimeoutException("secret-invalid");
-                throw new System.ComponentModel.Win32Exception("secret-invalid");
-            }));
+            (_, _) => timeout ? throw new TimeoutException("secret-invalid") :
+                throw new System.ComponentModel.Win32Exception("secret-invalid")));
         Assert.Contains("cannot acquire a complete run snapshot", output.ToString());
         Assert.DoesNotContain("secret-invalid", output.ToString());
         Assert.False(File.Exists(cache));

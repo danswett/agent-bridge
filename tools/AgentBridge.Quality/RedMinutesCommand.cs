@@ -37,7 +37,7 @@ static class RedMinutesCommand
     [QualityCommand("red-minutes", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
 
-    internal static int Run(string[] args, TextWriter output, Func<string, string?, string>? read = null)
+    internal static int Run(string[] args, TextWriter output, Func<string, string?, string>? read = null, TimeProvider? clock = null)
     {
         try
         {
@@ -69,7 +69,7 @@ static class RedMinutesCommand
             Action? saveCache = null;
             using var snapshot = JsonDocument.Parse(online
                 ? ReadRuns(repository!, options.GetValueOrDefault("--cache-file") ??
-                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read ?? ((path, etag) => GhCli.Instance.RestHeaders(path, etag, TimeSpan.FromSeconds(30))), out saveCache)
+                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read, clock ?? TimeProvider.System, out saveCache)
                 : File.ReadAllText(Need("--runs-file")));
             var root = snapshot.RootElement;
             var runs = root.ValueKind switch
@@ -154,7 +154,7 @@ static class RedMinutesCommand
             {
                 JsonException => "red-minutes: malformed run snapshot JSON.",
                 IOException or UnauthorizedAccessException => "red-minutes: cannot read run snapshot.",
-                AcquisitionBudgetException => "red-minutes: run history exceeds the 20-page acquisition budget; use --runs-file.",
+                AcquisitionBudgetException => "red-minutes: run history exceeds the 10-minute acquisition budget; use --runs-file.",
                 InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception =>
                     "red-minutes: cannot acquire a complete run snapshot; check GitHub access, quota and cache.",
                 TimeZoneNotFoundException or InvalidTimeZoneException => "red-minutes: cannot format spell details without Pacific time-zone data.",
@@ -168,7 +168,7 @@ static class RedMinutesCommand
     sealed record Cached(string? etag, string body);
     sealed class AcquisitionBudgetException : InvalidOperationException { }
 
-    static string ReadRuns(string repository, string cacheFile, Func<string, string?, string> read, out Action saveCache)
+    static string ReadRuns(string repository, string cacheFile, Func<string, string?, string>? read, TimeProvider clock, out Action saveCache)
     {
         var cache = File.Exists(cacheFile)
             ? JsonSerializer.Deserialize<Dictionary<string, Cached>>(File.ReadAllText(cacheFile)) ??
@@ -176,12 +176,19 @@ static class RedMinutesCommand
             : [];
         var runs = new List<JsonElement>();
         int? expectedTotal = null;
+        var started = clock.GetTimestamp();
         // Server-side branch/event filters cap history at 1,000; creation order cannot bound completion time.
-        for (var page = 1; page <= 20; page++)
+        for (var page = 1; ; page++)
         {
+            var remaining = TimeSpan.FromMinutes(10) - clock.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) throw new AcquisitionBudgetException();
             var path = $"repos/{repository}/actions/workflows/ci.yml/runs?per_page=100&page={page}";
             cache.TryGetValue(path, out var saved);
-            var parts = read(path, saved?.etag).Replace("\r\n", "\n").Split("\n\n", 2);
+            var response = read is null
+                ? GhCli.Instance.RestHeaders(path, saved?.etag, remaining < TimeSpan.FromSeconds(30) ? remaining : TimeSpan.FromSeconds(30))
+                : read(path, saved?.etag);
+            if (clock.GetElapsedTime(started) >= TimeSpan.FromMinutes(10)) throw new AcquisitionBudgetException();
+            var parts = response.Replace("\r\n", "\n").Split("\n\n", 2);
             var status = Regex.Match(parts[0], @"\AHTTP/\S+\s+(200|304)\b").Groups[1].Value;
             int Budget(string name) => int.TryParse(Regex.Match(parts[0], $@"(?im)^{name}:\s*(\d+)").Groups[1].Value,
                 NumberStyles.None, Inv, out var value) ? value : 0;
@@ -217,7 +224,6 @@ static class RedMinutesCommand
                 return JsonSerializer.Serialize(runs.Where(r => Text(r, "head_branch") == "main" && Text(r, "event") == "push"));
             }
         }
-        throw new AcquisitionBudgetException();
     }
 
     static DateTimeOffset Clock(JsonElement value)

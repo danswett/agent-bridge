@@ -1948,8 +1948,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `revert-culprit.yml` builds main's native source and invokes the command directly;
   the legacy script, fixture and CI fixture caller are retired. Workflow tests pin
   main-only checkout, history, permissions, concurrency and failure propagation.
-- **Red minutes on main** (owner target, 2026-11-09):
-  `agent-bridge-quality red-minutes --repository danswett/agent-bridge --text` prints how long
+- **Red minutes on main** (owner target, 2026-11-09): `agent-bridge-quality red-minutes --repository danswett/agent-bridge --text` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
   p90 of red minutes per hour at most 10 over any rolling 24 h, mean at most 3, no single spell over
@@ -1959,21 +1958,18 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   For an acquired run snapshot, the native offline command is
   `agent-bridge-quality red-minutes --runs-file runs.json --now 2026-11-09T08:00:00Z --hours 24`.
   It emits JSON without GitHub reads or cache updates; add `--text` for Pacific spell details.
-  Repository mode defaults to UTC now and 24 hours, with optional `--now`, `--hours` and
-  `--cache-file` (default: `red-minutes-cache.json` in the temporary directory).
-  Acquisition reads complete history, then selects main/push locally, avoiding GitHub's 1,000-result
-  filtered-search cap and unsafe completion-order assumptions. It allows 20 pages (2,000 workflow runs),
-  with 30 seconds per page: at most 10 minutes of transport. Larger histories require `--runs-file`.
-  Budget exhaustion, missing/changing totals, short pages and unavailable quota fail without a report or
-  cache update. New runs can invalidate all page ETags; read failures never replay stale data or retry.
+  Repository defaults: UTC now, 24 hours, temporary-directory `red-minutes-cache.json`; override with `--now`, `--hours`, `--cache-file`.
+  Acquisition reads complete history and selects main/push locally, avoiding filtered-search caps and unsafe completion-order stops.
+  There is no run-count ceiling: acquisition has a 10-minute deadline, each page at most 30 seconds or the remaining time.
+  Budget exhaustion, inconsistent totals, short pages and unavailable quota fail without a report or cache update.
+  New runs can change totals and invalidate the crawl; failures never replay stale data or retry.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the
   [legacy JSON report](../tests/fixtures/red-minutes/expected.json): 170 red minutes,
   p90 30, mean 7.1, longest spell 120 and three spells. Hourly totals clip the
   pre-window spell while its listed duration remains 90 minutes.
-  Both legacy red-minutes scripts are retired. The revert command already shares
-  `RedMinutesCommand`'s spell calculator directly.
+  Both legacy scripts are retired; the revert command shares `RedMinutesCommand`'s spell calculator directly.
 - **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
