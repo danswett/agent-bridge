@@ -245,6 +245,34 @@ public class AssistantMessageJournalTests
         Assert.Equal(bytes, Bytes(file));
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1)]
+    public void A_corrupt_checkpoint_count_never_proves_an_unchanged_replay(int countDelta)
+    {
+        using var f = new Fixture();
+        var file = Path.Combine(f.Root, "receipts.jsonl");
+        var logs = new List<string>();
+        using (var journal = new AssistantMessageJournal(file, logs.Add, f.Time, detail: 1, compactLines: 3))
+        {
+            for (var i = 0; i < 3; i++) { journal.Record("session", 0, i, "Answer " + i, Fixture.T0); }
+        }
+        var lines = File.ReadAllLines(file);
+        var checkpoint = JsonSerializer.Deserialize<AssistantReceiptCheckpoint>(lines[0])!;
+        lines[0] = JsonSerializer.Serialize(checkpoint with { Covered = checkpoint.Covered + countDelta });
+        File.WriteAllLines(file, lines);
+        var bytes = Bytes(file);
+        using var restarted = new AssistantMessageJournal(file, logs.Add, f.Time, detail: 1, compactLines: 3);
+        restarted.BeginReplay("session");
+        Assert.Throws<InvalidDataException>(() =>
+        {
+            for (var i = 0; i < 3; i++) { restarted.Record("session", 0, i, "Answer " + i, Fixture.T0); }
+        });
+        Assert.Throws<InvalidDataException>(() => restarted.VerifyReplay("session", new HashSet<long> { 0, 1, 2 }));
+        Assert.Equal(["assistant receipt journal: missing-message", "assistant receipt journal: missing-message"], logs);
+        Assert.Equal(bytes, Bytes(file));
+    }
+
     [Fact]
     public void Restart_preserves_recent_replay_freshness_for_old_message_timestamps()
     {

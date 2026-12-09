@@ -18,7 +18,7 @@ Corrupt journals refuse startup. Runtime write/order/hash failures are loud, not
 Retention ([#6429](https://github.com/danswett/agent-bridge/issues/6429)): whenever the file doubles (at least 4,096 lines), it is rewritten
 beside itself as `.compact` and renamed over the journal; a leftover `.compact` is deleted at startup. Each session keeps its newest
 16 receipts; older ones fold into one checkpoint holding the last folded sequence, turn, offset and time plus a SHA-256 chain over every
-folded receipt. A full replay re-chains the folded prefix and must match it, so dedup and missing/changed detection still cover it;
+folded receipt. A full replay must match both the folded receipt count and hash chain, so dedup and missing/changed detection still cover it;
 a session whose pass is still in progress is not folded until that pass ends.
 After 7 days without a receipt or replay, optional detail folds into the checkpoint; the last replay evidence is never age-deleted.
 Loaded sessions get a fresh retention window because message timestamps do not record replay freshness. Idle live tails continue

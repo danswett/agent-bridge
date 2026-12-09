@@ -121,7 +121,7 @@ internal sealed class AssistantMessageJournal : IDisposable
         {
             ledger.ReplayChain = Chain(ledger.ReplayChain, new(session, ++ledger.Replayed, turnIndex, offset, hash, at));
             if (offset < checkpoint.Offset) { return; }
-            if (ledger.ReplayChain != checkpoint.TextHash) { throw Failure(ledger.Replayed == checkpoint.Covered ? "hash-mismatch" : "missing-message"); }
+            if (ledger.Replayed != checkpoint.Covered || ledger.ReplayChain != checkpoint.TextHash) { throw Failure(ledger.Replayed == checkpoint.Covered ? "hash-mismatch" : "missing-message"); }
             ledger.ReplayProved = true;
             return;
         }
