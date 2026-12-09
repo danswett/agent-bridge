@@ -40,7 +40,8 @@ public sealed class WorkerInjector : IConsoleInjector
         catch (Exception e) { throw new InjectorWorkerException(e, Task.CompletedTask) { Unstarted = true }; }
         try
         {
-            if (plan.Proceed?.Invoke() is { } stop) { return Nothing($"stopped before typing: {stop}"); }
+            try { if (plan.Proceed?.Invoke() is { } stop) { return Nothing($"stopped before typing: {stop}"); } }
+            catch (Exception e) { throw new InjectorWorkerException(e, Task.CompletedTask) { Unstarted = true }; }
             return await RunAsync(processId, plan, cancellationToken);
         }
         catch (Exception e) when (e is not InjectorWorkerException) { throw new InjectorWorkerException(e, Task.CompletedTask); }
@@ -233,7 +234,7 @@ public sealed class WorkerInjector : IConsoleInjector
 
     async Task<InjectionResult> RunAsync(int processId, KeyPlan plan, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested) { throw new InjectorWorkerException(new OperationCanceledException(cancellationToken), Task.CompletedTask) { Unstarted = true }; }
         using var patience = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         patience.CancelAfter(plan.Duration + TimeSpan.FromSeconds(15));
         var start = new ProcessStartInfo(path)
