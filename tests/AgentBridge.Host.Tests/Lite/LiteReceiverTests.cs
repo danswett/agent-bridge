@@ -664,6 +664,34 @@ public class LiteReceiverTests
         Assert.Equal((1, 1), (delivery.Offers, delivery.Queries));
     }
 
+    // A durable lane that answers delivered for any id it is asked about.
+    sealed class DeliveredHistory : ILiteDeliver, ILiteReplayQuery
+    {
+        public int Offers, Queries;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        { Offers++; return Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Pending }); }
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        { Queries++; return Task.FromResult(new LiteDelivery(true, null)); }
+    }
+
+    [Theory]
+    [InlineData("agent-c3", "hello")]
+    [InlineData("agent-a1", "changed")]
+    public async Task A_reused_id_from_another_sender_or_with_other_text_is_refused_and_leaves_the_first_receipt(string session, string text)
+    {
+        var delivery = new DeliveredHistory();
+        using var r = new Rig(custom: delivery);
+        Assert.Equal("pending", (await r.Send(r.Request())).Status);
+        var before = await r.Send(r.Probe());
+        Refused(await r.Send(r.Request(text: text, session: session)), LiteReceiver.Replay);
+        var after = await r.Send(r.Probe());
+        Receipt(after, "pending", Id("1"));
+        Assert.NotNull(after.DataSha256);
+        Assert.Equal(before.DataSha256, after.DataSha256);
+        if (session != "agent-a1") { Assert.Equal("unknown", (await r.Send(r.Probe(session: session))).Status); }
+        Assert.Equal((1, 0), (delivery.Offers, delivery.Queries));
+    }
+
     [Theory]
     [InlineData("busy")]
     [InlineData("composerNotEmpty")]

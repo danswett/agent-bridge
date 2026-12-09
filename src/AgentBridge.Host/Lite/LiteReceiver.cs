@@ -122,6 +122,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             case ReplayStore.Result.Seen:
                 if (query is null) { return Stopped(Refuse(Replay, body.Request)); }
                 replay = true; break;
+            // Another sender or other text reusing an id is not a replay: refuse it before any query, so it can never answer for or advance the first receipt.
+            case ReplayStore.Result.Conflict: return Stopped(Refuse(Replay, body.Request));
             case ReplayStore.Result.Full: return Stopped(Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull));
         }
         long rateToken = 0;
@@ -160,7 +162,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 // At most Max ids; only expired ones are dropped, so a full table refuses rather than forgets.
 public sealed class ReplayStore(TimeProvider time)
 {
-    public enum Result { Added, Seen, Full }
+    public enum Result { Added, Seen, Conflict, Full }
     public const int Max = 4096;
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(150);
 
@@ -178,7 +180,11 @@ public sealed class ReplayStore(TimeProvider time)
         lock (gate)
         {
             var now = time.GetUtcNow();
-            if (ids.TryGetValue(key, out var seen) && seen.Until > now) { generation = seen.Generation; return Result.Seen; }
+            if (ids.TryGetValue(key, out var seen) && seen.Until > now)
+            {
+                generation = seen.Generation;
+                return string.Equals(seen.Principal, principal, StringComparison.Ordinal) && string.Equals(seen.Outcome.DataSha256, dataSha256, StringComparison.Ordinal) ? Result.Seen : Result.Conflict;
+            }
             if (ids.Count >= Max)
             {
                 foreach (var k in ids.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { ids.Remove(k); }
