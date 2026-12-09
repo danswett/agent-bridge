@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Authentication;
 using System.Text.Json;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Protocol;
@@ -562,6 +563,60 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         var second = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => discovery.ReleasesAsync(Url, CancellationToken.None));
         Assert.Equal(time.GetUtcNow() + 2 * ReleaseDiscovery.FirstBackoff, second.RetryAt);
         Assert.Equal(2, github.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task A_TLS_check_failure_keeps_its_phase_and_retry_across_restart_without_trusting_an_answer(bool nested, bool recovers)
+    {
+        await GitHubAnswered();
+        time.Advance(ReleaseDiscovery.Interval);
+        const string privateDetail = "fixture-private certificate detail";
+        var failure = nested
+            ? new HttpRequestException("SSL failed", new IOException("transport", new AuthenticationException(privateDetail, new IOException("native TLS failure"))))
+            : new HttpRequestException(HttpRequestError.SecureConnectionError, privateDetail);
+        github.Answer = _ => throw failure;
+        using (var first = Discovery())
+        {
+            var failed = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => first.ReleasesAsync(Url, CancellationToken.None));
+            Assert.StartsWith("TLS failed while checking GitHub's release list.", failed.What);
+            Assert.Same(failure, failed.InnerException);
+            Assert.Equal(Now, failed.LastSuccess);
+            Assert.False(failed.Limited);
+        }
+        var until = time.GetUtcNow() + ReleaseDiscovery.FirstBackoff;
+        using var restarted = Discovery();
+        var held = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => restarted.ReleasesAsync(Url, CancellationToken.None));
+        Assert.StartsWith("TLS failed while checking GitHub's release list.", held.What);
+        Assert.Equal(until, held.RetryAt);
+        Assert.Equal(2, github.Requests.Count);
+        var saved = File.ReadAllText(Path.Combine(folder, ReleaseDiscovery.FileName));
+        Assert.DoesNotContain(privateDetail, saved);
+        using (var state = JsonDocument.Parse(saved))
+        {
+            Assert.Equal(ListOf("0.1.2"), state.RootElement.GetProperty("body").GetString());
+            Assert.Equal(Now, state.RootElement.GetProperty("fetchedAt").GetDateTimeOffset());
+        }
+
+        time.Advance(ReleaseDiscovery.FirstBackoff);
+        github.Answer = _ => recovers ? Ok(ListOf("0.1.3"), "\"v2\"") : throw failure;
+        if (recovers)
+        {
+            Assert.Equal(ListOf("0.1.3"), await restarted.ReleasesAsync(Url, CancellationToken.None));
+            Assert.Equal(time.GetUtcNow(), restarted.FetchedAt);
+        }
+        else
+        {
+            var stillFailed = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => restarted.ReleasesAsync(Url, CancellationToken.None));
+            Assert.Equal(time.GetUtcNow() + 2 * ReleaseDiscovery.FirstBackoff, stillFailed.RetryAt);
+            Assert.StartsWith("TLS failed while checking GitHub's release list.", stillFailed.What);
+            Assert.Equal(Now, restarted.FetchedAt);
+        }
+        Assert.Equal(3, github.Requests.Count);
+        Assert.All(github.Requests, r => Assert.Equal(Url, r.Url));
     }
 
     [Fact]
