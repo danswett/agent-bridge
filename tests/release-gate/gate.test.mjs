@@ -1,0 +1,213 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { runGate, validateManifest, validateVm, childEnvironment, sessionReachedClient } from './gate.mjs';
+import { assertAbsent, assertRegistryClean, downloadInstaller, startChild, waitForHost } from './windows.mjs';
+
+function fixture(fail, advance = () => {}) {
+  const calls = [];
+  const actions = Object.fromEntries([
+    'preflight', 'download', 'install', 'hook', 'session-relay', 'uninstall', 'verify-cleanup', 'dispose',
+  ].map((name) => [name, async () => {
+    calls.push(name);
+    advance(name);
+    if (name === fail) { throw new Error('private child output must not be reported'); }
+  }]));
+  return { actions, calls };
+}
+
+test('one result times every step and passes only after uninstall and verification', async () => {
+  let time = 0;
+  const f = fixture(null, () => { time += 20; });
+  const result = await runGate(f.actions, { now: () => time });
+  assert.equal(result.result, 'PASS');
+  assert.equal(result.elapsedMs, 160);
+  assert.equal(result.steps.length, 8);
+  assert.ok(result.steps.every((s) => s.result === 'PASS' && s.elapsedMs === 20));
+});
+
+for (const failed of ['download', 'install', 'hook', 'session-relay', 'uninstall', 'verify-cleanup', 'dispose']) {
+  test(`${failed} failure stays red, sanitizes output and attempts applicable cleanup`, async () => {
+    const f = fixture(failed);
+    const result = await runGate(f.actions);
+    assert.equal(result.result, 'FAIL');
+    assert.ok(!JSON.stringify(result).includes('private child output'));
+    assert.equal(result.steps.find((s) => s.name === failed).result, 'FAIL');
+    assert.ok(f.calls.includes('dispose'));
+    assert.equal(f.calls.includes('uninstall'), failed !== 'download');
+    if (failed === 'install') { assert.ok(!f.calls.includes('hook')); }
+  });
+}
+
+test('a preflight refusal performs no installs, uninstalls or other product actions', async () => {
+  const f = fixture('preflight');
+  const result = await runGate(f.actions);
+  assert.equal(result.result, 'FAIL');
+  assert.deepEqual(f.calls, ['preflight', 'dispose']);
+  assert.equal(result.steps.find((s) => s.name === 'install').result, 'NOT RUN');
+});
+
+test('the ten-minute limit uses elapsed time, not the wall clock or just step success', async () => {
+  let time = 0;
+  const f = fixture(null, (step) => { if (step === 'session-relay') { time = 600001; } });
+  const result = await runGate(f.actions, { now: () => time });
+  assert.equal(result.result, 'FAIL');
+  assert.equal(result.reason, 'deadline');
+  assert.ok(f.calls.includes('uninstall'));
+});
+
+test('cleanup time is included in the ten-minute budget', async () => {
+  let time = 0;
+  const f = fixture(null, (step) => { if (step === 'verify-cleanup') { time = 600001; } });
+  assert.equal((await runGate(f.actions, { now: () => time })).result, 'FAIL');
+});
+
+test('a hung action is cancelled and cleanup receives a fresh bounded signal', async () => {
+  const f = fixture();
+  let operationSignal, cleanupSignal;
+  f.actions.hook = (signal) => { operationSignal = signal; return new Promise(() => {}); };
+  f.actions.uninstall = async (signal) => { cleanupSignal = signal; };
+  const result = await runGate(f.actions, { budgetMs: 15 });
+  assert.equal(result.result, 'FAIL');
+  assert.equal(operationSignal.aborted, true);
+  assert.equal(cleanupSignal.aborted, false);
+});
+
+test('a stalled uninstaller cannot skip verification or disposal', async () => {
+  const f = fixture();
+  f.actions.uninstall = () => new Promise(() => {});
+  const result = await runGate(f.actions, { cleanupMs: 30 });
+  assert.equal(result.result, 'FAIL');
+  assert.equal(result.steps.find((s) => s.name === 'uninstall').reason, 'deadline');
+  assert.ok(f.calls.includes('verify-cleanup') && f.calls.includes('dispose'));
+});
+
+test('relay proof requires this real agent prompt or response, not a title or a different agent', () => {
+  assert.equal(sessionReachedClient([{ agent: 'copilot', title: 'nonce' }], 'nonce'), false);
+  assert.equal(sessionReachedClient([{ agent: 'claude', activity: { response: 'nonce' } }], 'nonce'), false);
+  for (const field of ['userMessage', 'response']) {
+    assert.equal(sessionReachedClient([{ agent: 'copilot', activity: { [field]: 'Reply nonce' } }], 'nonce'), true);
+  }
+});
+
+test('installer pipes cannot be inherited, and startup errors remain tracked until actual close', async () => {
+  const children = new Set(), fake = new EventEmitter();
+  const child = startChild('fake-installer', [], { children, capture: false,
+    spawnProcess: (_file, _args, options) => { assert.equal(options.stdio, 'ignore'); return fake; } });
+  fake.emit('error', new Error('fake startup failure'));
+  await assert.rejects(child.done, /fake startup failure/);
+  assert.equal(child.finished, true);
+  assert.equal(children.size, 1);
+  fake.emit('close', -1);
+  await child.closed;
+  assert.equal(children.size, 0);
+});
+
+test('host presence fails promptly on child exit and times out without waiting ten minutes', async () => {
+  const signal = new AbortController().signal;
+  await assert.rejects(waitForHost(() => [], () => true, signal), /host-or-relay-exited/);
+  let time = 0;
+  await assert.rejects(waitForHost(() => [], () => false, signal,
+    { now: () => time, pause: async () => { time += 60001; } }), /host-presence-timeout/);
+  assert.equal((await waitForHost(() => [{ id: 'real-host' }], () => false, signal)).id, 'real-host');
+});
+
+test('registry checks reject every owned registration, not Windows execution history', async () => {
+  const root = 'HKEY_CURRENT_USER\\Software', version = 'Microsoft\\Windows\\CurrentVersion';
+  const clean = new Map([[root, ['Classes', 'Microsoft']],
+    [`${root}\\Classes`, ['CLSID', 'AppUserModelId']], [`${root}\\Classes\\CLSID`, []],
+    [`${root}\\Classes\\AppUserModelId`, []], [`${root}\\Microsoft`, ['Windows']],
+    [`${root}\\Microsoft\\Windows`, ['CurrentVersion']], [`${root}\\${version}`, ['Run', 'Uninstall']],
+    [`${root}\\${version}\\Run`, []], [`${root}\\${version}\\Uninstall`, []]]);
+  const records = new Map([...clean].map(([key, children]) => [key, children.map((c) => `${key}\\${c}`).join('\r\n')]));
+  records.set(root, `${records.get(root)}\r\nHistory REG_SZ C:\\AgentBridgeApp\\current\\AgentBridge.exe`);
+  const query = async (key) => ({ code: 0, output: records.get(key) ?? assert.fail(`unexpected query ${key}`) });
+  await assertRegistryClean(query);
+  for (const [parent, leftover] of [[root, `${root}\\AgentBridge`],
+    [`${root}\\Classes\\CLSID`, `${root}\\Classes\\CLSID\\{671F58D4-187E-47C8-BD8F-CA6103448929}`],
+    [`${root}\\Classes\\AppUserModelId`, `${root}\\Classes\\AppUserModelId\\velopack.AgentBridgeApp`],
+    [`${root}\\${version}\\Uninstall`, `${root}\\${version}\\Uninstall\\AgentBridgeApp`],
+    [`${root}\\${version}\\Uninstall`, `${root}\\${version}\\Uninstall\\GitHub.Copilot_winget`],
+    [`${root}\\${version}\\Run`, 'AgentBridgeApp    REG_SZ    "C:\\AgentBridgeApp\\current\\AgentBridge.exe"']]) {
+    const saved = records.get(parent);
+    records.set(parent, `${saved}\r\n${leftover}`);
+    await assert.rejects(assertRegistryClean(query), /registry-remains-or-unreadable/);
+    records.set(parent, saved);
+  }
+  await assertRegistryClean(async (key) => { assert.equal(key, root); return { code: 0, output: root }; });
+  await assert.rejects(assertRegistryClean(async () => ({ code: 1, output: '' })), /registry-remains-or-unreadable/);
+});
+
+const vm = { vmId: '01234567-89ab-cdef-0123-456789abcdef', osType: 'Windows',
+  tagsList: [{ name: 'slipgates-release-gate', value: 'disposable' }] };
+test('Azure identity and the disposable VM tag must both match', () => {
+  validateVm(vm, vm.vmId);
+  for (const bad of [{ ...vm, vmId: 'other' }, { ...vm, osType: 'Linux' }, { ...vm, tagsList: [] }, null]) {
+    assert.throws(() => validateVm(bad, vm.vmId));
+  }
+});
+
+const manifest = { schemaVersion: 1, channel: 'beta', version: '0.1.600', tag: 'v0.1.600',
+  downloads: { 'win-x64': { fileName: 'Slipgates-win-Setup.exe', sizeBytes: 123, sha256: 'a'.repeat(64),
+    url: 'https://github.com/danswett/agent-bridge/releases/download/v0.1.600/Slipgates-win-Setup.exe' } } };
+test('the download-page manifest binds the version, architecture, URL, size and digest', () => {
+  assert.equal(validateManifest(manifest, 'x64').sizeBytes, 123);
+  for (const bad of [{ ...manifest, channel: 'dev' }, { ...manifest, tag: 'v0.1.601' }]) {
+    assert.throws(() => validateManifest(bad, 'x64'));
+  }
+  assert.throws(() => validateManifest(manifest, 'arm64'));
+  for (const change of [{ fileName: '..\\Setup.exe' }, { sizeBytes: 0 }, { sha256: '' },
+    { url: 'https://github.com/other/repo/releases/download/v0.1.600/Slipgates-win-Setup.exe' }]) {
+    const bad = structuredClone(manifest);
+    Object.assign(bad.downloads['win-x64'], change);
+    assert.throws(() => validateManifest(bad, 'x64'));
+  }
+});
+
+test('children never inherit GitHub/CI secrets; only the real CLI receives its explicit lab token', () => {
+  const source = { PATH: 'tools', GH_TOKEN: 'user', GITHUB_TOKEN: 'user', COPILOT_GITHUB_TOKEN: 'user',
+    RELEASE_GATE_COPILOT_TOKEN: 'lab', ACTIONS_RUNTIME_TOKEN: 'ci', AGENT_BRIDGE_TOKEN: 'caller-guard' };
+  const product = childEnvironment(source);
+  assert.equal(product.PATH, 'tools');
+  assert.equal(product.AGENT_BRIDGE_TOKEN, 'caller-guard');
+  assert.ok(!Object.values(product).some((v) => ['user', 'lab', 'ci'].includes(v)));
+  assert.equal(childEnvironment(source, true).COPILOT_GITHUB_TOKEN, 'lab');
+  assert.equal(source.GH_TOKEN, 'user');
+});
+
+test('downloaded installer bytes must match both the page size and checksum before install', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'release-gate-test-'));
+  try {
+    const bytes = Buffer.from('fake installer; never executable');
+    const download = { ...manifest.downloads['win-x64'], sizeBytes: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex') };
+    const request = async () => new Response(bytes);
+    const target = path.join(dir, 'download');
+    await downloadInstaller(download, target, AbortSignal.timeout(1000), request);
+    assert.deepEqual(await readFile(target), bytes);
+    for (const [name, change] of [['short', { sizeBytes: bytes.length + 1 }],
+      ['long', { sizeBytes: 1 }], ['hash', { sha256: '0'.repeat(64) }]]) {
+      await assert.rejects(downloadInstaller({ ...download, ...change }, path.join(dir, name),
+        AbortSignal.timeout(1000), request));
+    }
+    let calls = 0;
+    await assert.rejects(downloadInstaller(download, path.join(dir, 'redirect'), AbortSignal.timeout(1000),
+      async () => { calls++; return new Response(null, { status: 302, headers: { location: 'https://untrusted.invalid/setup.exe' } }); }));
+    assert.equal(calls, 1);
+  } finally { await rm(dir, { recursive: true }); }
+});
+
+test('leftover file checks fail on an owned artifact instead of deleting it to manufacture green', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'release-gate-test-'));
+  try {
+    const file = path.join(dir, 'hook');
+    await assertAbsent([file]);
+    await writeFile(file, 'leftover');
+    await assert.rejects(assertAbsent([file]), /files-remain/);
+    assert.equal(await readFile(file, 'utf8'), 'leftover');
+  } finally { await rm(dir, { recursive: true }); }
+});

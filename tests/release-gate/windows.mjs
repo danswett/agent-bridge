@@ -1,0 +1,322 @@
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { access, lstat, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import { tmpdir, homedir } from 'node:os';
+import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createInterface } from 'node:readline';
+import { childEnvironment, sessionReachedClient, validateManifest, validateVm } from './gate.mjs';
+import { loopbackOrigin } from '../../quality/lab/accept-pwa.mjs';
+import { P256KeyPair } from '../../pwa/js/noise-p256.js';
+import { deviceIdOf } from '../../pwa/js/identity.js';
+import { Relay } from '../../pwa/js/relay.js';
+import { ChannelSet } from '../../pwa/js/channels.js';
+import { HostClient } from '../../pwa/js/host-client.js';
+
+async function exists(file) {
+  try { await lstat(file); return true; }
+  catch (e) { if (e.code === 'ENOENT') { return false; } throw e; }
+}
+
+export async function assertAbsent(paths) {
+  for (const file of paths) { if (await exists(file)) { throw new Error('files-remain'); } }
+}
+
+export async function downloadInstaller(download, target, signal, request = fetch) {
+  let url = download.url, response;
+  for (let redirects = 0; redirects < 6; redirects++) {
+    const u = new URL(url);
+    if (u.protocol !== 'https:' || u.username || u.password || u.port ||
+        !['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'].includes(u.hostname)) {
+      throw new Error('installer-redirect');
+    }
+    response = await request(url, { signal, redirect: 'manual' });
+    if (![301, 302, 303, 307, 308].includes(response.status)) { break; }
+    await response.body?.cancel();
+    url = new URL(response.headers.get('location'), url).href;
+  }
+  if (!response?.ok || !response.body) { throw new Error('installer-download'); }
+  let size = 0;
+  const hash = createHash('sha256');
+  const measure = new Transform({ transform(chunk, _, done) {
+    size += chunk.length;
+    if (size > download.sizeBytes) { done(new Error('installer-size')); return; }
+    hash.update(chunk); done(null, chunk);
+  } });
+  await pipeline(Readable.fromWeb(response.body), measure, createWriteStream(target, { flags: 'wx' }), { signal });
+  if (size !== download.sizeBytes || hash.digest('hex') !== download.sha256) { throw new Error('installer-integrity'); }
+}
+
+export function startChild(file, args, { signal, env, cwd, children, capture = true, spawnProcess = spawn }) {
+  const p = spawnProcess(file, args, { env, cwd, windowsHide: true, signal,
+    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore' });
+  children.add(p);
+  p.finished = false;
+  p.once('exit', () => { p.finished = true; });
+  p.closed = new Promise((resolve) => p.once('close', resolve));
+  p.done = new Promise((resolve, reject) => {
+    p.once('error', (e) => { p.finished = true; reject(e); });
+    p.once('close', (code) => { children.delete(p); resolve(code); });
+  });
+  p.done.catch(() => {});
+  p.stderr?.resume();
+  return p;
+}
+
+export async function waitForHost(peers, exited, signal, { now = () => performance.now(),
+  pause = () => delay(100, null, { signal }) } = {}) {
+  const started = now();
+  while (true) {
+    signal.throwIfAborted();
+    if (exited()) { throw new Error('host-or-relay-exited'); }
+    const hosts = peers();
+    if (hosts.length === 1) { return hosts[0]; }
+    if (now() - started >= 60000) { throw new Error('host-presence-timeout'); }
+    await pause();
+  }
+}
+
+export async function assertRegistryClean(query, signal) {
+  const root = 'HKEY_CURRENT_USER\\Software', cache = new Map();
+  async function read(key) {
+    if (!cache.has(key)) {
+      const r = await query(key, signal);
+      if (r.code !== 0) { throw new Error('registry-remains-or-unreadable'); }
+      cache.set(key, r.output.split(/\r?\n/).map((line) => line.trim().toLowerCase()));
+    }
+    return cache.get(key);
+  }
+  async function listing(parts) {
+    let key = root;
+    for (const part of parts) {
+      const next = `${key}\\${part}`;
+      // Infer optional-key absence only from a successfully read ancestor, never exit 1.
+      if (!(await read(key)).includes(next.toLowerCase())) { return []; }
+      key = next;
+    }
+    return read(key);
+  }
+  const software = await listing([]);
+  const clsids = await listing(['Classes', 'CLSID']);
+  const appIds = await listing(['Classes', 'AppUserModelId']);
+  const version = ['Microsoft', 'Windows', 'CurrentVersion'];
+  const uninstall = await listing([...version, 'Uninstall']);
+  const run = await listing([...version, 'Run']);
+  if (software.includes(`${root}\\AgentBridge`.toLowerCase()) ||
+      clsids.includes(`${root}\\Classes\\CLSID\\{671F58D4-187E-47C8-BD8F-CA6103448929}`.toLowerCase()) ||
+      appIds.includes(`${root}\\Classes\\AppUserModelId\\velopack.AgentBridgeApp`.toLowerCase()) ||
+      uninstall.some((line) => line.startsWith(`${root}\\${version.join('\\')}\\Uninstall\\`.toLowerCase()) &&
+        (line.includes('agentbridgeapp') || line.includes('github.copilot'))) ||
+      run.some((line) => /^agentbridgeapp\s+reg_/i.test(line) || /\\agentbridgeapp\\/i.test(line))) {
+    throw new Error('registry-remains-or-unreadable');
+  }
+}
+
+export function windowsSteps(options) {
+  let scratch, env, host, setup, download, cliAttempted = false, client, relay, channels;
+  const children = new Set(), base = childEnvironment(process.env);
+  const install = path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridgeApp');
+  const data = path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridge');
+  const homes = ['.copilot', '.claude', '.codex'].map((name) => path.join(homedir(), name));
+  const cli = path.join(process.env.LOCALAPPDATA ?? '', 'Microsoft', 'WinGet', 'Links', 'copilot.exe');
+  async function agentPackageAbsent() {
+    const packages = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
+    if (await exists(packages) && (await readdir(packages)).some((name) => /^GitHub\.Copilot_/i.test(name))) {
+      throw new Error('files-remain');
+    }
+  }
+  function start(file, args, signal, childEnv = env ?? base, capture = true) {
+    return startChild(file, args, { signal, env: childEnv, cwd: scratch, children, capture });
+  }
+  async function command(file, args, signal, { allowed = [0], childEnv, capture = true } = {}) {
+    const p = start(file, args, signal, childEnv, capture);
+    let output = '', overflow = false;
+    p.stdout?.on('data', (b) => {
+      if (!overflow && output.length + b.length <= 2 * 1024 * 1024) { output += b.toString(); }
+      else { overflow = true; p.kill(); }
+    });
+    const code = await p.done;
+    if (overflow) { throw new Error('command-output-limit'); }
+    if (!allowed.includes(code)) { throw new Error('command-failed'); }
+    return { output, code };
+  }
+  async function productProcesses(signal) {
+    const { output } = await command('tasklist.exe', ['/FO', 'CSV', '/NH'], signal);
+    return output.split(/\r?\n/).flatMap((line) => {
+      const m = /^"(AgentBridge|agent-bridge-host|agent-bridge-hostw|agent-bridge-host-hook)\.exe","(\d+)"/i.exec(line);
+      return m ? [m[2]] : [];
+    });
+  }
+  async function stopProduct(signal) {
+    // Preflight proved this disposable account had no product processes before installation.
+    for (let pass = 0; pass < 3; pass++) {
+      const pids = await productProcesses(signal);
+      if (!pids.length && pass > 0) { return; }
+      for (const pid of pids) {
+        await command('taskkill.exe', ['/PID', pid, '/F'], signal, { allowed: [0, 128] });
+      }
+      await delay(250, null, { signal });
+    }
+    if ((await productProcesses(signal)).length) { throw new Error('product-processes-remain'); }
+  }
+  async function registrations(signal) {
+    const tasks = await command('schtasks.exe', ['/Query', '/FO', 'CSV', '/NH'], signal);
+    if (/AgentBridgeHost_|Slipgates|AgentBridgeApp/i.test(tasks.output)) { throw new Error('tasks-remain'); }
+    await assertRegistryClean((key, s) => command('reg.exe', ['query', key], s, { allowed: [0, 1] }), signal);
+  }
+  async function shortcuts() {
+    const menu = path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs');
+    if ((await readdir(menu, { recursive: true })).some((p) => /Slipgates|AgentBridge/i.test(p))) {
+      throw new Error('shortcuts-remain');
+    }
+  }
+  const homeArgs = () => ['--copilot-home', homes[0], '--claude-home', homes[1], '--codex-home', homes[2]];
+  return {
+    async preflight(signal) {
+      if (process.platform !== 'win32' || !['x64', 'arm64'].includes(process.arch) ||
+          !process.env.LOCALAPPDATA || !process.env.APPDATA || !process.env.RELEASE_GATE_COPILOT_TOKEN) {
+        throw new Error('windows-and-lab-account-required');
+      }
+      const metadata = await fetch('http://169.254.169.254/metadata/instance/compute?api-version=2021-02-01', {
+        headers: { Metadata: 'true' }, redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(3000)]),
+      });
+      if (!metadata.ok) { throw new Error('azure-metadata'); }
+      validateVm(await metadata.json(), options['--vm-id']);
+      await assertAbsent([install, data, ...homes, cli, path.join(homedir(), '.agent-ha-bridge')]);
+      await agentPackageAbsent();
+      if ((await productProcesses(signal)).length) { throw new Error('existing-product-process'); }
+      if ((await command('where.exe', ['copilot'], signal, { allowed: [0, 1] })).code !== 1) { throw new Error('existing-agent'); }
+      await registrations(signal);
+      await shortcuts();
+      await access(options['--relay-dll']);
+      scratch = await mkdtemp(path.join(tmpdir(), 'release-gate-'));
+      env = { ...base, AGENT_BRIDGE_PROFILE_ROOT: path.join(scratch, 'profiles'),
+        DOTNET_CLI_HOME: path.join(scratch, 'dotnet-home'), DOTNET_ADD_GLOBAL_TOOLS_TO_PATH: '0',
+        DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false', DOTNET_NOLOGO: '1', DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1',
+        PATH: `${path.dirname(cli)};${base.PATH ?? base.Path ?? ''}` };
+    },
+    async download(signal) {
+      const r = await fetch(options['--manifest'], { signal, redirect: 'error' });
+      if (!r.ok) { throw new Error('manifest-unavailable'); }
+      const text = await r.text();
+      if (text.length > 65536) { throw new Error('manifest-too-large'); }
+      const manifest = JSON.parse(text);
+      download = validateManifest(manifest, process.arch);
+      setup = path.join(scratch, download.fileName);
+      await downloadInstaller(download, setup, signal);
+    },
+    async install(signal) {
+      // Setup starts the app: do not inherit pipes that can outlive the installer.
+      await command(setup, ['--silent'], signal, { capture: false });
+      await delay(3000, null, { signal });
+      await stopProduct(signal);
+      host = path.join(install, 'current', 'agent-bridge-host.exe');
+      await access(host);
+      const version = await readFile(path.join(install, 'current', 'sq.version'), 'utf8');
+      if (!version.includes(`<version>${/\/v([^/]+)\//.exec(download.url)[1]}</version>`)) {
+        throw new Error('installed-version');
+      }
+    },
+    async hook(signal) {
+      cliAttempted = true;
+      // Same package, source, scope and noninteractive policy as AgentInstallService.
+      await command('winget.exe', ['install', '--id', 'GitHub.Copilot', '--exact', '--source', 'winget',
+        '--dependency-source', 'winget', '--scope', 'user', '--silent', '--disable-interactivity', '--no-upgrade',
+        '--accept-package-agreements', '--accept-source-agreements'], signal);
+      await command(cli, ['--version'], signal);
+      await command(host, ['hooks', 'install', 'copilot', ...homeArgs()], signal);
+      await access(path.join(homes[0], 'agent-bridge-owner.json'));
+      await access(path.join(homes[0], 'hooks', 'agent-bridge.json'));
+    },
+    async 'session-relay'(signal) {
+      const server = start('dotnet', [options['--relay-dll'], 'serve', '--port', '0'], signal);
+      let endpoint;
+      for await (const line of createInterface({ input: server.stdout })) {
+        if (!line.startsWith('READY relay=')) { throw new Error('relay-not-ready'); }
+        endpoint = loopbackOrigin(line.slice('READY relay='.length));
+        break;
+      }
+      if (!endpoint) { throw new Error('relay-not-ready'); }
+      server.stdout.resume();
+      const health = await (await fetch(`${endpoint}/healthz`, { signal, redirect: 'error' })).json();
+      if (health.ok !== true || health.online !== 0) { throw new Error('relay-not-empty'); }
+      await stopProduct(signal);
+      await command(host, ['sign-in', '--relay', endpoint], signal);
+      const serving = start(host, ['serve', '--relay', endpoint, '--name', 'release-gate', ...homeArgs()], signal);
+      serving.stdout.resume();
+      const flow = await (await fetch(`${endpoint}/v1/auth/device`, { method: 'POST', signal })).json();
+      loopbackOrigin(new URL(flow.verificationUri).origin);
+      const auth = await fetch(`${endpoint}/v1/auth/token`, { method: 'POST', signal,
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceCode: flow.deviceCode }) });
+      if (!auth.ok) { throw new Error('fake-account'); }
+      const account = await auth.json(), key = await P256KeyPair.generate(), deviceId = await deviceIdOf(key.public);
+      relay = new Relay({ base: endpoint, key, deviceId, name: 'release-gate-client' });
+      let peers = [];
+      relay.onPresence = (devices) => { peers = devices.filter((d) => d.kind === 'host'); };
+      await relay.connect(account.token);
+      const exited = () => serving.finished || server.finished;
+      const peer = await waitForHost(() => peers, exited, signal);
+      channels = new ChannelSet({ key, deviceId, name: 'release-gate-client' });
+      channels.attach(relay);
+      const channel = await channels.open(peer.id, { signal });
+      client = new HostClient(channel);
+      await client.hello();
+      const marker = `release-gate-${randomUUID()}`;
+      const agent = start(cli, ['-p', `Reply with exactly ${marker}. Do not use any tools.`, '--no-ask-user'], signal,
+        childEnvironment({ ...env, RELEASE_GATE_COPILOT_TOKEN: process.env.RELEASE_GATE_COPILOT_TOKEN }, true));
+      agent.stdout.resume();
+      while (true) {
+        if (exited()) { throw new Error('host-or-relay-exited'); }
+        const { sessions } = await client.listAll();
+        if (sessionReachedClient(sessions, marker)) { break; }
+        if (agent.exitCode !== null && agent.exitCode !== 0) { throw new Error('agent-failed'); }
+        await delay(200, null, { signal });
+      }
+      if (await agent.done !== 0) { throw new Error('agent-failed'); }
+      const log = await readFile(path.join(env.AGENT_BRIDGE_PROFILE_ROOT, 'default', 'runtime', 'agent-bridge-hook.log'), 'utf8');
+      if (!log.split(/\r?\n/).filter(Boolean).map(JSON.parse).some((r) => r.agent === 'copilot' && r.path === 'spool')) {
+        throw new Error('real-session-hook-not-observed');
+      }
+    },
+    async uninstall(signal) {
+      client?.close(); channels?.failAll(new Error('finished')); relay?.close();
+      await stopProduct(signal);
+      const update = path.join(install, 'Update.exe');
+      let failed = false;
+      if (await exists(update)) {
+        try { await command(update, ['--uninstall', '--silent'], signal, { capture: false }); } catch { failed = true; }
+      } else if (await exists(install)) { failed = true; }
+      if (cliAttempted) {
+        try {
+          await command('winget.exe', ['uninstall', '--id', 'GitHub.Copilot', '--exact', '--source', 'winget',
+            '--scope', 'user', '--silent', '--disable-interactivity', '--accept-source-agreements'], signal);
+        } catch { failed = true; }
+      }
+      if (failed) { throw new Error('uninstall-incomplete'); }
+    },
+    async 'verify-cleanup'(signal) {
+      for (let n = 0; n < 60 && await exists(install); n++) { await delay(250, null, { signal }); }
+      await assertAbsent([install, data, cli, path.join(homes[0], 'agent-bridge-owner.json'),
+        path.join(homes[0], 'hooks', 'agent-bridge.json'),
+        path.join(homes[0], 'instructions', 'agent-bridge.instructions.md')]);
+      await agentPackageAbsent();
+      const profile = env.AGENT_BRIDGE_PROFILE_ROOT;
+      if (await exists(profile) && (await readdir(profile, { recursive: true })).length) {
+        throw new Error('profile-files-remain');
+      }
+      if ((await productProcesses(signal)).length) { throw new Error('product-processes-remain'); }
+      await registrations(signal);
+      await shortcuts();
+    },
+    async dispose(signal) {
+      client?.close(); channels?.failAll(new Error('finished')); relay?.close();
+      for (const p of children) { if (p.exitCode === null) { p.kill(); } }
+      await Promise.all([...children].map((p) => p.closed));
+      signal.throwIfAborted();
+      if (scratch) { await rm(scratch, { recursive: true }); }
+    },
+  };
+}
