@@ -8,6 +8,7 @@ public interface IReplyMailboxSubmit
 {
     // Sender/target/body-bound durable lookup, including collisions, before checking the mode.
     // Null means unknown; a failed lookup must throw, never permit a typed fallback.
+    // Runs for every reply inside the session claim, OFF mode included: keep it cheap and non-blocking.
     ReplyResult? Find(ReplyRequest request, string peer);
 
     // Deduplicate by UUID, flush payload and journal, then schedule the existing guarded doorbell.

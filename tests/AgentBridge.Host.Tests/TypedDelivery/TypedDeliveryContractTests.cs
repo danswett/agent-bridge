@@ -76,6 +76,8 @@ public sealed class TypedDeliveryContractTests
 
         Assert.Equal((AnswerOutcome.Delivered, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
         Assert.Equal(result, await replier.ReplyAsync(request, "person-device"));
+        // Wired binds the body to the UUID even while OFF, so changed text is refused instead of replaying Delivered.
+        Assert.Equal(wired ? AnswerOutcome.Refused : AnswerOutcome.Delivered, (await replier.ReplyAsync(request with { Text = "changed" }, "person-device")).Outcome);
         Assert.Equal(Body, Assert.Single(console.Recorded));
         Assert.Equal([SubmitKey.Enter], console.Submits);
         Assert.Empty(console.Box);
