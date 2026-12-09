@@ -124,7 +124,10 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
         if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
-        { throw Refusal("the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)"); }
+        {
+            throw Refusal(ungranted ? "the launch must name an agent and an isolated launch workspace (launch.workspaces)"
+                : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
+        }
 
         var key = Key(principal, request.Request);
         var gate = credentials.LaunchGate;
