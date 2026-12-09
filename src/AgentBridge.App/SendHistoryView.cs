@@ -58,7 +58,7 @@ public sealed class SendHistoryView : UserControl
         status.Text = model is null ? "" : working ? "Reading the send history…"
             : model.Notice ?? (!model.Read ? "" : model.Pairs.Count == 0 ? "No agent sends on this PC in the last 24h."
                 : model.Summary);
-        list.Summary = !working && model is { Read: true } ? $"{model.Summary}{(model.Notice is null ? "" : $". {model.Notice}")}" : status.Text;
+        list.Summary = !working && model is { Read: true, Notice: null or SendHistoryModel.Incomplete } ? $"{model.Summary}{(model.Notice is null ? "" : $". {model.Notice}")}" : status.Text;
         ReceiptMarkView.SetAnnouncement(status, status.Text);
         list.ItemsSource = model?.Pairs.Where(p => (refused.IsChecked != true || p.Count("refused") > 0)
             && Matches(p.Principal, sender.Text) && Matches(p.Target, receiver.Text)).ToArray();

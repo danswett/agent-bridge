@@ -80,7 +80,7 @@ public sealed class SendHistoryViewTests
         var row = Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
         Assert.Contains("REFUSED - Builder on Build PC to Chief on Build PC", Property<string>(row, "Text"));
         Assert.DoesNotContain("agent:m", Property<string>(row, "Text"));
-        Assert.NotEqual(0, Property<int>(row, "FontWeight"));
+        Assert.Equal(700, Property<int>(row, "FontWeight"));
         Field(view, "receiver").GetType().GetProperty("Text")!.SetValue(Field(view, "receiver"), "missing");
         Assert.Empty(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
         Assert.Equal(1, commands.Calls);
@@ -155,6 +155,9 @@ public sealed class SendHistoryViewTests
         await first;
         Assert.Equal(expected, Property<string>(status, "Text"));
         Assert.Equal(expected, Property<string>(status, "Announcement"));
+        var header = Property<string>(Property<object>(Field(Property<object>(view, "Content"), "section"), "Header"), "Text");
+        if (timedOut || exitCode == 2) { Assert.Contains(expected, header); Assert.DoesNotContain("0 refusals", header); }
+        else { Assert.Contains("in the last 24h", header); }
 
         commands.Reset();
         var second = Open(view);
@@ -227,14 +230,10 @@ public sealed class SendHistoryViewTests
 
     const string Stubs = """
         namespace Microsoft.UI.Xaml {
-            public class DependencyProperty {
-                public PropertyMetadata Metadata = null!;
-                public static DependencyProperty Register(string name, Type type, Type owner, PropertyMetadata metadata) => new() { Metadata = metadata };
+            public record DependencyProperty(PropertyMetadata Metadata) {
+                public static DependencyProperty Register(string name, Type type, Type owner, PropertyMetadata metadata) => new(metadata);
             }
-            public class PropertyMetadata(object? value, Action<DependencyObject, object> changed) {
-                public object? Value = value;
-                public Action<DependencyObject, object> Changed = changed;
-            }
+            public record PropertyMetadata(object? Value, Action<DependencyObject, object> Changed);
             public class DependencyObject {
                 readonly Dictionary<DependencyProperty, object?> values = [];
                 public object? GetValue(DependencyProperty property) => values.GetValueOrDefault(property, property.Metadata.Value);

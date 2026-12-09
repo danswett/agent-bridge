@@ -192,6 +192,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(Guid.TryParseExact(sent.Request, "D", out _));
         Assert.Equal(("agency", "approved", "work"), (sent.Agent, sent.Workspace, sent.Profile));
         await Wait.UntilAsync(() => settings.Verifications.Count == 1, "current verification report");
+        Assert.Equal("1 Running", settings.VerificationSummary);
         Assert.True(Assert.Single(settings.Verifications).CanStopObserving);
         Assert.False(settings.CanRunVerification);
         Assert.DoesNotContain(host.Received, r => r.Op == LaunchProtocol.Launch);
@@ -246,9 +247,11 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await host.SendAsync(HostOps.StatusEvent, host.Status);
         await Wait.UntilAsync(() => settings.Verifications.Count == 1, "host verification");
         Assert.Contains("Verified", Assert.Single(settings.Verifications).State, StringComparison.Ordinal);
+        Assert.Equal("1 Verified", settings.VerificationSummary);
         await host.StopAsync();
         await Wait.UntilAsync(() => !settings.HostRunning, "disconnected");
         Assert.Empty(settings.Verifications);
+        Assert.Equal("No current-host results", settings.VerificationSummary);
         host.Start();
         connection.RetryNow();
         await Connected();

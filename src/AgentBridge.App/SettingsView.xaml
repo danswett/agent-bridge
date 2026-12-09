@@ -238,7 +238,7 @@
                 <ComboBox Header="Agency profile" ItemsSource="{x:Bind ViewModel.VerificationProfiles, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.VerificationProfile, Mode=TwoWay}" DisplayMemberPath="Label" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowVerificationProfiles), Mode=OneWay}" HorizontalAlignment="Stretch" />
                 <Button Content="Run new test session..." Click="OnRunVerification" IsEnabled="{x:Bind ViewModel.CanRunVerification, Mode=OneWay}" AutomationProperties.AutomationId="RunVerification" />
                 <TextBlock Text="{x:Bind ViewModel.VerificationActionStatus, Mode=OneWay}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-                <local:SettingsListView Title="Agent verification results" ItemsSource="{x:Bind ViewModel.Verifications, Mode=OneWay}" AutomationProperties.AutomationId="AgentVerifications">
+                <local:SettingsListView Title="Agent verification results" Summary="{x:Bind ViewModel.VerificationSummary, Mode=OneWay}" ItemsSource="{x:Bind ViewModel.Verifications, Mode=OneWay}" AutomationProperties.AutomationId="AgentVerifications">
                     <local:SettingsListView.ItemTemplate>
                         <DataTemplate x:DataType="core:AgentVerificationRow">
                             <Border Background="{ThemeResource AbSubtle}" CornerRadius="{StaticResource AbRadiusCard}" Padding="16" Margin="0,0,0,8">
