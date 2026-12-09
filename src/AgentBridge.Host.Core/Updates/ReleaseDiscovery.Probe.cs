@@ -4,8 +4,8 @@ using System.Text.Json;
 
 namespace AgentBridge.Host.Core.Updates;
 
-// A changed relay list requests a full check; otherwise CurrentAsOf may confirm the last checked list's freshness.
-public readonly record struct ReleaseProbe(bool Changed, DateTimeOffset? CurrentAsOf);
+// A new relay list requests a full check; RetryCheck waits out holds. Only a matching list can confirm freshness.
+public readonly record struct ReleaseProbe(bool Changed, DateTimeOffset? CurrentAsOf, bool RetryCheck = false);
 
 public sealed partial class ReleaseDiscovery
 {
@@ -30,6 +30,7 @@ public sealed partial class ReleaseDiscovery
             using var response = await cdnHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded.Token);
             if (response.RequestMessage?.RequestUri?.AbsoluteUri is { } answered && answered != CdnList) { return null; }
             var received = time.GetTimestamp();
+            var previous = probeList;
             string? relay;
             if (response.StatusCode == HttpStatusCode.NotModified && probeList is not null) { relay = probeList; }
             else if (response.StatusCode == HttpStatusCode.OK)
@@ -51,9 +52,10 @@ public sealed partial class ReleaseDiscovery
             var now = time.GetUtcNow();
             var state = Sane(memory, now);
             var changed = relay != served;
+            var requestCheck = changed && relay != previous;
             refreshRelay |= changed;
             var age = response.Headers.Age + time.GetElapsedTime(received);
-            return new(changed, !changed && RelayAllowed(state, now, state.NotBefore is { } retry && now < retry, persist: false) && age is { } old && old <= CdnFreshFor ? now - old : null);
+            return new(requestCheck, !changed && RelayAllowed(state, now, state.NotBefore is { } retry && now < retry, persist: false) && age is { } old && old <= CdnFreshFor ? now - old : null, changed && !requestCheck);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
@@ -71,10 +73,10 @@ public sealed partial class ReleaseDiscovery
         var text = new StringBuilder();
         foreach (var release in doc.RootElement.EnumerateArray())
         {
-            text.Append(Field(release, "tag_name")).Append('|').Append(Field(release, "id")).Append('|').Append(Field(release, "prerelease")).Append('|');
+            text.Append(Field(release, "tag_name")).Append('|').Append(Field(release, "id")).Append('|').Append(Field(release, "prerelease")).Append('|').Append(Field(release, "draft")).Append('|');
             if (release.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
             {
-                foreach (var asset in assets.EnumerateArray()) { text.Append(Field(asset, "name")).Append(':').Append(Field(asset, "id")).Append(','); }
+                foreach (var asset in assets.EnumerateArray()) { text.Append(Field(asset, "name")).Append(':').Append(Field(asset, "id")).Append(':').Append(Field(asset, "url")).Append(':').Append(Field(asset, "browser_download_url")).Append(','); }
             }
             text.Append('\n');
         }

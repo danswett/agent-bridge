@@ -2423,6 +2423,39 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal((6, scheduled ? 3 : 4, "0.3.0"), (updater.Checks, updater.Probes, auto.Pending));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_channel_feed_limit_holds_unchanged_recovery_until_its_deadline_or_a_new_list(bool scheduled, bool changed)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.Found = null;
+        StartWithoutHost();
+        await auto.TickAsync();
+        time.Advance(scheduled ? AutoUpdater.CheckEvery : AutoUpdater.PollEvery);
+        updater.Probe = () => scheduled ? new(true, null) : new(false, null, true);
+        updater.CheckFails = new HttpRequestException("channel feed limited", null, HttpStatusCode.TooManyRequests);
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        var refused = time.GetUtcNow();
+        updater.Probe = () => new(false, time.GetUtcNow(), true);
+        time.Advance(AutoUpdater.PollEvery);
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        updater.CheckFails = null;
+        updater.Found = "0.3.0";
+        time.Advance(AutoUpdater.PollEvery);
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        updater.Probe = () => new(changed, null);
+        time.Advance(changed ? AutoUpdater.PollEvery : AutoUpdater.CheckEvery * 2 - (time.GetUtcNow() - refused));
+        updater.DiscoveredAt = time.GetUtcNow();
+        await auto.TickAsync();
+        Assert.Equal((3, "0.3.0"), (updater.Checks, auto.Pending));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_relay_change_probed_as_Install_retries_the_known_download_is_still_checked_at_the_next_tick()

@@ -1155,7 +1155,11 @@ public sealed class AutoUpdater
     {
         if (checkedAt is null || polledAt is { } at && now >= at && now - at < PollEvery) { return false; }
         polledAt = now;
-        try { relayChanged |= (await updater.ProbeAsync())?.Changed == true; }
+        try
+        {
+            var probe = await updater.ProbeAsync();
+            relayChanged |= probe?.Changed == true || probe is { } seen && (updater.CheckIncomplete || seen.RetryCheck) && !(checksHeldUntil is { } until && now < until);
+        }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"auto-update: relay probe failed ({e.GetType().Name})"); }
         return relayChanged;
     }
@@ -1196,6 +1200,7 @@ public sealed class AutoUpdater
                 {
                     if (RateLimited(e, out var retryAt))
                     {
+                        relayChanged = false;
                         var held = HoldChecks(now, retryAt, e.Message);
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);

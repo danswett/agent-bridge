@@ -130,6 +130,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, retryRelease: null);
 
     bool confirmable;
+    internal bool CheckIncomplete => !confirmable;
     (DateTimeOffset? Kept, DateTimeOffset AsOf)? confirmed;
 
     // A matching probe advances display freshness, never successful-check freshness or holds (#6366).
@@ -147,7 +148,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
                 confirmed = (inner.DiscoveredAt, asOf);
                 Raise();
             }
-            return probe is not null && !confirmable ? new ReleaseProbe(true, null) : probe;
+            return probe;
         }
         finally { checking.Release(); }
     }
