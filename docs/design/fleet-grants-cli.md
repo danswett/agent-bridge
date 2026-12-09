@@ -102,6 +102,9 @@ error too, so an ordinary end never terminates a parked lane.
   launches again, including after revocation. `fleet launch` shows a registered
   replay as `started` (exit 0) with `reason` null and no `remaining`; a registered
   receipt without caps and without that marker stays invalid (exit 7).
+  If recorded permissions are null, the replay stays unregistered: `fleet launch`
+  retains `sessionId` but reports `unconfirmed` (exit 7), without filling in
+  permissions or `remaining`.
   Failed/refused/unconfirmed records retain their outcomes.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
   Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full store
