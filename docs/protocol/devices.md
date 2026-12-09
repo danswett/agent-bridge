@@ -360,6 +360,10 @@ signer is the add that made `by` active in the parents' state; "confirmed" is in
    subtree the removal does not keep, at most 256 come from each signer at this verifier and
    1,024 in all; otherwise it is refused `evidence`.
 
+The relay adds storage-local refusal codes, separate from these verifier checks:
+`removal-ancestry` bounds unstored removal ancestors, as specified under
+[The relay's copy](#the-relays-copy). It does not change the verifier's evidence rules.
+
 ### Quarantine
 
 An entry other than a removal, merge or genesis is quarantined on arrival when more than **8**
@@ -573,7 +577,10 @@ Both messages are text frames from an admitted device of any kind, counted again
   A canonical `roster-append` text frame (starting with `{"t":"roster-append"`) has a separate
   108 KiB envelope limit, so a maximum-size removal and its four ancestors fit together.
   This per-message limit is distinct from the 108 KiB stored-byte reserve below.
-  Binary frames and other control messages keep their existing limits; exceeding a message's
+  Binary frames and text messages without a separate allowance retain the 65,561-byte
+  (`Wire.MaxFrame`) limit. A `roster-append` with noncanonical prefix spacing does not get
+  the larger envelope; above 65,561 bytes it closes with `frame-too-large`.
+  Other separately bounded control messages keep their limits. Exceeding any message's
   limit closes the connection with `frame-too-large`.
 * The first entry kept for an account must be a genesis whose `account` is the account's id; its `generation` then fixes the log. Any other first entry is refused `genesis`, a genesis for another account `account`.
 * An entry that does not parse is refused with its parse code and an empty `hash`. Accepted and quarantined entries are kept; refused and duplicate ones are not.
