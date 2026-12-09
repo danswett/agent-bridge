@@ -71,13 +71,8 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     string NameOf(string accountId) =>
         "v1/" + Convert.ToHexStringLower(HMACSHA256.HashData(nameKey, Encoding.UTF8.GetBytes(accountId))) + ".json";
 
-    sealed record StoredEvidence(int Before, string Entry);
-    sealed record Stored(int V, string Generation, List<string> Entries, string? Mode = null, List<StoredEvidence>? Evidence = null);
-
-    // Legacy writers cannot reconstruct the removal without these parents, so cannot erase their evidence status.
-    static List<string> Expand(Stored? s) =>
-        s?.Entries.SelectMany((entry, i) =>
-            (s.Evidence ?? []).Where(e => e.Before == i).Select(e => e.Entry).Append(entry)).ToList() ?? [];
+    // Reject the superseded split format instead of silently omitting signed ancestry.
+    sealed record Stored(int V, string Generation, List<string> Entries, string? Mode = null, List<JsonElement>? Evidence = null);
 
     public sealed record Snapshot(string Mode, string? Generation, IReadOnlyList<string> Entries);
     public sealed record Result(string Hash, string Verdict, string? Reason);
@@ -90,8 +85,9 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
             using var cts = new CancellationTokenSource(o.Roster.StoreTimeout);
             var read = await store.ReadAsync(NameOf(accountId), cts.Token);
             var s = Decode(read);
+            if (s?.Evidence is { Count: > 0 }) { throw new InvalidOperationException("split device roster requires migration"); }
             metrics.Roster("devices-get", "ok");
-            return new Snapshot(s?.Mode == Enforce ? Enforce : Observe, s?.Generation, Expand(s));
+            return new Snapshot(s?.Mode == Enforce ? Enforce : Observe, s?.Generation, s?.Entries ?? []);
         }
         catch (Exception e)
         {
@@ -104,8 +100,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     static Stored? Decode(StoredRoster? read) =>
         read is null ? null : JsonSerializer.Deserialize<Stored>(read.Body, Json) switch
         {
-            { Entries: not null, Generation: not null } s when
-                (s.Evidence ?? []).All(e => e is not null && e.Before >= 0 && e.Before < s.Entries.Count && !string.IsNullOrEmpty(e.Entry)) => s,
+            { Entries: not null, Generation: not null } s => s,
             _ => throw new InvalidOperationException("stored device roster is malformed"),
         };
 
@@ -196,6 +191,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     // The stored log with the new entries offered to it. next is null when nothing is to be kept.
     (IReadOnlyList<Result> Results, Stored? Next) Apply(string accountId, Stored? stored, IReadOnlyList<string> wrappers)
     {
+        if (stored?.Evidence is { Count: > 0 }) { throw new InvalidOperationException("split device roster requires migration"); }
         var results = new List<Result>(wrappers.Count);
         var parsed = new List<(int Index, Entry Entry)>();
         for (var i = 0; i < wrappers.Count; i++)
@@ -216,7 +212,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         // Everything offered is already kept: nothing to verify, so skip the replay.
         if (stored is not null && parsed.Count == wrappers.Count)
         {
-            var have = new HashSet<string>(Expand(stored));
+            var have = new HashSet<string>(stored.Entries);
             if (parsed.All(p => have.Contains(p.Entry.Canonical())))
             {
                 return (parsed.Select(p => new Result(Codec.Base64Url(p.Entry.Hash), "duplicate", null)).ToList(), null);
@@ -234,9 +230,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
             generation = first.Generation;
         }
         var kept = new List<string>(stored?.Entries ?? []);
-        var replay = Expand(stored).Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
-        var storedEvidence = new List<StoredEvidence>(stored?.Evidence ?? []);
-        var evidenceHashes = storedEvidence.Select(e => Codec.Base64Url(Entry.Parse(Encoding.UTF8.GetBytes(e.Entry)).Hash)).ToHashSet(StringComparer.Ordinal);
+        var replay = kept.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
         var changed = false;
         // Entries set aside over a budget or cap: a later removal in this append may need them as
         // evidence, and then they are kept with it, ahead of it.
@@ -263,7 +257,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
             }
             var evidence = aside.Where(a => missing.Contains(Codec.Base64Url(a.Entry.Hash))).ToList();
             var verifier = new RosterVerifier(accountId, generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
-            OfferStored(verifier, replay, evidenceHashes);
+            OfferStored(verifier, replay);
             foreach (var a in evidence) { verifier.OfferCandidate(a.Entry); }
             var offered = verifier.Offer(entry)[0];
             var verdict = offered.Verdict.ToString().ToLowerInvariant();
@@ -274,8 +268,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                 string? refusal = removal && (evidence.Count > MaxRemovalAncestors || evidence.Any(a => a.Entry.Size > Entry.MaxBytes))
                     ? "removal-ancestry" : null;
                 var additions = evidence.Select(a => a.Entry).Append(entry).ToList();
-                var next = new Stored(1, generation, kept.Append(entry.Canonical()).ToList(), stored?.Mode,
-                    storedEvidence.Concat(evidence.Select(a => new StoredEvidence(kept.Count, a.Entry.Canonical()))).ToList());
+                var next = new Stored(1, generation, kept.Concat(additions.Select(e => e.Canonical())).ToList(), stored?.Mode);
                 if (refusal is null && ((!removal && evidence.Count > 0) ||
                     JsonSerializer.SerializeToUtf8Bytes(next, Json).Length > (removal ? MaxStoredBytes : MaxOrdinaryStoredBytes)))
                 {
@@ -286,6 +279,20 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                     results[index] = results[index] with { Verdict = "refused", Reason = refusal };
                     SetAside(index, entry);
                     continue;
+                }
+                if (evidence.Count > 0)
+                {
+                    // Reserve eligibility is relay-local. Persist/replay the signed protocol log
+                    // normally, just as old relays and hosts do; byte caps cannot change its state.
+                    verifier = new RosterVerifier(accountId, generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
+                    OfferStored(verifier, replay);
+                    offered = verifier.Offer(additions)[^1];
+                    results[index] = new Result(Codec.Base64Url(offered.Hash), offered.Verdict.ToString().ToLowerInvariant(), offered.Reason);
+                    if (offered.Verdict is not (Verdict.Accepted or Verdict.Quarantined))
+                    {
+                        SetAside(index, entry);
+                        continue;
+                    }
                 }
                 foreach (var (indices, ae) in evidence)
                 {
@@ -298,8 +305,6 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                 }
                 aside.RemoveAll(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash));
                 kept = next.Entries;
-                storedEvidence = next.Evidence!;
-                evidenceHashes.UnionWith(evidence.Select(a => Codec.Base64Url(a.Entry.Hash)));
                 replay.AddRange(additions);
                 changed = true;
             }
@@ -308,7 +313,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
                 SetAside(index, entry);
             }
         }
-        return (results, changed ? new Stored(1, generation, kept, stored?.Mode, storedEvidence) : null);
+        return (results, changed ? new Stored(1, generation, kept, stored?.Mode) : null);
     }
 
     // Where a device stands. Open: observe, no roster, or an outage for an account not latched. In enforce: Approved when the key is
@@ -342,10 +347,10 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
 
     RosterVerifier Replay(string accountId, Stored s)
     {
-        if (s.V != 1 || s.Entries.Any(string.IsNullOrEmpty)) { throw new InvalidOperationException("stored device roster is malformed"); }
-        var entries = Expand(s).Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
+        if (s.V != 1 || s.Entries.Any(string.IsNullOrEmpty) || s.Evidence is { Count: > 0 }) { throw new InvalidOperationException("stored device roster is malformed"); }
+        var entries = s.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
         var verifier = new RosterVerifier(accountId, s.Generation, () => o.Roster.Time.GetElapsedTime(started));
-        OfferStored(verifier, entries, (s.Evidence ?? []).Select(e => Codec.Base64Url(Entry.Parse(Encoding.UTF8.GetBytes(e.Entry)).Hash)).ToHashSet(StringComparer.Ordinal));
+        OfferStored(verifier, entries);
         // Revalidate the store each time; only locally authenticated acceptance times survive replay.
         foreach (var e in entries)
         {
@@ -355,15 +360,10 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
         return verifier;
     }
 
-    static void OfferStored(RosterVerifier verifier, List<Entry> entries, IReadOnlySet<string> evidence)
+    static void OfferStored(RosterVerifier verifier, List<Entry> entries)
     {
-        foreach (var e in entries)
-        {
-            if (evidence.Contains(Codec.Base64Url(e.Hash))) { verifier.OfferCandidate(e); }
-            else { verifier.Offer(e); }
-        }
-        if (entries.Any(e => !verifier.Holds(e.Hash)) ||
-            evidence.Any(h => !verifier.Graph.Nodes.Any(n => n.Evidence && Codec.Base64Url(n.Hash) == h)))
+        verifier.Offer(entries);
+        if (entries.Any(e => !verifier.Holds(e.Hash)))
         {
             throw new InvalidOperationException("stored device roster does not reconstruct");
         }

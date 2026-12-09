@@ -258,44 +258,12 @@ public class DeviceRosterTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Reserved_ancestry_survives_legacy_reads_and_writes_with_the_hosts_protocol_state(bool enforce)
-    {
-        var (w, store, roster, parent, _) = await FullOrdinaryLog(child: true);
-        var ancestor = Sized(w.Add("ancestor", "H", "N", "+F"), parent, Entry.MaxBytes);
-        var template = w.Remove("remove", "G", "+H", "+F", keep: ["+F"]);
-        var body = System.Text.Json.Nodes.JsonNode.Parse(template.Body)!;
-        body["keep"] = RosterFixture.Hashes([w.Entry("+F").Hash, ancestor.Hash]);
-        var removal = Sized(new Signed("remove", RosterFixture.Bytes(body), World.Keys("G").Sign, null, null, null), ancestor, Entry.MaxRemoveBytes);
-        Assert.All((await roster.AppendAsync(w.AccountId, [ancestor.Canonical(), removal.Canonical()]))!,
-            r => Assert.Contains(r.Verdict, new[] { "accepted", "quarantined" }));
-        if (enforce) { Assert.True(await roster.EnforceAsync(w.AccountId, w.Id("G"))); }
-        var snapshot = (await Make(w, store).GetAsync(w.AccountId))!;
-        var stored = (await store.ReadAsync(store.Names.Single(), default))!;
-        var legacy = JsonSerializer.Deserialize<LegacyStored>(stored.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
-        Assert.Equal(snapshot.Entries, legacy.Entries);
-        foreach (var entries in new[] { snapshot.Entries, legacy.Entries })
-        {
-            var (check, verifier) = Host.HostRoster.Read(new Transport.RelayRoster(snapshot.Mode, snapshot.Generation, entries), w.AccountId, () => TimeSpan.Zero);
-            Assert.Equal(0, check.Refused);
-            Assert.False(verifier!.State.Active.ContainsKey(w.Id("H")));
-            Assert.True(verifier.State.Active.ContainsKey(w.Id("N")));
-        }
-        await store.WriteAsync(store.Names.Single(), LegacyRewrite(stored, w.AccountId), stored.ETag, default);
-        var again = Make(w, store);
-        Assert.Equal(snapshot.Entries, (await again.GetAsync(w.AccountId))!.Entries);
-        Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G")));
-        Assert.Equal(DeviceRoster.Admission.Removed, await again.AdmissionAsync(w.AccountId, w.Id("H")));
-        Assert.Equal(DeviceRoster.Admission.Approved, await again.AdmissionAsync(w.AccountId, w.Id("N")));
-    }
-
-    [Theory]
-    [InlineData("outside")]
-    [InlineData("kept")]
-    [InlineData("self")]
-    [InlineData("valid")]
-    public async Task Storage_cap_ancestors_obey_evidence_rules_and_remain_evidence_after_replay(string kind)
+    [InlineData("outside", false)]
+    [InlineData("kept", false)]
+    [InlineData("self", false)]
+    [InlineData("valid", false)]
+    [InlineData("valid", true)]
+    public async Task Storage_cap_reserve_eligibility_preserves_legacy_and_host_protocol_replay(string kind, bool enforce)
     {
         var (w, store, roster, parent, before) = await FullOrdinaryLog(child: true);
         var template = kind switch
@@ -326,8 +294,20 @@ public class DeviceRosterTests
         else
         {
             Assert.Equal("accepted", results[0].Verdict);
-            Assert.Equal("quarantined", results[1].Verdict);
+            Assert.Equal("accepted", results[1].Verdict);
             Assert.Equal("evidence", results[0].Reason);
+            if (enforce) { Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G"))); }
+            var snapshot = (await again.GetAsync(w.AccountId))!;
+            var persisted = (await store.ReadAsync(store.Names.Single(), default))!;
+            var legacy = JsonSerializer.Deserialize<LegacyStored>(persisted.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+            Assert.Equal(snapshot.Entries, legacy.Entries);
+            var (check, verifier) = Host.HostRoster.Read(new Transport.RelayRoster(snapshot.Mode, snapshot.Generation, legacy.Entries), w.AccountId, () => TimeSpan.Zero);
+            Assert.Equal(0, check.Refused);
+            Assert.False(verifier!.State.Active.ContainsKey(w.Id("H")));
+            Assert.True(verifier.State.Active.ContainsKey(w.Id("N")));
+            await store.WriteAsync(store.Names.Single(), LegacyRewrite(persisted, w.AccountId), persisted.ETag, default);
+            Assert.Equal(snapshot.Entries, (await Make(w, store).GetAsync(w.AccountId))!.Entries);
+            Assert.Equal(enforce ? DeviceRoster.Admission.Approved : DeviceRoster.Admission.Open, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("N")));
             var next = Wire(w, "remove");
             Assert.Equal("accepted", Assert.Single((await again.AppendAsync(w.AccountId, [next]))!).Verdict);
         }
@@ -335,8 +315,7 @@ public class DeviceRosterTests
         Assert.Equal(DeviceRoster.Admission.Approved, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("F")));
         if (kind == "valid")
         {
-            var persisted = (await store.ReadAsync(store.Names.Single(), default))!;
-            Assert.Throws<InvalidOperationException>(() => LegacyRewrite(persisted, w.AccountId));
+            Assert.Equal(DeviceRoster.Admission.Removed, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("H")));
             Assert.Equal(DeviceRoster.Admission.Pending, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("N")));
         }
     }
@@ -370,7 +349,7 @@ public class DeviceRosterTests
         Assert.Same(reply.Task, await Task.WhenAny(reply.Task, device.Relay.Completion).WaitAsync(TimeSpan.FromSeconds(10)));
         var results = (await reply.Task).GetProperty("results").EnumerateArray().ToArray();
         Assert.All(results.Take(ancestors), r => Assert.Equal("accepted", r.GetProperty("verdict").GetString()));
-        Assert.Equal("quarantined", results[^1].GetProperty("verdict").GetString());
+        Assert.Equal("accepted", results[^1].GetProperty("verdict").GetString());
         Assert.All(results.Take(ancestors), r => Assert.Equal("evidence", r.GetProperty("reason").GetString()));
         Assert.Equal(before.Concat(entries), (await roster.GetAsync(w.AccountId))!.Entries);
         Assert.True(await roster.EnforceAsync(w.AccountId, w.Id("G")));
@@ -409,7 +388,7 @@ public class DeviceRosterTests
         var results = (await roster.AppendAsync(w.AccountId, entries))!;
         Assert.Equal(("refused", "cap"), (results[0].Verdict, results[0].Reason));
         Assert.All(results.Skip(1).Take(ancestors), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
-        Assert.Equal(ancestors == 0 ? "accepted" : "quarantined", results[ancestors + 1].Verdict);
+        Assert.Equal("accepted", results[ancestors + 1].Verdict);
         Assert.Equal(("refused", "cap"), (results[^1].Verdict, results[^1].Reason));
         var again = Make(w, store);
         var snapshot = (await again.GetAsync(w.AccountId))!;
@@ -445,7 +424,7 @@ public class DeviceRosterTests
             Entry.Parse(System.Text.Encoding.UTF8.GetBytes(entries[3])), Entry.MaxBytes);
         var results = (await roster.AppendAsync(w.AccountId,
             [.. entries, retry.Canonical(), retry.Canonical(), persist.Canonical(), retry.Canonical()]))!;
-        Assert.Equal("quarantined", results[^1].Verdict);
+        Assert.Equal("accepted", results[^1].Verdict);
         Assert.Equal(results[^1], results[5]);
         Assert.Equal(results[^1], results[6]);
         Assert.Equal(1, (await Make(w, store).GetAsync(w.AccountId))!.Entries.Count(e => e == retry.Canonical()));
@@ -561,7 +540,7 @@ public class DeviceRosterTests
     {
         var w = Scenario();
         foreach (var bad in new[] { "not json", "{\"v\":1,\"generation\":\"x\",\"entries\":null}", "null",
-            "{\"v\":1,\"generation\":\"x\",\"entries\":[],\"evidence\":[{\"before\":0,\"entry\":\"x\"}]}" })
+            "{\"v\":1,\"generation\":\"x\",\"entries\":[],\"mode\":\"enforce\",\"evidence\":[{\"before\":0,\"entry\":\"x\"}]}" })
         {
             var store = new MemoryRosterStore();
             var roster = Make(w, store);
@@ -571,6 +550,7 @@ public class DeviceRosterTests
             await store.WriteAsync(name, System.Text.Encoding.UTF8.GetBytes(bad), etag, default);
             Assert.Null(await roster.AppendAsync(RosterFixture.Account, [Wire(w, "G")]));
             Assert.Null(await roster.GetAsync(RosterFixture.Account));
+            if (bad.Contains("enforce", StringComparison.Ordinal)) { Assert.Equal(DeviceRoster.Admission.Unavailable, await roster.AdmissionAsync(RosterFixture.Account, w.Id("G"))); }
         }
     }
 
