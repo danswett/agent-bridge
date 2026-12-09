@@ -492,7 +492,8 @@ public sealed partial class ReplyService : ISessionReplier
             left = options.UnreadableBoxPatience - options.Time.GetElapsedTime(patienceFrom);
             if (left <= TimeSpan.Zero) { break; }
             try { screen = await InputBoxAsync(pid).WaitAsync(left, options.Time); }
-            catch (TimeoutException) { break; }
+            // The read may still own the worker's semaphore; never take the typing turn behind it.
+            catch (TimeoutException) { return Done(Unverified(request, screen.Problem!)); }
         }
         if (screen is { Seen: true, Problem: { } early } && request.ClearConfirmation is null) { return Done(Unverified(request, early, screen.State)); }
         // Caught up before the typing turn is taken, so the first reply to a session with a
