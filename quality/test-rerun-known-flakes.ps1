@@ -116,6 +116,11 @@ $x = Run-Scenario @{ gate = $true; log = '  Failed New.Real.Failure [1 s]' }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'with the gate skipped, an unfiled failure still stays red'
 $x = Run-Scenario @{ gate = $true; jobConclusion = 'success' }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'a red gate with no other failed job is left alone'
+$appGate = @{ id = 9; name = 'app-gate'; labels = @('ubuntu-latest'); conclusion = 'failure' }
+$x = Run-Scenario @{ jobName = 'app-installer (win-x64)'; extraJobs = @($appGate); extraLog = '' }
+Assert ($x.Result.Rerun -and $x.Reran -eq 1) 'a known installer flake explains app-gate'
+$x = Run-Scenario @{ gate = $true; jobName = 'app-installer (win-x64)'; extraJobs = @($appGate); extraLog = '' }
+Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Comments -eq 0) 'packaging cannot explain an independent quality-gate failure'
 $complete = @{ id = 8; name = 'product-complete'; labels = @('ubuntu-latest'); conclusion = 'failure' }
 foreach ($conclusion in 'failure', 'timed_out') {
     $x = Run-Scenario @{ gate = $true; jobName = 'product (windows-latest, 2/4)'; jobConclusion = $conclusion; extraJobs = @($complete) }
