@@ -972,9 +972,11 @@ public sealed class DemoFleetLink(DemoHost remote) : IFleetLink
         return Task.FromResult<string?>(null);
     }
 
-    public void Start()
+    public void Start() => SetConnected(true);
+
+    public void SetConnected(bool connected)
     {
-        State = FleetState.Connected;
+        State = connected ? FleetState.Connected : FleetState.Connecting;
         Changed?.Invoke();
     }
 
