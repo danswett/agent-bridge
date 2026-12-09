@@ -120,7 +120,8 @@ static class RerunKnownFlakesCommand
                 var timeouts = jobs.Where(j => Same(Text(j, "conclusion"), "timed_out")).ToArray();
                 if (timeouts.Any(j => !j.GetProperty("labels").EnumerateArray().Any(l => Same(l.GetString(), "windows-latest") || Same(l.GetString(), "windows-11-arm"))))
                     return Leave("a non-Windows job timed out");
-                var gates = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "quality-gate" };
+                var gates = CiGateJobs.Echoes(jobs.Where(j => Red(Text(j, "conclusion"))).Select(j => Text(j, "name")),
+                    StringComparer.OrdinalIgnoreCase);
                 if (jobs.Any(j => Regex.IsMatch(Text(j, "name"), @"^product(?: \(|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) &&
                     Red(Text(j, "conclusion")))) gates.Add("product-complete");
                 var failed = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
