@@ -1,0 +1,296 @@
+using System.Text.Json;
+using System.Threading.Channels;
+using AgentBridge.App.Core;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class UpdateHostRecoveryTests : IAsyncLifetime
+{
+    const string Request = "5bb933dc-c33f-4879-b125-189fe3733a90";
+    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-update-recovery-" + Guid.NewGuid().ToString("N"));
+    MemoryHost channel = new();
+    readonly FakeProcesses processes = new();
+    readonly FakeTasks tasks = new();
+    readonly Package package = new();
+    readonly List<string> log = [];
+    FakeTimeProvider clock = new(Make.T0);
+    AppPreferences prefs = new();
+    HostConnection connection = null!;
+    HostManager manager = null!;
+    AutoUpdater auto = null!;
+
+    public async Task InitializeAsync()
+    {
+        Directory.CreateDirectory(folder);
+        var layout = new InstallLayout(folder, folder, "test");
+        File.WriteAllText(layout.HostExe, "");
+        File.WriteAllText(layout.LauncherExe, "");
+        processes.OnStart = () => throw new IOException("unexpected fake host start");
+        manager = new(layout, tasks, processes, _ => throw new HostNotRunningException("fake absent host"), "test", "test")
+        {
+            Time = clock, Elevated = () => false, OtherProfiles = () => [], PackageHosts = () => [],
+        };
+        connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Add)
+        {
+            Subscribes = false, Time = clock,
+        };
+        connection.Start();
+        await connection.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Create();
+    }
+
+    void Create() => auto = new(package, connection, manager, () => prefs, p => prefs = p,
+        log.Add, _ => null, clock, new LockedDispatcher());
+    Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0,
+        new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
+    void Retained()
+    {
+        Assert.Equal(Request, auto.State.Request);
+        Assert.Equal(Request, prefs.UpdateInstallAsked);
+        Assert.Null(prefs.LastUpdate);
+        Assert.False(package.Applied);
+        Assert.Empty(processes.Started);
+        Assert.Empty(tasks.Ran);
+    }
+    void Restart()
+    {
+        var path = Path.Combine(folder, "preferences.json");
+        prefs.Save(path);
+        prefs = AppPreferences.Load(path);
+        clock = new(clock.GetUtcNow());
+        Create();
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt)
+    {
+        channel.FailAt = failAt;
+        await Press();
+        Retained();
+        channel.FailAt = null;
+        await auto.TickAsync();
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Equal(1, channel.Departures);
+        Assert.Empty(processes.Started);
+    }
+
+    [Fact]
+    public async Task An_absent_host_retains_the_acceptance_until_the_same_host_reconnects()
+    {
+        channel.FailAt = 1;
+        await Press();
+        Retained();
+        await channel.DisposeAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake channel to close");
+        await auto.TickAsync();
+        Retained();
+        Assert.Contains(log, line => line.Contains("not starting it, as only the person"));
+        channel = new();
+        connection.Reconnect();
+        clock.Advance(TimeSpan.FromSeconds(3));
+        await connection.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        await auto.TickAsync();
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Empty(processes.Started);
+    }
+
+    [Fact]
+    public async Task A_plain_install_also_keeps_its_acceptance_when_the_final_status_read_is_lost()
+    {
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.EndSnapshot();
+        await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        channel.FailAt = 3;
+        await auto.TickAsync();
+        Retained();
+        channel.FailAt = null;
+        Restart();
+        await auto.TickAsync();
+        Assert.False(package.Applied);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        await auto.TickAsync();
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Equal(0, channel.Departures);
+    }
+
+    [Fact]
+    public async Task A_restart_preserves_a_departure_sent_back_to_wait_rather_than_creating_fresh_consent()
+    {
+        channel.Departure = new(UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown);
+        await Press();
+        Retained();
+        Restart();
+        Retained();
+        channel.Departure = new(UpdateDepartOutcome.Committed);
+        await auto.TickAsync();
+        Assert.False(package.Applied);
+        Assert.Equal(1, channel.Departures);
+    }
+
+    [Fact]
+    public async Task A_retained_press_and_its_original_terms_survive_an_app_restart()
+    {
+        channel.FailAt = 1;
+        await Press();
+        Retained();
+        Restart();
+        Retained();
+        channel.FailAt = null;
+        await auto.TickAsync();
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Equal(Request, prefs.UpdateRequest);
+        Assert.Equal(1, channel.Departures);
+    }
+
+    [Theory]
+    [InlineData("unbound")]
+    [InlineData("handed-over")]
+    [InlineData("applying")]
+    [InlineData("answered")]
+    public async Task A_restart_does_not_replay_unbound_or_already_completed_work(string state)
+    {
+        channel.FailAt = 1;
+        await Press();
+        prefs = state switch
+        {
+            "unbound" => prefs with { UpdateAccepted = null },
+            "handed-over" => prefs with { UpdateHandedOver = true },
+            "applying" => prefs with { UpdatedFrom = "0.1.0" },
+            _ => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
+        };
+        Restart();
+        channel.FailAt = null;
+        await auto.TickAsync();
+        Assert.Null(auto.State.Request);
+        Assert.False(package.Applied);
+        Assert.Equal(0, channel.Departures);
+    }
+
+    [Fact]
+    public async Task A_lost_departure_answer_is_terminal_and_cannot_replay_authority_after_restart()
+    {
+        channel.LoseDeparture = true;
+        await Press();
+        Assert.Null(auto.State.Request);
+        Restart();
+        channel.LoseDeparture = false;
+        await Press();
+        Assert.False(package.Applied);
+        Assert.Equal(1, channel.Departures);
+    }
+
+    [Theory]
+    [InlineData("account")]
+    [InlineData("relay")]
+    [InlineData("profile")]
+    [InlineData("folder")]
+    [InlineData("machine")]
+    [InlineData("read-only")]
+    [InlineData("expired")]
+    public async Task Recovery_revalidates_the_original_identity_read_only_and_expiry(string change)
+    {
+        channel.FailAt = 1;
+        await Press();
+        Retained();
+        Restart();
+        Retained();
+        channel.Status = change switch
+        {
+            "account" => channel.Status with { Account = new("other", "other") },
+            "relay" => channel.Status with { Relay = new(RelayState.Connected, "https://other.invalid") },
+            "profile" => channel.Status with { Profile = "other" },
+            "folder" => channel.Status with { Folder = "other" },
+            "machine" => channel.Status with { Machine = channel.Status.Machine with { Id = "other" } },
+            "read-only" => channel.Status with { ReadOnly = "test restriction" },
+            _ => channel.Status,
+        };
+        if (change == "expired") { clock.Advance(UpdateProtocol.NowLife); }
+        channel.FailAt = null;
+        await auto.TickAsync();
+        Assert.Null(auto.State.Request);
+        Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate?.Outcome);
+        Assert.Equal(Request, prefs.LastUpdate?.Request);
+        Assert.False(package.Applied);
+        Assert.Equal(0, channel.Departures);
+        Assert.Empty(processes.Started);
+    }
+
+    [Fact]
+    public async Task Failed_apply_never_starts_a_host_that_was_absent_before_apply()
+    {
+        var error = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(
+            () => { }, () => throw new IOException("fake failed apply")));
+        Assert.Equal("fake failed apply", error.Message);
+        Assert.Empty(processes.Started);
+        Assert.Empty(tasks.Ran);
+    }
+
+    public async Task DisposeAsync()
+    {
+        await connection.DisposeAsync();
+        Directory.Delete(folder, recursive: true);
+    }
+
+    sealed class Package : IUpdater
+    {
+        public string? InstalledVersion => "0.1.0";
+        public string? Ready => "0.2.0";
+        public string? PendingNotes => null;
+        public bool Applied;
+        public Task<string?> CheckAsync() => Task.FromResult<string?>("0.2.0");
+        public Task DownloadAsync(Action<int> progress) => throw new InvalidOperationException("already downloaded");
+        public void ApplyAndRestart(string version, Action? handedOver = null) { Applied = true; handedOver?.Invoke(); }
+    }
+
+    sealed class MemoryHost : IClientChannel
+    {
+        readonly Channel<ChannelEvent> events = Channel.CreateUnbounded<ChannelEvent>();
+        readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public HostStatus Status = FakeHost.StatusOf() with
+        {
+            Account = new("test", "test-account"), Relay = new(RelayState.Connected, "https://relay.invalid"),
+        };
+        public int? FailAt;
+        int reads;
+        public int Departures;
+        public bool LoseDeparture;
+        public UpdateDepartResult Departure = new(UpdateDepartOutcome.Committed);
+        public string PeerId => "host-id";
+        public string PeerName => "test";
+        public string PeerKind => "host";
+        public bool IsOpen => !closed.Task.IsCompleted;
+        public Task Closed => closed.Task;
+        public Exception? CloseReason => null;
+        public ChannelReader<ChannelEvent> Events => events.Reader;
+        public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
+        {
+            if (op == HostOps.Status && ++reads == FailAt) { throw new IOException("fake transient status loss"); }
+            object answer = op switch
+            {
+                Ops.Hello => new HelloResult(1, Status.Machine, [HostOps.Capability]),
+                HostOps.Subscribe or HostOps.Status => Status,
+                HostOps.ProbeHold => new ProbeHoldResult(false),
+                HostOps.UpdateDepart => Depart(),
+                _ => throw new InvalidOperationException("unexpected fake operation: " + op),
+            };
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result = answer }, ProtocolJson.Options));
+        }
+        UpdateDepartResult Depart()
+        {
+            Departures++;
+            if (LoseDeparture) { throw new IOException("fake lost departure answer"); }
+            return Departure;
+        }
+        public async Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
+            (await RequestAsync(op, data, timeout, ct, progress), -1);
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new InvalidOperationException("no events sent");
+        public ValueTask DisposeAsync() { closed.TrySetResult(); events.Writer.TryComplete(); return ValueTask.CompletedTask; }
+    }
+}

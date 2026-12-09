@@ -603,6 +603,7 @@ public sealed class HostManager
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
+        var restoreHost = false;
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
@@ -615,6 +616,7 @@ public sealed class HostManager
             updateStop = stop = Task.Run(async () =>
             {
                 (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
+                restoreHost = own is not null;
                 await OthersDoneAsync(own, giveUp, abandonUsageProbes);
                 await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
@@ -651,7 +653,7 @@ public sealed class HostManager
             lock (updating)
             {
                 updateStop = null;
-                restart = quitting ? null : updateRestart = Task.Run(() => StartAsync());
+                restart = quitting || !restoreHost ? null : updateRestart = Task.Run(() => StartAsync());
             }
             if (restart is null) { throw; }
             try { await restart; }

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
@@ -132,6 +133,10 @@ public sealed class FoldStore
 [UnknownAs(RestartToUpdate)]
 public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
+public sealed record AcceptedUpdate(string Request, UpdateNowAsk? Terms, string? By, string? Account, string? Relay,
+    string Profile, string Folder, string Machine, string AppProfile, bool WaitsForQuiet = false,
+    string? QuietCode = null, DateTimeOffset? UsageHoldSince = null);
+
 // The app's own preferences, beside the host's data: what the app shows and does, never what
 // the host may do (that is the host's config.json, changed through host.settings).
 public sealed record AppPreferences
@@ -187,10 +192,10 @@ public sealed record AppPreferences
     // The presses from other devices this app has taken on, the latest last: one the host still
     // lists after the app restarts (its report that it took them lost) is not carried out twice.
     public IReadOnlyList<string>? UpdateTaken { get; init; }
-    // The presses from other devices being carried out (AutoUpdater): one the app had not finished
-    // when it last stopped is reported as such by its next start.
+    // Bound accepted installs resume; old unbound presses are reported as interrupted.
     public string? UpdateInstallAsked { get; init; }
     public string? UpdateCheckAsked { get; init; }
+    public AcceptedUpdate? UpdateAccepted { get; init; }
     public string? Relay { get; init; }
     // Send feedback (#738): a staging override of the compiled-in recipient (key id and base64url
     // public key), used only when both are set; otherwise FeedbackSenderFactory's production key applies.

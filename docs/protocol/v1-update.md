@@ -46,6 +46,16 @@ Such an app usually installs a newer release by itself within about six hours of
 not if its "Install updates automatically" is off or it isn't running, so a mixed fleet can last
 longer, and the caveat stays until no such app is left.
 
+## Accepted-install recovery
+
+Accepted installs are kept in the app's preferences with the original account, relay,
+profile folder and machine, plus Update now's terms, expiry and waiting state. Transient
+host/status loss before departure retains that ownership across app restart: the app retries
+on its normal ticks, revalidating identity, read-only and expiry before proceeding without a
+second press. It reconnects only; it never starts an absent host for recovery. Departure,
+consent and quiet rules are unchanged; a lost departure answer grants no apply authority.
+Failed apply restores a host only if that profile's host was observed before the stop.
+
 ## How often
 
 | Limit | |

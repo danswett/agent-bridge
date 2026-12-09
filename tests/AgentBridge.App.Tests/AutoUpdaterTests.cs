@@ -6025,14 +6025,15 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_install_pressed_and_not_carried_out_when_the_app_restarts_is_reported_as_such_and_not_installed()
+    public async Task An_old_unbound_install_press_is_reported_as_interrupted_after_an_app_restart()
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         await AskedAsync(UpdateAskKind.Install);
         Assert.Equal((UpdatePhase.Waiting, Press), (auto.State.Phase, auto.State.Request));
 
-        // The app quit, or the machine restarted, while the turn ran.
+        // Preferences from before bound acceptances carried neither terms nor the original identity.
+        prefs = prefs with { UpdateAccepted = null };
         var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
         await GoIdleAsync("s1");
         await restarted.TickAsync();
