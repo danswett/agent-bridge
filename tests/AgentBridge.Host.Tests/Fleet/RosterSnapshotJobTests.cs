@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
@@ -7,7 +8,7 @@ using Xunit;
 public sealed class RosterSnapshotJobTests : IDisposable
 {
     readonly string folder = Path.Combine(Path.GetTempPath(), "roster-job-" + Guid.NewGuid().ToString("N"));
-    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
+    readonly WakeClock time = new(new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero));
     readonly List<string> log = [];
     readonly Roster roster = new();
     readonly TaskCompletionSource refused = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -207,6 +208,50 @@ public sealed class RosterSnapshotJobTests : IDisposable
     }
 
     [Theory]
+    [InlineData(300, 60, 4, 0, 0)]
+    [InlineData(105, 75, 0, 1, 0)]
+    [InlineData(60, 60, 0, 0, 20)]
+    public async Task Missed_wakes_are_audited_once_without_replaying_work_or_drifting_the_schedule(
+        int firstSeconds, int secondSeconds, int firstMissed, int secondMissed, int earlyMilliseconds)
+    {
+        TaskCompletionSource[] cycles = [
+            new(TaskCreationOptions.RunContinuationsAsynchronously),
+            new(TaskCreationOptions.RunContinuationsAsynchronously),
+            new(TaskCreationOptions.RunContinuationsAsynchronously),
+        ];
+        var messages = new ConcurrentQueue<string>();
+        var completed = 0;
+        void Observe(string message)
+        {
+            messages.Enqueue(message);
+            if (message.Contains("published"))
+            {
+                var index = Interlocked.Increment(ref completed) - 1;
+                if (index < cycles.Length) { cycles[index].TrySetResult(); }
+            }
+        }
+        List<string> expected = [];
+        await using (var job = new RosterSnapshotJob(folder, roster, () => enabled, Observe, time, boardOff: () => false))
+        {
+            job.Start();
+            await cycles[0].Task.WaitAsync(TimeSpan.FromSeconds(5));
+            time.TimestampOffset = -TimeSpan.FromMilliseconds(earlyMilliseconds);
+
+            time.Advance(TimeSpan.FromSeconds(firstSeconds));
+            await cycles[1].Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (firstMissed > 0) { expected.Add($"roster snapshot: missed wakes ({firstMissed}); no catch-up replay"); }
+            Assert.Equal(expected, messages.Where(s => s.Contains("missed wakes")));
+            Assert.Equal(2, roster.Reads);
+
+            time.Advance(TimeSpan.FromSeconds(secondSeconds));
+            await cycles[2].Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (secondMissed > 0) { expected.Add($"roster snapshot: missed wakes ({secondMissed}); no catch-up replay"); }
+        }
+        Assert.Equal(expected, messages.Where(s => s.Contains("missed wakes")));
+        Assert.Equal(3, roster.Reads);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Synchronous_reader_cannot_block_the_deadline_or_host_stop(bool hostStop)
@@ -249,6 +294,12 @@ public sealed class RosterSnapshotJobTests : IDisposable
     [InlineData("""{"fleet":{"rosterSnapshot":"true"}}""", false)]
     public void Export_is_opt_in_and_bad_settings_fail_closed(string json, bool expected) =>
         Assert.Equal(expected, HostSettings.Parse(json, "fixture-config").Settings.FleetRosterSnapshot);
+
+    sealed class WakeClock(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        public TimeSpan TimestampOffset;
+        public override long GetTimestamp() => base.GetTimestamp() + TimestampOffset.Ticks;
+    }
 
     sealed class Roster : IScopedFleetRoster
     {
