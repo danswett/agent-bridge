@@ -853,7 +853,7 @@ export class SessionCard {
       onFollow: () => this.update(this.#s),
       onPosition: (state) => this.#syncLatest(state),
     });
-    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll });
+    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll, onCoverage: (height) => { const covered = `${height}px`; if (e.jumpRow.style.getPropertyValue('--jump-covered') !== covered) { e.jumpRow.style.setProperty('--jump-covered', covered); this.#placeJump(); } } });
     this.collapse = new CollapsingHeader({ view: this.view, head: e.head, top: e.top, bar: e.bar, scroller: e.scroll, foot });
     this.foot = foot;
     this.#phone?.addEventListener('change', this.#onPhone);
@@ -1845,7 +1845,7 @@ export class SessionCard {
         this.#reply = null;
       }
       if (hostId) {
-        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump() });
+        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump('auto') });
         if (this.#replyDraft.hostId === hostId) { this.#reply.els.input.value = this.#replyDraft.text; }
       }
       this.#replyHost = hostId;
@@ -2064,8 +2064,8 @@ export class SessionCard {
     e.waiting.hidden = hidden;
   }
 
-  #jump() {
-    this.#follow.jump(scrollBehavior(), () => this.#guard());
+  #jump(behavior = scrollBehavior()) {
+    this.#follow.jump(behavior, () => this.#guard());
   }
 
   #showWaiting() {

@@ -9,19 +9,20 @@ const turn = (i) => ({
   parts: [{ kind: 'response', text: `Reply ${i}.\n\n${'A paragraph of the answer, long enough to take a line or two.\n\n'.repeat(40)}` }],
   partsMore: 0, truncated: false, unreadable: false,
 });
+const publish = (page, turns, append = false) => page.evaluate(({ ID, turns, append }) => {
+  const demo = window.agentBridgeDemo;
+  if (append) { turns = [...demo.host.historyTurns.get(ID), ...turns]; }
+  const latest = turns.at(-1), previous = demo.host.get(ID);
+  demo.host.historyTurns.set(ID, turns);
+  demo.upsert({
+    id: ID, agent: 'copilot', title: 'Jump to latest fixture', status: 'idle', startedAt: turns[0].at, statusSince: latest.at, ...previous,
+    updatedAt: new Date(Date.now() + 1000).toISOString(),
+    activity: { ...previous?.activity, turn: latest.id, responseTurn: latest.id, turnCount: turns.length, userMessage: latest.prompt.text, response: latest.parts[0].text },
+  });
+}, { ID, turns, append });
 async function session(page, preload = true, count = N) {
-  await page.goto('?demo=1&static=1');
-  await page.waitForSelector('html[data-demo-ready]');
-  await page.evaluate(({ ID, turns }) => {
-    const demo = window.agentBridgeDemo;
-    const latest = turns.at(-1);
-    demo.host.historyTurns.set(ID, turns);
-    demo.upsert({
-      id: ID, agent: 'copilot', title: 'Jump to latest fixture', status: 'idle',
-      startedAt: turns[0].at, updatedAt: latest.at, statusSince: latest.at,
-      activity: { turn: latest.id, responseTurn: latest.id, turnCount: turns.length, userMessage: latest.prompt.text, response: latest.parts[0].text },
-    });
-  }, { ID, turns: Array.from({ length: count }, (_, i) => turn(i + 1)) });
+  await page.goto('?demo=1&static=1'); await page.waitForSelector('html[data-demo-ready]');
+  await publish(page, Array.from({ length: count }, (_, i) => turn(i + 1)));
   const v = await open(page, ID);
   await expect(v.locator('.history-turn').nth(2)).toBeVisible();
   if (preload) {
@@ -32,13 +33,7 @@ async function session(page, preload = true, count = N) {
   await settle(v);
   return v;
 }
-const arrive = (page, n) => page.evaluate(({ ID, t }) => {
-  const demo = window.agentBridgeDemo;
-  const turns = demo.host.historyTurns.get(ID);
-  turns.push(t);
-  const s = demo.host.get(ID);
-  demo.upsert({ ...s, updatedAt: new Date(Date.now() + 1000).toISOString(), activity: { ...s.activity, turn: t.id, responseTurn: t.id, turnCount: turns.length, userMessage: t.prompt.text, response: t.parts[0].text } });
-}, { ID, t: turn(n) });
+const arrive = (page, n) => publish(page, [turn(n)], true);
 const choices = { id: 'q-jump', kind: 'form', message: 'Which?', askedAt: later(60_000), fields: [{ name: 'answer', type: 'choice', required: true, options: [{ value: 'a', label: 'First' }] }] };
 const ask = (page, q = choices) => page.evaluate(({ ID, q, until }) => {
   const d = window.agentBridgeDemo;
@@ -55,14 +50,13 @@ const settle = (v) => pane(v).evaluate((sc) => new Promise((resolve) => {
   const tick = () => { still = sc.scrollTop === at ? still + 1 : 0; at = sc.scrollTop; if (still >= 15) { resolve(); } else { requestAnimationFrame(tick); } };
   requestAnimationFrame(tick);
 }));
-const recordScrolls = (v) => pane(v).evaluate((el) => {
+const recordScrolls = (v, stallSmooth = false) => pane(v).evaluate((el, stallSmooth) => {
   const scrollTo = el.scrollTo.bind(el);
   window.__scrolls = [];
-  el.scrollTo = (o) => { window.__scrolls.push(o); return scrollTo(o); };
-});
+  el.scrollTo = (o) => { window.__scrolls.push(o); if (stallSmooth && o.behavior === 'smooth') { el.scrollTop = (el.scrollTop + o.top) / 2; } else { scrollTo(o); } };
+}, stallSmooth);
 async function wheel(page, v, dy) {
-  const box = await pane(v).boundingBox();
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await pane(v).hover();
   await page.mouse.wheel(0, dy);
   await settle(v);
 }
@@ -83,6 +77,23 @@ const NATIVE_PANS = [
   [['touchstart', [[100, 100]]], ['touchcancel', []], ['touchmove', [[100, 200]]]],
 ];
 const INSTALLED = [['installed, 852 x 393', { width: 852, height: 393 }], ['installed, 852 x 600', { width: 852, height: 600 }], ['installed, 1024 x 768', { width: 1024, height: 768 }]];
+test('a destroyed reply box cannot jump when its pending submit resolves', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  expect(await page.evaluate(async () => {
+    const { ReplyBox } = await import('/js/ui/reply-view.js');
+    const calls = [];
+    for (const destroyed of [false, true]) {
+      let resolve, sent = 0;
+      const service = { watch: () => () => {}, get: () => null, submit: () => new Promise((done) => { resolve = done; }) };
+      const box = new ReplyBox({ replying: { service, hostId: 'host', sessionId: 'session' }, onSend: () => { sent++; } });
+      box.els.input.value = 'draft'; box.els.form.dispatchEvent(new Event('submit', { cancelable: true }));
+      if (destroyed) { box.destroy(); }
+      resolve({ request: 'request', answer: { text: 'draft', attachments: [] } }); await Promise.resolve();
+      calls.push(sent); if (!destroyed) { box.destroy(); }
+    }
+    return calls;
+  })).toEqual([1, 0]);
+});
 for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['from 760 px up', { width: 1280, height: 800 }], ...INSTALLED]) {
   test.describe(name, () => {
     test.use({ viewport, hasTouch: name === 'on a phone' });
@@ -97,15 +108,18 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await wheel(page, v, -Math.round((await client(v)) * 3));
       await expect(pill(v)).toBeVisible();
       if (action === 'Enter') { await pill(v).focus(); await pill(v).press('Enter'); } else {
+        await recordScrolls(v, true);
         await reply.getByRole('button', { name: 'Send' }).click();
         await expect(reply).toHaveAttribute('data-reply', 'delivered');
+        await input.pressSequentially('next draft');
+        await arrive(page, N + 1);
+        expect(await page.evaluate(() => window.__scrolls)).toMatchObject([{ behavior: 'auto' }]);
       }
       await expect.poll(() => gap(v)).toBeLessThan(4);
       await expect(pill(v)).toBeHidden();
       if (action === 'Enter') { await expect(pane(v)).toBeFocused(); await expect(input).toHaveValue('kept draft'); }
       expect(await page.evaluate(() => window.agentBridgeDemo.host.replyLog.length)).toBe(action === 'Enter' ? 0 : 1);
     });
-
     test('it shows only more than a screen above the end, above the reply box, a 44 px target; scroll and resize swaps retain focus', async ({ page }) => {
       const v = await session(page);
       await expect(pill(v)).toBeHidden();
@@ -119,15 +133,15 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       const at = await pane(v).boundingBox();
       expect(p.height, 'a 44 px touch target').toBeGreaterThanOrEqual(44);
       expect(Math.abs(p.x + p.width / 2 - (at.x + at.width / 2))).toBeLessThan(2);
-      const above = () => pill(v).evaluate((el) => {
+      const above = (target = pill(v)) => target.evaluate((el) => {
         const r = el.getBoundingClientRect();
-        return [r.bottom <= el.closest('.conversation').querySelector('.reply-slot').getBoundingClientRect().top + 1, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
+        return [Math.abs(el.closest('.conversation').querySelector('.reply-slot').getBoundingClientRect().top - r.bottom - 8) < 2, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
       });
       expect(await above()).toEqual([true, true]);
+      if (name !== 'from 760 px up') { await expect(v).toHaveAttribute('data-foot', 'compact'); }
       await v.locator('form.reply').getByRole('textbox', { name: 'Reply' }).fill(Array(6).fill('draft').join(String.fromCharCode(10)));
       await expect.poll(above).toEqual([true, true]);
-      const q = await pill(v).boundingBox();
-      await page.mouse.move(q.x + q.width / 2, q.y + q.height / 2);
+      await pill(v).hover();
       const before = await top(v);
       await page.mouse.wheel(0, -120);
       await settle(v);
@@ -145,9 +159,12 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await settle(v);
       await ask(page);
       await wheel(page, v, 100000);
+      await pane(v).evaluate((el) => { el.tabIndex = -1; el.focus({ preventScroll: true }); });
       const questionScreen = await client(v);
       await wheel(page, v, -Math.round(questionScreen * 0.9));
       await expect(v.locator('.question-waiting')).toBeVisible();
+      await expect.poll(() => above(v.locator('.question-waiting'))).toEqual([true, true]);
+      if (name !== 'from 760 px up') { await expect(v).toHaveAttribute('data-foot', 'compact'); }
       await expect(pill(v)).toBeHidden();
       expect(await client(v)).toBe(questionScreen);
       const waitingAt = await top(v);
@@ -208,16 +225,14 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await expect(pill(v)).toHaveText('Question · Jump to latest');
       await expect(v.locator('.question-waiting'), 'one pill, not two').toBeHidden();
       expect(await top(v), 'nothing moved under the reader').toBe(at);
-      await recordScrolls(v); // the call is what is seen: headless Chromium does not animate a smooth scroll
-      await pill(v).click();
+      await recordScrolls(v); await pill(v).click(); // headless Chromium does not animate a smooth scroll
       await expect.poll(() => gap(v)).toBeLessThan(4);
       await expect(pane(v).getByText(`Reply ${N + 2}.`)).toBeVisible();
       await expect(v.locator('.question-slot .answer')).toBeVisible();
       await expect(pill(v)).toBeHidden();
       expect(await page.evaluate(() => window.__scrolls)).toMatchObject([{ behavior: reducedMotion === 'reduce' ? 'auto' : 'smooth' }]);
       await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
-      await wheel(page, v, -Math.round((await client(v)) * 3));
-      await page.waitForTimeout(1100);
+      await wheel(page, v, -Math.round((await client(v)) * 3)); await page.waitForTimeout(1100);
       expect(await pill(v).evaluate((el) => new Promise((resolve) => {
         el.click();
         requestAnimationFrame(() => {

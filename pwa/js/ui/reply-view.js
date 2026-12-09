@@ -575,7 +575,7 @@ export class ReplyBox {
     if (!entry) { for (const f of files) { f.offered = false; } return; }
     this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments };
     this.#show(this.entry);
-    this.#onSend?.();
+    if (!this.#lifecycle.signal.aborted) { this.#onSend?.(); }
   }
 
   #cancel() {

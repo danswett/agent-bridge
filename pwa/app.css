@@ -1469,8 +1469,8 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
   font: inherit; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
 }
 .jump-latest[data-question] { color: var(--ab-needs-text); border-color: currentColor; }
-@media (max-width: 759px) { .jump-latest, .question-waiting { bottom: calc(var(--foot-h, 0px) + var(--ab-space-2)); } }
-:root[data-platform="ios"][data-standalone="true"] :is(.jump-latest, .question-waiting) { bottom: calc(var(--foot-h, 0px) + var(--ab-space-2)); }
+@media (max-width: 759px) { .jump-latest, .question-waiting { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); } }
+:root[data-platform="ios"][data-standalone="true"] :is(.jump-latest, .question-waiting) { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); }
 /* What the main agent is doing now: the tool's glyph, its name and arguments, in mono. */
 .tool-line { margin: var(--ab-space-2) 0 0; display: flex; gap: var(--ab-space-2); align-items: baseline; min-width: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); }
 .tool-line .glyph { align-self: center; }
