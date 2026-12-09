@@ -244,7 +244,7 @@ public sealed partial class ReplyService : ISessionReplier
             request.ClearConfirmation is null ? ReplyIntent.Unknown : request.Intent, request.HandoffText,
             // The caller class: a refusal that shows a person the box is never replayed from the cache to anyone else (#804).
             person,
-            Mailbox is not null && person && !ReplyMailboxRouter.Internal(request) ? request.Text : null);
+            Mailbox is not null && person && !ReplyMailboxRouter.Internal(request) ? ((string?, bool, bool)?)(request.Text, request.Attachments is { Count: > 0 }, request.Clear is not null) : null);
         var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t, person), settled =>
             log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
             owner: (key, owner), foreign: () => Task.FromResult(

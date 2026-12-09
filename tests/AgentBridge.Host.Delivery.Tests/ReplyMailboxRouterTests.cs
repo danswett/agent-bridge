@@ -169,14 +169,16 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_cached_mailbox_reply_refuses_changed_text_without_changing_the_original_outcome(bool turnOff)
+    [InlineData(false, "files")]
+    [InlineData(false, "clear")]
+    public async Task A_cached_mailbox_reply_refuses_changed_text_or_added_content_without_changing_the_original_outcome(bool turnOff, string change = "text")
     {
         var replier = Replier();
         var request = Request();
         var original = await replier.ReplyAsync(request, Peer);
         enabled = !turnOff;
 
-        var collision = await replier.ReplyAsync(request with { Text = "different" }, Peer);
+        var collision = await replier.ReplyAsync(change switch { "files" => request with { Attachments = [new() { Id = Guid.NewGuid().ToString("D") }] }, "clear" => request with { Clear = new() { Body = "b", By = "d", Mac = "m" } }, _ => request with { Text = "different" } }, Peer);
 
         Assert.Equal(AnswerOutcome.Refused, collision.Outcome);
         Assert.DoesNotContain("fixture mailbox accepted", collision.Reason);
