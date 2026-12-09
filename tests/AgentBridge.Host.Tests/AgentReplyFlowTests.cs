@@ -917,10 +917,11 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
             typed += Typed(plan);
             Assert.StartsWith(typed, frame);
             console.Rows = id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed);
-            var lines = typed.Chunk(8).Select(chars => new string(chars)).ToArray();
+            // Claude Code 2.1.334 reserves four rule cells and keeps a two-cell gutter on continuation rows.
+            var lines = typed.Chunk(id == ClaudeId ? Rule.Length - 4 : 8).Select(chars => new string(chars)).ToArray();
             var row = id == ClaudeId ? 5 : 4;
             console.Rows[row] = (id == ClaudeId ? "> " : "› ") + lines[0];
-            console.Rows.InsertRange(row + 1, lines.Skip(1));
+            console.Rows.InsertRange(row + 1, lines.Skip(1).Select(line => id == ClaudeId ? "  " + line : line));
             if (record && plan.Sends.Any(s => s.Submit != SubmitKey.None))
             { Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(frame) : CodexPrompt(frame)); }
         };

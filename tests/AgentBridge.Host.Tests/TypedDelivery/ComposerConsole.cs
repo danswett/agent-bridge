@@ -7,7 +7,7 @@ using AgentBridge.Protocol;
 // DimSuggestion is a Claude session this host started, AdoptedDimSuggestion one it did not (adopted or manual), whose
 // suggestions follow the person's own settings. StaleIdleTurn is a transcript that already reads idle while the screen
 // still shows the turn's interrupt footer (#5922).
-public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn, SameRowEdit, SpaceEdit }
+public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn, SameRowEdit, SpaceEdit, BlankRow, IndentedContinuation }
 
 // A composer that behaves like the agent's: typed text shows in its box, an Enter it takes clears the box and the agent
 // records the prompt, and a send whose fence no longer reads types nothing, as the worker does. The fault fires once, at
@@ -63,7 +63,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         if (agent == AgentKind.Claude)
         {
             var first = Box.Length > 0 ? "> " + lines[0] : Suggests ? "> Try \"fix lint errors\"" : ">";
-            return ["> plan it", "", "● Planned.", "", Rule, first, .. lines.Skip(1), Rule,
+            return ["> plan it", "", "● Planned.", "", Rule, first, .. lines.Skip(1).Select(line => "  " + line), Rule,
                 working ? "  ✻ Thinking… (esc to interrupt)" : "  ⏵⏵ auto mode on (shift+tab to cycle)"];
         }
         if (agent == AgentKind.Codex)
@@ -157,6 +157,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             case ComposerFault.ForeignParagraph: Box += "\n\n" + Foreign; break;
             case ComposerFault.SameRowEdit: Box = "X" + Box[1..]; break;
             case ComposerFault.SpaceEdit: Box = Box[..^1] + " " + Box[^1..]; break;
+            case ComposerFault.BlankRow: Box = Box[..1] + "\n\n" + Box[1..]; break;
+            case ComposerFault.IndentedContinuation: Box = Box[..56] + "\n " + Box[56..]; break;
             case ComposerFault.UnreadableScreen: unreadable = true; break;
             default: return;
         }

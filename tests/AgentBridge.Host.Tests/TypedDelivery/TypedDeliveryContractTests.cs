@@ -218,15 +218,15 @@ public sealed class TypedDeliveryContractTests
         Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
     }
 
-    // #6159/#6176 outcome change: an Ask-mode lite launch was refused before typing; now it receives the message. It must
-    // receive it exactly once with only its own words, and a person's draft in its box is refused, never submitted. A draft
-    // after the first chunk (ForeignParagraph), an edit leaving the border/footer unchanged (SameRowEdit) or only a space (SpaceEdit),
-    // stops the send before Enter. A swallowed Enter (no lane to park in) gets the handoff's one fenced recovery Enter.
+    // Ask mode never submits a person's draft; without a lane, a swallowed Enter gets only one guarded recovery Enter.
     [Theory]
     [InlineData(AgentKind.Claude, ComposerFault.None, false)]
     [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false)]
     [InlineData(AgentKind.Claude, ComposerFault.EnterSwallowed, false)]
     [InlineData(AgentKind.Claude, ComposerFault.SpaceEdit, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.BlankRow, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.IndentedContinuation, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.SameRowEdit, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.None, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.ForeignParagraph, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
@@ -235,6 +235,7 @@ public sealed class TypedDeliveryContractTests
     // #6176 review P1: with claudeBusyQueue on, an Ask Claude keeps the per-chunk checks and the pinned final Enter.
     [InlineData(AgentKind.Claude, ComposerFault.None, false, true)]
     [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false, true)]
+    [InlineData(AgentKind.Claude, ComposerFault.BlankRow, false, true)]
     public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized, bool busyQueue = false)
     {
         using var fixture = new Fixture();
@@ -274,9 +275,8 @@ public sealed class TypedDeliveryContractTests
             return;
         }
         Assert.NotEmpty(console.HostTyped);
-        if (fault is ComposerFault.ForeignParagraph or ComposerFault.SameRowEdit or ComposerFault.SpaceEdit)
+        if (fault is ComposerFault.ForeignParagraph or ComposerFault.SameRowEdit or ComposerFault.SpaceEdit or ComposerFault.BlankRow or ComposerFault.IndentedContinuation)
         {
-            Assert.DoesNotContain(console.Recorded, r => r.Contains(ComposerConsole.Foreign, StringComparison.Ordinal));
             Assert.Empty(console.Recorded);
             Assert.Empty(console.Submits);
             Assert.NotEqual(console.HostTyped, console.Box);
@@ -291,16 +291,19 @@ public sealed class TypedDeliveryContractTests
     }
 
     [Theory]
-    [InlineData(AgentKind.Copilot)]
-    [InlineData(AgentKind.Claude)]
-    public async Task A_lite_handoff_never_recovers_after_a_stop_declares_the_host_quiet(AgentKind agent)
+    [InlineData(AgentKind.Copilot, "stop")]
+    [InlineData(AgentKind.Claude, "stop")]
+    [InlineData(AgentKind.Copilot, "late-record")]
+    [InlineData(AgentKind.Copilot, "multiline")]
+    public async Task A_lane_off_lite_handoff_preserves_stop_admission_delayed_confirmation_and_collapsed_fit(AgentKind agent, string mode)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
         await using var source = fixture.Source();
         await source.RefreshAsync();
         await using var clock = new PollClock();
-        var console = new ComposerConsole(agent, transcript, ComposerFault.EnterSwallowed, width: 300);
+        var console = new ComposerConsole(agent, transcript, mode == "multiline" ? ComposerFault.None : ComposerFault.EnterSwallowed, width: 300);
+        if (mode == "late-record") { console.LateRecord = record => clock.OnNextWait(record); }
         var gate = new DeliveryGate();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
         {
@@ -310,93 +313,36 @@ public sealed class TypedDeliveryContractTests
         });
         var deliver = new LiteDeliver([], source, replier, console, _ => { });
         var request = Guid.NewGuid().ToString("D");
-        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [],
-            new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
-            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
-            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(Body)), 0, 0), []);
-        Task<IDisposable?>? stopping = null;
-        gate.AdmissionReleased = () =>
-        {
-            gate.AdmissionReleased = null;
-            stopping = gate.PrepareStopAsync(TimeSpan.FromSeconds(30));
-        };
-        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest
-        {
-            Id = id, Request = request, Text = Body, HandoffText = () => Body, StillCurrent = () => true, RequireIdle = true,
-        }, envelope, default, resume: true);
-        Assert.NotNull(stopping);
-        using var stop = await stopping.WaitAsync(TimeSpan.FromSeconds(30));
-        Assert.NotNull(stop);
-        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Equal([SubmitKey.Enter], console.Submits);
-        Assert.Empty(console.Recorded);
-        Assert.Equal(console.HostTyped, console.Box);
-    }
-
-    // #6176 review: a lane-off Copilot recovery Enter the agent records a moment later still delivers; the one look right
-    // after the Enter read Unconfirmed, inviting a resend of words already taken.
-    [Fact]
-    public async Task A_lane_off_Copilot_recovery_waits_keyless_for_the_agent_to_record_its_Enter()
-    {
-        using var fixture = new Fixture();
-        var (id, transcript) = Session(fixture, AgentKind.Copilot);
-        await using var source = fixture.Source();
-        await source.RefreshAsync();
-        await using var clock = new PollClock();
-        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.EnterSwallowed, width: 300)
-        { LateRecord = record => clock.OnNextWait(record) };
-        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
-        {
-            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = true,
-            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25),
-            SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock,
-        });
-        var deliver = new LiteDeliver([], source, replier, console, _ => { });
-        var request = Guid.NewGuid().ToString("D");
-        var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
-        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [], sender, new AgentChain("root", 0, null, 0, 1, []),
-            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
-            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(Body)), 0, 0), []);
-        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest
-        {
-            Id = id, Request = request, Text = Body, HandoffText = () => Body, StillCurrent = () => true, RequireIdle = true,
-        }, envelope, default, resume: true);
-        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal([SubmitKey.Enter, SubmitKey.Enter], console.Submits);
-        Assert.Equal(LiteDeliver.Frame(sender, request, Body), Assert.Single(console.Recorded));
-        Assert.Empty(console.Box);
-    }
-
-    [Fact]
-    public async Task A_multiline_lite_handoff_that_fits_after_collapsing_is_delivered()
-    {
-        using var fixture = new Fixture();
-        var (id, transcript) = Session(fixture, AgentKind.Copilot);
-        await using var source = fixture.Source();
-        await source.RefreshAsync();
-        await using var clock = new PollClock();
-        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None, width: 300);
-        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
-        {
-            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = true,
-            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), Time = clock,
-        });
-        var deliver = new LiteDeliver([], source, replier, console, _ => { });
-        var request = Guid.NewGuid().ToString("D");
-        var body = string.Join("\n", Enumerable.Repeat("short line", 14));
+        var body = mode == "multiline" ? string.Join("\n", Enumerable.Repeat("short line", 14)) : Body;
         var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
         var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [], sender, new AgentChain("root", 0, null, 0, 1, []),
             new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
             EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(body)), 0, 0), []);
+        Task<IDisposable?>? stopping = null;
+        if (mode == "stop")
+        {
+            gate.AdmissionReleased = () =>
+            {
+                gate.AdmissionReleased = null;
+                stopping = gate.PrepareStopAsync(TimeSpan.FromSeconds(30));
+            };
+        }
         var tooLarge = false;
         var result = await deliver.ReplyAsAgentAsync(new ReplyRequest
         {
             Id = id, Request = request, Text = body, HandoffText = () => body, StillCurrent = () => true, RequireIdle = true,
-        }, envelope, default, tooLarge: () => tooLarge = true);
+        }, envelope, default, resume: mode != "multiline", tooLarge: mode == "multiline" ? () => tooLarge = true : null);
         Assert.False(tooLarge);
-        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(InjectableText.Collapse(LiteDeliver.Frame(sender, request, body)), Assert.Single(console.Recorded));
-        Assert.Equal([SubmitKey.Enter], console.Submits);
+        if (mode == "stop")
+        {
+            Assert.NotNull(stopping);
+            using var stop = await stopping.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.NotNull(stop);
+        }
+        Assert.Equal(mode == "stop" ? AnswerOutcome.Unconfirmed : AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(mode == "stop" ? Array.Empty<string>() : [InjectableText.Collapse(LiteDeliver.Frame(sender, request, body))], console.Recorded);
+        Assert.Equal(Enumerable.Repeat(SubmitKey.Enter, mode == "late-record" ? 2 : 1), console.Submits);
+        Assert.Equal(mode == "stop" ? console.HostTyped : "", console.Box);
     }
 
     [Theory]

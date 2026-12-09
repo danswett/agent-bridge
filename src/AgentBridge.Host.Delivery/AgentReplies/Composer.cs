@@ -1,3 +1,4 @@
+using System.Globalization;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.AgentReplies;
@@ -39,7 +40,7 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
         var last = rows.Count - 1;
         while (last > Rows[^1].Row && rows[last].Trim().Length == 0) { last--; }
         var (columns, lines) = agent == AgentKind.Claude
-            ? (Rows[^1].Text.TrimEnd().Length - 3, rows.Count - (last - Rows[^1].Row) - Rows[0].Row - 2)
+            ? (Rows[^1].Text.TrimEnd().Length - 4, rows.Count - (last - Rows[^1].Row) - Rows[0].Row - 2)
             : (rows.Max(r => r.TrimEnd().Length) - 3, rows.Count - Rows[0].Row - 3);
         return columns <= 0 || lines <= 0 ? null
             : text => text.Split('\n').Sum(line => Copilot.CopilotInputBoxReader.Wrapped(line + " ", columns)) <= lines;
@@ -54,19 +55,37 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     public bool Begins(string words) => Dense(Content) is { Length: > 0 } dense && dense.Length < Dense(words).Length
         && Dense(words).StartsWith(dense, StringComparison.Ordinal);
 
-    // #6176 review: what a handoff's Enter submits. Each row holds the words exactly, white space included; only a wrap,
-    // between rows, may drop white space (or fall inside a word), so a person's added or removed space is refused.
+    // Code 2.1.334 has a two-cell prompt gutter and rule-width-minus-four input; only forced wraps may drop one ASCII space.
+    // Joined, combining and invisible characters cannot prove that geometry; single rows still match exactly.
     internal bool HoldsExactly(AgentKind agent, string words)
     {
         var at = 0;
+        var previous = "";
         foreach (var (row, i) in (agent == AgentKind.Claude ? Rows.Skip(1).SkipLast(1) : Rows).Select((r, i) => (r.Text, i)))
         {
-            var line = i == 0 ? row[Math.Min(2, row.Length)..].TrimEnd() : row.Trim();
-            while (i > 0 && at < words.Length && char.IsWhiteSpace(words[at])) { at++; }
+            if (agent == AgentKind.Claude && (row.Length < 2 || (i == 0 ? row[1] is not (' ' or '\u00A0') : !row.StartsWith("  ", StringComparison.Ordinal)))) { return false; }
+            var line = i == 0 || agent == AgentKind.Claude ? row[Math.Min(2, row.Length)..] : row;
+            line = agent == AgentKind.Claude ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
+            if (i > 0 && agent == AgentKind.Claude)
+            {
+                var rest = words[at..];
+                var gap = rest.StartsWith(' ') ? 1 : 0;
+                var word = rest[gap..].Split(' ')[0];
+                var columns = Rows[^1].Text.Length - 4;
+                if (columns <= 0 || !Units(previous) || !Units(word)
+                    || previous.Length > columns || previous.Length + (gap == 1 ? 1 + word.Length : 1) <= columns) { return false; }
+                at += gap;
+            }
+            else { while (i > 0 && at < words.Length && char.IsWhiteSpace(words[at])) { at++; } }
             if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return false; }
             at += line.Length;
+            previous = line;
         }
-        return at > 0 && words.AsSpan(at).IsWhiteSpace();
+        return at > 0 && (agent == AgentKind.Claude ? words.AsSpan(at).Trim(' ').IsEmpty : words.AsSpan(at).IsWhiteSpace());
+
+        static bool Units(string text) => StringInfo.ParseCombiningCharacters(text).Length == text.Length
+            && !text.Any(c => char.GetUnicodeCategory(c) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.NonSpacingMark
+                or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Surrogate);
     }
 
     static string Dense(string text) => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));

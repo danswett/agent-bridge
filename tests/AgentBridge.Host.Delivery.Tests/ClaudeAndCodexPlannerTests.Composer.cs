@@ -1,4 +1,5 @@
 using AgentBridge.Host.Delivery.AgentReplies;
+using AgentBridge.Protocol;
 using Xunit;
 
 // Claude's input box under a top rule that carries a label (#4791). The shape is read from a
@@ -29,6 +30,30 @@ public partial class ClaudeAndCodexPlannerTests
     {
         var box = ClaudeComposer.Find(Box(Labeled("fix the login bug"), "> half a thought"));
         Assert.Equal((false, "half a thought", true), (box!.Empty, box.Content, box.Labeled));
+    }
+
+    [Theory]
+    [InlineData("file_name", "file_ name", false)]
+    [InlineData("a b", "a\nb", false)]
+    [InlineData("abcdefghij", "abcdefg\n\nhij", false)]
+    [InlineData("abcdefghij", "abcdefg\n hij", false)]
+    [InlineData("abcdefg", "abcdefg\n", false)]
+    [InlineData("abc", "abc\t", false)]
+    [InlineData("abc", "abc\u00A0", false)]
+    [InlineData("abc\tdefghi", "abc\ndefghi", false)]
+    [InlineData("a\u0301bcdefghi", "a\u0301bcdef\nghi", false)]
+    [InlineData("a\u00E9bcdefghi", "a\u00E9bcdef\nghi", true)]
+    [InlineData("abc defghi", "abc\ndefghi", true)]
+    [InlineData("abcdefghij", "abcdefg\nhij", true)]
+    [InlineData("abc", "abc", true)]
+    [InlineData("a\u00E9", "a\u00E9", true)]
+    [InlineData("abc", "abc", false, ">\t")]
+    public void Handoff_readback_preserves_whitespace_and_accepts_only_geometry_proven_wraps(string words, string input, bool exact, string prompt = ">\u00A0")
+    {
+        var lines = input.Split('\n');
+        var rule = new string('\u2500', 11);
+        var box = ClaudeComposer.Find([rule, prompt + lines[0] + "   ", .. lines.Skip(1).Select(line => "  " + line), rule])!;
+        Assert.Equal(exact, box.HoldsExactly(AgentKind.Claude, words));
     }
 
     [Theory]
