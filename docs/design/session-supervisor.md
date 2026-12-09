@@ -147,30 +147,25 @@ that evidence discontinuity rather than supply a fabricated age.
 
 **Reaper dry-run composition:** with `reaper.stalePolicy` (default off), the
 session reaper passes each cycle's verified health facts through the shared dry-run
-planner at a 15-minute threshold on the reaper's shared one-minute cadence. Local
-receipts record state, evidence currentness, state age and next proposed action,
-alongside the proposed intents. They perform no probe, mark, notice or end.
+planner at a 15-minute threshold on the reaper's one-minute cadence. Receipts
+record state, currentness, age, next action and intents; no effects are dispatched.
 Disabling the policy, unverified or lost evidence, or
 a cycle without a written receipt discards the prior states, reconciling the
 discontinuity rather than carrying an age across it.
 
-**Native producer:** guarded stop-safety and credential metadata bind each observation
-to a recorded launch UUID, exact live PID/UTC start and stable runtime UUID. This
-issues, renews and authorizes nothing. Missing, expired, revoked, adopted or unbound
-credentials, incomplete transcripts and unsupported agents stay unknown; launches
-are never invented. Work, questions and classified faults prevent verified idle.
-A display watchdog or Ending label proves neither bounded-probe exhaustion nor exit.
-Native status/attention boundaries restart, never backdate, observed health age;
-errors carry the parser's existing failure classification. Acquisition retains
-its start timestamp, two-minute budget, non-overlap and cancellation.
-Process probes precede discovery outside the credential lock; guarded snapshots
-revalidate metadata only. With stalePolicy off, no health acquisition, probes or health fields.
-Receipts remain bounded to 256 files/16 MiB/seven days regardless of cadence.
+**Native producer:** read-only evidence binds a recorded launch UUID, exact live PID/UTC
+start and stable runtime UUID. Missing/expired/revoked/adopted/unbound credentials,
+incomplete transcripts or unsupported agents stay unknown; work/questions/classified
+parser faults exclude idle, and watchdog/Ending proves neither probe exhaustion nor exit.
+Accepted native boundaries, separate from reduction time, restart but never backdate age.
+Acquisition keeps its start timestamp/two-minute budget, non-overlap and cancellation.
+Probes precede discovery outside credential locks; snapshots revalidate metadata only.
+With stalePolicy off, no health acquisition, probes or health fields.
+Retention caps are 256 files/16 MiB/seven days (about 4.3 hours at one/minute).
 
-**Runtime effects remain outside this slice:** no audited, episode-deduplicated probe
-or notice executor; no wire schema or `fleet.list` `since`/`secondsInState` changes.
-No second timer, borrowed credential or HA fallback. Roster/app visibility, role
-policies, recovery, backlog supervision and atomic cap admission remain open.
+**Runtime effects remain outside this slice:** no probe/notice executor, wire or
+`fleet.list` `since`/`secondsInState` changes, second timer, borrowed credential or HA fallback.
+Roster/app visibility, role policies, recovery, backlog supervision and atomic caps remain open.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and

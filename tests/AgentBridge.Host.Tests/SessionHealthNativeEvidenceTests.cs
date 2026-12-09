@@ -55,7 +55,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     [InlineData(null, "Idle", AgentFailureCause.Unknown)]
     [InlineData("No response was returned. Send your message again to retry.", "AgentError", AgentFailureCause.EmptyResponse)]
     [InlineData("session event delivery failed: session host did not acknowledge the event", "AgentError", AgentFailureCause.HostWedge)]
-    public async Task Transcript_episodes_classify_errors_and_restart_age_when_native_boundaries_change_between_ticks(
+    public async Task Transcript_episodes_classify_errors_and_restart_age_when_native_boundaries_change_during_reduction_delay(
         string? message, string expected, AgentFailureCause cause)
     {
         fixture.Time.SetUtcNow(clock.GetUtcNow());
@@ -69,6 +69,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         await source.RefreshAsync();
         var row = Assert.Single(source.CaptureStopSafety()!.Sessions);
         var fact = producer.Capture()(row, source.Revision, clock.GetUtcNow());
+        clock.Advance(TimeSpan.FromSeconds(30));
         var first = SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
         Assert.Equal(expected, first.Kind?.ToString());
         if (message is not null) Assert.Equal(cause, fact.Observation!.Error!.Cause);
