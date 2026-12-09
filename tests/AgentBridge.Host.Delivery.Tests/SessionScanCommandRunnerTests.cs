@@ -22,7 +22,7 @@ public sealed class SessionScanCommandRunnerTests
     sealed class Runner : ICommandRunner
     {
         public int Calls;
-        public TimeSpan Timeout; public string? Directory; public CancellationToken Token;
+        public string? Command; public TimeSpan Timeout; public string? Directory; public CancellationToken Token;
         public Func<Task<CommandResult>> Next = () => Task.FromResult(Failed);
         public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -32,7 +32,7 @@ public sealed class SessionScanCommandRunnerTests
         public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, string directory, TimeSpan timeout, CancellationToken cancellationToken = default)
         {
             Interlocked.Increment(ref Calls);
-            (Timeout, Directory, Token) = (timeout, directory, cancellationToken);
+            (Command, Timeout, Directory, Token) = ($"{program} {string.Join(' ', arguments)}", timeout, directory, cancellationToken);
             var result = Next();
             Started.TrySetResult();
             return result;
@@ -101,7 +101,7 @@ public sealed class SessionScanCommandRunnerTests
     }
 
     [Theory]
-    [InlineData(20, 20)]
+    [InlineData(60, 20)]
     [InlineData(2, 2)]
     public async Task A_noncooperating_scan_times_out_once_and_cannot_accumulate_replacement_processes(int requested, int limit)
     {
@@ -206,7 +206,7 @@ public sealed class SessionScanCommandRunnerTests
     }
 
     [Fact]
-    public async Task A_cached_list_held_through_a_failure_backoff_is_rescanned_when_it_ends()
+    public async Task A_cached_list_held_through_a_failure_backoff_is_rescanned_when_it_ends_despite_an_event_during_it()
     {
         var inner = new Runner { Next = () => Task.FromResult(Sessions(1)) };
         var time = new FakeTimeProvider();
@@ -217,7 +217,7 @@ public sealed class SessionScanCommandRunnerTests
         Assert.Single(await catalog.SessionsAsync("agency"));
         time.Advance(TimeSpan.FromMinutes(5));
         Assert.Single(await catalog.SessionsAsync("agency"));
-        time.Advance(TimeSpan.FromSeconds(299)); // a second failure renews the deadline, and a skipped ask must not push it on
+        time.Advance(TimeSpan.FromSeconds(299)); catalog.Refresh("agency"); // a second failure renews the deadline; a skipped register/end event or ask must not drop or push it on
         Assert.Single(catalog.CachedSessions("agency").Entries);
         Assert.Single(await catalog.SessionsAsync("agency"));
         time.Advance(TimeSpan.FromSeconds(2)); inner.Next = () => Task.FromResult(Sessions(0));
@@ -271,18 +271,18 @@ public sealed class SessionScanCommandRunnerTests
     }
 
     [Theory]
-    [InlineData("config")]
-    [InlineData("probe")]
-    public async Task Profiles_and_safety_probes_keep_their_arguments_directory_timeout_and_cancellation(string verb)
+    [InlineData("config", "")]
+    [InlineData("probe", "workspace")]
+    public async Task Profiles_and_safety_probes_keep_their_arguments_directory_timeout_and_cancellation(string verb, string directory)
     {
         var inner = new Runner();
         var runner = new SessionScanCommandRunner(inner, new FakeTimeProvider());
         using var cancel = new CancellationTokenSource();
 
-        await runner.RunAsync("agency", [verb, "profiles"], "workspace", Requested, cancel.Token);
+        await runner.RunAsync("agency", [verb, "profiles"], directory, Requested, cancel.Token);
 
-        Assert.Equal(Requested, inner.Timeout);
-        Assert.Equal("workspace", inner.Directory);
+        Assert.Equal(($"agency {verb} profiles", Requested), (inner.Command, inner.Timeout));
+        Assert.Equal(directory, inner.Directory);
         Assert.Equal(cancel.Token, inner.Token);
     }
 
