@@ -20,6 +20,23 @@ public sealed class AgentPolicyTests
         Assert.Empty(s.AgentsProblems);
     }
 
+    [Theory]
+    [InlineData("""{ "version": 1 }""", true)]
+    [InlineData("""{ "agents": { "restrictions": "off" } }""", true)]
+    [InlineData("""{ "agents": { "restrictions": "on" } }""", false)]
+    [InlineData("""{ "agents": { "restrictions": "maybe" } }""", false)]
+    [InlineData("""{ "agents": { "credentialDays": 0 } }""", false)]
+    public void Restrictions_default_off_and_any_agents_problem_keeps_them_on(string json, bool off)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), json);
+            Assert.Equal(off, HostSettings.RestrictionsOff(folder));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     [Fact]
     public void A_full_valid_section_is_read_as_written()
     {

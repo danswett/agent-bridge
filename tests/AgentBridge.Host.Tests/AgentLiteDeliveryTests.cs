@@ -858,6 +858,25 @@ public sealed class AgentLiteDeliveryTests
     }
 
     [Fact]
+    public async Task Restrictions_off_opens_any_target_while_messaging_and_the_mode_stay_on()
+    {
+        var f = new Fixture();
+        bool open = true, mode = true; var remote = AgentMessagingSettings.OwnAccount;
+        AgentMessagingSettings Settings() => new() { Remote = remote };
+        var fence = LiteComposition.TargetFence(f.Launches, Settings, () => mode, () => open)(Target);
+        var gate = new RestrictionsOffGate(() => open, Settings);
+        Assert.True(fence());
+        Assert.True((await gate.CheckAsync(null!, Target)).Allowed);
+        mode = false; Assert.False(fence()); mode = true;
+        remote = AgentMessagingSettings.Off;
+        Assert.False(fence());
+        Assert.False((await gate.CheckAsync(null!, Target)).Allowed);
+        (open, remote) = (false, AgentMessagingSettings.OwnAccount);
+        Assert.False(fence());
+        Assert.False((await gate.CheckAsync(null!, Target)).Allowed);
+    }
+
+    [Fact]
     public async Task An_urgent_agent_offer_without_a_capability_is_demoted_by_the_existing_journal()
     {
         var f = new Fixture { Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);

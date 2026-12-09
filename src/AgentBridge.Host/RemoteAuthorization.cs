@@ -89,7 +89,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     public Func<SecureChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, AgentAuditLog? launchAudit = null) => async (channel, op, data) =>
     {
-        if (op == DisplayTitles.Op && !IsPinnedPerson(channel))
+        if (op == DisplayTitles.Op && !IsPinnedPerson(channel) && sessions.RestrictionsOff?.Invoke() != true)
         { throw new InvalidOperationException("setting a display title requires a current person pin"); }
         if (op == SessionWindows.Show && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }

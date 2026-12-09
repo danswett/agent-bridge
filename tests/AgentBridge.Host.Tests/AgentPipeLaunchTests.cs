@@ -396,6 +396,28 @@ public sealed class AgentPipeLaunchTests : IDisposable
     static async Task<FleetLaunchReceipt> GrantedLaunch(Pipe pipe, JsonElement body) =>
         Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, LaunchProtocol.Launch, body));
 
+    // Phase 1 (#6382): with agents.restrictions off (the default) even an agent-started caller launches with no grant;
+    // "on" (grant-missing, and the depth check returns), allowAll without the owner's opt-in and the kill switch still refuse.
+    [Theory]
+    [InlineData("", "", "ask", 1, null)]
+    [InlineData("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",", "ask", 0, "grant-missing")]
+    [InlineData("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",", "ask", 1, "policy")]
+    [InlineData("", "", "allowAll", 1, "scope")]
+    [InlineData("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}", "ask", 1, "kill-switch")]
+    public async Task A_launch_with_no_grant_follows_agents_restrictions(string from, string to, string permissions, int depth, string? reason)
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        if (from.Length > 0) { File.WriteAllText(config, File.ReadAllText(config).Replace(from, to)); }
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: depth, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 6382", "App", "claude", Permissions: permissions), ProtocolJson.Options));
+        Assert.Equal((reason is null, reason, Guid.Empty), (receipt.Registered, receipt.Reason, receipt.Grant));
+        Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
+    }
+
     [Fact]
     public async Task Production_grant_only_wiring_keeps_ordinary_refusal_and_uses_the_existing_grant_pipe()
     {
