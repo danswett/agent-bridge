@@ -487,8 +487,8 @@ host's own text (#826). "Bridge", never "host".
   presses Update now on each of them in turn, as the person's own press (so past the update
   window), with a busy machine's confirmation in its turn; Cancel there skips that machine.
   Checks cannot interrupt the selected machines' turns: Check all is unavailable during the
-  run, and an earlier check finishes before its machine's turn. If that check has not finished
-  after two minutes, that machine is not sent an update and the others continue.
+  run, and an earlier check finishes before its machine's turn, which waits 30 seconds at most and
+  then goes (a machine still checking cannot take it: not sent); a changed release is refused.
   A lost acknowledgement stays "no answer" unless a later terminal result names that same
   press's request.
   Each row says how its own update goes, a machine waiting for its turn says "Waiting its turn

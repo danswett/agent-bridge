@@ -429,8 +429,9 @@ export class UpdateControl {
     try {
       const before = this.fleet.update(id);
       const request = this.newRequest();
-      if (kind === 'check') { this.#checks.set(id, { request, seen: false }); }
+      if (kind === 'check') { this.#checks.set(id, { request, seen: false, at: Date.parse(before?.checkedAt) || 0 }); }
       const result = readUpdateCommandResult(await this.fleet.call(id, kind === 'install' ? UPDATE.install : UPDATE.check, { request }));
+      if (kind === 'check' && this.#checks.get(id)?.request === request) { this.#checks.get(id).at = Math.max(this.#checks.get(id).at, Date.parse(result.state?.checkedAt) || 0); }
       // The state as the press found it: older than an update.state that came meanwhile, which
       // it must not replace.
       if (result.state && this.fleet.update(id) === before) { this.fleet.noteUpdate(id, result.state); }
@@ -589,17 +590,20 @@ export class UpdateControl {
   get updatingAll() { return !!this.#all?.running; }
 
   #checking(id) {
-    // An accepted ACK may still carry idle: only its request's completion releases the turn.
+    // An accepted ACK may still carry idle: once settled (idle/waiting, not downloading), its request's
+    // end releases the turn, or, for a check that found a release, a checkedAt newer than press and ACK.
     const s = this.fleet.update(id), check = this.#checks.get(id);
     if (check) {
       check.seen ||= s?.request === check.request;
-      if (s?.last?.request === check.request || (check.seen && s && s.request !== check.request && s.phase !== 'checking')) { this.#checks.delete(id); }
+      if (s?.last?.request === check.request || (s && ['idle', 'waiting'].includes(s.phase) && ((check.seen && s.request !== check.request) || Date.parse(s.checkedAt) > check.at))) { this.#checks.delete(id); }
     }
     return this.#checks.has(id) || s?.phase === 'checking';
   }
 
+  // At most 30 seconds, then the turn goes (owner, Dec 9: an update never waits longer). A machine
+  // still checking then cannot take it (not sent); one refuses a release changed meanwhile.
   async #waitForTurn(id, run) {
-    if (!this.#busy.has(id) && !this.#asking.has(id) && !this.#checking(id)) { return true; }
+    if (!this.#busy.has(id) && !this.#asking.has(id) && !this.#checking(id)) { return; }
     return new Promise((resolve) => {
       let timedOut = false;
       const changed = () => {
@@ -608,9 +612,9 @@ export class UpdateControl {
         clearTimeout(timer);
         off();
         offFleet?.();
-        resolve(!timedOut);
+        resolve();
       };
-      const timer = setTimeout(() => { timedOut = true; changed(); }, 120000);
+      const timer = setTimeout(() => { timedOut = true; changed(); }, 30000);
       const off = this.onChange(changed);
       const offFleet = this.fleet.onChange?.(changed);
       this.fleet.watch?.(id);
@@ -629,15 +633,9 @@ export class UpdateControl {
     this.#all = run;
     this.#emit();
     for (const [id, m] of machines) {
-      const ready = await this.#waitForTurn(id, run);
+      await this.#waitForTurn(id, run);
       if (this.#all !== run) { return; }
       if (!machines.has(id)) { continue; }
-      if (!ready) {
-        m.phase = 'not sent';
-        this.#notes.set(id, 'Not sent: the earlier check did not finish. Check this machine before pressing again.');
-        this.#emit();
-        continue;
-      }
       m.phase = 'pressing';
       this.#notes.delete(id);
       const request = await this.pressNow(id, { machine: nameOf(id) ?? 'this machine', confirm });
