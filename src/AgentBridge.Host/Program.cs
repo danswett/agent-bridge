@@ -731,7 +731,8 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.StartScanning();
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
-    var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteKill.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate);
+    var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteKill.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
+        options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes);
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
@@ -1153,7 +1154,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 ? AgentBridge.Host.Core.Load.FleetLoadRecord.From(report, "", source.Snapshot().Count) : null,
                 new(device, DateTimeOffset.UtcNow, problem is null, true, source.Held is not null, eligible, workspace));
         }, (caller, input) => remoteLaunch.IsRemote(input.Target) ? remoteLaunch.SendAsync(caller, input, CancellationToken.None)
-            : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log, stopping: stop.Token);
+            : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log, stopping: stop.Token)
+            { BuildRoster = liteFleetRoster };
         // Serve fleet.launch from another host of this account: ONE receiver per host (shared replay cache and warm-up), gated by the same lite kill.
         FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteKill);
         if (homeAssistant is not null && !ReferenceEquals(grantPipe.Requests, homeAssistant.LaunchRequests))
@@ -1174,7 +1176,7 @@ async Task<int> ServeAsync(HostHandover handover)
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, AgentBridge.Host.Lite.AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink, agentCredentials, identity.Key.Public), new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
-            .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), replyMarkers: replyMarkers), Log); }
+            .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1596,7 +1598,7 @@ static string HostVersion()
 // else was built from a working copy, and says so beside its version, because the version
 // only moves when a release is cut: two hosts days apart in features would read the same.
 static bool IsDevBuild() =>
-    !typeof(SessionService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Any(a => a.Key == "AgentBridgeRelease" && a.Value == "true");
+    AgentBridge.Host.Fleet.FleetHostBuild.LocalDev;
 
 static void Log(string message) => HostLog.Write(message);
 
