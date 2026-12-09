@@ -1117,8 +1117,8 @@ public sealed class AutoUpdater
             if (Pending is { } staged)
             {
                 var reason = tickFailure ?? (manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1 ? "another install is already under way" : null)
-                    ?? StatusRetryWaiting ?? WhyNot() ?? lastWhyNot ?? lastProbe
-                    ?? (!BetweenTurns ? WaitsForRestart : PolicyUnchecked ? PolicyHold
+                    ?? StatusRetryWaiting ?? WhyNot(Asked(UpdateAskKind.Install) is not null) ?? lastWhyNot ?? lastProbe
+                    ?? (Asked(UpdateAskKind.Install) is not null ? Busyness() : !BetweenTurns ? WaitsForRestart : PolicyUnchecked ? PolicyHold
                         : FailedRetryAt(time.GetUtcNow()) is not null ? "a failed install is backing off" : Busyness());
                 var decision = installing ? $"installing {staged}" : $"not installing {staged}: {reason}";
                 if (!openingLogged && (opened || (!open && wasOpen == true)))

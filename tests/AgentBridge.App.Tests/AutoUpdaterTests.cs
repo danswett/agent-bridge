@@ -1560,16 +1560,19 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [InlineData("hold", "updates are held")]
     [InlineData("policy", "bad-release protection")]
     [InlineData("failed-handoff", "0.2.0")]
+    [InlineData("device", "question waiting")]
+    [InlineData("device-manual", "question waiting")]
     [Trait("Category", "Network")]
     public async Task A_staged_update_logs_one_decision_at_each_window_edge(string mode, string reason)
     {
         updaterUi = new Recording([]);
-        if (mode != "manual") { InstallBetweenTurns(); }
+        if (mode is not ("manual" or "device-manual")) { InstallBetweenTurns(); }
         if (mode == "hold") { prefs = prefs with { InstallHold = true }; }
         if (mode == "policy") { updater.HaltPolicy = new(null, Make.T0, false); }
         DefaultWindow();
         await StartAsync(null, Make.Session("s1", SessionStatus.Waiting));
         await auto.TickAsync();
+        if (mode.StartsWith("device", StringComparison.Ordinal)) { prefs = prefs with { AutoUpdate = false }; await AskedAsync(UpdateAskKind.Install); }
 
         AdvanceTo(WindowOpens);
         await auto.TickAsync();
