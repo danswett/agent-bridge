@@ -1540,8 +1540,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (credentialIssued) { credentials!.Abandon(launchId); }
                 if (e is AgentNotCreatedException) { Startup?.NoProcess(key); provenance.Abandon(key); }
                 else if (!starter.SupportsStartupTrees) { provenance.Abandon(key); }
-                if (e is SessionConsoleUnavailableException) { throw; }
-                var (code, detail) = e switch
+                else { created = null; reservation = null; }
+                var failure = e is AgentNotCreatedException ? e.InnerException! : e;
+                if (failure is SessionConsoleUnavailableException unavailable) { throw unavailable; }
+                var (code, detail) = failure switch
                 {
                     Win32Exception { NativeErrorCode: 2 } or FileNotFoundException =>
                         ("executableNotFound", ": the launch executable was not found"),

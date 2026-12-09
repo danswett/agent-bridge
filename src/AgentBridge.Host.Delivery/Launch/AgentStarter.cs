@@ -61,7 +61,7 @@ public sealed record Started(int ProcessId, DateTimeOffset StartedAt)
     public string? Tree { get; init; }
 }
 
-internal sealed class AgentNotCreatedException(int code) : Win32Exception(code);
+internal sealed class AgentNotCreatedException(Exception inner) : IOException("the starter created no process", inner);
 
 // Starts an agent in a console window of its own on the person's desktop. The real one is
 // WindowsAgentStarter; tests use a fake, so no test ever starts an agent.
@@ -126,6 +126,13 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
+        var processCreated = false;
+        try { return await StartCoreAsync(spec, register, creation, () => processCreated = true); }
+        catch (Exception e) when (!processCreated && e is not OutOfMemoryException) { throw new AgentNotCreatedException(e); }
+    }
+
+    async Task<Started> StartCoreAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation, Action created)
+    {
         using var image = ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
@@ -139,8 +146,9 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
         {
             if (!CreateProcessW(line.Application, command, 0, 0, false, DetachedProcess | CreateUnicodeEnvironment, environment, spec.WorkingDirectory, ref info, out var started))
             {
-                throw new AgentNotCreatedException(Marshal.GetLastWin32Error());
+                throw new Win32Exception(Marshal.GetLastWin32Error());
             }
+            created();
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);

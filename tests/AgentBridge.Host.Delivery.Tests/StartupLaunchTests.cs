@@ -97,7 +97,31 @@ public sealed class StartupLaunchTests : IDisposable
         tree.MatchesIdentity = true;
         store.Capture(request, identity);
         var reads = 0;
-        Assert.Equal(StartupExit.Kept, store.Abort(request, () => new(++reads == 2, false)));
+        Assert.Equal(StartupExit.Kept, store.Abort(request, () =>
+        {
+            if (++reads != 2) { return new(false, false); }
+            Assert.Contains("\"stopRequested\":true", File.ReadAllText(Path.Combine(folder, request.ToString("N") + ".json")));
+            return new(true, false);
+        }));
+        Assert.Equal(0, tree.Stops);
+        tree.Active = 0;
+        Assert.Equal(StartupExit.Exited, store.Observe(request));
+    }
+
+    [Fact]
+    public void A_failed_intent_rollback_never_stops_the_tree()
+    {
+        using var store = Store();
+        store.Capture(request, identity);
+        var reads = 0;
+        Assert.Equal(StartupExit.AbortUnverified, store.Abort(request, () =>
+        {
+            if (++reads != 2) { return new(false, false); }
+            var path = Path.Combine(folder, request.ToString("N") + ".json");
+            File.Delete(path);
+            Directory.CreateDirectory(path);
+            return new(true, false);
+        }));
         Assert.Equal(0, tree.Stops);
     }
 

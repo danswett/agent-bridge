@@ -73,9 +73,12 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
                 if (active != 0)
                 {
                     if (safety is null) { return StartupExit.Kept; }
-                    if (!safety().CanAbort) { return StartupExit.Kept; }
+                    Write(request, entry with { StopRequested = true }, replace: true);
+                    var allowed = false;
+                    try { allowed = safety().CanAbort; }
+                    finally { if (!allowed) { Write(request, entry, replace: true); } }
+                    if (!allowed) { return StartupExit.Kept; }
                     entry = entry with { StopRequested = true };
-                    Write(request, entry, replace: true);
                     if (!tree.Terminate() || tree.ActiveProcesses() != 0) { return StartupExit.AbortUnverified; }
                 }
                 var outcome = entry.StopRequested ? StartupExit.Aborted : StartupExit.Exited;

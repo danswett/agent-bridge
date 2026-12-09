@@ -312,6 +312,7 @@ public sealed partial class LaunchReplyActivityTests
         public DateTimeOffset LastStartedAt;
         public Guid LastRequest;
         public bool SupportsStartupTrees { get; }
+        public Exception? StartFailure;
         // This machine lets the device "phone" answer folder-trust questions.
         public bool Remote;
         public DateTimeOffset Now => f.Time.GetUtcNow();
@@ -488,6 +489,7 @@ public sealed partial class LaunchReplyActivityTests
         public bool Running(Started started) => !Gone && !Exited.Contains(started.StartedAt) && (!HandsOn || started.ProcessId != 4001);
         public Started Start(StartSpec spec)
         {
+            if (StartFailure is { } failure) { throw failure; }
             var began = LastStartedAt = f.Time.GetUtcNow().AddSeconds(-2);
             if (Registers)
             {
