@@ -196,7 +196,13 @@ public sealed class ReplyClearTests
         h.BeforeKeys = () => { if (h.Attempts == 2) h.Draft += " and more"; };
         var result = await h.Replier.ReplyAsync(h.Request() with { ClearConfirmation = null, ClearDraftSource = null, StillCurrent = () => true, HandoffText = () => "queued words", Urgent = true });
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Null(result.ResumeHandoff);
+        var resume = Assert.IsType<Func<Task<string?>>>(result.ResumeHandoff);
+        h.BeforeKeys = null;
+        await h.EndTurn();
+        await resume();
+        await resume();
+        Assert.Equal("queued words and more", h.Draft);
+        Assert.Equal(0, h.Clears);
         Assert.Empty(h.Submits);
     }
 

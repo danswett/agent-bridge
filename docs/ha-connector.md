@@ -655,7 +655,7 @@ publish acks, or provide native receipt. Slice a stores it in the host identity 
 from that session's reply pass; the crash window between typing and recording delivery remains (see above).
 
 **Agent sends** use `agent-bridge-host send --session-id <id> --text-file <path|->`, not the retired HA sender.
-Keep its JSON `request`, `outcome` and `code` as correlated evidence: exit 0 is `delivered`, 6 is `queued`/`pending` (accepted, not delivered), 1 is refusal/off/undeliverable, and 2 is unconfirmed/discarded.
+Keep its JSON `request`, `outcome` and `code` as correlated evidence: exit 0 is `acknowledged`, 6 is `queued` (accepted, not delivered), 1 is `refused`, and 2 is `unconfirmed`; see [native send outcomes](host-replies.md#native-send-outcomes).
 Never blindly resend an uncertain result or fall back to HA; a missing request after dispatch is uncertainty, not non-delivery. Existing ID-routing and composer protections remain; see [native messaging](design/native-launcher.md).
 
 **The reply card** publishes `{at, text, images: [{id, name, content_type}], files: [{name,
