@@ -63,6 +63,14 @@ test('a signed byte-bounded record preserves more than sixty-four session rows',
   assert.deepEqual(await s.read(oversized), []);
 });
 
+test('signed singleton page metadata preserves rows and cannot be stripped', async () => {
+  const s = await setup();
+  const offered = s.make({ page: 0, pages: 1 });
+  const stripped = { ...offered, record: { ...offered.record, page: undefined, pages: undefined } };
+  assert.deepEqual(await s.read(stripped), []);
+  assert.deepEqual((await s.read(offered))[0]?.sessions, offered.record.sessions);
+});
+
 test('signed native launch metadata preserves session rows without granting or exposing launch choices', async () => {
   const s = await setup();
   const offered = s.make({ launch: { v: 1, launchRequest: true,
@@ -94,6 +102,9 @@ test('tampering, missing signatures, wrong keys and malformed signed schemas are
     s.make({}, wrongKey),
     ...oracle.refusedSignatures.map((sig) => ({ ...s.make(), record: { ...s.make().record, sig } })),
     s.make({ extra: 'not allowed' }), s.make({ at: [oracle.record.at] }),
+    ...[{ page: 0 }, { pages: 1 }, { page: null, pages: 1 }, { page: '0', pages: 1 },
+      { page: 0, pages: '1' }, { page: 0, pages: 0 }, { page: -1, pages: 1 },
+      { page: 1, pages: 1 }, { page: 0, pages: 2 }].map((metadata) => s.make(metadata)),
     s.make({ sessions: [{ ...oracle.record.sessions[0], state: 'unknown' }] })]) {
     assert.deepEqual(await s.read(f), []);
   }
