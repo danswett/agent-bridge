@@ -5,16 +5,20 @@ namespace AgentBridge.Quality.Tests;
 public sealed class RelayImageTests
 {
     [Theory]
-    [InlineData("2.39-0ubuntu8.13", "2.39-0ubuntu8.13", false, 0)]
-    [InlineData("2.39-0ubuntu8.12", "2.39-0ubuntu8.13", false, 1)]
-    [InlineData("2.39-0ubuntu8.13", "2.39-0ubuntu8.12", false, 1)]
-    [InlineData("2.39-0ubuntu8.13", "2.39-0ubuntu8.13", true, 1)]
+    [InlineData("\n", "2.39-0ubuntu8.13", "2.39-0ubuntu8.13", false, 0)]
+    [InlineData("\n", "2.39-0ubuntu8.12", "2.39-0ubuntu8.13", false, 1)]
+    [InlineData("\n", "2.39-0ubuntu8.13", "2.39-0ubuntu8.12", false, 1)]
+    [InlineData("\n", "2.39-0ubuntu8.13", "2.39-0ubuntu8.13", true, 1)]
+    [InlineData("\r\n", "2.39-0ubuntu8.13", "2.39-0ubuntu8.13", false, 0)]
+    [InlineData("\r\n", "2.39-0ubuntu8.12", "2.39-0ubuntu8.13", false, 1)]
+    [InlineData("\r\n", "2.39-0ubuntu8.13", "2.39-0ubuntu8.12", false, 1)]
+    [InlineData("\r\n", "2.39-0ubuntu8.13", "2.39-0ubuntu8.13", true, 1)]
     [Trait("Category", "Process")]
     public async Task The_runtime_package_upgrade_requires_both_fixed_libraries_and_a_successful_install(
-        string libc6, string libcBin, bool installFails, int expected)
+        string lineEnding, string libc6, string libcBin, bool installFails, int expected)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        var dockerfile = File.ReadAllText(Path.Combine(root, "src", "AgentBridge.Relay", "Dockerfile"));
+        var dockerfile = File.ReadAllText(Path.Combine(root, "src", "AgentBridge.Relay", "Dockerfile")).ReplaceLineEndings(lineEnding);
         var run = dockerfile.Split('\n').SkipWhile(line => !line.StartsWith("RUN apt-get", StringComparison.Ordinal))
             .TakeWhile(line => !line.StartsWith("WORKDIR", StringComparison.Ordinal));
         // Execute the real RUN chain with package-manager fakes, never the machine's package tools.
@@ -35,6 +39,9 @@ public sealed class RelayImageTests
             dpkg() { [[ "$(printf '%s\n' "$2" "$4" | sort -V | head -n 1)" == "$4" ]]; }
             rm() { :; }
             """ + "\n" + string.Join('\n', run).Trim()["RUN ".Length..];
+        script = script.ReplaceLineEndings("\n");
+        // Some Git Bash builds tolerate CRLF; require portable Bash input on every runner.
+        Assert.DoesNotContain("\r", script, StringComparison.Ordinal);
         var bash = OperatingSystem.IsWindows()
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe")
             : "/bin/bash";
