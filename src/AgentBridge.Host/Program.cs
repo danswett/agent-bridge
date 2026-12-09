@@ -10,6 +10,7 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Core.Restore;
 using AgentBridge.Host.Core.Usage;
+using AgentBridge.Host.Core.Watch;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Staging;
@@ -649,6 +650,9 @@ async Task<int> ServeAsync(HostHandover handover)
         push.RevalidateTrust();
     }
     push?.Start();
+    _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
+        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
     // What a reboot or a crash took (#780, docs/host-launch.md): the sessions live now, written down
     // as they change, and those an earlier run saw that died with it, restored idle through the
     // launcher's resume path (or offered to resume from Launch). Started once the launcher exists,
@@ -880,7 +884,11 @@ async Task<int> ServeAsync(HostHandover handover)
         health: now => updates.RosterHealth(now) with
         {
             LaneDelivery = laneComposition?.DeliveryStopped is { } stop ? new(stop.Reason, stop.Since, now) : null,
-        });
+            DevBoxKeepAwake = DevBoxCommands.RosterHealth(keepAwake?.State, now),
+        },
+        // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
+        screen: (id, process) => laneComposition?.Screens.Proof(id, process));
+    if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
     var loadService = new LoadService(source, () => load.Current, () => settings.LoadEnabled, Log);
@@ -1146,7 +1154,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 ? AgentBridge.Host.Core.Load.FleetLoadRecord.From(report, "", source.Snapshot().Count) : null,
                 new(device, DateTimeOffset.UtcNow, problem is null, true, source.Held is not null, eligible, workspace));
         }, (caller, input) => remoteLaunch.IsRemote(input.Target) ? remoteLaunch.SendAsync(caller, input, CancellationToken.None)
-            : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log, stopping: stop.Token);
+            : grantPipe.LaunchGrantedAsync(caller, JsonSerializer.SerializeToElement(input, ProtocolJson.Options)), log: Log, stopping: stop.Token)
+            { BuildRoster = liteFleetRoster };
         // Serve fleet.launch from another host of this account: ONE receiver per host (shared replay cache and warm-up), gated by the same lite kill.
         FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteKill);
         if (homeAssistant is not null && !ReferenceEquals(grantPipe.Requests, homeAssistant.LaunchRequests))
@@ -1302,7 +1311,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsFieldObservedAt: relay.Capabilities.Contains(RosterFieldObservedAt.RelayCapability),
                 relaySupportsLaneDelivery: relay.Capabilities.Contains(MachineHealth.LaneDeliveryCapability),
                 relaySupportsAwaitingAnswer: relay.Capabilities.Contains(RegistrySessionStates.RelayCapability),
-                relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability)));
+                relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
+                relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
+                relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));
             Log($"connection ended after {since.Elapsed.TotalMinutes:F1} min: {(int?)relay.CloseStatus} {relay.CloseReason}");
@@ -1587,7 +1598,7 @@ static string HostVersion()
 // else was built from a working copy, and says so beside its version, because the version
 // only moves when a release is cut: two hosts days apart in features would read the same.
 static bool IsDevBuild() =>
-    !typeof(SessionService).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Any(a => a.Key == "AgentBridgeRelease" && a.Value == "true");
+    AgentBridge.Host.Fleet.FleetHostBuild.LocalDev;
 
 static void Log(string message) => HostLog.Write(message);
 

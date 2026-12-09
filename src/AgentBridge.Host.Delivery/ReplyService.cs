@@ -319,7 +319,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff);
                 track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -666,10 +666,11 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"reply delivery to {Short(session.Id)} is uncertain after an injector failure; no background recovery will type further keys", e), null, KeysWent: true);
             }
             finally { timeline.InjectEnd(); }
-            // A Ctrl+Q send is never resumed with Enter; it stays unconfirmed with no recovery keys.
-            if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted && sent != SubmitKey.Queue)
+            // A Ctrl+Q attempt may reclaim a proven unsent paste, but must never recover with Enter.
+            if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted)
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; the interrupted lane will verify the composer at safe points")
-                    with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable"), () => Recorded()) }, null, KeysWent: true);
+                    with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable"), () => Recorded(),
+                        clearOnly: sent == SubmitKey.Queue) }, null, KeysWent: true);
             if (stillCurrent is null && result.Status == InjectionStatus.Interrupted
                 && !result.Detail.Contains("console closed", StringComparison.Ordinal))
             {
@@ -846,7 +847,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -943,6 +944,8 @@ public sealed partial class ReplyService : ISessionReplier
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
                 if (pinned.Checks!.Any(c => !c.Passes(rows)))
                 { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
+                // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
+                limitHandoff?.Invoke(box.Fit(agent, rows));
                 text = InjectableText.Collapse(handoff());
                 plan = (agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged))!;
                 box = pinned;

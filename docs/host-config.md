@@ -360,6 +360,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `delivery.readOnly` | `false` | A host that only shows sessions: it takes no answer, reply, stop, launch, permission approval or transfer from any device, whatever agent-ha-bridge is doing, and says so in `hello` (`machine.readOnly`, "this is a read-only comparison host"), refusing each with that reason. The shadow host beside agent-ha-bridge sets it ([host-shadow.md](host-shadow.md)), so a daemon restart never leaves it acting. Without it, a host is held only while agent-ha-bridge runs (design G5) |
 | `sessions.restoreOnStart` | `true` | After a reboot or a crash of the host, the sessions that died with it are restored, idle, through the resume path, one at a time, and what cannot be is offered to resume ([host-launch.md](host-launch.md#restoring-after-a-reboot-or-a-crash)). Nothing is ever typed into them. `false` restores nothing, only says what went, in `hello` and one notification, and keeps nothing waiting. A value that is not `true` or `false`, or a file that cannot be read, turns it off, but keeps what died offered (the person may have meant it on). Per machine
 | `push.enabled` | `true` | Notifications (Web Push) to the account's phones. `false` sends none and takes no subscription: `hello` leaves `push` out, and `push.subscribe` fails saying the machine doesn't send notifications. For a machine that should be seen but not heard from, as the shadow host beside agent-ha-bridge ([host-shadow.md](host-shadow.md#on-the-phone--relay)) |
+| `sessionWatch.enabled` | `true` | Watch this host's sessions for a prompt waiting at least 5 minutes (R1 only), notifying the person through Web Push. Starts nothing when this or `push.enabled` is false; a non-boolean value fails config load. Read when the host starts. No agent delivery, typing, answering or ending sessions. See [session watch](design/session-watch.md) |
 | `fleet.share` | `true` | Share this host's allow-listed session registry with its own account through the relay. `false` publishes an empty list: online with no sessions. Invalid or unreadable configuration disables sharing and reports a configuration problem. Restart-only; change through the existing `config set fleet.share false` command. Names come only from the host-owned fleet-name setting, never titles, prompts or folders |
 | `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
@@ -951,10 +952,23 @@ instead of as a task of its own:
   or the agent installed with no settings file found or searchable under it) are a Dev Box that
   cannot be kept awake: with keep-awake on, every pass is `failed` and says so, and the app keeps
   showing the section with the alarm.
-* **As whom.** The Azure CLI's sign-in: `az account get-access-token --resource
-  https://devcenter.azure.com`, run with no window (`az.cmd` through `cmd.exe`). Dev Center's
+* **As whom.** Only the tenant and owning user in the agent's `devBoxDataplaneId`. Each pass first
+  tries `az account get-access-token --resource https://devcenter.azure.com` for the default
+  account and accepts it only when its `tid` and `oid` match that identity (one CLI call).
+  Otherwise it reads `az account list --all` and tries at most five distinct non-default cached
+  subscriptions in the owning tenant with explicit `--subscription`, checking each token again.
+  Failures name the step and expected/found tenant and owner object IDs only, never token bytes
+  or other claim text. A different user's or directory's object ID cannot match the owner;
+  a guest login must have the owning directory's object ID. The host's per-user logon task inherits
+  that user's Azure CLI profile (`AZURE_CONFIG_DIR`, or `USERPROFILE\.azure`), not another
+  Windows user's sign-in. There is no `az account set`, login or account change. `--subscription` selects both account
+  and tenant; the CLI refuses combining it with `--tenant`. Run with no window (`az.cmd` through
+  `cmd.exe`). Dev Center's
   developer API under `users/me` is the only scope that lets a user skip or delay their own Dev
   Box's actions; nothing on the Dev Box agent is reconfigured. The token is never logged.
+  One overall **60-second deadline** covers token lookup and all Dev Center requests, including
+  `devbox dry-run`; expiry logs `failed` with the current step, releases the pass lock and leaves
+  later scheduled passes free to retry.
 * **What a pass does.** It lists this Dev Box's actions (`api-version=2024-02-01`) and, for each
   `Stop` action with an occurrence scheduled, asks to **skip** it; if that is refused, to
   **delay** it by 8, 6, 4, 2 or 1 hours, largest first (a delay may not land more than 8 hours past
@@ -992,6 +1006,13 @@ instead of as a task of its own:
   `stood-back` with the scheduler unreadable add `THIS DEV BOX MAY HIBERNATE WHEN DISCONNECTED`,
   on every pass. The app's Settings shows the switch on a Dev Box only, with the last pass and the
   next, and those in red (`devBox` in the host's status, [local-pipe.md](protocol/local-pipe.md)).
+  Failed or blocked passes also publish `health.devBoxKeepAwake` (`may-hibernate`) through the
+  existing signed machine-health envelope, so `fleet.list` shows **Dev Box may hibernate** even
+  with no sessions. No diagnostics, account IDs or token bytes enter that warning. It is refreshed
+  at each roster heartbeat and expires with the existing 60-second health window. Only relays
+  advertising `rosterDevBoxKeepAwakeV1` receive the new member; older relays still get the
+  original health fields and the app's local alarm is unchanged. A later successful pass clears
+  it; a busy lock or diagnostic dry run cannot. Disabling keep-awake stops publishing it.
 
 ```
 agent-bridge-host devbox status
