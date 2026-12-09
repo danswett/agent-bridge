@@ -516,7 +516,7 @@ suites:
     # every open pull request into main against main's quality/merge-rule.yml and posts the
     # merge-rule status main's ruleset requires. Never a pull request's own run, so it can't loosen
     # its own gate. Its logic is quality-tool's MergeRule.cs, tested there. Its triggers (#4104):
-    # every open-PR workflow's start and finish, CI's push run on main finishing only, statuses on any
+    # listed open-PR workflows finishing only (#6326), CI's push run on main finishing only, statuses on any
     # failure, error or pending and on success only for the contexts read by name; one run per key
     # (MergeRuleTests: the event table, the status table, the cancel proof).
     platforms: [linux-x64]

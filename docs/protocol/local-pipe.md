@@ -585,17 +585,18 @@ relay is detached. A live, correctly bound script sending to a pinned peer then 
 
 `request` is the sender's request id.
 
-The CLI `send` and MCP `send_to_agent_session` share a typed send operation and
-outcome/exit mapper. CLI `--priority normal|urgent` (legacy `--urgent` remains),
+The CLI `send` and MCP `send_to_agent_session` share a typed send operation.
+The CLI alone projects its result to the [four CLI outcomes and exits](../host-replies.md#native-send-outcomes).
+CLI `--priority normal|urgent` (legacy `--urgent` remains),
 `--reason`, `--expects-reply` and `--session-id` correspond to MCP `priority`,
 `reason`, `expects_reply` and `session_id`. MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.
 MCP adds `exit_code`: delivered 0; refused/off/undeliverable 1;
-unconfirmed/discarded 2; pending/queued 6; busyExhausted 8.
-Legacy-selector argument errors also use 2 (the CLI usage-error convention);
-that pre-dispatch refusal does not imply a possible delivery.
+unconfirmed/discarded 2; pending/queued 6.
+MCP legacy-selector argument errors also use 2; that pre-dispatch refusal does not
+imply a possible delivery. CLI argument refusals and `busyExhausted` instead exit 1.
 Unknown/malformed replies, missing reply markers and unvouched reply-requested
 refusals fail closed; an exception after dispatch is unconfirmed, not proof
 that nothing was sent, even when it carries an advisory refusal code.
