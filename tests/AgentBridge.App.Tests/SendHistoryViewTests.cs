@@ -49,9 +49,10 @@ public sealed class SendHistoryViewTests
     public async Task Named_filters_combine_with_refused_only_and_reset_the_page_without_reading_again()
     {
         var commands = new HoldingCommands();
+        var rosterReads = 0;
         var model = new SendHistoryModel(commands, Layout)
         {
-            Roster = () => [new("m", "12345678-1234-1234-1234-123456789abc", "Chief", "Build PC")],
+            Roster = () => { rosterReads++; return [new("m", "12345678-1234-1234-1234-123456789abc", "Chief", "Build PC")]; },
         };
         var view = CreateView(model);
         var pending = Open(view);
@@ -65,10 +66,15 @@ public sealed class SendHistoryViewTests
         Property<object>(list, "Content").GetType().GetProperty("IsExpanded")!.SetValue(Property<object>(list, "Content"), true);
         Click(Field(list, "next"));
         Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
+        rosterReads = 0;
         Field(view, "sender").GetType().GetProperty("Text")!.SetValue(Field(view, "sender"), "dispatcher");
         Field(view, "receiver").GetType().GetProperty("Text")!.SetValue(Field(view, "receiver"), "BUILD pc");
+        Assert.Equal(2, rosterReads);
         Assert.Equal(25, Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>().Count());
+        var scroll = Field(list, "scroll");
+        scroll.GetType().GetMethod("ChangeView")!.Invoke(scroll, [null, 120d, null, true]);
         Field(view, "refused").GetType().GetProperty("IsChecked")!.SetValue(Field(view, "refused"), true);
+        Assert.Equal(0d, Property<double>(scroll, "VerticalOffset"));
         var row = Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
         Assert.Contains("REFUSED - Script dispatcher on Build PC to Chief on Build PC", Property<string>(row, "Text"));
         Assert.DoesNotContain("script:m", Property<string>(row, "Text"));
@@ -77,6 +83,35 @@ public sealed class SendHistoryViewTests
         Field(view, "receiver").GetType().GetProperty("Text")!.SetValue(Field(view, "receiver"), "missing");
         Assert.Empty(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
         Assert.Equal(1, commands.Calls);
+    }
+
+    [Fact]
+    public async Task Paging_uses_one_current_roster_snapshot_for_the_whole_page()
+    {
+        var commands = new HoldingCommands();
+        var reads = 0;
+        var title = "Before rename";
+        var model = new SendHistoryModel(commands, Layout)
+        {
+            Roster = () => { reads++; return [new("m", "session", title, "Build PC")]; },
+        };
+        var view = CreateView(model);
+        var pending = Open(view);
+        CompletePairs(commands, 26, i => new
+        {
+            principal = "agent:m/session", target = "m/session", counts = new { attempted = 1 },
+            first = DateTimeOffset.UnixEpoch.AddMinutes(i), last = DateTimeOffset.UnixEpoch.AddMinutes(i),
+        });
+        await pending;
+        var list = Property<object>(view, "Content");
+        var section = Field(list, "section");
+        section.GetType().GetProperty("IsExpanded")!.SetValue(section, true);
+        reads = 0;
+        title = "After rename";
+        Click(Field(list, "next"));
+        var row = Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>());
+        Assert.Contains("After rename on Build PC to After rename on Build PC", Property<string>(row, "Text"));
+        Assert.Equal(1, reads);
     }
 
     [Fact]
@@ -97,6 +132,36 @@ public sealed class SendHistoryViewTests
         Assert.Same(source[0], Assert.Single(Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items").Cast<object>()));
         Assert.False(Property<bool>(Field(list, "next"), "IsEnabled"));
         Assert.False(Property<bool>(Field(list, "previous"), "IsEnabled"));
+    }
+
+    [Fact]
+    public void Background_rebinds_keep_the_viewport_but_navigation_expansion_and_page_clamping_reset_it()
+    {
+        var list = Activator.CreateInstance(Probe.Value.GetType("AgentBridge.App.SettingsListView")!)!;
+        var source = Enumerable.Range(0, 60).Select(_ => new object()).ToArray();
+        var items = list.GetType().GetProperty("ItemsSource")!;
+        items.SetValue(list, source);
+        var section = Field(list, "section");
+        var expanded = section.GetType().GetProperty("IsExpanded")!;
+        expanded.SetValue(section, true);
+        Click(Field(list, "next"));
+        var scroll = Field(list, "scroll");
+        var move = scroll.GetType().GetMethod("ChangeView")!;
+        move.Invoke(scroll, [null, 120d, null, true]);
+        items.SetValue(list, source.ToArray());
+        Assert.Equal(120d, Property<double>(scroll, "VerticalOffset"));
+        Click(Field(list, "next"));
+        Assert.Equal(0d, Property<double>(scroll, "VerticalOffset"));
+        move.Invoke(scroll, [null, 120d, null, true]);
+        Click(Field(list, "previous"));
+        Assert.Equal(0d, Property<double>(scroll, "VerticalOffset"));
+        move.Invoke(scroll, [null, 120d, null, true]);
+        items.SetValue(list, source.Take(1).ToArray());
+        Assert.Equal(0d, Property<double>(scroll, "VerticalOffset"));
+        move.Invoke(scroll, [null, 120d, null, true]);
+        expanded.SetValue(section, false);
+        expanded.SetValue(section, true);
+        Assert.Equal(0d, Property<double>(scroll, "VerticalOffset"));
     }
 
     [Fact]
@@ -149,17 +214,21 @@ public sealed class SendHistoryViewTests
         commands.Complete(result);
         await first;
         Assert.Equal(expected, Property<string>(status, "Text"));
-        Assert.Equal(expected, Property<string>(status, "Announcement"));
-        var header = Property<string>(Property<object>(Field(Property<object>(view, "Content"), "section"), "Header"), "Text");
+        var section = Field(Property<object>(view, "Content"), "section");
+        Assert.False(Property<bool>(section, "IsExpanded"));
+        var announcement = Property<object>(section, "Header");
+        Assert.Equal(expected, Property<string>(announcement, "Announcement"));
+        var header = Property<string>(announcement, "Text");
         if (timedOut || exitCode == 2) { Assert.Contains(expected, header); Assert.DoesNotContain("0 refusals", header); }
         else { Assert.Contains("in the last 24h", header); }
 
         commands.Reset();
         var second = Open(view);
-        Assert.NotEqual(expected, Property<string>(status, "Announcement"));
+        Assert.Same(announcement, Property<object>(section, "Header"));
+        Assert.NotEqual(expected, Property<string>(announcement, "Announcement"));
         commands.Complete(result);
         await second;
-        Assert.Equal(expected, Property<string>(status, "Announcement"));
+        Assert.Equal(expected, Property<string>(announcement, "Announcement"));
     }
 
     static object CreateView(SendHistoryModel model)
@@ -256,7 +325,8 @@ public sealed class SendHistoryViewTests
             public class ScrollViewer : UserControl {
                 public ScrollBarVisibility VerticalScrollBarVisibility { get; set; }
                 public ScrollBarVisibility HorizontalScrollBarVisibility { get; set; }
-                public bool ChangeView(double? x, double? y, float? zoom, bool disableAnimation) => true;
+                public double VerticalOffset { get; private set; }
+                public bool ChangeView(double? x, double? y, float? zoom, bool disableAnimation) { if (y is { } offset) VerticalOffset = offset; return true; }
             }
             public class Expander : UserControl {
                 bool expanded;

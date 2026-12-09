@@ -60,7 +60,8 @@ public sealed partial class MainViewModel : Observable
             settings.SendHistory.Roster = () => machines.SelectMany(m =>
                 new[] { new SendHistoryIdentity(m.Host.Hello?.Machine.Id ?? m.Key, "", "", m.Name) }
                     .Concat(m.Host.Sessions.All.Select(s => new SendHistoryIdentity(m.Host.Hello?.Machine.Id ?? m.Key,
-                        s.Id, s.DisplayTitle ?? s.Title ?? "Untitled session", m.Name))));
+                        s.Id, !string.IsNullOrWhiteSpace(s.DisplayTitle) ? s.DisplayTitle
+                            : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, m.Name))));
         }
         Order = order ?? new SessionOrder(null);
         toldSort = Order.Sort;

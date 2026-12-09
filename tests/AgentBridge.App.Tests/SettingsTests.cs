@@ -101,6 +101,22 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
     Task Connected() => Wait.UntilAsync(() => settings.HostRunning && connection.Status is not null, "the connection");
 
+    [Theory]
+    [InlineData("", "Agent title", "Agent title")]
+    [InlineData(" \t", "Agent title", "Agent title")]
+    [InlineData(null, "", "Untitled session")]
+    [InlineData(" ", " \t", "Untitled session")]
+    [InlineData("Display title", "Agent title", "Display title")]
+    public async Task Send_history_uses_the_same_whitespace_aware_titles_as_session_cards(string? display, string title, string expected)
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("history-title") with { DisplayTitle = display, Title = title });
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "history-title"), "the history session");
+        Assert.Equal(expected, main.Sessions.Single(c => c.Id == "history-title").Title);
+        Assert.Equal($"{expected} on Test PC", settings.SendHistory.NameFor("host-id/history-title"));
+    }
+
     [Fact]
     public async Task The_reply_Return_choice_is_local_persisted_and_updates_existing_cards_at_once()
     {

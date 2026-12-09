@@ -34,16 +34,36 @@ public sealed class SendHistoryModel(ICommandRunner commands, InstallLayout layo
     public Func<IEnumerable<SendHistoryIdentity>> Roster { get; set; } = () => [];
     public string Summary => $"{Pairs.Count} {(Pairs.Count == 1 ? "pair" : "pairs")}, {Pairs.Sum(p => p.Count("attempted"))} send attempts, {Pairs.Sum(p => p.Count("refused"))} refusals in the last 24h";
 
-    public string NameFor(string? identity)
+    public string NameFor(string? identity) => SnapshotNames()(identity);
+
+    public Func<string?, string> SnapshotNames()
     {
-        if (identity is null) { return "Target not recorded"; }
-        var script = identity.StartsWith("script:", StringComparison.Ordinal);
-        var parts = (script ? identity[7..] : identity.StartsWith("agent:", StringComparison.Ordinal) ? identity[6..] : identity).Split('/', 2);
-        var machine = Roster().Where(r => r.Machine == parts[0]).ToArray();
-        var sessions = parts.Length == 2 ? machine.Where(r => r.Session == parts[1] || AgentBridge.Protocol.FleetSessionId.ForNode(r.Session, parts[1]) is not null).ToArray() : [];
-        var title = script ? $"Script {(parts.Length == 2 ? parts[1] : "name not recorded")}"
-            : sessions is [var session] ? session.Title : "Session no longer in roster";
-        return $"{title} on {machine.FirstOrDefault()?.MachineName ?? "an unknown machine"}";
+        var machines = new Dictionary<string, string>(StringComparer.Ordinal);
+        var sessions = new Dictionary<(string Machine, string Session), SendHistoryIdentity?>();
+        foreach (var entry in Roster())
+        {
+            machines.TryAdd(entry.Machine, entry.MachineName);
+            Add(entry.Session, entry);
+            if (AgentBridge.Protocol.FleetSessionId.IsCanonical(entry.Session))
+            {
+                Add("agent_bridge_" + entry.Session.Replace("-", "")[..16], entry);
+            }
+        }
+        void Add(string session, SendHistoryIdentity entry)
+        {
+            var key = (entry.Machine, session);
+            if (!sessions.TryAdd(key, entry)) { sessions[key] = null; }
+        }
+        return identity =>
+        {
+            if (identity is null) { return "Target not recorded"; }
+            var script = identity.StartsWith("script:", StringComparison.Ordinal);
+            var parts = (script ? identity[7..] : identity.StartsWith("agent:", StringComparison.Ordinal) ? identity[6..] : identity).Split('/', 2);
+            sessions.TryGetValue((parts[0], parts.Length == 2 ? parts[1] : ""), out var session);
+            var title = script ? $"Script {(parts.Length == 2 ? parts[1] : "name not recorded")}"
+                : parts.Length == 2 && session is not null ? session.Title : "Session no longer in roster";
+            return $"{title} on {machines.GetValueOrDefault(parts[0], "an unknown machine")}";
+        };
     }
 
     public async Task RefreshAsync(CancellationToken cancellationToken = default)

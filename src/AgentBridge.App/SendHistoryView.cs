@@ -18,12 +18,19 @@ public sealed class SendHistoryView : UserControl
     readonly TextBox receiver = new() { Header = "Receiver", PlaceholderText = "Filter by session or machine name" };
     readonly CheckBox refused = new() { Content = "Refused only" };
     SettingsViewModel? viewModel;
+    Func<string?, string>? nameFor;
+    bool namesPrepared;
     bool working;
 
     public SendHistoryView()
     {
         AutomationProperties.SetName(refresh, "Refresh agent send history");
         list = new SettingsListView { Title = "Agent send history", RowFactory = value => Row((SendHistoryPair)value) };
+        list.BeforeDraw = () =>
+        {
+            if (!namesPrepared) { nameFor = viewModel?.SendHistory.SnapshotNames(); }
+            namesPrepared = false;
+        };
         AutomationProperties.SetHeadingLevel(list, AutomationHeadingLevel.Level2);
         var note = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "Last 24 hours on this PC. Send attempts and refusals are audit outcome counts, not unique messages. Message text is never kept." };
         foreach (var element in new UIElement[] { note, refresh, status, sender, receiver, refused }) { list.BeforeList.Children.Add(element); }
@@ -60,13 +67,15 @@ public sealed class SendHistoryView : UserControl
             : model.Notice ?? (!model.Read ? "" : model.Pairs.Count == 0 ? "No agent sends on this PC in the last 24h."
                 : model.Summary);
         list.Summary = !working && model is { Read: true, Notice: null or SendHistoryModel.Incomplete } ? $"{model.Summary}{(model.Notice is null ? "" : $". {model.Notice}")}" : status.Text;
-        ReceiptMarkView.SetAnnouncement(status, status.Text);
+        ReceiptMarkView.SetAnnouncement(list.HeaderText, status.Text);
+        nameFor = model?.SnapshotNames();
+        namesPrepared = true;
         list.ItemsSource = model?.Pairs.Where(p => (refused.IsChecked != true || p.Count("refused") > 0)
             && Matches(p.Principal, sender.Text) && Matches(p.Target, receiver.Text)).ToArray();
     }
 
     bool Matches(string? identity, string filter) => filter.Trim().Length == 0
-        || viewModel!.SendHistory.NameFor(identity).Contains(filter.Trim(), StringComparison.OrdinalIgnoreCase);
+        || nameFor!(identity).Contains(filter.Trim(), StringComparison.OrdinalIgnoreCase);
 
     UIElement Row(SendHistoryPair pair)
     {
@@ -74,7 +83,7 @@ public sealed class SendHistoryView : UserControl
         {
             TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
             FontWeight = pair.Count("refused") > 0 ? FontWeights.Bold : FontWeights.Normal,
-            Text = $"{(pair.Count("refused") > 0 ? "REFUSED - " : "")}{viewModel!.SendHistory.NameFor(pair.Principal)} to {viewModel.SendHistory.NameFor(pair.Target)}: "
+            Text = $"{(pair.Count("refused") > 0 ? "REFUSED - " : "")}{nameFor!(pair.Principal)} to {nameFor(pair.Target)}: "
                 + $"{string.Join(", ", pair.Counts.Select(c => $"{c.Key} {c.Value}"))}. First {pair.First.LocalDateTime:g}, last {pair.Last.LocalDateTime:g}",
         };
         ToolTipService.SetToolTip(text, $"{pair.Principal} to {pair.Target ?? "(target not recorded)"}");
