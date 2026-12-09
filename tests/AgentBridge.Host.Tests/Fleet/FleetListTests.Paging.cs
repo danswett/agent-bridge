@@ -191,10 +191,9 @@ public sealed partial class FleetListTests
         await Refused(op, chan, Next(next));
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
     public async Task A_cursor_expiring_while_entering_its_completion_fence_is_refused()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         roster.Machines = BigFleet();
         var time = new StepTime();
         var expire = false;
@@ -211,10 +210,9 @@ public sealed partial class FleetListTests
         await Refused(op, chan, Next(next));
     }
 
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
     public async Task A_fresh_cursor_refuses_a_changed_local_view_and_discards_the_held_snapshot()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
         var frame = JsonSerializer.SerializeToElement(new
         {
