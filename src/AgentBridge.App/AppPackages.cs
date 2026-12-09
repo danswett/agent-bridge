@@ -60,14 +60,14 @@ class PackageDownloader(Func<HttpClientHandler>? handler = null, TimeProvider? t
         {
             try { return await downloadFunc(candidate); }
             catch (HttpRequestException e) when (!renewed && e.StatusCode == (HttpStatusCode)618
-                && url.StartsWith(ReleaseDiscovery.DownloadPrefix, StringComparison.Ordinal)
-                && Uri.TryCreate(url, UriKind.Absolute, out var asset) && asset.AbsoluteUri == url
+                && candidate.StartsWith(ReleaseDiscovery.DownloadPrefix, StringComparison.Ordinal)
+                && Uri.TryCreate(candidate, UriKind.Absolute, out var asset) && asset.AbsoluteUri == candidate
                 && asset.Query.Length == 0 && asset.Fragment.Length == 0)
             {
                 // A cached redirect can outlive its signed URL. Ask for the same asset again,
                 // not a new feed/target; Velopack and DownloadMark still verify the chosen digest.
                 renewed = true;
-                return await downloadFunc(url + "?ab_update_retry=" + Guid.NewGuid().ToString("N"));
+                return await downloadFunc(candidate + "?ab_update_retry=" + Guid.NewGuid().ToString("N"));
             }
         }, url);
     }

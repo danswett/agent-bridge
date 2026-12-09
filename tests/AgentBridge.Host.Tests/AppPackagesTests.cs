@@ -64,9 +64,11 @@ public sealed class AppPackagesTests : IDisposable
         $$"""{"PackageId":"AgentBridgeApp","Version":"{{version}}","Type":"{{type}}","FileName":"{{file}}","SHA1":"{{Convert.ToHexString(SHA1.HashData(bytes))}}","SHA256":"{{Convert.ToHexString(SHA256.HashData(bytes))}}","Size":{{bytes.Length}}}""";
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task An_expired_redirect_is_renewed_for_the_chosen_package_and_only_matching_bytes_become_ready(bool tampered)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task An_expired_redirect_is_renewed_for_the_chosen_package_and_only_matching_bytes_become_ready(bool tampered, bool lowercaseFallback)
     {
         const string release = "https://github.com/danswett/agent-bridge/releases/download/v0.1.601";
         const string name = "AgentBridgeApp-0.1.601-full.nupkg";
@@ -75,7 +77,7 @@ public sealed class AppPackagesTests : IDisposable
         File.WriteAllText(before, "installed version");
         byte[] expected = [1, 2, 3, 4];
         var target = VelopackAssetFeed.FromJson($$"""{"Assets":[{{Asset("0.1.601", "Full", name, expected)}}]}""").Assets.Single();
-        var handler = new ExpiredRedirect(tampered ? [4, 3, 2, 1] : expected);
+        var handler = new ExpiredRedirect(tampered ? [4, 3, 2, 1] : expected, lowercaseFallback: lowercaseFallback);
         var downloader = new PackageDownloader(() => handler);
         var source = new SimpleWebSource(release, downloader);
         var locator = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
@@ -90,9 +92,11 @@ public sealed class AppPackagesTests : IDisposable
             Assert.Equal(expected, File.ReadAllBytes(Path.Combine(packages, name)));
         }
         Assert.Equal("installed version", File.ReadAllText(before));
-        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(lowercaseFallback ? 3 : 2, handler.Requests.Count);
         Assert.Contains(handler.Requests, u => u.Query.Contains("ab_update_retry=", StringComparison.Ordinal));
-        Assert.All(handler.Requests, u => Assert.Equal(release + "/" + name, u.GetLeftPart(UriPartial.Path)));
+        Assert.Equal(release + "/" + name, handler.Requests[0].GetLeftPart(UriPartial.Path));
+        var renewedPath = lowercaseFallback ? (release + "/" + name).ToLowerInvariant() : release + "/" + name;
+        Assert.All(handler.Requests.Skip(1), u => Assert.Equal(renewedPath, u.GetLeftPart(UriPartial.Path)));
         if (tampered) { Assert.False(File.Exists(Path.Combine(packages, name))); }
     }
 
@@ -117,12 +121,16 @@ public sealed class AppPackagesTests : IDisposable
         Assert.All(handler.Requests, u => Assert.Equal(new Uri(url).GetLeftPart(UriPartial.Path), u.GetLeftPart(UriPartial.Path)));
     }
 
-    sealed class ExpiredRedirect(byte[] bytes, int status = 618, bool alwaysFail = false) : HttpClientHandler
+    sealed class ExpiredRedirect(byte[] bytes, int status = 618, bool alwaysFail = false, bool lowercaseFallback = false) : HttpClientHandler
     {
         public List<Uri> Requests { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests.Add(request.RequestUri!);
+            if (lowercaseFallback && request.RequestUri!.AbsolutePath != request.RequestUri.AbsolutePath.ToLowerInvariant())
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            }
             var expired = alwaysFail || !request.RequestUri!.Query.Contains("ab_update_retry=", StringComparison.Ordinal);
             return Task.FromResult(expired
                 ? new HttpResponseMessage((HttpStatusCode)status) { ReasonPhrase = "jwt:expired" }

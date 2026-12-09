@@ -622,7 +622,8 @@ controls consume that same contract; this extraction does not disable or remove 
   `releases.<channel>.json` (`releases.win.json` for x64, `releases.win-arm64.json` for Arm64) in
   `%LOCALAPPDATA%\AgentBridge\app\feed.txt` (for testing on a VM).
   If a GitHub release download returns HTTP 618 (`jwt:expired`), the app's downloader renews
-  that same asset once with a cache-busting query, without selecting another release or digest.
+  that same asset once with a cache-busting query, including after Velopack's lowercase fallback,
+  without selecting another release or digest.
   The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
   and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
   checks still reject tampered bytes before readiness or activation.
