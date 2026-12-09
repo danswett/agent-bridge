@@ -26,7 +26,7 @@ internal static partial class LaunchExitDiagnostics
         output = OrphanPrivateKeyEnd.Replace(output, m => new string('\0', m.Length));
         output = UrlCredentials().Replace(output, m => m.Groups[1].Value + new string('\0', m.Length - m.Groups[1].Length - 1) + "@");
         foreach (Match m in SensitiveRows.Matches(output).Concat(Sensitive.Matches(Glued.Replace(output, "\u2028")))) { Array.Fill(hidden, true, m.Index, m.Length); } // A one-word row after a hard break continues a token.
-        foreach (Match m in JwtCandidate.Matches(Glued.Replace(output, "\u2028")).Where(m => JwtHeader(m.Groups["h"].Value))) { Array.Fill(hidden, true, m.Index, m.Length); } // JSON whitespace changes a JWT header's prefix (eyA, ewo, IHs), so decode it.
+        foreach (Match m in JwtCandidate.Matches(Glued.Replace(output, "\u2028")).Where(m => JwtHeader(m.Groups["h"].Value))) { Array.Fill(hidden, true, m.Groups["j"].Index, m.Groups["j"].Length); } // JSON whitespace changes a JWT header's prefix (eyA, ewo, IHs), so decode it.
         foreach (var m in privateOutput.Words.Where(word => word.Length >= 3).Distinct(StringComparer.OrdinalIgnoreCase)
             .SelectMany(word => Regex.Matches(output, Wrapped(word), Ignore)).Concat(Words.Matches(output).Where(m =>
                 privateOutput.Words.Concat(privateOutput.Values).Any(word => word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)))))
@@ -54,7 +54,7 @@ internal static partial class LaunchExitDiagnostics
     static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
         RegexOptions.Multiline | Ignore);
     const string Segment = @"[A-Za-z0-9_-](?:" + Row + @"[A-Za-z0-9_-])*", Dot = @"[\n\u2028\u2029]*\.[\n\u2028\u2029]*";
-    static readonly Regex JwtCandidate = new(@"(?<![A-Za-z0-9_-])(?<h>" + Segment + ")(?:" + Dot + "(?:" + Segment + ")?){2,4}", RegexOptions.CultureInvariant);
+    static readonly Regex JwtCandidate = new(@"(?<![A-Za-z0-9_-])(?=(?<j>(?<h>" + Segment + ")(?:" + Dot + "(?:" + Segment + ")?){2,4}))", RegexOptions.CultureInvariant); // Overlapping: a rejected "failed." must not hide a following JWT.
     // A wrapped row can glue preceding text onto the header, so also try each start after a row marker.
     static bool JwtHeader(string header) => Enumerable.Range(0, header.Length).Where(i => i == 0 || header[i - 1] is '\n' or '\u2028' or '\u2029').Any(i =>
     {
