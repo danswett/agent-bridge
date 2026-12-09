@@ -574,6 +574,21 @@ public sealed partial class FleetStopTests : IDisposable
     [InlineData("workspace")]
     public async Task Changes_while_waiting_for_the_injector_refuse_agent_stop_without_keys(string change)
         => await ChangedBeforeTyping(change, injectorSlot: true);
+    [Fact]
+    public async Task An_entered_wait_timeout_releases_the_stop_gate_without_changing_the_target()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changed = false;
+
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
+            ChangeAndRelease(entered.Task, release, () => changed = true, TimeSpan.Zero));
+
+        Assert.True(release.Task.IsCompletedSuccessfully);
+        Assert.False(changed);
+        Assert.False(entered.Task.IsCompleted);
+        Assert.IsType<TimeoutException>(error.InnerException);
+    }
     [Theory]
     [InlineData("working")]
     [InlineData("question")]
@@ -606,9 +621,8 @@ public sealed partial class FleetStopTests : IDisposable
         if (injectorSlot) { injector.BeforeSlot = Wait; }
         else { source.BeforeEnding = Wait; }
         var run = End();
-        try
+        await ChangeAndRelease(entered.Task, release, () =>
         {
-            await TestTimeoutDiagnostics.WaitAsync(entered.Task, TimeSpan.FromSeconds(5));
             switch (change)
             {
                 case "revoke": Assert.True(store.Revoke(grant.Id, 1).Usable); break;
@@ -620,13 +634,21 @@ public sealed partial class FleetStopTests : IDisposable
                 case "policy": File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), """{"agents":{"enabled":false}}"""); break;
                 case "workspace": Settings("other"); break;
             }
-        }
-        finally { release.SetResult(); }
+        }, TimeSpan.FromSeconds(5));
         var result = await run;
         Assert.Equal("refused", result.Outcome);
         if (change == "revoke") { Assert.Equal("grant-revoked", result.Reason); }
         Assert.Equal(0, injector.Calls);
         Assert.Equal(0, control.Terminations);
+    }
+    static async Task ChangeAndRelease(Task entered, TaskCompletionSource release, Action change, TimeSpan timeout)
+    {
+        try
+        {
+            await TestTimeoutDiagnostics.WaitAsync(entered, timeout);
+            change();
+        }
+        finally { release.SetResult(); }
     }
     [Theory]
     [InlineData(false)]
