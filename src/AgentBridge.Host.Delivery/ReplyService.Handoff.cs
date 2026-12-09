@@ -131,6 +131,7 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         // #6110: a refused look logs why, once per reason; one that keeps ownership leaves the Enter to the next safe point.
         string? refused = null;
+        int? drawing = null;
         string Refuse(string why, bool keep = false)
         { if (!keep) { owned = null; } if (why != refused) { log($"lane resume {request.Request} refused={why}"); } refused = why; return reason; }
         // #6110: the transcript is read first, keyless, so a record behind a person's draft delivers; once released, only it is read.
@@ -156,8 +157,13 @@ public sealed partial class ReplyService
                         Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box) { return Refuse("unreadable"); }
                     if (!Current(false)) { return Refuse("authority"); }
                     if (owned is null) { return Refuse("not-owned"); }
-                    // A box still drawing shows only the start of the words: they stay owned for the next look (#6110).
-                    if (Left(box.Content, owned) is var left && left > 0) { return Refuse("incomplete", keep: true); }
+                    // A box still drawing shows only the start of the words: they stay owned for the next look (#6110). The
+                    // same start on two looks is not drawing (#6307): that prefix alone is ours and is taken back out below.
+                    if (Left(box.Content, owned) is var left && left > 0)
+                    {
+                        if (left != drawing) { drawing = left; return Refuse("incomplete", keep: true); }
+                        owned = owned[..^left].TrimEnd(' ');
+                    }
                     if (left < 0) { reason = "foreign-draft"; return Refuse("not-holds"); }
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
