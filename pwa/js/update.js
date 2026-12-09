@@ -417,7 +417,7 @@ export class UpdateControl {
   // update there ended, kept once a later result (a check's) replaced it on the machine, else null.
   stateOf(id) {
     const m = this.#all?.machines.get(id);
-    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: m?.phase === 'queued', locked: !!(this.#all?.running && m), outcome: m?.refusal ?? (m?.result && this.fleet.update(id)?.last?.request !== m.request ? lastLine({ last: m.result }, this.now(), { updateNow: true }) : null) };
+    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: m?.phase === 'queued', locked: !!(this.#all?.running && m), outcome: m?.phase === 'not sent' ? 'Not sent.' : m?.refusal ?? (m?.result && this.fleet.update(id)?.last?.request !== m.request ? lastLine({ last: m.result }, this.now(), { updateNow: true }) : null) };
   }
 
   // Whether this device can offer Update now at all (it has a key to sign with).

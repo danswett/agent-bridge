@@ -589,16 +589,16 @@ for (const code of ['release-changed', 'restart-cap', 'rate-limited']) test(`Upd
   const fleet = allFleet([{ outcome: 'refused', code, reason: 'untrusted remote detail', state: { ...ready, updateNowAt: '2026-11-02T18:30:00Z' }, retryAt: '2026-11-02T18:30:00Z' }, { outcome: 'accepted' }]);
   for (const id of ['e', 'f']) { fleet.states.set(id, { ...ready }); }
   const control = new UpdateControl({ fleet, sign: fakeSign });
-  // b asks and is cancelled; f's answer never comes.
   const failing = fleet.call;
   fleet.call = async (id, op, data) => { if (id === 'f') { throw new Error('closed'); } return failing(id, op, data); };
-  await control.updateAll(['a', 'b', 'c', 'e', 'f'], { nameOf: (id) => id, confirm: async () => false });
-  assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'c', 'e']);
-  assert.equal(control.allSummary(), 'Update all machines: 2 under way, 1 not updated, 1 not sent, 1 no answer.');
+  await control.updateAll(['a', 'b', 'c', 'e', 'f'], { nameOf: (id) => id, confirm: async () => { fleet.states.set('e', { ...ready, canUpdateNow: false }); return false; } });
+  assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'c']);
+  assert.equal(control.allSummary(), 'Update all machines: 1 under way, 1 not updated, 2 not sent, 1 no answer.');
+  assert.deepEqual(['b', 'e'].map((id) => control.stateOf(id).outcome), ['Not sent.', 'Not sent.']);
   assert.equal(control.stateOf('a').note, notUpdated(code, { at: '2026-11-02T18:30:00Z', retryAt: '2026-11-02T18:30:00Z' }));
   await control.press('a', 'check');
   assert.equal(control.stateOf('a').outcome, notUpdated(code, { at: '2026-11-02T18:30:00Z', retryAt: '2026-11-02T18:30:00Z' }));
-
+  await control.press('b', 'check'); assert.equal(control.stateOf('b').outcome, 'Not sent.');
   const unsigned = new UpdateControl({ fleet: allFleet(), sign: null });
   assert.ok(!unsigned.canUpdateAll(['a', 'b', 'c']));
   await unsigned.updateAll(['a', 'b', 'c'], { confirm: async () => true });
