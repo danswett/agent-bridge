@@ -1470,6 +1470,7 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 }
 .jump-latest[data-question] { color: var(--ab-needs-text); border-color: currentColor; }
 @media (max-width: 759px) { .jump-latest, .question-waiting { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); } }
+@media (max-width: 759px) and (prefers-reduced-motion: no-preference) { .fanimating :is(.jump-latest, .question-waiting) { transition: bottom var(--ab-motion-collapse-duration) var(--ab-motion-collapse-ease); } }
 :root[data-platform="ios"][data-standalone="true"] :is(.jump-latest, .question-waiting) { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); }
 /* What the main agent is doing now: the tool's glyph, its name and arguments, in mono. */
 .tool-line { margin: var(--ab-space-2) 0 0; display: flex; gap: var(--ab-space-2); align-items: baseline; min-width: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); }

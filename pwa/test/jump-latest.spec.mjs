@@ -61,6 +61,27 @@ async function wheel(page, v, dy) {
   await settle(v);
 }
 const emitWheel = (target, options) => target.evaluate((el, options) => el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...options })), options);
+async function tracksFoot(target) {
+  const gaps = await target.evaluate(async (button) => {
+    const root = button.closest('.conversation'), sc = root.querySelector('.stream-scroll'), slot = root.querySelector('.reply-slot');
+    const gaps = [];
+    for (const delta of [80, -40]) {
+      await new Promise((resolve) => {
+        sc.addEventListener('scroll', () => requestAnimationFrame(() => requestAnimationFrame(resolve)), { once: true });
+        sc.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: delta })); sc.scrollTop += delta;
+      });
+      const animations = [slot, button].flatMap((el) => el.getAnimations().filter((a) => ['transform', 'bottom'].includes(a.transitionProperty)));
+      for (const a of animations) { a.pause(); a.currentTime = a.effect.getTiming().duration / 2; }
+      gaps.push([animations.length, slot.getBoundingClientRect().top - button.getBoundingClientRect().bottom]);
+      for (const a of animations) { a.finish(); }
+    }
+    return gaps;
+  });
+  for (const [transitions, gap] of gaps) {
+    expect(transitions, 'the footer and indicator both animate in each direction').toBe(2);
+    expect(gap, 'the indicator tracks the reply area halfway through unfolding and folding').toBeCloseTo(8, 0);
+  }
+}
 const swipes = (target, sequences) => target.evaluate((el, sequences) => sequences.map((events) => {
   const sc = el.closest('.conversation').querySelector('.stream-scroll');
   const at = sc.scrollTop;
@@ -138,6 +159,7 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
         return [Math.abs(el.closest('.conversation').querySelector('.reply-slot').getBoundingClientRect().top - r.bottom - 8) < 2, el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))];
       });
       expect(await above()).toEqual([true, true]);
+      if (name === 'on a phone') { await tracksFoot(pill(v)); }
       if (name !== 'from 760 px up') { await expect(v).toHaveAttribute('data-foot', 'compact'); }
       await v.locator('form.reply').getByRole('textbox', { name: 'Reply' }).fill(Array(6).fill('draft').join(String.fromCharCode(10)));
       await expect.poll(above).toEqual([true, true]);
@@ -164,6 +186,7 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await wheel(page, v, -Math.round(questionScreen * 0.9));
       await expect(v.locator('.question-waiting')).toBeVisible();
       await expect.poll(() => above(v.locator('.question-waiting'))).toEqual([true, true]);
+      if (name === 'on a phone') { await tracksFoot(v.locator('.question-waiting')); }
       if (name !== 'from 760 px up') { await expect(v).toHaveAttribute('data-foot', 'compact'); }
       await expect(pill(v)).toBeHidden();
       expect(await client(v)).toBe(questionScreen);
