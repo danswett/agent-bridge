@@ -5,12 +5,8 @@ using AgentBridge.Host.Delivery.Staging;
 
 namespace AgentBridge.Host;
 
-// The consumer side of the ack boundary (#6400, docs/design/doorbell-mailbox-delivery.md). A reader door records each
-// frame whole and durably (ingested) before it prints it (emitted) and before it commits the page (the host's claim ends);
-// what the model then does with it (processed) is never claimed. A frame already ingested and emitted is dropped from
-// later pages, so a page served again before its commit landed shows each body once; a frame ingested but never emitted
-// stays on its uncommitted page and is emitted when the host serves it again. One reader of a session holds the log at a
-// time, from loading it until its emission is recorded. Private to the user, kept for 7 days.
+// Durably ingest complete frames before output, record emission after output flush, then commit (#6400).
+// The session lock serializes readers; ingested-only frames replay, emitted frames dedupe. Neither proves processing.
 internal sealed class InboxIngestLog : IDisposable
 {
     const string Empty = "No unread messages.\n\n";
@@ -22,7 +18,6 @@ internal sealed class InboxIngestLog : IDisposable
     readonly HashSet<string> emitted = new(StringComparer.Ordinal);
     readonly FileStream held;
 
-    // profile: the profile folder; one log per session there. Throws IOException when the log cannot be kept private.
     internal InboxIngestLog(string profile, string session, TimeProvider? time = null)
     {
         this.time = time ?? TimeProvider.System;
@@ -34,8 +29,7 @@ internal sealed class InboxIngestLog : IDisposable
 
     public void Dispose() => held.Dispose();
 
-    // A session never read again never reopens its log, so each reader deletes other sessions' logs, and temps a crash left mid-compaction,
-    // idle past retention, under their own lock and only if still idle once it is held. Their empty lock files stay: deleting one could split a session's lock.
+    // Sweep idle logs and crash-left temps under their locks. Keep lock files: deleting one could split a session's lock.
     void Sweep(string folder)
     {
         var cutoff = time.GetUtcNow().Subtract(Retention).UtcDateTime;
@@ -56,8 +50,7 @@ internal sealed class InboxIngestLog : IDisposable
         }
     }
 
-    // The page as it may be emitted, and the keys of its frames: frames already emitted (whole, or the whole message a part
-    // belongs to) are dropped and new ones are made durable first. The summary and end line stay.
+    // Drop emitted frames (including parts of emitted wholes), sync ingestion, and retain the summary and end line.
     internal (string Text, string[] Keys) Admit(string page)
     {
         var cut = page.LastIndexOf("\n\n", StringComparison.Ordinal);
@@ -112,7 +105,8 @@ internal sealed class InboxIngestLog : IDisposable
 
     void Append(string records)
     {
-        if (records.Length == 0) { return; }
+        // Even complete recovered records may still be only in the OS cache after a crash.
+        if (records.Length == 0 && ingested.Keys.All(emitted.Contains)) { return; }
         using var stream = File.Exists(path) ? new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read) : PrivateFolder.CreateNew(path);
         stream.Write(Encoding.UTF8.GetBytes(records));
         stream.Flush(flushToDisk: true);

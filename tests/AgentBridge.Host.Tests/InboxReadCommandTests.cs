@@ -60,6 +60,12 @@ public sealed class InboxReadCommandTests
         try
         {
             Assert.Equal(InboxReadCommand.Exit.PrintFailed, await Ingest(folder, Host(Served(Page)), new Recorder(events, fail: true)));
+            using (var recovered = new InboxIngestLog(folder, Session))
+            {
+                using var held = new FileStream(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Single(), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                Assert.Throws<IOException>(() => recovered.Admit(Page));
+            }
+            Assert.DoesNotContain("inbox.commit", events);
             using var output = new StringWriter();
             Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), output));
             var text = output.ToString();
