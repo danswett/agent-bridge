@@ -21,13 +21,20 @@ Source baseline: [main e7015c60][baseline]. Existing foundations:
 | [FleetLaunchCommands][launch-cli] | Single launch; add a batch adapter, not another launcher. |
 | [LaunchService][launcher] | A host-wide start-turn semaphore; it releases before registration follow. Narrow actual conflicts, not the registration wait. |
 | [LaunchRequestStore][requests] | Durable request binding, change notification, 24-hour results and 30-day used-ID retention; interrupted `Launching` becomes `Failed/restarted`, not proof of no effect. |
-| [FleetEndBatch][end-batch] | Explicit IDs, durable binding and child IDs, but serial execution and an audit-file lock spanning stops. Preserve replay evidence while removing long-held locks. |
+| [FleetEndBatch][end-batch] | v1 explicit IDs, durable binding and child IDs; the compatibility executor now shares eight per-profile slots and keeps binding/result locks outside stop waits. |
 | [Roster consumer boundary][boundary], [request index][q-index] | One fact surface; sessionless Q operations, exact activation and coverage. These are contracts, not proof every producer/consumer is wired. |
 
 This note supersedes the earlier draft's per-machine status polling/probes,
 app exception of N single calls, new PowerShell adapters, policy-audit gate,
 fleet-worker-only end scope, 50/32-item policy ceilings and restart warm-up refusal.
 Those are not Phase 1 requirements. Existing live guards are not disabled by a doc.
+
+The [implementation foundation][implementation] preserves v1 replay identities and
+safety checks. Independent single-end requests use request/session exclusion;
+batch replays return committed rows and `unproved` for missing results without
+waiting for other stops or redispatching. This is not v2 admission, account-scoped
+Q/watch, launch parallelism, filter end, technical-store migration or Phase 1
+gate-removal completion; those remain the shared-service implementation work below.
 
 The [owner's phase update][phase] controls: own signed-in account and the existing
 owner kill switch are the only authorization gates. Grants, pins, role restrictions,
@@ -388,6 +395,7 @@ This docs slice adds no executable behavior and claims none of these tests ran.
    Unsupported options/old peers fail explicitly before claiming batch parity.
 
 [s1]: https://github.com/danswett/agent-bridge/issues/6376
+[implementation]: https://github.com/danswett/agent-bridge/issues/6408
 [epic]: https://github.com/danswett/agent-bridge/issues/6374
 [s0]: https://github.com/danswett/agent-bridge/issues/6375
 [s2]: https://github.com/danswett/agent-bridge/issues/6377

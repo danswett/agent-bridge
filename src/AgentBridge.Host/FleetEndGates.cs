@@ -1,0 +1,44 @@
+namespace AgentBridge.Host;
+
+internal static class FleetEndGates
+{
+    sealed class Entry(int permits)
+    {
+        internal readonly SemaphoreSlim Semaphore = new(permits, permits);
+        internal int Users;
+    }
+
+    static readonly Dictionary<string, Entry> entries = new(OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+    internal static async Task<IDisposable> EnterAsync(string folder, string domain, int permits = 1)
+    {
+        var key = Path.Combine(Path.GetFullPath(folder), domain);
+        Entry entry;
+        lock (entries)
+        {
+            if (!entries.TryGetValue(key, out entry!)) { entries.Add(key, entry = new(permits)); }
+            entry.Users++;
+        }
+        await entry.Semaphore.WaitAsync();
+        return new Lease(key, entry);
+    }
+
+    sealed class Lease(string key, Entry entry) : IDisposable
+    {
+        int disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
+            lock (entries)
+            {
+                entry.Semaphore.Release();
+                if (--entry.Users == 0)
+                {
+                    entries.Remove(key);
+                    entry.Semaphore.Dispose();
+                }
+            }
+        }
+    }
+}

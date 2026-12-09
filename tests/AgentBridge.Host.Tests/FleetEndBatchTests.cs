@@ -21,11 +21,80 @@ public sealed class FleetEndBatchTests : IDisposable
     FleetEndBatch Open(Func<FleetStopInput, Task<FleetStopReceipt>>? end = null, AgentAuditLog? audit = null) =>
         new(Folder, audit ?? new(Folder), (_, input) =>
         {
-            calls.Add(input);
+            lock (calls) { calls.Add(input); }
             return end?.Invoke(input) ?? Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null));
         }, (_, _) => (denied, generation), _ => "agent:fixture/caller");
     public FleetEndBatchTests() => Directory.CreateDirectory(Folder);
     public void Dispose() => fixture.Dispose();
+
+    [Fact]
+    public async Task A_blocked_stop_does_not_hold_independent_items_or_another_batch()
+    {
+        var release = new TaskCompletionSource<FleetStopReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+        FleetStopInput? blocked = null;
+        var handler = Open(input =>
+        {
+            if (input.Session != ids[0]) { return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null)); }
+            blocked = input;
+            return release.Task;
+        });
+        var first = handler.HandleAsync(caller, Request() with { Sessions = ids[..2] });
+        Task<FleetEndBatchReceipt>? other = null;
+        try
+        {
+            Assert.Equal(2, calls.Count);
+            Assert.False(first.IsCompleted);
+            other = handler.HandleAsync(caller, Request() with { Sessions = [ids[2]] });
+            Assert.True(other.IsCompleted);
+            Assert.Equal("ended", (await other).Results.Single().Outcome);
+        }
+        finally
+        {
+            release.TrySetResult(new(blocked!.Request, blocked.Grant, 1, "ended", null));
+            await first;
+            if (other is not null) { await other; }
+        }
+    }
+
+    [Fact]
+    public async Task Independent_batches_share_eight_execution_slots_without_refusing_excess_items()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var targets = Enumerable.Range(0, 20).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
+        async Task<FleetStopReceipt> Stop(FleetStopInput input)
+        {
+            await release.Task;
+            return new(input.Request, input.Grant, 1, "ended", null);
+        }
+        var first = Open(Stop).HandleAsync(caller, Request() with { Sessions = targets[..10] });
+        var second = Open(Stop).HandleAsync(caller, Request() with { Sessions = targets[10..] });
+        try { Assert.Equal(8, calls.Count); }
+        finally { release.TrySetResult(); await Task.WhenAll(first, second); }
+        Assert.Equal(20, calls.Count);
+        Assert.All((await first).Results.Concat((await second).Results), row => Assert.Equal("ended", row.Outcome));
+    }
+
+    [Fact]
+    public async Task An_inflight_replay_reports_committed_results_without_waiting_or_redispatching()
+    {
+        var request = Request() with { Sessions = ids[..2] };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = Open(async input =>
+        {
+            if (input.Session == ids[0]) { await release.Task; }
+            return new(input.Request, input.Grant, 1, "ended", null);
+        }).HandleAsync(caller, request);
+        try
+        {
+            var replay = await Open().HandleAsync(caller, request);
+            Assert.Null(replay.Reason);
+            Assert.Equal(["unproved", "ended"], replay.Results.Select(row => row.Outcome));
+            Assert.Equal(2, calls.Count);
+        }
+        finally { release.TrySetResult(); await first; }
+        Assert.Equal((await first).Results, (await Open().HandleAsync(caller, request)).Results);
+        Assert.Equal(2, calls.Count);
+    }
 
     [Fact]
     public async Task A_mixed_batch_keeps_order_and_each_refusal_or_uncertainty_does_not_stop_its_followers()
@@ -96,6 +165,27 @@ public sealed class FleetEndBatchTests : IDisposable
     }
 
     [Fact]
+    public async Task A_result_lock_failure_after_a_stop_is_not_a_whole_batch_refusal()
+    {
+        var request = Request();
+        FileStream? held = null;
+        FleetEndBatchReceipt result;
+        try
+        {
+            result = await Open(input =>
+            {
+                held = AgentAuditLog.Lock(Path.Combine(Folder, "fleet-end-batch"));
+                return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null));
+            }).HandleAsync(caller, request);
+        }
+        finally { held?.Dispose(); }
+        Assert.Null(result.Reason);
+        Assert.All(result.Results, row => Assert.Equal("unproved", row.Outcome));
+        Assert.Equal(result.Results, (await Open().HandleAsync(caller, request)).Results);
+        Assert.Single(calls);
+    }
+
+    [Fact]
     public async Task A_failed_intent_or_incomplete_journal_dispatches_nothing()
     {
         var request = Request();
@@ -116,7 +206,8 @@ public sealed class FleetEndBatchTests : IDisposable
         var results = await Task.WhenAll(Task.Run(() => Open().HandleAsync(caller, request)),
             Task.Run(() => Open().HandleAsync(caller, request)));
         Assert.All(results, r => Assert.Null(r.Reason));
-        Assert.Equal(results[0].Results, results[1].Results);
+        Assert.All(results, r => Assert.Equal(ids, r.Results.Select(row => row.Session)));
+        Assert.All((await Open().HandleAsync(caller, request)).Results, row => Assert.Equal("ended", row.Outcome));
         Assert.Equal(ids.Length, calls.Count);
     }
 
@@ -250,6 +341,74 @@ public sealed class FleetEndBatchTests : IDisposable
 
 public sealed partial class FleetStopTests
 {
+    string AddIndependentTarget()
+    {
+        var secondId = Guid.NewGuid().ToString("D");
+        var events = f.CopilotSession(secondId, 701);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        source.Sessions.Add(source.Sessions[0] with { Id = secondId, ProcessId = 701 });
+        source.Binding = session => new(session == id ? 700 : 701, started);
+        f.Processes.Run(AgentKind.Copilot, 701, startedAt: started);
+        return secondId;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Independent_single_end_targets_do_not_share_a_stop_wait(bool useGrant)
+    {
+        var secondId = AddIndependentTarget();
+        if (useGrant)
+        {
+            grant = grant with { Id = Guid.NewGuid(), StopTargets = [Target, new(secondId, new(701, started))] };
+            Assert.True(store.Issue(grant).Usable);
+        }
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entries = 0;
+        source.BeforeEnding = () => Interlocked.Increment(ref entries) == 1 ? release.Task : Task.CompletedTask;
+        var handler = Provenance((_, _) => true);
+        var first = useGrant ? End(handler) : EndByRecord(handler);
+        Task<FleetStopReceipt>? second = null;
+        try
+        {
+            Assert.False(first.IsCompleted);
+            second = useGrant ? End(handler, session: secondId) : EndByRecord(handler, secondId);
+            Assert.Equal("ended", (await second.WaitAsync(TimeSpan.FromSeconds(15))).Outcome);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await first;
+            if (second is not null) { await second; }
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_handlers_cannot_bind_one_request_to_different_sessions()
+    {
+        var secondId = AddIndependentTarget();
+        var request = Guid.NewGuid();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        source.BeforeEnding = () => release.Task;
+        JsonElement Data(string session) => JsonSerializer.SerializeToElement(
+            new FleetStopInput(1, request, Guid.Empty, session), ProtocolJson.Options);
+        var first = Provenance((_, _) => true).HandleAsync(caller, Data(id));
+        Task<FleetStopReceipt>? second = null;
+        try
+        {
+            second = Provenance((_, _) => true).HandleAsync(caller, Data(secondId));
+            Assert.False(second.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await first;
+            if (second is not null) { await second; }
+        }
+        Assert.Equal("duplicate-id", (await second!).Reason);
+        Assert.Equal(1, injector.Calls);
+    }
+
     JsonElement BatchData(Guid request, params string[] targets) => JsonSerializer.SerializeToElement(
         new { version = 1, request, grant = Guid.Empty, sessions = targets }, ProtocolJson.Options);
     async Task<JsonElement> ReceiveBatch(FleetStopCommands handler, JsonElement data) =>

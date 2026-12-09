@@ -24,7 +24,6 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
     readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
-    readonly SemaphoreSlim serial = new(1);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true };
 
@@ -50,7 +49,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         ? s : throw new FleetLaunchDenied("policy");
     async Task<FleetStopReceipt> HandleCoreAsync(StopCaller caller, JsonElement data)
     {
-        await serial.WaitAsync();
+        IDisposable? requestLease = null, sessionLease = null;
         FleetStopInput? input = null;
         GrantDocument? grant = null;
         StopTarget? target = null;
@@ -86,6 +85,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
                     && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
             { input = null; return Refused("bad-argument"); }
+            requestLease = await FleetEndGates.EnterAsync(folder, $"end-request-{input.Request:D}");
+            // Aliases and canonical IDs share the same exclusion domain.
+            sessionLease = await FleetEndGates.EnterAsync(folder, $"end-session-{input.Session.Replace("-", "")[..16]}");
             // No grant: the session is ended on the host's own launch record alone (#2741), by its exact id.
             var byRecord = input.Grant == Guid.Empty;
             var subject = caller.Remote is { } remote ? RemoteSubject(remote) : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!);
@@ -279,6 +281,6 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException)
         { return intent is null ? Refused(e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "audit-unavailable")
             : Receipt("unconfirmed", "audit-unavailable"); }
-        finally { serial.Release(); }
+        finally { sessionLease?.Dispose(); requestLease?.Dispose(); }
     }
 }

@@ -37,6 +37,7 @@ public sealed class GrantStore
     readonly TimeProvider time;
     readonly Action<string, byte[]> write;
     readonly int maxBytes;
+    readonly object transactionGate = new();
     GrantStoreProblem failure;
     string? failureDiagnostic;
 
@@ -104,6 +105,11 @@ public sealed class GrantStore
     }
 
     internal GrantStoreResult Transaction(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew = true, bool readOnly = false, Guid? firstGrant = null)
+    {
+        lock (transactionGate) { return TransactionCore(change, allowNew, readOnly, firstGrant); }
+    }
+
+    GrantStoreResult TransactionCore(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew, bool readOnly, Guid? firstGrant)
     {
         GrantStoreResult Failed(GrantStoreProblem problem, string? diagnostic)
         {
