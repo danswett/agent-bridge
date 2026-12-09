@@ -17,9 +17,9 @@ public class ProductOsPinTests
             var native = Path.Combine(folder, "tools", "AgentBridge.Quality", "PlanCommand.cs");
             var legacy = Path.Combine(folder, "quality", "plan.ps1");
             File.WriteAllText(native, NativePlan());
+            Assert.Empty(RunnerRouting.ProductOsProblems(folder));
             File.WriteAllText(legacy, "not a valid legacy plan");
             Assert.Empty(RunnerRouting.ProductOsProblems(folder));
-            File.WriteAllText(legacy, Plan());
             File.WriteAllText(native, NativePlan().Replace("\"windows-11-arm\"", "\"ab-ci\"", StringComparison.Ordinal));
             Assert.NotEmpty(RunnerRouting.ProductOsProblems(folder));
         }
@@ -124,6 +124,4 @@ public class ProductOsPinTests
     }
 
     static string Root() => ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-    static string Plan() => File.ReadAllText(Path.Combine(Root(), "quality", "plan.ps1"));
-
 }
