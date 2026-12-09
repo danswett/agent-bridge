@@ -1,11 +1,13 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
 public sealed record SessionPosition(double Offset, bool AtEnd, ScrollAnchor? Block = null, string? Turn = null, double TurnTop = 0, string? ResponseTurn = null);
 public sealed record SessionReading(string Key, SessionPosition? Position);
+public sealed record UpdateDepartureRecovery(string Request, UpdateNowAsk Terms, string? By);
 
 // Only opaque session/turn keys and geometry, never transcript content.
 public sealed class SessionRecovery
@@ -191,6 +193,8 @@ public sealed record AppPreferences
     // when it last stopped is reported as such by its next start.
     public string? UpdateInstallAsked { get; init; }
     public string? UpdateCheckAsked { get; init; }
+    // A consumed signed departure may recover only under its original terms, never depart again.
+    public UpdateDepartureRecovery? UpdateDeparture { get; init; }
     public string? Relay { get; init; }
     // Send feedback (#738): a staging override of the compiled-in recipient (key id and base64url
     // public key), used only when both are set; otherwise FeedbackSenderFactory's production key applies.

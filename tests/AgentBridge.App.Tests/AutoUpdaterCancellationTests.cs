@@ -22,7 +22,11 @@ public sealed partial class AutoUpdaterTests
         Assert.Equal(Press, prefs.UpdateCheckAsked);
         Assert.Null(shared.RetryAt);
         Assert.Null(prefs.LastUpdate);
+        var attempts = (updater.Checks, updater.Downloads);
+        await auto.TickAsync();
+        Assert.Equal(attempts, (updater.Checks, updater.Downloads));
         (updater.CheckFails, updater.DownloadFails) = (null, null);
+        time.Advance(AutoUpdater.CheckAgainAfter);
         await auto.TickAsync();
 
         Assert.Equal("0.2.0", auto.Ready);
@@ -120,8 +124,11 @@ public sealed partial class AutoUpdaterTests
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
-    [Fact]
-    public async Task An_interrupted_signed_install_recovers_when_quiet_without_reusing_its_consumed_departure()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task An_interrupted_signed_install_recovers_when_quiet_without_reusing_its_consumed_departure(bool restart, bool recorded)
     {
         prefs = prefs with { AutoUpdate = false };
         processes.OnStart = () => host.Start();
@@ -132,6 +139,8 @@ public sealed partial class AutoUpdaterTests
         Assert.Equal(Press, auto.State.Request);
         updater.ApplyFails = null;
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host recovered");
+        if (recorded) { AutoUpdater.Record(() => prefs, p => prefs = p, updater, Press); }
+        if (restart) { RestartInterruptedUpdater(); }
         await UpsertAndWaitAsync(Make.Session("s1", SessionStatus.Working));
 
         await auto.TickAsync();
@@ -149,10 +158,13 @@ public sealed partial class AutoUpdaterTests
     }
 
     [Theory]
-    [InlineData("release")]
-    [InlineData("read-only")]
-    [InlineData("expired-after-stop")]
-    public async Task A_recovered_signed_install_rechecks_its_release_read_only_and_lifetime(string changed)
+    [InlineData("release", false)]
+    [InlineData("read-only", false)]
+    [InlineData("expired-after-stop", false)]
+    [InlineData("release", true)]
+    [InlineData("read-only", true)]
+    [InlineData("expired-after-stop", true)]
+    public async Task A_recovered_signed_install_rechecks_its_release_read_only_and_lifetime(string changed, bool restart)
     {
         prefs = prefs with { AutoUpdate = false };
         processes.OnStart = () => host.Start();
@@ -162,6 +174,7 @@ public sealed partial class AutoUpdaterTests
         await NowAsync(life: AutoUpdater.IdleFor + TimeSpan.FromMinutes(1));
         updater.ApplyFails = null;
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host recovered");
+        if (restart) { RestartInterruptedUpdater(); }
         if (changed == "release") { updater.Found = updater.Ready = "0.3.0"; }
         var expired = false;
         preflight = () =>
@@ -192,14 +205,16 @@ public sealed partial class AutoUpdaterTests
     }
 
     [Theory]
-    [InlineData(UpdateAskKind.Check)]
-    [InlineData(UpdateAskKind.Install)]
-    public async Task A_download_timeout_remains_a_visible_failure_not_an_internal_or_owner_cancellation(UpdateAskKind kind)
+    [InlineData(UpdateAskKind.Check, false)]
+    [InlineData(UpdateAskKind.Install, false)]
+    [InlineData(UpdateAskKind.Check, true)]
+    [InlineData(UpdateAskKind.Install, true)]
+    public async Task A_download_timeout_remains_a_visible_failure_not_an_internal_or_owner_cancellation(UpdateAskKind kind, bool innerTimeout)
     {
         prefs = prefs with { AutoUpdate = false };
         shared = new ObservedUpdater(updater, time);
         await StartAsync();
-        updater.DownloadFails = new TaskCanceledException("fake HTTP timeout", new TimeoutException());
+        updater.DownloadFails = new TaskCanceledException("fake HTTP timeout", innerTimeout ? new TimeoutException() : null);
 
         await auto.Ask(kind, Press);
         await TwoIdleTicksAsync();
@@ -210,5 +225,48 @@ public sealed partial class AutoUpdaterTests
         Assert.False(updater.Applied);
         Assert.Single(prefs.UpdateTaken!);
         Assert.DoesNotContain(log, l => l.Contains("reason=cancelled", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("replaced")]
+    [InlineData("completed")]
+    [InlineData("handed-over")]
+    [InlineData("not-taken")]
+    public async Task A_saved_departure_never_replays_a_replaced_completed_or_handed_over_press(string ended)
+    {
+        prefs = prefs with { AutoUpdate = false };
+        processes.OnStart = () => host.Start();
+        await StartAsync();
+        Departs(Committed);
+        updater.ApplyFails = new OperationCanceledException("fake interruption after departure");
+        await NowAsync();
+        updater.ApplyFails = null;
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host recovered");
+        prefs = prefs with
+        {
+            UpdateInstallAsked = ended == "replaced" ? Again : Press,
+            LastUpdate = ended == "completed" ? new UpdateResult { Request = Press, Outcome = UpdateOutcome.Updated, At = time.GetUtcNow() } : null,
+            UpdateHandedOver = ended == "handed-over",
+            UpdateTaken = ended == "not-taken" ? [] : prefs.UpdateTaken,
+        };
+        RestartInterruptedUpdater();
+
+        await TwoIdleTicksAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Null(auto.State.Request);
+        Assert.Equal([Press], Departed());
+        Assert.Null(prefs.UpdateDeparture);
+    }
+
+    void RestartInterruptedUpdater()
+    {
+        var path = Path.Combine(app, "interrupted-preferences.json");
+        prefs.Save(path);
+        prefs = AppPreferences.Load(path);
+        time = new InstallationReleaseClock(time.GetUtcNow());
+        AutoUpdater.Announce(() => prefs, p => prefs = p, updater, new Toasts(), log.Add, time);
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add,
+            _ => others, time, preflight: _ => preflight?.Invoke());
     }
 }

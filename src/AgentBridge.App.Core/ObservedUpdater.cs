@@ -192,7 +192,8 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     }
 
     internal static bool InternalCancellation(Exception error) =>
-        error is OperationCanceledException && error.InnerException is not TimeoutException;
+        error is OperationCanceledException cancelled && error.InnerException is not TimeoutException
+        && (error is not TaskCanceledException || cancelled.CancellationToken.IsCancellationRequested);
 
     public void ApplyAndRestart(string version, Action? handedOver = null)
     {

@@ -24,7 +24,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     readonly Updater updater = new();
     readonly FakeTasks tasks = new();
     readonly FakeProcesses processes = new();
-    readonly InstallationReleaseClock time = new(Make.T0);
+    InstallationReleaseClock time = new(Make.T0);
     // The host manager's start and stop timeouts, on a clock that never moves: they wait for the
     // fake host however slow the runner, as HostManagerTests' held stop does (#425). On the wall
     // clock a stall like #909's 7.4 s ran a 2 s stop or 5 s start out with the host on its way.

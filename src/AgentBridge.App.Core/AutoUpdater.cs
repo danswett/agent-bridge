@@ -255,6 +255,7 @@ public sealed class AutoUpdater
     // A committed departure is single-use. After an interrupted install, only the ordinary idle
     // path may retry, still bound to the signed release and original expiry.
     string? interruptedDeparture;
+    DateTimeOffset? interruptedRetryAt;
 
     // How long an Update now waits for a Codex usage check on the host to end (#238, settled Q5):
     // HostManager.ProbeWait, the wait every install gives one.
@@ -308,8 +309,19 @@ public sealed class AutoUpdater
     void Resume()
     {
         var p = prefs();
-        if (p.UpdateInstallAsked is null && p.UpdateCheckAsked is null) { return; }
-        save(p with { UpdateInstallAsked = null, UpdateCheckAsked = null });
+        if (p.UpdateDeparture is { Terms: { } terms } recovery && recovery.Request == p.UpdateInstallAsked
+            && p.UpdateTaken?.Contains(recovery.Request) == true && p.LastUpdate?.Request != recovery.Request && !p.UpdateHandedOver)
+        {
+            (installRequest, installNow, installBy, interruptedDeparture) = (recovery.Request, terms, recovery.By, recovery.Request);
+            checkNow = true;
+            save(p with { UpdateCheckAsked = null });
+            if (p.UpdateCheckAsked is { } check && check != p.LastUpdate?.Request) { Remember(UpdateOutcome.Refused, Restarted, null, check); }
+            if (!DropExpired()) { Expire(terms.Until); }
+            log("update: restoring the interrupted signed departure under its original terms");
+            return;
+        }
+        if (p.UpdateInstallAsked is null && p.UpdateCheckAsked is null && p.UpdateDeparture is null) { return; }
+        save(p with { UpdateInstallAsked = null, UpdateCheckAsked = null, UpdateDeparture = null });
         if (new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request) is { } left)
         {
             log("update: a press taken before the app restarted was not carried out");
@@ -323,7 +335,11 @@ public sealed class AutoUpdater
         string? install, check;
         lock (asks) { (install, check) = (installRequest, checkRequest); }
         var p = prefs();
-        if (p.UpdateInstallAsked != install || p.UpdateCheckAsked != check) { save(p with { UpdateInstallAsked = install, UpdateCheckAsked = check }); }
+        var departure = p.UpdateDeparture?.Request == install ? p.UpdateDeparture : null;
+        if (p.UpdateInstallAsked != install || p.UpdateCheckAsked != check || p.UpdateDeparture != departure)
+        {
+            save(p with { UpdateInstallAsked = install, UpdateCheckAsked = check, UpdateDeparture = departure });
+        }
     }
 
     // The release found and downloaded, waiting for a person to install it.
@@ -973,6 +989,7 @@ public sealed class AutoUpdater
             if (why is not null && Chosen(why) && Asked(UpdateAskKind.Check) is null) { Refused(why); idleSince = null; Changed(); return; }
             var now = time.GetUtcNow();
             Due(now);
+            if (interruptedRetryAt is { } retryInterrupted && now < retryInterrupted) { return; }
             // Held off by the feed's rate limit: due at the hold's end, however recently a press was
             // answered with it, and the hold over then (rateLimited still doubles the next one);
             // otherwise every CheckEvery.
@@ -1670,6 +1687,10 @@ public sealed class AutoUpdater
         switch (left.Outcome)
         {
             case UpdateDepartOutcome.Committed:
+                lock (asks)
+                {
+                    if (installRequest == request) { save(prefs() with { UpdateDeparture = new(request, terms, by) }); }
+                }
                 var accept = terms.Accept;
                 log($"update now: pressed on {by ?? "another device"}, going over {(accept is null ? "nothing busy" : $"{accept.Working} with a turn running and {accept.Waiting} with a question or approval waiting{(accept.Unknown == true ? ", with sessions not yet reported" : "")}")}");
                 // The host left for this press: it is the one installed and answered, even should
@@ -1713,6 +1734,7 @@ public sealed class AutoUpdater
     void RetryInterrupted(OperationCanceledException error)
     {
         checkNow = true;
+        interruptedRetryAt = time.GetUtcNow() + CheckAgainAfter;
         (lastCheckAt, lastCheckFailed) = (null, null);
         log($"auto-update: {Interrupted}: {error.Message} (reason=interrupted)");
         Changed();
@@ -1978,6 +2000,9 @@ public sealed class AutoUpdater
         // the install and handing it over): no install was attempted, so there is nothing to tell
         // the person (Creative on #1181), only the log and the devices.
         var aborted = !took && !handedOver;
+        var resumeDeparture = aborted && prefs().UpdateDeparture is { Terms: { } } recovery
+            && recovery.Request == prefs().UpdateRequest && recovery.Request == prefs().UpdateInstallAsked
+            && prefs().UpdateTaken?.Contains(recovery.Request) == true;
         save(prefs() with
         {
             UpdatedFrom = null,
@@ -1987,7 +2012,7 @@ public sealed class AutoUpdater
             UpdateHandedOver = false,
             UpdateReturned = took && handedOver && now is { } target && target == attempted
                 ? UpdateProtocol.Fit(new UpdateState { Back = new UpdateBack(from, target, prefs().UpdateRequest, at) }).Back : null,
-            LastUpdate = new UpdateResult
+            LastUpdate = resumeDeparture ? prefs().LastUpdate : new UpdateResult
             {
                 Outcome = took ? UpdateOutcome.Updated : UpdateOutcome.Failed,
                 From = from,

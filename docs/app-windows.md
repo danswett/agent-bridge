@@ -979,12 +979,13 @@ controls consume that same contract; this extraction does not disable or remove 
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
     and says nothing went wrong. Only that explicit local response is logged as an owner
     cancellation; an internal interruption or a bare `not now` reason never proves one.
-    Declining also ends the device press that this restart was answering, not a newer press.
+    Declining also ends the device press (including a signed Update now) that this restart was answering, not a newer press.
     An internally cancelled check, download or pre-handoff install keeps its accepted request
-    in preferences and retries on a later tick without a new press or failure backoff.
+    in preferences and retries after at least a minute without a new press or failure backoff.
     HTTP timeouts remain reported failures, not internal cancellations.
     Signed presses retain their original expiry and every install rechecks the existing gates.
-    If an install was interrupted after a committed signed departure, its consumed departure is
+    If an install was interrupted after a committed signed departure, that stage and its original
+    signed terms survive app restart in preferences. Its consumed departure is
     never sent again: recovery waits for the ordinary idle-install checks, without extending the
     signed lifetime or interrupting newly busy sessions.
     After Restart to update is chosen, another profile running from
