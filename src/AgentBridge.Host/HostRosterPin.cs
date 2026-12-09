@@ -88,16 +88,16 @@ public sealed partial class HostRosterReader
 
         // Validate independently before offering anything to the retained, probation-bearing reader.
         if (CommitFrontier(relay, out var result) is { } issue) { return Failure(issue); }
+        var committed = relay with { Entries = [.. result.Verifier!.Graph.Nodes.Where(n => result.Verifier.Holds(n.Hash)).Select(n => n.Entry.Canonical())] };
         if (Verified is not null)
         {
             // Fresh refusals already count evidence that the retained replay calls a duplicate.
             var evidenceDuplicates = result.Verifier!.Graph.Nodes.Count(n => n.Evidence && Verified.Holds(n.Hash));
-            var committed = relay with { Entries = [.. result.Verifier!.Graph.Nodes.Where(n => result.Verifier.Holds(n.Hash)).Select(n => n.Entry.Canonical())] };
             var check = HostRoster.Read(committed, account, clock, Verified).Check;
             return check with { Entries = result.Check.Entries, Duplicate = check.Duplicate + result.Check.Duplicate - evidenceDuplicates,
                 Refused = result.Check.Refused, Unreadable = result.Check.Unreadable, Reasons = result.Check.Reasons };
         }
-        Verified = result.Verifier;
+        Verified = HostRoster.Read(committed, account, clock).Verifier;
         return result.Check;
     }
 

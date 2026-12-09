@@ -166,15 +166,15 @@ public sealed class HostRosterFrontierTests : IDisposable
     }
 
     [Theory]
-    [InlineData(5)]
-    [InlineData(96)]
-    public void Concurrent_removals_persist_every_head_and_cannot_be_omitted_after_restart(int count)
+    [InlineData(5, false)]
+    [InlineData(96, true)]
+    public void Concurrent_removals_persist_every_head_and_cannot_be_omitted_after_restart(int count, bool initiallyRefused)
     {
         var reader = Reader();
-        Assert.Equal("verified", Update(reader, "G", "B"));
-        Assert.True(reader.Verified!.State.Active.ContainsKey(w.Id("B")));
+        if (!initiallyRefused) { Assert.Equal("verified", Update(reader, "G", "B")); }
         for (var i = 0; i <= RosterVerifier.RenamesPerAdd; i++) { w.Rename($"N{i}", "B", "B", w.Labels[^1], $"B {i}"); }
         Assert.Equal("verified", Update(reader, [.. w.Labels]));
+        Assert.True(reader.Verified!.State.Active.ContainsKey(w.Id("B")));
         var withoutRefused = w.Labels.Where(l => l != $"N{RosterVerifier.RenamesPerAdd}").ToArray();
         Assert.Equal("verified", Update(reader, withoutRefused));
         var restarted = Reader();
