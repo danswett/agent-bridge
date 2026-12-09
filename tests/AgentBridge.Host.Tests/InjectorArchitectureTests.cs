@@ -12,6 +12,18 @@ public sealed class InjectorArchitectureTests
     const BindingFlags Declared = BindingFlags.Public | BindingFlags.NonPublic |
         BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly;
 
+    static readonly MethodInfo PlanInjection = typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.InjectAsync),
+        [typeof(int), typeof(KeyPlan), typeof(CancellationToken)])!;
+
+    static readonly MethodInfo[] ReadOnly =
+    [
+        typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.ReadScreenAsync), [typeof(int), typeof(CancellationToken)])!,
+        typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.WidenAsync),
+            [typeof(int), typeof(DateTimeOffset), typeof(int), typeof(CancellationToken)])!,
+        typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.SizeForLaunchAsync),
+            [typeof(int), typeof(DateTimeOffset), typeof(int), typeof(CancellationToken)])!,
+    ];
+
     // Ratchet counts down as calls disappear; never grow these budgets to admit a new path.
     static readonly (string Caller, int Sites, string Removal)[] KnownOffenders =
     [
@@ -81,7 +93,26 @@ public sealed class InjectorArchitectureTests
 
     [Fact]
     public void Reading_a_screen_does_not_count_as_typing()
-        => Assert.Empty(InjectionCalls(typeof(FakeScreenReader)));
+        => Assert.Empty(TypesWithin(typeof(FakeScreenReader)).SelectMany(InjectionCalls));
+
+    [Theory]
+    [InlineData(typeof(GateTrackedInjector), nameof(IConsoleInjector.InjectAsync))]
+    [InlineData(typeof(StopService), "EndProcessAsync")]
+    public void Exempt_callers_cannot_switch_to_a_string_typing_api(Type owner, string method)
+    {
+        var call = Assert.Single(InjectionCalls(typeof(FakeStringApiOffender)));
+        Assert.Empty(PlanSources(TypesWithin(typeof(FakeStringApiOffender))));
+        // Retain the fixture's real IL target but place it at each exempt production caller.
+        call = call with { Caller = owner.GetMethod(method, Declared)! };
+        Assert.Single(Unexpected([call]));
+    }
+
+    [Theory]
+    [InlineData(nameof(IConsoleInjector.ReadScreenAsync))]
+    [InlineData(nameof(IConsoleInjector.WidenAsync))]
+    [InlineData(nameof(IConsoleInjector.SizeForLaunchAsync))]
+    public void A_typing_overload_cannot_inherit_a_read_only_exemption(string method) =>
+        Assert.Single(InjectionCalls(typeof(FakeReadOnlyOverloads)), call => call.Method == method);
 
     [Fact]
     public void The_legacy_body_callers_are_rejected_without_their_temporary_allowances()
@@ -98,6 +129,7 @@ public sealed class InjectorArchitectureTests
         var types = TypesWithin(typeof(GateTrackedInjector)).ToArray();
         var call = Assert.Single(types.SelectMany(InjectionCalls));
         Assert.Equal(nameof(IConsoleInjector.InjectAsync), call.Method);
+        Assert.Equal(PlanInjection, call.Target);
         Assert.Empty(PlanSources(types, trackingWrapper: true));
     }
 
@@ -112,6 +144,7 @@ public sealed class InjectorArchitectureTests
         var calls = TypesWithin(typeof(StopService)).SelectMany(InjectionCalls).ToArray();
         Assert.Single(calls);
         Assert.Equal("EndProcessAsync", calls[0].Method);
+        Assert.Equal(PlanInjection, calls[0].Target);
         Assert.Empty(PlanSources(TypesWithin(typeof(StopService))));
     }
 
@@ -167,8 +200,9 @@ public sealed class InjectorArchitectureTests
             if (allowKnown && KnownOffenders.Any(entry => entry.Sites > 0 && LegacyOwner(call, entry.Caller))) { continue; }
             if (call.Owner.Assembly == typeof(HostSettings).Assembly &&
                 call.Owner.FullName == "AgentBridge.Host.CopilotDoorbellComposer") { continue; }
-            if (call.Owner == typeof(GateTrackedInjector) && call.Method == nameof(IConsoleInjector.InjectAsync)) { continue; }
-            if (call.Owner == typeof(StopService) && call.Method == "EndProcessAsync") { continue; }
+            if (call.Target == PlanInjection &&
+                (call.Owner == typeof(GateTrackedInjector) && call.Method == nameof(IConsoleInjector.InjectAsync) ||
+                 call.Owner == typeof(StopService) && call.Method == "EndProcessAsync")) { continue; }
             yield return call.ToString();
         }
     }
@@ -199,11 +233,22 @@ public sealed class InjectorArchitectureTests
             foreach (var (offset, member) in Members(method))
             {
                 if (member is MethodInfo { IsPublic: true } target &&
-                    target.Name is not (nameof(IConsoleInjector.ReadScreenAsync) or nameof(IConsoleInjector.WidenAsync) or
-                        nameof(IConsoleInjector.SizeForLaunchAsync)) &&
-                    target.DeclaringType is { } owner && typeof(IConsoleInjector).IsAssignableFrom(owner))
+                    target.DeclaringType is { } owner && typeof(IConsoleInjector).IsAssignableFrom(owner) &&
+                    !IsReadOnly(target, owner))
                 { yield return new(method, target, offset); }
             }
+    }
+
+    static bool IsReadOnly(MethodInfo target, Type owner)
+    {
+        if (ReadOnly.Contains(target)) { return true; }
+        if (owner.IsInterface) { return false; }
+        var map = owner.GetInterfaceMap(typeof(IConsoleInjector));
+        for (var index = 0; index < map.InterfaceMethods.Length; index++)
+        {
+            if (map.TargetMethods[index] == target && ReadOnly.Contains(map.InterfaceMethods[index])) { return true; }
+        }
+        return false;
     }
 
     static IEnumerable<(int Offset, MemberInfo Member)> Members(MethodBase method)
@@ -290,6 +335,28 @@ public sealed class InjectorArchitectureTests
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException("IL-only fixture");
         public Task<InjectionResult> PasteBody(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+        public Task<InjectionResult> PasteBody(string body) => throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<InjectionResult> ReadScreenAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+        public Task<InjectionResult> WidenAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+        public Task<InjectionResult> SizeForLaunchAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+    }
+
+    sealed class FakeStringApiOffender
+    {
+        public static Task<InjectionResult> Type(FakeNewInjector injector, string body) => injector.PasteBody(body);
+    }
+
+    sealed class FakeReadOnlyOverloads
+    {
+        public static Task<InjectionResult> ReadScreenAsync(FakeNewInjector injector, KeyPlan plan) => injector.ReadScreenAsync(plan);
+        public static Task<InjectionResult> WidenAsync(FakeNewInjector injector, KeyPlan plan) => injector.WidenAsync(plan);
+        public static Task<InjectionResult> SizeForLaunchAsync(FakeNewInjector injector, KeyPlan plan) => injector.SizeForLaunchAsync(plan);
     }
 
     static class Lookalikes
@@ -303,7 +370,15 @@ public sealed class InjectorArchitectureTests
 
     sealed class FakeScreenReader
     {
-        public static Task<ConsoleScreen> Read(IConsoleInjector injector) => injector.ReadScreenAsync(1);
+        public static void Read(IConsoleInjector injector, FakeNewInjector concrete)
+        {
+            _ = injector.ReadScreenAsync(1);
+            _ = injector.WidenAsync(1, default, 120);
+            _ = injector.SizeForLaunchAsync(1, default, 120);
+            _ = concrete.ReadScreenAsync(1);
+            _ = concrete.WidenAsync(1, default, 120);
+            _ = concrete.SizeForLaunchAsync(1, default, 120);
+        }
     }
 
     sealed class FakeStopParameter
