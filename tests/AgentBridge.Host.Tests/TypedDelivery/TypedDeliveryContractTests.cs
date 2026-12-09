@@ -231,7 +231,10 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.None, true)]
-    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized)
+    // #6176 review P1: with claudeBusyQueue on, an Ask Claude keeps the per-chunk checks and the pinned final Enter.
+    [InlineData(AgentKind.Claude, ComposerFault.None, false, true)]
+    [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false, true)]
+    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized, bool busyQueue = false)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -245,7 +248,8 @@ public sealed class TypedDeliveryContractTests
         launches.Launched(id, new LaunchedWith { Agent = agent == AgentKind.Claude ? "claude" : "copilot", Permissions = LaunchProtocol.Ask });
         var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
             { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
-            fixture.Time, _ => () => true, () => "acct") { EmptyComposerOnly = LiteComposition.StrictComposer(launches) };
+            fixture.Time, _ => () => true, () => "acct") { EmptyComposerOnly = LiteComposition.StrictComposer(launches),
+            ClaudeBusyQueue = () => busyQueue, BusyStore = busyQueue ? new BusyQueueStore(fixture.Time) : null };
         var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
         Task<LiteDelivery> Send(string text, string request) => deliver.DeliverAsync(new(new EnvelopeBody(request, "acct", "g", [],
             sender, new AgentChain("root", 0, null, 0, 1, []),

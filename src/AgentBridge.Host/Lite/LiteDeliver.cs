@@ -187,7 +187,8 @@ public sealed class LiteDeliver(
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        var emptyBox = busyQueue || EmptyOnly(id);
+        var strict = EmptyOnly(id);
+        var emptyBox = busyQueue || strict;
         var composer = await ComposerAsync(session, pid, busyQueue, emptyBox, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
@@ -232,7 +233,8 @@ public sealed class LiteDeliver(
         var keysWent = false;
         // Empty-box-only Claude and Copilot sends (#6159) take the guarded handoff, as the lane does: the complete composer
         // is verified after pasting and pinned to Enter, so a person's edit is never submitted. A handoff needs StillCurrent.
-        var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && !busyQueue;
+        // An empty-box-only Claude keeps the handoff under the busy queue too (#6176 review P1); RequireIdle stays off there.
+        var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             HandoffText = handoff ? () => safe : null,

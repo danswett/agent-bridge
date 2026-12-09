@@ -173,7 +173,8 @@ public sealed class LiteLaunchLogTests : IDisposable
         Assert.True(resumedFence());
         Assert.False(oldFence());
         Assert.Equal(mode, launches.PermissionsOf(Id));
-        Assert.Equal(mode == LaunchProtocol.AllowAll, (await All(launches, settings)).Allowed);
+        // An ask launch receives under the same grants as allow-all (#6159).
+        Assert.True((await All(launches, settings)).Allowed);
         ended = true; launches.Prune();
         Assert.Null(Reopen().Capture(resumed));
         Assert.Equal(mode, Reopen().PermissionsOf(Id));
