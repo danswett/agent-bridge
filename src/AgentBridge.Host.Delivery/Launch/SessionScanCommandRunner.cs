@@ -9,7 +9,7 @@ public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider?
     readonly Action<string> log = log ?? (_ => { });
     readonly object gate = new();
     readonly Dictionary<(string Program, string Directory), DateTimeOffset> retryAfter = [];
-    static readonly TimeSpan Budget = TimeSpan.FromSeconds(20), Backoff = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan Backoff = TimeSpan.FromMinutes(5), Budget = TimeSpan.FromSeconds(20);
     static readonly CommandResult Skipped = new(false, false, -1, "");
     Task<CommandResult>? active, command;
     (string Program, string Directory) activeKey;
@@ -64,17 +64,10 @@ public sealed class SessionScanCommandRunner(ICommandRunner inner, TimeProvider?
             result = Skipped;
         }
         var valid = result.Ran && !result.TimedOut && result.ExitCode == 0;
-        if (valid)
-        {
-            try { AgencyCatalog.ParseSessions(result.Output); }
-            catch (JsonException) { valid = false; }
-        }
-        if (!valid)
-        {
-            lock (gate) { retryAfter[key] = time.GetUtcNow() + Backoff; }
-            log($"launch.options: sessions scan failure backoff for 300 s (command limit {budget.TotalMilliseconds:0} ms); retaining the last good catalog");
-        }
-        else { lock (gate) { retryAfter.Remove(key); } }
+        try { if (valid) { AgencyCatalog.ParseSessions(result.Output); } }
+        catch (JsonException) { valid = false; }
+        lock (gate) { if (valid) { retryAfter.Remove(key); } else { retryAfter[key] = time.GetUtcNow() + Backoff; } }
+        if (!valid) { log($"launch.options: sessions scan failure backoff for 300 s (command limit {budget.TotalMilliseconds:0} ms); retaining the last good catalog"); }
         return result;
     }
 }
