@@ -347,7 +347,11 @@ public class ConsoleGateTests
     [InlineData(2)]
     [InlineData(1, true)]
     [InlineData(2, true)]
-    public async Task Spinner_only_redraws_do_not_stop_either_write_but_unsafe_modes_do(int changedWrite, bool unsafeMode = false)
+    [InlineData(2, false, "! hello gate", false)]
+    [InlineData(2, false, "!", false)]
+    [InlineData(2, false, "hello ! gate")]
+    public async Task Spinner_redraws_are_safe_but_unsafe_modes_and_pending_shell_prefixes_block_writes(int changedWrite,
+        bool unsafeMode = false, string text = "hello gate", bool submitAllowed = true)
     {
         var tick = false;
         var console = new FakeConsole { Render = (_, text) =>
@@ -359,11 +363,10 @@ public class ConsoleGateTests
         } };
         var writes = 0;
         console.BeforeInject = () => { if (++writes == changedWrite) { tick = true; } };
-        Assert.Equal(!unsafeMode ? InjectionStatus.Typed : changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted,
-            (await new GateSession(AgentKind.Copilot, 42, console).SendAsync("hello gate")).Status);
-        Assert.Equal(!unsafeMode, console.Submitted.Contains(42));
+        Assert.Equal(!unsafeMode && submitAllowed ? InjectionStatus.Typed : changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted,
+            (await new GateSession(AgentKind.Copilot, 42, console).SendAsync(text)).Status);
+        Assert.Equal(!unsafeMode && submitAllowed, console.Submitted.Contains(42));
     }
-
     [Theory]
     [InlineData("")]
     [InlineData("\u00a0")]
@@ -374,7 +377,6 @@ public class ConsoleGateTests
         Assert.False((await session.InputBoxEmptyAsync()).Pass);
         Assert.False((await session.SubmittedAsync("hello gate")).Pass);
     }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -389,9 +391,7 @@ public class ConsoleGateTests
                 2 => Claude(sent is null || stuck ? "" : "> " + sent, stuck ? sent ?? "" : ""),
                 _ => Codex(sent is null ? "" : "› " + sent),
             })];
-
         var outcome = await Harness(Azure(Marker()), starter, console).SelfTestAsync(Commands, TimeSpan.FromMilliseconds(stuck ? 50 : 5000), CancellationToken.None);
-
         Assert.Equal(stuck ? Verdict.Fail : Verdict.Pass, outcome.Verdict);
         if (stuck) { Assert.Equal("1 of 3 agents failed: Claude", outcome.Detail); }
         Assert.DoesNotContain("console gate self-test", JsonSerializer.Serialize(outcome));
@@ -401,7 +401,6 @@ public class ConsoleGateTests
         Assert.All(console.Sent, s => Assert.False(s.Plan.Sends[0].Text.Length > 0 && s.Plan.Sends[0].Submit != SubmitKey.None));
         Assert.Equal([1, 2, 3], starter.Stopped);
     }
-
     [Theory]
     [InlineData("screen")]
     [InlineData("send")]

@@ -139,6 +139,7 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
             [
                 new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
                 new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+                new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                 .. CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)) ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
                 new(footer + 1, ScreenCheck.BlankFrom, []),
             ]);

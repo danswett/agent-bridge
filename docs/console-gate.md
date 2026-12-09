@@ -45,7 +45,7 @@ diagnostic and row count, never screen rows, box text, or provider error message
 `SendAsync` rereads the certified empty composer, uses the host's surrogate-safe 100-unit/40-ms
 Claude chunks with per-chunk screen checks, and verifies the entire paste before a separate submit.
 Each worker write pins the composer; Copilot footer/mode checks allow spinner animation, while changed drafts,
-dialogs and modes refuse without further keys. Control characters become spaces, as in host replies.
+dialogs, modes and pending shell prefixes refuse without further keys. Control characters become spaces, as in host replies.
 A complete paste may wrap and contain dialog-like words, including with Codex's status-only footer.
 Dialogs outside the paste and incomplete pastes still refuse without submitting or clearing it.
 The injector folder must contain the matching `agent-bridge-host.exe` with its session-long,
