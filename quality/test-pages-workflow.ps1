@@ -54,20 +54,23 @@ $savedExit = $global:LASTEXITCODE
 function Test-PagesCi([int[]]$exits) {
     $state = @{ Index = 0; Files = @() }
     function pwsh {
-        if ($args.Count -ne 3 -or $args[0] -ne '-NoProfile' -or $args[1] -ne '-File' -or $state.Index -ge 1) { throw 'unexpected CI test command' }
+        if ($args.Count -ne 3 -or $args[0] -ne '-NoProfile' -or $args[1] -ne '-File' -or $state.Index -ge 2) { throw 'unexpected CI test command' }
         $state.Files += "$($args[2])"
         $global:LASTEXITCODE = $exits[$state.Index]; $state.Index++
     }
     $global:LASTEXITCODE = 0
     & $ciStep
     $code = $LASTEXITCODE
-    Require (($state.Files -join ',') -ceq 'quality/test-pages-workflow.ps1') 'CI must execute the combined Pages suite'
-    Require (($code -ne 0) -eq ($exits[0] -ne 0)) "CI must preserve the Pages suite failure ($($exits -join '/'))"
+    Require (($state.Files -join ',') -ceq 'quality/test-pages-workflow.ps1,quality/test-pages-gate.ps1') 'CI must execute both the combined and retained Pages suites even when one fails'
+    Require (($code -ne 0) -eq ($exits -contains 1)) "CI must preserve either Pages suite failure ($($exits -join '/'))"
     Write-Host "CI Pages suite exits $($exits -join '/') => $code"
 }
 try {
-    Set-Content -LiteralPath $ciStep -Value ($ciBlock.Groups[1].Value -replace '(?m)^          ', '')
-    foreach ($code in @(0, 1)) { Test-PagesCi @($code) }
+    # A mocked child exit must not disguise a CI step that falls through without failing.
+    Set-Content -LiteralPath $ciStep -Value (($ciBlock.Groups[1].Value -replace '(?m)^          ', '') + "`n`$global:LASTEXITCODE = 0")
+    Test-PagesCi @(0, 0)
+    Test-PagesCi @(1, 0)
+    Test-PagesCi @(0, 1)
 } finally {
     Remove-Item -LiteralPath $ciStep
     $global:LASTEXITCODE = $savedExit
