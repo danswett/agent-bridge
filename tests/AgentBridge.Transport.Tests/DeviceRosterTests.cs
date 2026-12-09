@@ -218,7 +218,7 @@ public class DeviceRosterTests
         throw new InvalidOperationException("Could not construct an exact-size signed entry");
     }
 
-    static async Task<(World World, MemoryRosterStore Store, DeviceRoster Roster, Entry Parent)> FullOrdinaryLog(string account = RosterFixture.Account, bool child = false)
+    static async Task<(World World, MemoryRosterStore Store, DeviceRoster Roster, Entry Parent, IReadOnlyList<string> Before)> FullOrdinaryLog(string account = RosterFixture.Account, bool child = false)
     {
         var w = new World { AccountId = account };
         w.Genesis();
@@ -238,12 +238,23 @@ public class DeviceRosterTests
                 Assert.Equal("cap", result.Reason);
                 var stored = (await store.ReadAsync(store.Names.Single(), default))!;
                 Assert.InRange(stored.Body.Length, 105 * 1024, 116 * 1024);
-                return (w, store, roster, parent);
+                return (w, store, roster, parent, (await roster.GetAsync(w.AccountId))!.Entries);
             }
             Assert.Equal("accepted", result.Verdict);
             parent = entry;
         }
         throw new InvalidOperationException("Ordinary entries never reached their storage cap");
+    }
+
+    static (List<string> Entries, Entry Last) UnstoredAncestors(World w, Entry parent, int count)
+    {
+        var entries = new List<string>();
+        for (var i = 0; i < count; i++)
+        {
+            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
+            entries.Add(parent.Canonical());
+        }
+        return (entries, parent);
     }
 
     [Theory]
@@ -253,8 +264,7 @@ public class DeviceRosterTests
     [InlineData("valid")]
     public async Task Storage_cap_ancestors_obey_evidence_rules_and_remain_evidence_after_replay(string kind)
     {
-        var (w, store, roster, parent) = await FullOrdinaryLog(child: true);
-        var before = (await roster.GetAsync(w.AccountId))!.Entries;
+        var (w, store, roster, parent, before) = await FullOrdinaryLog(child: true);
         var template = kind switch
         {
             "outside" => w.Add("ancestor", "G", "Outside", "+F"),
@@ -292,10 +302,8 @@ public class DeviceRosterTests
         Assert.Equal(DeviceRoster.Admission.Approved, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("F")));
         if (kind == "valid")
         {
-            var name = store.Names.Single();
-            var persisted = (await store.ReadAsync(name, default))!;
+            var persisted = (await store.ReadAsync(store.Names.Single(), default))!;
             Assert.Throws<InvalidOperationException>(() => LegacyRewrite(persisted, w.AccountId));
-            Assert.Equal(persisted.Body, (await store.ReadAsync(name, default))!.Body);
             Assert.Equal(DeviceRoster.Admission.Pending, await Make(w, store).AdmissionAsync(w.AccountId, w.Id("N")));
         }
     }
@@ -306,7 +314,7 @@ public class DeviceRosterTests
     [InlineData(4)]
     public async Task Maximum_removals_with_unstored_ancestors_reach_the_reserve_over_the_socket(int ancestors)
     {
-        var (w, store, _, parent) = await FullOrdinaryLog("1");
+        var (w, store, _, parent, before) = await FullOrdinaryLog("1");
         await using var relay = await TestRelay.StartAsync(o =>
         {
             o.TokenKey = Convert.ToBase64String(new byte[32]);
@@ -314,14 +322,8 @@ public class DeviceRosterTests
             o.Roster.Time = new FakeTimeProvider(DateTimeOffset.UnixEpoch + w.Now);
         });
         var roster = relay.App.Services.GetRequiredService<DeviceRoster>();
-        var before = (await roster.GetAsync(w.AccountId))!.Entries;
-        var entries = new List<string>();
-        for (var i = 0; i < ancestors; i++)
-        {
-            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
-            entries.Add(parent.Canonical());
-        }
-        entries.Add(Sized(w.Remove("remove", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes).Canonical());
+        var (entries, last) = UnstoredAncestors(w, parent, ancestors);
+        entries.Add(Sized(w.Remove("remove", "G", "+H", "+H"), last, Entry.MaxRemoveBytes).Canonical());
         var device = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "client");
         var reply = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         device.Relay.Unhandled += m => { if (m.GetProperty("t").GetString() == "roster-append-result") { reply.TrySetResult(m); } };
@@ -364,28 +366,18 @@ public class DeviceRosterTests
     [InlineData(4)]
     public async Task Removal_is_accepted_when_ordinary_entries_are_refused_with_cap(int ancestors)
     {
-        var (w, store, roster, parent) = await FullOrdinaryLog();
-        var before = (await roster.GetAsync(w.AccountId))!.Entries;
-        var entries = new List<string>
-        {
-            Sized(w.Add("unrelated", "G", "Unrelated", "G"), parent, Entry.MaxBytes).Canonical(),
-        };
-        for (var i = 0; i < ancestors; i++)
-        {
-            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
-            entries.Add(parent.Canonical());
-        }
-        var removal = Sized(w.Remove("remove", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes);
+        var (w, store, roster, parent, before) = await FullOrdinaryLog();
+        var (entries, last) = UnstoredAncestors(w, parent, ancestors);
+        entries.Insert(0, Sized(w.Add("unrelated", "G", "Unrelated", "G"), parent, Entry.MaxBytes).Canonical());
+        var removal = Sized(w.Remove("remove", "G", "+H", "+H"), last, Entry.MaxRemoveBytes);
         entries.Add(removal.Canonical());
         // An ordinary entry after the removal must not roll the revocation back.
         entries.Add(Sized(w.Add("late", "G", "Late", "G"), removal, Entry.MaxBytes).Canonical());
         var results = (await roster.AppendAsync(w.AccountId, entries))!;
-        Assert.Equal("refused", results[0].Verdict);
-        Assert.Equal("cap", results[0].Reason);
+        Assert.Equal(("refused", "cap"), (results[0].Verdict, results[0].Reason));
         Assert.All(results.Skip(1).Take(ancestors), r => { Assert.Equal("accepted", r.Verdict); Assert.Equal("evidence", r.Reason); });
         Assert.Equal(ancestors == 0 ? "accepted" : "quarantined", results[ancestors + 1].Verdict);
-        Assert.Equal("refused", results[^1].Verdict);
-        Assert.Equal("cap", results[^1].Reason);
+        Assert.Equal(("refused", "cap"), (results[^1].Verdict, results[^1].Reason));
         var again = Make(w, store);
         var snapshot = (await again.GetAsync(w.AccountId))!;
         Assert.Equal(before.Concat(entries.Skip(1).Take(ancestors + 1)), snapshot.Entries);
@@ -399,15 +391,9 @@ public class DeviceRosterTests
     [Fact]
     public async Task Five_unstored_ancestors_are_refused_explicitly_without_spending_the_reserve()
     {
-        var (w, store, roster, parent) = await FullOrdinaryLog();
-        var before = (await roster.GetAsync(w.AccountId))!.Entries;
-        var entries = new List<string>();
-        for (var i = 0; i < 5; i++)
-        {
-            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
-            entries.Add(parent.Canonical());
-        }
-        entries.Add(Sized(w.Remove("remove", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes).Canonical());
+        var (w, store, roster, parent, before) = await FullOrdinaryLog();
+        var (entries, last) = UnstoredAncestors(w, parent, 5);
+        entries.Add(Sized(w.Remove("remove", "G", "+H", "+H"), last, Entry.MaxRemoveBytes).Canonical());
         var results = (await roster.AppendAsync(w.AccountId, entries))!;
         Assert.All(results, r => Assert.Equal("refused", r.Verdict));
         Assert.Equal("removal-ancestry", results[^1].Reason);
@@ -419,14 +405,9 @@ public class DeviceRosterTests
     [Fact]
     public async Task A_retried_removal_updates_its_original_result_when_its_ancestors_are_persisted()
     {
-        var (w, store, roster, parent) = await FullOrdinaryLog();
-        var entries = new List<string>();
-        for (var i = 0; i < 5; i++)
-        {
-            parent = Sized(w.Rename($"e{i}", "H", "+H", "+H", $"e{i}"), parent, Entry.MaxBytes);
-            entries.Add(parent.Canonical());
-        }
-        var retry = Sized(w.Remove("retry", "G", "+H", "+H"), parent, Entry.MaxBytes);
+        var (w, store, roster, parent, _) = await FullOrdinaryLog();
+        var (entries, last) = UnstoredAncestors(w, parent, 5);
+        var retry = Sized(w.Remove("retry", "G", "+H", "+H"), last, Entry.MaxBytes);
         var persist = Sized(w.Remove("persist", "G", "+H", "+H"),
             Entry.Parse(System.Text.Encoding.UTF8.GetBytes(entries[3])), Entry.MaxBytes);
         var results = (await roster.AppendAsync(w.AccountId,
@@ -478,13 +459,12 @@ public class DeviceRosterTests
     [Fact]
     public async Task A_removal_exceeding_the_hard_cap_does_not_roll_back_an_earlier_removal()
     {
-        var (w, store, roster, parent) = await FullOrdinaryLog();
+        var (w, store, roster, parent, _) = await FullOrdinaryLog();
         var first = Sized(w.Remove("first", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes);
         var second = Sized(w.Remove("second", "G", "+H", "+H"), parent, Entry.MaxRemoveBytes);
         var results = (await roster.AppendAsync(w.AccountId, [first.Canonical(), second.Canonical()]))!;
         Assert.Equal("accepted", results[0].Verdict);
-        Assert.Equal("refused", results[1].Verdict);
-        Assert.Equal("cap", results[1].Reason);
+        Assert.Equal(("refused", "cap"), (results[1].Verdict, results[1].Reason));
         var again = Make(w, store);
         Assert.Equal(first.Canonical(), (await again.GetAsync(w.AccountId))!.Entries[^1]);
         Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G")));
@@ -523,8 +503,7 @@ public class DeviceRosterTests
         else
         {
             Assert.Equal("budget", results[0].Reason);
-            Assert.Equal("refused", results[1].Verdict);
-            Assert.Equal("removal-ancestry", results[1].Reason);
+            Assert.Equal(("refused", "removal-ancestry"), (results[1].Verdict, results[1].Reason));
             Assert.Equal(before, (await Make(w, store).GetAsync(w.AccountId))!.Entries);
         }
     }
@@ -548,7 +527,8 @@ public class DeviceRosterTests
     public async Task A_malformed_stored_log_reads_and_appends_as_unavailable_without_throwing()
     {
         var w = Scenario();
-        foreach (var bad in new[] { "not json", "{\"v\":1,\"generation\":\"x\",\"entries\":null}", "null" })
+        foreach (var bad in new[] { "not json", "{\"v\":1,\"generation\":\"x\",\"entries\":null}", "null",
+            "{\"v\":1,\"generation\":\"x\",\"entries\":[],\"evidence\":[{\"before\":0,\"entry\":\"x\"}]}" })
         {
             var store = new MemoryRosterStore();
             var roster = Make(w, store);
@@ -608,6 +588,7 @@ public class DeviceRosterTests
         var stored = (await store.ReadAsync(name, default))!;
         await store.WriteAsync(name, LegacyRewrite(stored, w.AccountId), stored.ETag, default);
         var again = Make(w, store);
+        Assert.Equal(["duplicate", "duplicate", "refused"], (await again.AppendAsync(w.AccountId, [Wire(w, "G"), Wire(w, "addB"), "not an entry"]))!.Select(r => r.Verdict));
         Assert.Equal(2, (await again.GetAsync(RosterFixture.Account))!.Entries.Count);
     }
 }
