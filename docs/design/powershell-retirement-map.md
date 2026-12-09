@@ -109,6 +109,11 @@ Execution/evidence group: `efficiency-active-session.ps1`,
 `product-test-retry.ps1`, `product-test-shards.ps1`, `run.ps1`,
 `stage-ci-diagnostics.ps1`, `stage-test-results.ps1`, `watchdog.ps1`.
 
+Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
+`ci.yml`, reusing `trx-sanitize`. The staging scripts and regression remain for
+`app-full.yml`; that caller cutover and deletion are tracked in
+[6299](https://github.com/danswett/agent-bridge/issues/6299).
+
 Regression group: `efficiency-active-session.Tests.ps1`,
 `test-ci-diagnostics.ps1`, `test-ci-speed.ps1`, `test-halts-upload.ps1`,
 `test-main-red.ps1`, `test-merge-rule-backstop.ps1`,
