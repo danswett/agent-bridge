@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
@@ -35,10 +37,18 @@ static partial class CachePolicy
 
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
-    [GeneratedRegex(@"\bdotnet(?:\.exe)?['""]?(?:\s+|[\\`])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex DotnetCommand();
-    [GeneratedRegex(@"\Adotnet tools/AgentBridge\.Quality/bin/Release/net10\.0/agent-bridge-quality\.dll (?:check|silent-revert|plan)(?:\s+(?:[A-Za-z0-9_./:@^$=,-]+|""[A-Za-z0-9_./:@^$=,-]+""))*\z")]
-    private static partial Regex PrebuiltQualityCommand();
+    // Pin shell + complete script, not a shell parser: an executable can come from a variable or environment.
+    // ci.yml plan changes must deliberately re-review this no-build-server contract before updating a fingerprint.
+    static readonly HashSet<string> PlanningScripts = [
+        "62843BAD2B913C0A49CA2FCAEDD0A8CD4A80F63A7A9D0375FBED77102C9385BA", // Manual admission
+        "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
+        "D707CE4D2557A4C8F8B6211A6B3CA3B33323E6E2CFBBA63C93984F7A4F41EBA1", // Mirror bootstrap
+        "229986B6FF025811B0AD23B7767069E72CB5CB5D7F2E2CD31BA7B3D9D3081DAD", // Whole-ring selection
+        "4841A1E2281A537EE0748105880D658F98B69ECC969A1CD6B40365EB194F78FC", // Selector build
+        "7DD4EB9BFEC302F86DE8079E6496BBA4056615A9114605C48BA9DE2EF307FDA1", // Catalog
+        "A514E1F3142F8FC61E7A68F1C6AA16980B3D11AB720E7EBA442CC19FBF0C05DA", // Silent-revert
+        "149BFB7B52A3CD98C939AB6E4D8AEEEC5000EAD7C2C3C8AEF7F2A3737D262974", // Native plan
+    ];
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
     {
@@ -84,7 +94,7 @@ static partial class CachePolicy
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
             // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
             var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
-            if (!(name == "plan" && DisablesBuildServers(steps.Select(s => s.Step)))
+            if (!(name == "plan" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
                 && (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal)))
             {
                 problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan may instead disable build servers on every build");
@@ -93,21 +103,11 @@ static partial class CachePolicy
         return problems;
     }
 
-    // The plan's simple commands only: don't interpret shell syntax or mistake application arguments for SDK flags.
-    // Bare application variables such as $cfg are data; substitutions and member expressions are not.
     static bool DisablesBuildServers(IEnumerable<YamlMappingNode> steps)
     {
-        var commands = steps.SelectMany(s => Run(s).Split('\n')).Where(line => DotnetCommand().IsMatch(line)).ToList();
-        return commands.Count > 0 && commands.All(line =>
-        {
-            // Only literal prebuilt tool calls bypass SDK flag validation; indirect commands fail closed.
-            if (PrebuiltQualityCommand().IsMatch(line.Trim())) { return true; }
-            var sdk = Regex.Split(line, @"\s--\s")[0].Trim();
-            return Regex.IsMatch(sdk, @"\Adotnet (?:build|run|test|publish|pack|restore|clean)\s")
-                && !line.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '(' or ')' or '<' or '>')
-                && !sdk.Any(c => c is '$' or '@') && !Regex.IsMatch(line, @"\$(?![A-Za-z_][A-Za-z0-9_]*(?:\s|$))")
-                && Regex.Split(sdk, @"\s+").Contains("--disable-build-servers", StringComparer.Ordinal);
-        });
+        var scripts = steps.Where(s => Scalar(s, "run") is not null).ToList();
+        return scripts.Count > 0 && scripts.All(s => PlanningScripts.Contains(Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes((Scalar(s, "shell") ?? "") + "\n" + Scalar(s, "run")!.Replace("\r\n", "\n", StringComparison.Ordinal).Trim())))));
     }
 
     // A step, or a local composite action's steps in its place (they run in the job), each with the local action it came from.

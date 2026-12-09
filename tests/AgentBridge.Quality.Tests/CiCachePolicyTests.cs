@@ -1,4 +1,5 @@
 using Xunit;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -55,6 +56,19 @@ public sealed class CiCachePolicyTests
         => CachePolicy.Violations(yaml, path => actions is not null && actions.TryGetValue(path, out var text) ? text : null);
 
     static string Composite(string steps) => "name: x\nruns:\n  using: composite\n  steps:\n" + steps.Replace("\n      ", "\n    ", StringComparison.Ordinal).Replace("      - ", "    - ", StringComparison.Ordinal);
+
+    static string Planning(string? command = null)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var root = (YamlMappingNode)stream.Documents[0].RootNode;
+        var plan = (YamlMappingNode)((YamlMappingNode)root["jobs"])["plan"];
+        root.Children[new YamlScalarNode("jobs")] = new YamlMappingNode { { "plan", plan } };
+        if (command is not null) ((YamlSequenceNode)plan["steps"]).Add(new YamlMappingNode { { "run", command } });
+        using var writer = new StringWriter();
+        stream.Save(writer, false);
+        return writer.ToString();
+    }
 
     // #3831 on the fixed resolver (B421): a job is held to the reused-machine rules whenever its runner may be anything but
     // a known hosted label, including a part of the pool's label set or a label built from pieces.
@@ -169,16 +183,19 @@ public sealed class CiCachePolicyTests
     [Fact]
     public void Planning_can_disable_build_servers_without_stopping_colocated_jobs()
     {
-        var steps = PerJob + "\n      - run: dotnet run --project tools/bootstrap --disable-build-servers -- config --out $cfg\n"
-            + "      - run: dotnet build tools/quality --disable-build-servers\n"
-            + "      - run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check\n"
-            + "      - run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --base $env:BASE @compare\n"
-            + "      - run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --pr \"$PR\" --head HEAD\n";
-        Assert.Empty(Check(Ci("plan", steps, Guarded)));
-        foreach (var command in new[] { "run --project tools/bootstrap", "build tools/quality" })
-            Assert.Contains(Check(Ci("plan", steps.Replace(command + " --disable-build-servers", command, StringComparison.Ordinal), Guarded)),
+        var yaml = Planning();
+        Assert.Empty(Check(yaml));
+        foreach (var command in new[] { "run --project tools/AgentBridge.QualityBootstrap -c Release", "build tools/AgentBridge.Quality -c Release --nologo -v q" })
+            Assert.Contains(Check(yaml.Replace(command + " --disable-build-servers", command, StringComparison.Ordinal)),
                 problem => problem.Contains("build servers", StringComparison.Ordinal));
     }
+
+    [Theory]
+    [InlineData("shell: pwsh", "shell: dotnet run {0}")]
+    [InlineData("name: CI", "defaults: { run: { shell: 'dotnet run {0}' } }\nname: CI")]
+    [InlineData("  plan:", "  plan:\n    defaults: { run: { shell: 'dotnet run {0}' } }")]
+    public void Planning_scripts_cannot_change_shells(string before, string after)
+        => Assert.Contains(Check(Planning().Replace(before, after, StringComparison.Ordinal)), problem => problem.Contains("build servers", StringComparison.Ordinal));
 
     [Theory]
     [InlineData("dotnet.exe build x")]
@@ -200,13 +217,14 @@ public sealed class CiCachePolicyTests
     [InlineData("dotnet run @args --disable-build-servers -- config")]
     [InlineData("dotnet $cmd")]
     [InlineData("dotnet $tool plan")]
+    [InlineData("$d = 'dotnet'\n& $d build x")]
+    [InlineData("& $env:SDK build x")]
+    [InlineData("d=dotnet\n\"$d\" build x")]
     [InlineData("dotnet workload restore")]
     [InlineData("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan; dotnet @buildArgs")]
     public void Every_planning_build_must_be_recognized_even_beside_a_flagged_command(string command)
     {
-        var steps = PerJob + "\n      - run: dotnet build bootstrap --disable-build-servers\n"
-            + "      - run: |\n          " + command.Replace("\n", "\n          ", StringComparison.Ordinal) + "\n";
-        Assert.Contains(Check(Ci("plan", steps, Guarded)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+        Assert.Contains(Check(Planning(command)), problem => problem.Contains("build servers", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -229,8 +247,7 @@ public sealed class CiCachePolicyTests
     [InlineData("dotnet run --project x --disable-build-servers -- config >(dotnet build y)")]
     public void A_comment_application_argument_or_another_command_cannot_disable_build_servers(string command)
     {
-        var steps = PerJob + "\n      - run: |\n          " + command + "\n";
-        Assert.Contains(Check(Ci("plan", steps, Guarded)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+        Assert.Contains(Check(Planning(command)), problem => problem.Contains("build servers", StringComparison.Ordinal));
     }
 
     [Fact]

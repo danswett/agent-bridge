@@ -1419,11 +1419,11 @@ The runner account must resolve `gh` for main planning and Merge rule backstop A
 `ab-ci-smoke.yml` now fails qualification when it is absent. SRE qualifies each reserved runner before enablement.
 Planning builds disable persistent build servers instead of shutting down all build servers under
 the runner account, so a colocated job's compiler is not stopped. The cache-policy guard accepts
-that alternative only for planning's simple, unquoted SDK command lines with `--disable-build-servers`
-before any application arguments on every build entrypoint. Shell execution syntax is rejected across
-the whole line, including after the application-argument separator; plain variable arguments such as
-`$cfg` remain allowed there. Unclassified or indirect `dotnet` calls require cleanup;
-only literal prebuilt Quality DLL calls with simple arguments are exempt from SDK flag validation.
+that alternative only for the reviewed planning scripts, fingerprinted together with their explicit
+shell settings in `CachePolicy.PlanningScripts`. Those scripts disable servers on every SDK build
+entrypoint and invoke only the prebuilt Quality DLL afterwards. New or modified scripts, including
+variable-held executables without literal `dotnet` text, require cleanup until the whole script is
+reviewed and its fingerprint deliberately updated. Line endings and outer whitespace are normalized.
 Other reused jobs still require final cleanup.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
