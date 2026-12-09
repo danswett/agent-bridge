@@ -66,4 +66,26 @@ public sealed partial class DeliveryLaneSchedulerTests
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
+
+    [Fact]
+    public async Task Restart_keeps_the_payload_of_a_legacy_delivered_record_without_terminal_proof()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-body-gc-legacy-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            var saved = Saved(Guid.NewGuid(), "legacy body", new("user"));
+            using var original = new Fake(dispatch: true, store: store);
+            Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true, durable: saved).State);
+            Assert.Equal(LaneResult.HandedOff, await original.Next());
+            // An earlier build wrote Delivered without TerminalHmac and kept the body; replay cannot authenticate that outcome.
+            Assert.True(store.Save(saved));
+            using var restarted = new Fake(original.Records.Select(r => r with { TerminalHmac = null }), dispatch: true, store: store);
+            restarted.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
+            Assert.Equal([saved.Request.ToString("N")], Bins(folder));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
 }
