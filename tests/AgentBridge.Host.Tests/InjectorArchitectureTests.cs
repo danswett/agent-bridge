@@ -22,6 +22,9 @@ public sealed class InjectorArchitectureTests
             [typeof(int), typeof(DateTimeOffset), typeof(int), typeof(CancellationToken)])!,
         typeof(IConsoleInjector).GetMethod(nameof(IConsoleInjector.SizeForLaunchAsync),
             [typeof(int), typeof(DateTimeOffset), typeof(int), typeof(CancellationToken)])!,
+        // --identity reads the console title and sends no keys.
+        typeof(WorkerInjector).GetMethod(nameof(WorkerInjector.CaptureIdentityAsync), Declared,
+            [typeof(int), typeof(DateTimeOffset), typeof(CancellationToken)])!,
     ];
 
     // Ratchet counts down as calls disappear; never grow these budgets to admit a new path.
@@ -83,6 +86,7 @@ public sealed class InjectorArchitectureTests
     [InlineData(typeof(FakeWorkerOffender))]
     [InlineData(typeof(FakeTrackedOffender))]
     [InlineData(typeof(FakeNewApiOffender))]
+    [InlineData(typeof(FakeInternalApiOffender))]
     [InlineData(typeof(Lookalikes.ReplyService))]
     public void A_new_body_injector_outside_the_allow_list_is_rejected(Type offender)
     {
@@ -155,6 +159,18 @@ public sealed class InjectorArchitectureTests
     public void Stop_cannot_receive_body_plans_through_another_source(Type offender) =>
         Assert.NotEmpty(PlanSources(TypesWithin(offender)));
 
+    [Theory]
+    [InlineData(typeof(FakeOutHelperOffender), nameof(FakePlanHelper.BuildPlan))]
+    [InlineData(typeof(FakeRefHelperOffender), nameof(FakePlanHelper.ReplacePlan))]
+    public void Neither_stop_nor_the_tracking_wrapper_can_take_a_plan_from_a_ref_or_out_helper(Type offender, string helper)
+    {
+        foreach (var trackingWrapper in new[] { false, true })
+        {
+            Assert.Contains(PlanSources(TypesWithin(offender), trackingWrapper),
+                finding => finding.Contains($" {helper}(", StringComparison.Ordinal));
+        }
+    }
+
     static bool ContainsPlan(Type type) => type == typeof(KeyPlan) || type == typeof(KeySend) ||
         type.HasElementType && ContainsPlan(type.GetElementType()!) ||
         type.IsGenericType && type.GetGenericArguments().Any(ContainsPlan);
@@ -182,6 +198,9 @@ public sealed class InjectorArchitectureTests
                             !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed",
                         MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) => false,
                         MethodInfo factory when ContainsPlan(factory.ReturnType) => false,
+                        // ref, out and in parameters hand a plan back through a local's address.
+                        MethodBase byRef when byRef.GetParameters().Any(parameter =>
+                            parameter.ParameterType.IsByRef && ContainsPlan(parameter.ParameterType)) => false,
                         MethodInfo generic when generic.IsGenericMethod => !generic.GetGenericArguments().Any(ContainsPlan),
                         _ => true,
                     };
@@ -232,10 +251,11 @@ public sealed class InjectorArchitectureTests
         foreach (var method in Methods(type))
             foreach (var (offset, member) in Members(method))
             {
-                if (member is MethodInfo { IsPublic: true } target &&
-                    target.DeclaringType is { } owner && typeof(IConsoleInjector).IsAssignableFrom(owner) &&
-                    !IsReadOnly(target, owner))
-                { yield return new(method, target, offset); }
+                if (member is not MethodInfo target || target.DeclaringType is not { } owner ||
+                    !typeof(IConsoleInjector).IsAssignableFrom(owner) || IsReadOnly(target, owner)) { continue; }
+                var call = new Call(method, target, offset);
+                // An injector's own non-public plumbing is its implementation; anyone else reaching it types a second way.
+                if (target.IsPublic || !owner.IsAssignableFrom(call.Owner)) { yield return call; }
             }
     }
 
@@ -336,6 +356,7 @@ public sealed class InjectorArchitectureTests
             throw new NotSupportedException("IL-only fixture");
         public Task<InjectionResult> PasteBody(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
         public Task<InjectionResult> PasteBody(string body) => throw new NotSupportedException("IL-only fixture");
+        internal Task<InjectionResult> PasteInternal(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException("IL-only fixture");
         public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
@@ -345,6 +366,12 @@ public sealed class InjectorArchitectureTests
         public Task<InjectionResult> ReadScreenAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
         public Task<InjectionResult> WidenAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
         public Task<InjectionResult> SizeForLaunchAsync(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+    }
+
+    // Services share the Delivery assembly with WorkerInjector, so internal members are reachable too.
+    sealed class FakeInternalApiOffender
+    {
+        public static Task<InjectionResult> Type(FakeNewInjector injector, KeyPlan plan) => injector.PasteInternal(plan);
     }
 
     sealed class FakeStringApiOffender
@@ -370,8 +397,9 @@ public sealed class InjectorArchitectureTests
 
     sealed class FakeScreenReader
     {
-        public static void Read(IConsoleInjector injector, FakeNewInjector concrete)
+        public static void Read(IConsoleInjector injector, FakeNewInjector concrete, WorkerInjector worker)
         {
+            _ = worker.CaptureIdentityAsync(1, default);
             _ = injector.ReadScreenAsync(1);
             _ = injector.WidenAsync(1, default, 120);
             _ = injector.SizeForLaunchAsync(1, default, 120);
@@ -395,5 +423,32 @@ public sealed class InjectorArchitectureTests
     sealed class FakeStopCast
     {
         public static Task<InjectionResult> Type(IConsoleInjector injector, object body) => injector.InjectAsync(1, (KeyPlan)body);
+    }
+
+    // The plan arrives only through a local's address, so no field, return or parameter shows it.
+    sealed class FakeOutHelperOffender
+    {
+        public static Task<InjectionResult> Type(IConsoleInjector injector, string body)
+        {
+            FakePlanHelper.BuildPlan(body, out var plan);
+            return injector.InjectAsync(1, plan);
+        }
+    }
+
+    sealed class FakeRefHelperOffender
+    {
+        public static Task<InjectionResult> Type(IConsoleInjector injector, string body)
+        {
+            KeyPlan plan = null!;
+            FakePlanHelper.ReplacePlan(ref plan, body);
+            return injector.InjectAsync(1, plan);
+        }
+    }
+
+    // Outside the inspected offenders, like a helper in another production type.
+    static class FakePlanHelper
+    {
+        public static void BuildPlan(string body, out KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+        public static void ReplacePlan(ref KeyPlan plan, string body) => throw new NotSupportedException("IL-only fixture");
     }
 }
