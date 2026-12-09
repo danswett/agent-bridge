@@ -44,6 +44,8 @@ public sealed class CiCacheKeysTests : IDisposable
     [InlineData("Directory.Build.props", "<Project />")]
     [InlineData("Directory.Build.targets", "<Project />")]
     [InlineData("nuget.config", "<configuration />")]
+    [InlineData("NuGet.Config", "<configuration />")]
+    [InlineData("NUGET.CONFIG", "<configuration />")]
     [InlineData(".config/dotnet-tools.json", "{}")]
     [InlineData("global.json", "{}")]
     [InlineData("src/C/C.csproj", "<Project><ItemGroup><PackageReference Include=\"X\" Version=\"2\" /></ItemGroup></Project>")]
@@ -112,6 +114,33 @@ public sealed class CiCacheKeysTests : IDisposable
         Assert.NotEqual(before.Build, Keys().Build);
         before = Keys();
         Write("src/C/C.cs", "class Changed {}");
+        Assert.NotEqual(before.Build, Keys().Build);
+    }
+
+    [Theory]
+    [InlineData("Compile", "../../shared/*.cs; ../../common/*.cs", "common/Two.cs")]
+    [InlineData("Compile", "; ../../shared/*.cs; ; ../../common/*.cs; ", "common/Two.cs")]
+    [InlineData("ProjectReference", "; ../B/B.csproj; ; ../C/C.csproj; ", "src/C/C.cs")]
+    public void Item_path_lists_trim_whitespace_and_ignore_empty_entries(string item, string paths, string changed)
+    {
+        Write(Project, $"<Project><ItemGroup><{item} Include=\"{paths}\" /></ItemGroup></Project>");
+        Write("src/B/B.csproj", "<Project />");
+        Write("shared/One.cs", "class One {}");
+        Write("common/Two.cs", "class Two {}");
+        var before = Keys();
+        Write(changed, "class Changed {}");
+        Assert.NotEqual(before.Build, Keys().Build);
+    }
+
+    [Theory]
+    [InlineData("data.bin")]
+    [InlineData("data.unknown")]
+    public void Binary_inputs_with_valid_utf8_and_no_null_bytes_are_hashed_verbatim(string name)
+    {
+        var binary = Path.Combine(root, "src", "A", name);
+        File.WriteAllBytes(binary, [1, 13, 10, 2]);
+        var before = Keys();
+        File.WriteAllBytes(binary, [1, 10, 2]);
         Assert.NotEqual(before.Build, Keys().Build);
     }
 

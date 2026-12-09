@@ -19,6 +19,9 @@ static class CiCacheKeysCommand
         { "Compile", "EmbeddedResource", "Content", "None", "AdditionalFiles", "Analyzer", "Resource", "Page", "ApplicationDefinition", "GlobalAnalyzerConfigFiles", "EditorConfigFiles" };
     static readonly HashSet<string> FileProperties = new(StringComparer.Ordinal)
         { "ApplicationManifest", "AssemblyOriginatorKeyFile", "ApplicationIcon", "CodeAnalysisRuleSet", "HintPath" };
+    static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
+        { ".cs", ".csproj", ".props", ".targets", ".json", ".config", ".xml", ".resx", ".xaml",
+            ".razor", ".cshtml", ".txt", ".md", ".yml", ".yaml", ".rsp", ".manifest", ".ruleset" };
     static readonly UTF8Encoding Utf8 = new(false, true);
 
     [QualityCommand("ci-cache-keys", Usage)]
@@ -81,7 +84,8 @@ static class CiCacheKeysCommand
             throw new ArgumentException("missing project");
         var shared = files.Keys.Where(p => p.EndsWith(".props", StringComparison.OrdinalIgnoreCase)
             || p.EndsWith(".targets", StringComparison.OrdinalIgnoreCase)
-            || Path.GetFileName(p) is "global.json" or "nuget.config" or "Directory.Build.rsp" or ".editorconfig").ToArray();
+            || Path.GetFileName(p).Equals("nuget.config", StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(p) is "global.json" or "Directory.Build.rsp" or ".editorconfig").ToArray();
         var restore = files.Keys.Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
             || shared.Contains(p, StringComparer.Ordinal) || p == ".config/dotnet-tools.json"
             || Path.GetFileName(p) == "packages.lock.json").ToArray();
@@ -90,8 +94,9 @@ static class CiCacheKeysCommand
         {
             if (digests.TryGetValue(path, out var cached)) return cached;
             var bytes = File.ReadAllBytes(files[path]);
-            // Text checkout conversion is irrelevant; binary payload bytes are not normalized.
-            if (!bytes.Contains((byte)0))
+            // Only declared text formats get checkout line-ending normalization.
+            if ((TextExtensions.Contains(Path.GetExtension(path)) || Path.GetFileName(path) == ".editorconfig")
+                && !bytes.Contains((byte)0))
             {
                 try { bytes = Utf8.GetBytes(Utf8.GetString(bytes).Replace("\r\n", "\n", StringComparison.Ordinal)); }
                 catch (DecoderFallbackException) { /* Not UTF-8 text: hash the original binary bytes. */ }
@@ -128,7 +133,7 @@ static class CiCacheKeysCommand
                     if (FileProperties.Contains(name)) includes.Add(element.Value.Trim());
                     else if ((name == "ProjectReference" || FileItems.Contains(name)) && element.Attribute("Include") is { } include)
                         includes.Add(include.Value);
-                    foreach (var value in includes.Where(v => !string.IsNullOrWhiteSpace(v)).SelectMany(v => v.Split(';')))
+                    foreach (var value in includes.SelectMany(v => v.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)))
                     {
                         var input = Resolve(Path.GetDirectoryName(files[path])!, value);
                         if (element.Name.LocalName == "ProjectReference")

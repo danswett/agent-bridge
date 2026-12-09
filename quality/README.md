@@ -1511,7 +1511,9 @@ transitive ProjectReference trees, literal/glob linked file items, shared props/
 manifest/icon/signing/ruleset/HintPath inputs and SDK version. NuGet also includes
 shared props/targets, editor configuration, nuget.config and the dotnet-tools manifest.
 Paths are repo-relative, ordinally sorted;
-UTF-8 CRLF becomes LF, binary bytes stay exact, and timestamps are not read.
+CRLF becomes LF in recognized UTF-8 text formats; unknown/binary bytes stay exact,
+and timestamps are not read. NuGet config filenames are matched case-insensitively;
+semicolon-separated item paths trim whitespace and ignore empty entries.
 `.git`, `bin`, `obj`, `node_modules` and `TestResults` are excluded directories.
 Missing literal file inputs, external paths, any link in the non-excluded repository,
 dynamic inspected item/reference paths and explicit imports fail with exit 2 and no
