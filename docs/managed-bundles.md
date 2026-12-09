@@ -14,5 +14,5 @@ Separate `versions\<commit>-<slot>` directories are selected by a flushed, atomi
 Resolve `agent-bridge-host bundles show <installPath>` once per operation and use `current.path`; no in-place checkout or junction.
 Existing readers retain their directory. Exclusive writer/shared reader locks exclude partial publication; busy `show` returns nonzero.
 Failed preparation/publication preserves the pin. Old/failed directories remain; missing selected directories report corruption.
-Only non-`GIT_*` proxy/TLS environment settings remain inherited; each decoded Git output stream is capped at 1,048,576 UTF-16 code units, including the recursive tree listing.
+Non-`GIT_*` environment entries remain inherited, including proxy/TLS settings; each decoded Git output stream is capped at 1,048,576 UTF-16 code units, including the recursive tree listing.
 Content stays inert: no restart, hooks, fleet-tools changes or smoke execution. Canary, rollback, keep-current and app/PWA skew are later slices.
