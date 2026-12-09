@@ -111,6 +111,7 @@ public sealed class InjectorArchitectureTests
     [InlineData(typeof(FakeInternalApiOffender))]
     [InlineData(typeof(Lookalikes.ReplyService))]
     [InlineData(typeof(FakeConstructorOffender))]
+    [InlineData(typeof(FakeSecondInterfaceOffender))]
     public void A_new_body_injector_outside_the_allow_list_is_rejected(Type offender)
     {
         var findings = Unexpected(TypesWithin(offender).SelectMany(InjectionCalls)).ToArray();
@@ -277,13 +278,38 @@ public sealed class InjectorArchitectureTests
             {
                 // Constructors count too: one that runs private plumbing on its arguments types at newobj.
                 if (member is not MethodBase target || target.DeclaringType is not { } owner ||
-                    !typeof(IConsoleInjector).IsAssignableFrom(owner) ||
+                    !typeof(IConsoleInjector).IsAssignableFrom(owner) && !TypesThroughAnotherInterface(target, owner) ||
                     target is MethodInfo read && IsReadOnly(read, owner) ||
                     target is ConstructorInfo constructor && InjectorConstructors.Contains(constructor)) { continue; }
                 var call = new Call(method, target, offset);
                 // An injector's own non-public plumbing is its implementation; anyone else reaching it types a second way.
                 if (target.IsPublic || !owner.IsAssignableFrom(call.Owner)) { yield return call; }
             }
+    }
+
+    // Production injectors plus this class's IL-only fixtures (other test fakes are not reachable from production):
+    // a call through another interface an injector implements still reaches its typing.
+    static readonly Type[] Injectors = ProductionAssemblies().SelectMany(assembly => assembly.GetTypes())
+        .Concat(TypesWithin(typeof(InjectorArchitectureTests)))
+        .Where(type => !type.IsInterface && typeof(IConsoleInjector).IsAssignableFrom(type)).ToArray();
+
+    static bool TypesThroughAnotherInterface(MethodBase target, Type owner)
+    {
+        if (!owner.IsInterface || target is not MethodInfo method) { return false; }
+        foreach (var injector in Injectors)
+            foreach (var contract in injector.GetInterfaces())
+            {
+                if (contract == owner)
+                {
+                    var map = injector.GetInterfaceMap(contract);
+                    var index = Array.IndexOf(map.InterfaceMethods, method);
+                    if (index < 0 || !IsReadOnly(map.TargetMethods[index], injector)) { return true; }
+                }
+                // Generic instantiations may not map one-to-one through reflection, so any member counts as typing.
+                else if (owner.IsGenericType && contract.IsGenericType &&
+                    contract.GetGenericTypeDefinition() == owner.GetGenericTypeDefinition()) { return true; }
+            }
+        return false;
     }
 
     static bool IsReadOnly(MethodInfo target, Type owner)
@@ -424,8 +450,9 @@ public sealed class InjectorArchitectureTests
 
     sealed class FakeScreenReader
     {
-        public static void Read(IConsoleInjector injector, FakeNewInjector concrete, WorkerInjector worker)
+        public static void Read(IConsoleInjector injector, FakeNewInjector concrete, WorkerInjector worker, IFakePaster paster)
         {
+            _ = paster.ReadScreenAsync(1);
             _ = worker.CaptureIdentityAsync(1, default);
             _ = injector.ReadScreenAsync(1);
             _ = injector.WidenAsync(1, default, 120);
@@ -495,6 +522,31 @@ public sealed class InjectorArchitectureTests
     {
         public static IConsoleInjector Type(string body) =>
             new FakeConstructorInjector(new KeyPlan([new KeySend(body, true, 0, 0)]));
+    }
+
+    // The injector's typing method is also reachable through an unrelated interface that never names IConsoleInjector.
+    interface IFakePaster
+    {
+        Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default);
+        Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default);
+    }
+
+    sealed class FakeSecondInterfaceOffender
+    {
+        public static Task<InjectionResult> Type(IFakePaster paster, string body) =>
+            paster.InjectAsync(1, new KeyPlan([new KeySend(body, true, 0, 0)]));
+    }
+
+    sealed class FakeSecondInterfaceInjector : IConsoleInjector, IFakePaster
+    {
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
     }
 
     sealed class FakeConstructorInjector : IConsoleInjector
