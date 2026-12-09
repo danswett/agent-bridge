@@ -1552,6 +1552,7 @@ public partial class MergeRuleTests
     //                               branch's tip, never a pull request's head, and it cannot be dispatched.
     //   Re-run known flakes         the same trigger, the same reason.
     //   Full red                    workflow_run, completed Full on main only (Full is itself a workflow_run of CI on main), the same reason.
+    //   Attest PR test results       workflow_run only; its run belongs to the default branch, never the source PR head.
     //   Signed Quality tool         push to main only, no dispatch; every run sits on a main commit,
     //                               never a pull request's head.
     //   Playwright browser cache    the same push-to-main-only trigger, the same reason.
@@ -1559,7 +1560,7 @@ public partial class MergeRuleTests
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Full red", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full red", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,

@@ -1,24 +1,19 @@
 # PR-result reuse: shadow attestation wiring
 
-T4 adds a protected `workflow_run` producer and `--ci-shadow` main adapter.
-Both default OFF; collection requires `AB_CI_RESULT_REUSE=shadow` and
-`AB_CI_RESULT_REUSE_KILL_SWITCH=clear`. This PR changes neither setting.
+T4 adds a protected `workflow_run` producer and `--ci-shadow` main adapter, default OFF.
+Collection requires `AB_CI_RESULT_REUSE=shadow` and `AB_CI_RESULT_REUSE_KILL_SWITCH=clear`; neither setting changes.
 **No tests or required checks are skipped; ENFORCE remains unsupported.**
 
-The producer checks out its own protected workflow SHA, never executes PR code,
-and signs `result.json` before one-day artifact upload. The verifier pins the
-repository, workflow, main ref, signer/source commit and hosted issuer, comparing
-every signed field with fresh API/git facts; incomplete one-page lookups fail closed.
+The producer pins its protected workflow SHA, never PR code, and signs a one-day artifact.
+The verifier pins repository, workflow/main ref, signer/source SHA and hosted issuer;
+every signed field must match fresh API/git facts, with incomplete reads failing closed.
 All eight x64 shards need full-solution, unfiltered first-pass TRX at the explicit
-head matching the synthetic merge tree; the complete eligibility contract is below.
-The optional main lookup has a one-minute step timeout so full planning continues.
-
-Still required: enforced per-job revalidation/publication and Quality's race/window
-approval and 50-main-SHA shadow comparison. Caches never establish result evidence.
-Shadow implementation for Quality approval, not enabled reuse. Part of
+head matching the synthetic merge tree. Main's optional lookup times out after one minute.
+Per-job enforcement/revalidation, race/window approval and Quality's 50-main-SHA
+comparison remain required. Caches never establish result evidence.
+Shadow only, with no latency or deployed-reuse claim. Part of
 [caching slice 4](https://github.com/danswett/agent-bridge/issues/6330) and
 [CI throughput](https://github.com/danswett/agent-bridge/issues/4104).
-It makes no latency or deployed-reuse claim.
 
 ## Trust boundary
 
