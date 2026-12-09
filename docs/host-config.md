@@ -960,12 +960,15 @@ instead of as a task of its own:
   cannot be kept awake: with keep-awake on, every pass is `failed` and says so, and the app keeps
   showing the section with the alarm.
 * **As whom.** Only the tenant and owning user in the agent's `devBoxDataplaneId`. Each pass first
-  tries `az account get-access-token --resource https://devcenter.azure.com` for the default
-  account and accepts it only when its `tid` and `oid` match that identity (one CLI call).
+  asks `az account get-access-token --tenant <owning tenant> --resource https://devcenter.azure.com`
+  and accepts it only when its `tid` and `oid` match that identity (one CLI call); the default
+  account may belong to another directory, so it is not asked.
   Otherwise it reads `az account list --all` and tries at most five distinct non-default cached
   subscriptions in the owning tenant with explicit `--subscription`, checking each token again.
-  Failures name the step and expected/found tenant and owner object IDs only, never token bytes
-  or other claim text. A different user's or directory's object ID cannot match the owner;
+  Failures name the step, the CLI's exit code and a class (`az-error`, `no-token`, `parse-error`,
+  `tenant-mismatch`, `timeout`, `not-started`) and expected/found tenant and owner object IDs only,
+  never token bytes, the CLI's own text or other claim text. A different user's or directory's
+  object ID cannot match the owner, and a mismatch says plainly that it never will;
   a guest login must have the owning directory's object ID. The host's per-user logon task inherits
   that user's Azure CLI profile (`AZURE_CONFIG_DIR`, or `USERPROFILE\.azure`), not another
   Windows user's sign-in. There is no `az account set`, login or account change. `--subscription` selects both account
