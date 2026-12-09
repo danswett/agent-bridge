@@ -159,19 +159,18 @@ to a recorded launch UUID, exact live PID/UTC start and stable runtime UUID. Thi
 issues, renews and authorizes nothing. Missing, expired, revoked, adopted or unbound
 credentials, incomplete transcripts and unsupported agents stay unknown; launches
 are never invented. Work, questions and classified faults prevent verified idle.
-A display watchdog or Ending label is not bounded-probe exhaustion or verified exit. Native status/
-attention episode boundaries restart, never backdate, observed health age;
+A display watchdog or Ending label proves neither bounded-probe exhaustion nor exit.
+Native status/attention boundaries restart, never backdate, observed health age;
 errors carry the parser's existing failure classification. Acquisition retains
 its start timestamp, two-minute budget, non-overlap and cancellation.
 Process probes precede discovery outside the credential lock; guarded snapshots
 revalidate metadata only. With stalePolicy off, no health acquisition, probes or health fields.
 Receipts remain bounded to 256 files/16 MiB/seven days regardless of cadence.
 
-**Runtime effects remain outside this slice:** there is no audited,
-episode-deduplicated probe/notify executor. Nothing changes the wire schema or
-`fleet.list`'s status `since`/`secondsInState`; no second timer, borrowed credential
-or HA fallback. Roster/app visibility, role policies, recovery, backlog supervision
-and atomic cap admission remain open under the umbrella.
+**Runtime effects remain outside this slice:** no audited, episode-deduplicated probe
+or notice executor; no wire schema or `fleet.list` `since`/`secondsInState` changes.
+No second timer, borrowed credential or HA fallback. Roster/app visibility, role
+policies, recovery, backlog supervision and atomic cap admission remain open.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
