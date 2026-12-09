@@ -57,6 +57,10 @@ internal static class ConsoleStartup
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
+
+    internal static Plan? PreparedCommand(StartSpec spec, string pipe, bool hidden, out string? problem,
+        SessionJobCaps? caps, SessionConsoleImage.Prepared? image) =>
+        Command(spec, pipe, hidden, out problem, caps, image is null ? null : () => image.Executable);
 }
 
 // A started process, by id and start time (which tells it from a later one given the same id),
@@ -111,13 +115,9 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
     public async Task<(int? Code, string Output)> ExitAsync(Started started)
     {
         if (!captures.TryGetValue(started, out var capture)) { return (null, "diagnostics unavailable"); }
-        try { return await capture.Exit.WaitAsync(TimeSpan.FromSeconds(1)); }
-        catch (TimeoutException) { return (null, "console diagnostics timed out"); }
+        try { return await capture.Exit.WaitAsync(TimeSpan.FromSeconds(1)); } catch (TimeoutException) { return (null, "console diagnostics timed out"); }
     }
-    public void ReleaseDiagnostics(Started started)
-    {
-        if (captures.TryRemove(started, out var capture)) { capture.Pipe.Dispose(); }
-    }
+    public void ReleaseDiagnostics(Started started) { if (captures.TryRemove(started, out var capture)) { capture.Pipe.Dispose(); } }
     public string? Unavailable()
     {
         var level = TargetGuard.IntegrityLevel(Environment.ProcessId);
@@ -143,7 +143,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
         nint environment = 0;
         try
         {
-            var plan = ConsoleStartup.Command(spec, name, hidden, out var problem, caps) ?? throw new InvalidOperationException(problem);
+            var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image) ?? throw new InvalidOperationException(problem);
             var line = plan.Console;
             var shape = ConsoleStartup.For(hidden);
             var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Flags = shape.Flags, ShowWindow = shape.Show };
@@ -156,12 +156,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try
-            {
-                var client = await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.CaptureExit);
-                if (spec.CaptureExit) { captures[client] = (pipe, SessionConsole.ReadExitAsync(pipe)); retained = true; }
-                return client;
-            }
+            try { var client = await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation, spec.CaptureExit); if (spec.CaptureExit) { captures[client] = (pipe, SessionConsole.ReadExitAsync(pipe)); retained = true; } return client; }
             catch { TerminateProcess(started.Process, 1); throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
@@ -202,8 +197,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
                 var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => finished.TrySetResult(), null, Timeout.Infinite, true);
                 using var cancel = ct.Register(() => finished.TrySetCanceled(ct));
-                try { await finished.Task; }
-                finally { wait.Unregister(null); }
+                try { await finished.Task; } finally { wait.Unregister(null); }
                 if (!GetExitCodeProcess(child.Process, out var code)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 return ((int?)unchecked((int)code), ReadExitOutput());
             });
