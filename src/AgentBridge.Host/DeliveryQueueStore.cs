@@ -31,9 +31,15 @@ internal sealed class DeliveryQueueStore
     internal void CollectScratch(DeliveryJournal journal, Action<string> log) => journal.ProtectScratch(() =>
     {
         if (!TransactionScratch.Quarantine(folder, OwnsScratch, log, !journal.ScratchHistoryAvailable) ||
-            journal.Uncertain || journal.UnauthenticatedHistory) { return; }
+            journal.Uncertain || !journal.VerifyScratchHistory(TryLoad)) { return; }
         TransactionScratch.Collect(folder, target => OwnsScratch(target) &&
-            !journal.Routed(Guid.ParseExact(target[..^4], "N")), log);
+            !journal.Routed(Guid.ParseExact(target[..^4], "N")), log, (file, target) =>
+        {
+            if (!OwnsScratch(target)) { return false; }
+            var id = Guid.ParseExact(target[..^4], "N");
+            var item = TryLoad(id);
+            return item is not null && journal.AuthenticatesStoredBody(item) && TryRead(file, id) == item;
+        });
     });
 
     static bool OwnsScratch(string target) => target.EndsWith(".bin", StringComparison.Ordinal) &&
@@ -84,12 +90,13 @@ internal sealed class DeliveryQueueStore
     }
 
     // Null when the payload is gone or unreadable: the reader holds that message rather than guessing.
-    internal DeliveryQueueItem? TryLoad(Guid request) { try { return Read(FileOf(request)); } catch (Exception e) when (Unavailable(e)) { return null; } }
+    internal DeliveryQueueItem? TryLoad(Guid request) => TryRead(FileOf(request));
+    DeliveryQueueItem? TryRead(string path, Guid? request = null) { try { return Read(path, request); } catch (Exception e) when (Unavailable(e)) { return null; } }
 
     static bool Unavailable(Exception e) =>
         e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or JsonException or ArgumentException;
 
-    DeliveryQueueItem Read(string path)
+    DeliveryQueueItem Read(string path, Guid? request = null)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length is < 1 or > MaxItemBytes + 4096) { throw new InvalidDataException("Invalid queued payload size."); }
@@ -101,7 +108,7 @@ internal sealed class DeliveryQueueStore
             var item = JsonSerializer.Deserialize<DeliveryQueueItem>(plain, PayloadJson)
                 ?? throw new InvalidDataException("Invalid queued payload.");
             Validate(item);
-            if (Path.GetFileName(path) != item.Request.ToString("N") + ".bin")
+            if (request is { } expected ? item.Request != expected : Path.GetFileName(path) != item.Request.ToString("N") + ".bin")
             { throw new InvalidDataException("Queued payload filename does not match its UUID."); }
             return item;
         }

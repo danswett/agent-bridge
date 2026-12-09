@@ -226,14 +226,19 @@ Queue and index debt also counts against mailbox admission. An oversized index
 is not staged; its logged failure leaves the journal authoritative.
 Startup collects only recognized legacy UUID-suffixed or new owned scratch, never final
 payloads, unrelated files, links or active transactions. Queue collection additionally needs
-present, replayed, certain journal history proving the UUID is unreferenced; damage or any
-legacy body-bound record (whose MAC replay cannot check) keeps scratch and pending payloads.
-Missing history durably holds queue scratch (renamed unrecognized, still-charged `*.held.tmp`;
-a mark keeps collection off and retries until every rename lands) and pending markers (a `*.held`
-beside each exempts the UUID, even when renewed). Holds are flushed before history can be
-recreated; failure to establish protection refuses every journal append, including typed
-fallback, until reopen. Quarantine and collection share the queue destination ownership
-check, so neither renames foreign scratch. Uncertain history keeps payloads. Metadata caches are disposable;
+present, replayed, certain journal history proving the UUID is unreferenced. Typed records
+carry a separate metadata-only `scratchHmac`, not delivery authority, so their UUIDs remain
+verifiable after their bodies are removed. Legacy body-bound records are verified against
+available queued bodies; truly unverifiable legacy history still keeps possible bodies.
+Missing history durably holds queue scratch (still-charged `*.held.tmp`; a mark keeps
+collection off until every rename lands) and pending markers (a flushed `*.held` exempts the
+UUID, even when renewed). A pending hold is removed only after the body is gone or matches
+an authenticated route.
+Quarantined scratch is reclaimed only when its decrypted item matches an authenticated
+durable final copy; opaque or different possible bodies remain held and charged.
+Any failure to establish protection refuses every journal append, including typed fallback,
+until reopen. Quarantine and collection share queue ownership checks, so neither renames
+foreign scratch. Uncertain history keeps payloads. Metadata caches are disposable;
 marker/provenance collection follows a successful canonical-state read (including absent
 uncommitted metadata on a first write). Failed cleanup remains
 charged and can refuse another transaction, rather than silently growing disk usage.

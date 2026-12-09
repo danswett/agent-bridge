@@ -14,6 +14,7 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? PriorityPrevious { get; init; }
     public string? PriorityBinding { get; init; }
     public string? TerminalHmac { get; init; }
+    public string? ScratchHmac { get; init; }
     public MailboxFields? Mailbox { get; init; }
 }
 
@@ -21,6 +22,7 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
 public sealed partial class DeliveryJournal : IDisposable
 {
     static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    const string ScratchDomain = "scratch-history-v1";
     readonly object gate = new();
     readonly HMACSHA256 hmac;
     readonly Action<byte[]> append;
@@ -36,8 +38,7 @@ public sealed partial class DeliveryJournal : IDisposable
     internal bool Uncertain { get; private set; }
     internal bool ScratchHistoryAvailable { get; private set; }
     bool scratchBlocked;
-    // Replay cannot check a body-bound MAC, so such a record's UUID may be damaged and cannot prove another unreferenced.
-    internal bool UnauthenticatedHistory { get; private set; }
+    readonly List<DeliveryJournalRecord> scratchHistory = [];
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
@@ -77,7 +78,8 @@ public sealed partial class DeliveryJournal : IDisposable
         foreach (var r in records)
         {
             if (r.Mailbox is not null) { ReplayMailbox(r); continue; }
-            UnauthenticatedHistory |= r.Header.N != 0;
+            if (r.Header.N != 0 && !(r.ScratchHmac is { } proof && Matches(r with { Hmac = proof }, ScratchDomain)) &&
+                !Authentic(r)) { scratchHistory.Add(r); }
             RememberTerminal(r);
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
@@ -122,13 +124,38 @@ public sealed partial class DeliveryJournal : IDisposable
     static string JournalFile(string diagnosticsFile) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.jsonl");
 
+    internal bool VerifyScratchHistory(Func<Guid, DeliveryQueueItem?>? load = null)
+    {
+        lock (gate)
+        {
+            if (load is not null)
+            {
+                scratchHistory.RemoveAll(r => Guid.TryParseExact(r.Header.Id, "D", out var id) &&
+                    load(id) is { } item && Matches(r, item.Body));
+            }
+            return scratchHistory.Count == 0;
+        }
+    }
+
+    internal bool AuthenticatesStoredBody(DeliveryQueueItem item)
+    {
+        lock (gate)
+        {
+            if (mailbox.TryGetValue(item.Request.ToString("D"), out var entry))
+            { return SameOffer(item, entry.Class, evenHeld: true) == true; }
+            return Find(item.Request) is { } record && record.Session == item.Target &&
+                record.Header.From.Split(" (", StringSplitOptions.None)[0] == new DeliverySender(item.Sender.Id, Owner: item.Sender.Owner).From &&
+                MatchesOffer(record, item.Body);
+        }
+    }
+
     // Mailbox initialization can fall back to typed delivery; its journal must keep the same refusal.
     internal void ProtectScratch(Action protect)
     {
         lock (gate)
         {
             try { protect(); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            catch
             {
                 Uncertain = scratchBlocked = true;
                 log("delivery scratch protection failed; all journal writes refused until reopen");
@@ -286,6 +313,8 @@ public sealed partial class DeliveryJournal : IDisposable
             record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
             if (state is DeliveryState.Delivered or DeliveryState.Dropped or DeliveryState.Refused)
             { record = record with { TerminalHmac = Convert.ToBase64String(TerminalMac(record)) }; }
+            // Separate metadata proof lets collection verify UUIDs after the typed payload has been removed.
+            record = record with { ScratchHmac = Convert.ToBase64String(Mac(record with { Hmac = "", TerminalHmac = null }, ScratchDomain)) };
             try { append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -331,7 +360,8 @@ public sealed partial class DeliveryJournal : IDisposable
         }
         try
         {
-            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "", TerminalHmac = null }, body));
+            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac),
+                Mac(record with { Hmac = "", TerminalHmac = null, ScratchHmac = null }, body));
         }
         catch (EncoderFallbackException)
         {

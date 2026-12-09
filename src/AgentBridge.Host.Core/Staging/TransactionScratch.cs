@@ -46,7 +46,8 @@ internal static class TransactionScratch
     }
 
     // The caller supplies authority for the destination, never merely a missing file or a glob.
-    internal static void Collect(string folder, Func<string, bool> unreferenced, Action<string> log)
+    internal static void Collect(string folder, Func<string, bool> unreferenced, Action<string> log,
+        Func<string, string, bool>? heldCopy = null)
     {
         lock (Gate)
         {
@@ -57,11 +58,13 @@ internal static class TransactionScratch
                 using var ownership = Own(folder);
                 foreach (var file in Directory.EnumerateFiles(folder, "*.tmp"))
                 {
-                    var target = Target(Path.GetFileName(file));
-                    if (target is null || !unreferenced(target)) { continue; }
                     try
                     {
                         if (File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)) { continue; }
+                        var name = Path.GetFileName(file);
+                        var target = Target(name);
+                        if (target is not null ? !unreferenced(target) :
+                            HeldTarget(name) is not { } held || heldCopy?.Invoke(file, held) != true) { continue; }
                         // An open transaction cannot be collected, even by another store instance.
                         using var owned = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None, 1, FileOptions.DeleteOnClose);
                     }
@@ -75,8 +78,8 @@ internal static class TransactionScratch
     }
 
     // Scratch seen without history stays a possible body: a later unrelated append recreates the journal, which then
-    // cannot account for it (#6461 review). The renamed slot is unrecognized, so it stays charged and is never collected;
-    // a mark written first keeps collection off, retrying every start, until every rename has landed. True: collect.
+    // cannot account for it (#6461 review). A held slot needs a verified durable duplicate before collection;
+    // a mark written first keeps collection off until every rename has landed. True: ordinary collection is safe.
     internal static bool Quarantine(string folder, Func<string, bool> owns, Action<string> log, bool historyMissing)
     {
         lock (Gate)
@@ -102,6 +105,14 @@ internal static class TransactionScratch
         var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
         return new FileStream(Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, ".transactions")), "lock"), options);
+    }
+
+    static string? HeldTarget(string name)
+    {
+        if (!name.EndsWith(".held.tmp", StringComparison.Ordinal)) { return null; }
+        // Unwrap the quarantine UUID, then the original stage or legacy suffix.
+        var original = Target(name[..^9] + ".tmp");
+        return original is null ? null : Target(original + ".tmp");
     }
 
     static string? Target(string name)

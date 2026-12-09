@@ -42,11 +42,12 @@ internal sealed partial class MailboxStore
 
     internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
         : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
-            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps, () => queue.ScratchDebt)
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps, () => queue.ScratchDebt, queue.TryLoad)
     { queue.CollectScratch(journal, log); }
 
     internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
-        Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null, Func<long>? scratchDebt = null)
+        Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null, Func<long>? scratchDebt = null,
+        Func<Guid, DeliveryQueueItem?>? load = null)
     {
         (this.journal, this.save, this.remove, this.freeDisk, this.log) = (journal, save, remove, freeDisk, log);
         this.time = time ?? TimeProvider.System;
@@ -66,12 +67,18 @@ internal sealed partial class MailboxStore
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
         // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
         // blob; one a rejected record named is uncounted, so the disk floor bounds it). An uncertain journal cannot tell.
-        // Missing history writes a permanent hold beside each marker, so a journal recreated by a later append never sweeps
-        // its body, even under a busy or renewed marker; unverifiable legacy records cannot prove a UUID unreferenced (#6461 review).
-        foreach (var marker in !journal.ScratchHistoryAvailable || journal.Uncertain || journal.UnauthenticatedHistory ? []
-            : Directory.EnumerateFiles(indexFolder, "*.pending"))
-        { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id) &&
-            !File.Exists(Path.ChangeExtension(marker, ".held"))) { remove(id); } Forget(marker); }
+        // A missing-history hold remains until its body is gone or has an authenticated route, including when a prior
+        // version already removed its pending marker. Unverifiable legacy history cannot prove another UUID unreferenced.
+        foreach (var marker in !journal.ScratchHistoryAvailable || journal.Uncertain || !journal.VerifyScratchHistory(load) ? []
+            : Directory.EnumerateFiles(indexFolder, "*.pending").Concat(Directory.EnumerateFiles(indexFolder, "*.held"))
+                .Select(path => Path.ChangeExtension(path, ".pending")).Distinct())
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id)) { continue; }
+            var hold = Path.ChangeExtension(marker, ".held");
+            if (!exists(id) || load?.Invoke(id) is { } item && journal.AuthenticatesStoredBody(item)) { Forget(hold); }
+            if (!journal.Routed(id) && !File.Exists(hold)) { remove(id); }
+            if (!File.Exists(hold)) { Forget(marker); }
+        }
         var entries = journal.Mailbox();
         trimmed.UnionWith(entries.Where(e => e.State != "mailboxed" && !exists(e.Id)).Select(e => e.Id));
         foreach (var session in entries.Select(e => e.Accepted.Session).Distinct().Where(s => SessionId.IsMatch(s)))

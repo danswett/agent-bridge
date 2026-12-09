@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
@@ -12,35 +13,64 @@ public sealed class ScratchRecoveryTests : IDisposable
     public void Dispose() { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     static DeliveryQueueItem Item() => new(Guid.NewGuid(), "s1", "s1", new("sender"), "private words", "account",
         new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
-    static void Crash(string path)
+    static void Crash(string path, int length = 3)
     {
         using var stream = PrivateFolder.CreateNew(path);
         stream.Write([1, 2, 3]);
+        stream.SetLength(length);
         stream.Flush(true);
     }
 
-    [Fact]
-    public void Three_crash_reopens_reclaim_only_owned_unreferenced_scratch_and_bytes_plateau()
+    [Theory]
+    [InlineData("legacy")]
+    [InlineData("current")]
+    [InlineData("completed")]
+    public void Three_crash_reopens_with_typed_history_reclaim_only_proven_scratch_and_bytes_plateau(string history)
     {
         PrivateFolder.Ensure(folder);
         var provenance = Path.Combine(folder, "launches.json");
         File.WriteAllText(provenance, "{}");
         var queue = new DeliveryQueueStore(folder);
+        var typed = Item();
+        Assert.True(queue.Save(typed));
+        List<byte[]> lines = [];
+        using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            var header = new DeliveryHeader("agent:sender", typed.Request.ToString("D"), null, typed.At, "normal", 0);
+            original.Write("s1", header, typed.Body, DeliveryState.Enqueued);
+            if (history == "completed") { original.Write("s1", header, typed.Body, DeliveryState.Dropped); queue.Remove(typed.Request); }
+        }
+        var records = lines.Select(line =>
+        {
+            var node = JsonNode.Parse(line)!.AsObject();
+            if (history == "legacy") { node.Remove("scratchHmac"); }
+            return node.Deserialize<DeliveryJournalRecord>(ProtocolJson.Options)!;
+        }).ToArray();
         var index = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"));
         var foreign = Path.Combine(index, "foreign.tmp");
         Crash(foreign);
+        var retainedDebt = TransactionScratch.Debt(index);
         for (var restart = 0; restart < 3; restart++)
         {
             var payload = Path.Combine(folder, "delivery-queue", $"{Guid.NewGuid():N}.bin.{Guid.NewGuid():N}.tmp");
             var cache = Path.Combine(index, $"s1.json.{Guid.NewGuid():N}.tmp");
             var origin = provenance + $".{Guid.NewGuid():N}.tmp";
-            Crash(payload); Crash(cache); Crash(origin);
-            using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, []);
-            _ = new MailboxStore(folder, journal, queue, _ => { });
+            Crash(payload, 8192); Crash(cache); Crash(origin);
+            var orphan = Item();
+            var body = Path.Combine(folder, "delivery-queue", $"{orphan.Request:N}.bin");
+            var pending = Path.Combine(index, $"{orphan.Request:N}.pending");
+            Crash(body); Crash(pending);
+            using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, records);
+            var offer = Item();
+            var store = new MailboxStore(folder, journal, queue, _ => { }, caps: new(MailboxStore.Charge(offer) + retainedDebt, 0, 0));
             _ = new LaunchProvenance(provenance, _ => { });
             Assert.False(File.Exists(payload));
             Assert.False(File.Exists(cache));
             Assert.False(File.Exists(origin));
+            Assert.False(File.Exists(body));
+            Assert.False(File.Exists(pending));
+            Assert.Null(store.Fits(offer, "agent"));
+            Assert.True(queue.Save(Item() with { Body = new string('x', 120 * 1024) }));
             Assert.Equal(3, Directory.EnumerateFiles(folder, "*.tmp", SearchOption.AllDirectories).Sum(p => new FileInfo(p).Length));
         }
         Assert.True(File.Exists(foreign));
@@ -184,8 +214,87 @@ public sealed class ScratchRecoveryTests : IDisposable
         else { Assert.IsType<IOException>(refused); Assert.Empty(lines); Assert.True(journal.Uncertain); }
     }
 
+    [Theory]
+    [InlineData("gone", false)]
+    [InlineData("gone", true)]
+    [InlineData("same", false)]
+    [InlineData("same", true)]
+    [InlineData("different", false)]
+    [InlineData("different", true)]
+    public void A_pending_hold_is_removed_only_after_its_body_is_routed_or_gone(string route, bool orphanedHold)
+    {
+        var item = Item();
+        var queue = new DeliveryQueueStore(folder);
+        Assert.True(queue.Save(item));
+        var pending = Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, "mailbox")), $"{item.Request:N}.pending");
+        Crash(pending);
+        List<byte[]> lines = [];
+        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            _ = new MailboxStore(folder, lost, queue, _ => { });
+            if (route != "gone")
+            {
+                lost.Mailboxed(route == "same" ? item : item with { Body = "other words" },
+                "agent", "normal", MailboxStore.Charge(item));
+            }
+            else { queue.Remove(item.Request); }
+        }
+        if (orphanedHold) { File.Delete(pending); }
+        using var restored = new DeliveryJournal(new byte[32], _ => { }, _ => { },
+            lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!));
+        _ = new MailboxStore(folder, restored, queue, _ => { });
+        Assert.Equal(route == "different", File.Exists(Path.ChangeExtension(pending, ".held")));
+        Assert.Equal(route == "different" && !orphanedHold, File.Exists(pending));
+        Assert.Equal(route != "gone", queue.Exists(item.Request));
+    }
+
     [Fact]
-    public void Legacy_body_records_whose_mac_replay_cannot_verify_never_authorize_scratch_or_pending_collection()
+    public void A_non_io_scratch_protection_failure_also_blocks_every_later_append()
+    {
+        List<byte[]> lines = [];
+        using var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { });
+        var failure = new InvalidOperationException("fake protection failure");
+        Assert.Same(failure, Record.Exception(() => journal.ProtectScratch(() => throw failure)));
+        var item = Item();
+        Assert.Throws<IOException>(() => journal.Write("s1", new("agent:sender", item.Request.ToString("D"),
+            null, item.At, "normal", 0), item.Body, DeliveryState.Enqueued));
+        Assert.Throws<InvalidOperationException>(() => journal.Mailboxed(item, "agent", "normal", MailboxStore.Charge(item)));
+        Assert.True(journal.Uncertain);
+        Assert.Empty(lines);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Quarantined_scratch_is_released_only_against_a_matching_authenticated_durable_body(bool matching)
+    {
+        var item = Item() with { Body = new string('x', 8192) };
+        var queue = new DeliveryQueueStore(folder);
+        Assert.True(queue.Save(item));
+        var alternate = new DeliveryQueueStore(Path.Combine(folder, "alternate"));
+        Assert.True(alternate.Save(item with { Body = new string('y', 8192) }));
+        var queueFolder = Path.Combine(folder, "delivery-queue");
+        File.Copy(Path.Combine(matching ? queueFolder : Path.Combine(folder, "alternate", "delivery-queue"),
+            $"{item.Request:N}.bin"), Path.Combine(queueFolder, $"{item.Request:N}.bin.stage.tmp"));
+        List<byte[]> lines = [];
+        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            _ = new MailboxStore(folder, lost, queue, _ => { });
+            lost.Mailboxed(item, "agent", "normal", MailboxStore.Charge(item));
+        }
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
+            lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!));
+        _ = new MailboxStore(folder, recreated, queue, _ => { });
+        Assert.Equal(!matching, Directory.EnumerateFiles(queueFolder, "*.held.tmp").Any());
+        Assert.Equal(item, queue.TryLoad(item.Request));
+        if (matching) { Assert.Equal(0, queue.ScratchDebt); Assert.True(queue.Save(Item() with { Body = new string('x', 120 * 1024) })); }
+        else { Assert.True(queue.ScratchDebt > 0); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Body_records_with_an_unverifiable_uuid_never_authorize_scratch_or_pending_collection(bool legacy)
     {
         var item = Item();
         List<byte[]> lines = [];
@@ -195,8 +304,9 @@ public sealed class ScratchRecoveryTests : IDisposable
                 "private words", DeliveryState.Enqueued);
         }
         var record = JsonSerializer.Deserialize<DeliveryJournalRecord>(lines[0], ProtocolJson.Options)!;
+        if (legacy) { record = record with { ScratchHmac = null }; }
         Assert.True(record.Header.N > 0);
-        // Replay holds no body to check this record's MAC against, so a damaged UUID replays.
+        // Neither the metadata proof nor the unavailable body can authenticate a damaged UUID.
         var damaged = record with { Header = record.Header with { Id = Guid.NewGuid().ToString("D") } };
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, [damaged]);
         var queue = new DeliveryQueueStore(folder);
