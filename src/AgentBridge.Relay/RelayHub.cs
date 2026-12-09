@@ -92,12 +92,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Container Apps) while new devices land on the new one, and neither half sees the other.
     public Task CloseAllAsync() => Task.WhenAll(accounts.Values.SelectMany(a => a.Values).Select(c => c.CloseAsync(CloseCodes.Restarting, "restarting")));
 
-    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame)
+    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame, bool registryStaleAware = false)
     {
         public string? Start => start;
         public bool ReleaseHint => releaseHint;
         // The largest registry frame this device said it takes in hello (RosterFields.ReaderFrameMax).
         public int RegistryFrameMax => registryFrameMax;
+        public bool RegistryStaleAware => registryStaleAware;
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
@@ -333,7 +334,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello));
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, CancellationToken aborted)
@@ -553,9 +554,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
                 {
                     var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
-                    // A rehydrated row reads online until its host is back or a quiet minute ends it (#6420).
+                    // Legacy readers ignore stale: never give them an unconfirmed record to promote through presence.
                     var stale = registry.IsStale(account, machine);
-                    var online = (host is not null || stale) && fresh;
+                    var online = fresh && (stale ? conn.RegistryStaleAware : host is not null);
                     parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
                     if (stale && online) { parts[^1]["stale"] = true; }
                 }

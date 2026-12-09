@@ -214,9 +214,14 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
-  record's liveness still takes precedence. Older relays can omit the flag. A record rehydrated
-  after a relay restart and not yet confirmed by its host reads `online: true` with
-  `stale: true` (#6420); readers that ignore the member see it as before.
+  record's liveness still takes precedence. Older relays can omit the flag. A reader opts into
+  recovered records with `registry: { stale: true }` in `hello`; the relay advertises support
+  with `registry.stale: true` in `ready`. For such readers, a record rehydrated after a relay
+  restart and not yet confirmed by its host reads `online: true` with `stale: true` (#6420),
+  for display only. Other readers receive `online: false` and `record: null` until the host
+  publishes again, even if it is already present. A missing, false, malformed or duplicate
+  stale capability never opts in. This prevents older hosts that ignore `stale` from
+  promoting unconfirmed sessions or launch metadata during a mixed-version rollout.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
   session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as

@@ -37,6 +37,7 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         if (captured is null)
         {
             var identity = identityAccount();
+            if (pinned is not null && pinned != identity) { throw Mismatch(pinned, identity, "the host reconnected signed in as"); }
             // A gap has no relay account to pin; retain sign-in before any backoff instead.
             if (RegistryReads.LookupAccount is { } firstAccount)
             {

@@ -89,6 +89,39 @@ public sealed partial class FleetFindTests
         Assert.Equal(2, reads);
     }
 
+    [Theory, InlineData(AccountA), InlineData(AccountB), InlineData(null)]
+    public async Task A_replacement_gap_retains_the_first_account_before_lookup_backoff(string? nextAccount)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        string? who = AccountA;
+        var (connected, samples, reads, delays) = (true, 0, 0, 0);
+        var link = new LiteLink { Account = AccountA };
+        link.CheckingConnection = () => { connected = false; link.Connection = new(); link.CheckingConnection = null; };
+        string? Identity()
+        {
+            var seen = who;
+            if (++samples == 1) { who = nextAccount; }
+            return seen;
+        }
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), nextAccount ?? AccountA) { Reading = () => reads++ };
+        var own = new LiteFleetRoster(() => connected ? link.Capture(frames) : null, new LiteKill(root), Identity, new());
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        {
+            LogLookup = _ => { }, LookupRetryDelay = (_, _) =>
+            { delays++; connected = true; link.Account = nextAccount ?? AccountA; return Task.CompletedTask; },
+        };
+        if (nextAccount == AccountA)
+        { Assert.Equal("found", (await Find(op, new { sessionId = Node })).GetProperty("result").GetString()); }
+        else
+        {
+            var message = await Refusal(op, find: true);
+            if (nextAccount is not null) { NamesBothRedacted(message); }
+            else { Assert.Contains("refused: notSameAccount:", message); Assert.Contains("(not signed in)", message); }
+        }
+        Assert.Equal(nextAccount == AccountA ? 1 : 0, reads);
+        Assert.Equal(nextAccount == AccountA ? 1 : 0, delays);
+    }
+
     [Fact]
     public async Task An_initial_reconnect_gap_pins_the_signed_in_account_before_the_first_connection_arrives()
     {
