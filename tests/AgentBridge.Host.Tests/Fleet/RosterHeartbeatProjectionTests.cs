@@ -19,7 +19,10 @@ public sealed class RosterHeartbeatProjectionTests
         const string Machine = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         JsonElement Record(long seq) => JsonSerializer.SerializeToElement(new
         {
-            machine = Machine, epoch = "0123456789abcdef", seq, at = clock.GetUtcNow(),
+            machine = Machine,
+            epoch = "0123456789abcdef",
+            seq,
+            at = clock.GetUtcNow(),
             sessions = new[] { new { node = "agent_bridge_aaaaaaaaaaaaaaaa", state = "working", since = started } },
         });
         var (generation, revision) = stream.Capture((g, r) => (g, r));
@@ -37,7 +40,10 @@ public sealed class RosterHeartbeatProjectionTests
             clock.Advance(TimeSpan.FromSeconds(20));
             cache.ApplyChanged(JsonSerializer.Deserialize<JsonElement>(stream.Changed(new
             {
-                t = "registry-changed", machine = Machine, online = true, record = Record(seq),
+                t = "registry-changed",
+                machine = Machine,
+                online = true,
+                record = Record(seq),
             }, json)));
         }
 
@@ -51,7 +57,10 @@ public sealed class RosterHeartbeatProjectionTests
         clock.Advance(TimeSpan.FromSeconds(20));
         cache.ApplyChanged(JsonSerializer.Deserialize<JsonElement>(stream.Changed(new
         {
-            t = "registry-changed", machine = Machine, online = false, record = (object?)null,
+            t = "registry-changed",
+            machine = Machine,
+            online = false,
+            record = (object?)null,
         }, json)));
         var offline = Assert.Single(reader.Read(cache.Snapshot!.Frames, enforceFreshness: true));
         Assert.False(offline.Online);
