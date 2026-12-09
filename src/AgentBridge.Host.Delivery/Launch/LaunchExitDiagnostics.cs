@@ -55,12 +55,12 @@ internal static partial class LaunchExitDiagnostics
         RegexOptions.Multiline | Ignore);
     const string Segment = @"[A-Za-z0-9_-](?:" + Row + @"[A-Za-z0-9_-])*", Dot = @"[\n\u2028\u2029]*\.[\n\u2028\u2029]*";
     static readonly Regex JwtCandidate = new(@"(?<![A-Za-z0-9_-])(?=(?<j>(?<h>" + Segment + ")(?:" + Dot + "(?:" + Segment + ")?){2,4}))", RegexOptions.CultureInvariant); // Overlapping: a rejected "failed." must not hide a following JWT.
-    // A wrapped row can glue preceding text onto the header, so also try each start after a row marker.
-    static bool JwtHeader(string header) => Enumerable.Range(0, header.Length).Where(i => i == 0 || header[i - 1] is '\n' or '\u2028' or '\u2029').Any(i =>
+    // Candidates also start after each row marker (a wrap can glue text onto the header), so only a header whose first bytes open a JSON object is fully parsed.
+    static bool JwtHeader(string header)
     {
-        try { using var json = System.Text.Json.JsonDocument.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(Regex.Replace(header[i..], @"[\n\u2028\u2029]", ""))); return json.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object; }
+        try { var text = Regex.Replace(header, @"[\n\u2028\u2029]", ""); return System.Buffers.Text.Base64Url.DecodeFromChars(text.AsSpan(0, Math.Min(4, text.Length))).SkipWhile(b => b is 9 or 10 or 13 or 32).Take(1).All(b => b == '{') && System.Text.Json.Nodes.JsonNode.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(text)) is System.Text.Json.Nodes.JsonObject; }
         catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or ArgumentException) { return false; }
-    });
+    }
     [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n\u2028\u2029]*[a-z0-9+.-]){0,31}[\r\n\u2028\u2029]*:[\r\n\u2028\u2029]*/[\r\n\u2028\u2029]*/)(?:[^\s/?#]|[\r\n\u2028\u2029])*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UrlCredentials();
     [GeneratedRegex(@"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")]
