@@ -103,18 +103,25 @@ public sealed class CiCacheKeysTests : IDisposable
         Assert.Equal(before, Keys());
     }
 
-    [Fact]
-    public void Linked_globs_and_references_in_shared_props_are_included()
+    [Theory]
+    [InlineData("Directory.Build.props", true)]
+    [InlineData("Directory.Build.targets", true)]
+    [InlineData("Directory.Packages.props", true)]
+    [InlineData("Directory.Build.PROPS", false)]
+    [InlineData("Directory.Build.TARGETS", false)]
+    [InlineData("Directory.Packages.PROPS", false)]
+    public void Shared_build_files_include_linked_globs_and_references_with_platform_casing(string name, bool canonicalCase)
     {
-        Write("Directory.Build.props", "<Project><ItemGroup Condition=\"'$(MSBuildProjectName)' == 'A'\"><ProjectReference Include=\"../C/C.csproj\" /></ItemGroup></Project>");
-        Write(Project, "<Project><ItemGroup><Compile Include=\"../../shared/*.cs\" /></ItemGroup></Project>");
+        Write(name, "<Project><ItemGroup Condition=\"'$(MSBuildProjectName)' == 'A'\"><ProjectReference Include=\"../C/C.csproj\" /><Compile Include=\"../../shared/*.cs\" /></ItemGroup></Project>");
+        Write(Project, "<Project />");
         Write("shared/One.cs", "class One {}");
+        var included = canonicalCase || OperatingSystem.IsWindows();
         var before = Keys();
         Write("shared/Two.cs", "class Two {}");
-        Assert.NotEqual(before.Build, Keys().Build);
+        Assert.Equal(included, before.Build != Keys().Build);
         before = Keys();
         Write("src/C/C.cs", "class Changed {}");
-        Assert.NotEqual(before.Build, Keys().Build);
+        Assert.Equal(included, before.Build != Keys().Build);
     }
 
     [Theory]

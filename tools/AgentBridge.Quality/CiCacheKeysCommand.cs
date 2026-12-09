@@ -22,6 +22,8 @@ static class CiCacheKeysCommand
     static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
         { ".cs", ".csproj", ".props", ".targets", ".json", ".config", ".xml", ".resx", ".xaml",
             ".razor", ".cshtml", ".txt", ".md", ".yml", ".yaml", ".rsp", ".manifest", ".ruleset" };
+    static readonly HashSet<string> InheritedNames = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+        { "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props" };
     static readonly UTF8Encoding Utf8 = new(false, true);
 
     [QualityCommand("ci-cache-keys", Usage)]
@@ -119,7 +121,7 @@ static class CiCacheKeysCommand
             if (!visited.Add(path)) return;
             var folder = RepoPath.Folder(path);
             build.UnionWith(files.Keys.Where(p => folder.Length == 0 || p.StartsWith(folder + "/", StringComparison.Ordinal)));
-            var inherited = shared.Where(p => Path.GetFileName(p) is "Directory.Build.props" or "Directory.Build.targets" or "Directory.Packages.props"
+            var inherited = shared.Where(p => InheritedNames.Contains(Path.GetFileName(p))
                 && (RepoPath.Folder(p).Length == 0 || path.StartsWith(RepoPath.Folder(p) + "/", StringComparison.Ordinal)));
             foreach (var document in inherited.Prepend(path))
             {
