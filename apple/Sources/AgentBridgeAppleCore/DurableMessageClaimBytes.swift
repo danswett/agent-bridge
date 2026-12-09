@@ -147,7 +147,9 @@ public enum DurableMessageClaimBytes {
     }
 
     private static func unmarked(_ part: [UInt8]) throws -> String? {
-        if part == [0] { return nil }
+        if part == [0] {
+            return nil
+        }
         guard part.first == 1 else { throw Refusal.principal }
         return latin1(Array(part.dropFirst()))
     }
@@ -184,8 +186,9 @@ public enum DurableMessageClaimBytes {
     }
 
     private static func spelled(_ request: String) -> Bool {
+        guard request.utf8.count == 36 else { return false }
         let bytes = Array(request.utf8)
-        return bytes.count == 36 && bytes.indices.allSatisfy { [8, 13, 18, 23].contains($0) ? bytes[$0] == 45 : hex(bytes[$0]) }
+        return bytes.indices.allSatisfy { [8, 13, 18, 23].contains($0) ? bytes[$0] == 45 : hex(bytes[$0]) }
     }
 
     private static func nonNil(_ request: String) -> Bool {

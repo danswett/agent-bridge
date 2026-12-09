@@ -26,7 +26,9 @@ private func claim(_ json: Any?) throws -> Codec.Claim {
     let b = try #require(c["binding"] as? [String: Any])
     let p = try #require(c["principal"] as? [String: Any])
     #expect(p["identity"] is NSNull)
-    func s(_ object: [String: Any], _ key: String) throws -> String { try #require(object[key] as? String) }
+    func s(_ object: [String: Any], _ key: String) throws -> String {
+        try #require(object[key] as? String)
+    }
     return try Codec.Claim(
         binding: Codec.Binding(account: s(b, "account"), senderHost: s(b, "senderHost"), senderPrincipal: s(b, "senderPrincipal"), targetHost: s(b, "targetHost"), targetSession: s(b, "targetSession"), targetInstance: s(b, "targetInstance"), request: s(b, "request"), version: #require(b["version"] as? Int)),
         principal: Codec.Principal(machine: s(p, "machine"), add: s(p, "add"), session: s(p, "session"), instance: s(p, "instance"), credential: p["credential"] as? String, agent: s(p, "agent"), launcher: p["launcher"] as? String, kind: s(p, "kind")),
@@ -34,9 +36,13 @@ private func claim(_ json: Any?) throws -> Codec.Claim {
     )
 }
 
-private func c0() throws -> Codec.Claim { try claim(vector("C0")["claim"]) }
+private func c0() throws -> Codec.Claim {
+    try claim(vector("C0")["claim"])
+}
 
-private func hex(_ bytes: some Sequence<UInt8>) -> String { RelayWire.hex(Data(bytes)) }
+private func hex(_ bytes: some Sequence<UInt8>) -> String {
+    RelayWire.hex(Data(bytes))
+}
 
 private func refusal(_ body: () throws -> Void) -> Codec.Refusal? {
     do { try body() } catch { return error as? Codec.Refusal }
@@ -73,7 +79,9 @@ private func c0Frame(_ edit: Edit = { _, _, _ in }) throws -> Data {
         #expect(binding == v["bindingFrameBytes"] as? Int, "\(name)")
         #expect(bytes[49 + binding ..< 53 + binding].reduce(0) { $0 << 8 | Int($1) } == v["principalFrameBytes"] as? Int, "\(name)")
         #expect(try Codec.decode(Data(bytes)) == expected, "\(name)")
-        if let body = v["body"] as? String { #expect(BridgeBase64URL.encode(Data(SHA256.hash(data: Data(body.utf8)))) == expected.dataSha256, "\(name)") }
+        if let body = v["body"] as? String {
+            #expect(BridgeBase64URL.encode(Data(SHA256.hash(data: Data(body.utf8)))) == expected.dataSha256, "\(name)")
+        }
     }
     let authenticated = try #require(fixture()["authenticated"] as? [String: Any])
     let bytes = try Codec.encode(claim(authenticated["claim"]))
@@ -137,6 +145,8 @@ private func c0Frame(_ edit: Edit = { _, _, _ in }) throws -> Data {
         (.binding, { $0.binding.request = "00000000-0000-0000-0000-000000000000" }),
         (.binding, { $0.binding.request = $0.binding.request.uppercased() }),
         (.binding, { $0.binding.request = "{\($0.binding.request)}" }),
+        (.binding, { $0.binding.request = String(repeating: "a", count: 4096) }),
+        (.binding, { $0.binding.request = String(repeating: "\u{E9}", count: 36) }),
         (.binding, { $0.binding.version = 2 }),
         (.principal, session(String(repeating: "s", count: 129))),
         (.principal, session("sender\tsession")),
