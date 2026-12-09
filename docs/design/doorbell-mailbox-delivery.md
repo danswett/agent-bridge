@@ -266,7 +266,14 @@ incarnation, that the blob's owner flag matches the journal class under admissio
 authority. A changed binding's unread message that no page holds and whose recorded incarnation is known and not newer
 than the reader's is dropped once, under the session lock, as `account-changed` (another account) or
 `target-ended`, logged by id; one bound to a newer or unknown pid or start is held. Revoked bindings stay
-held for now; anything unverifiable is held, logged by id, and not shown.
+held for now; anything unverifiable is held, logged by id, and not shown. A page counts the held messages
+it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authority`) in one host line,
+`[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,
+after the sections; a page of only held messages starts with it, never with `No unread messages.`
+(#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
+holds only an unread message whose authority is unknown (its payload cannot be loaded): the rest still
+rings, and the reader never shows it. A known message whose authority is not current holds the whole
+ring, since session-wide fences (account, binding, question, status) live in that authority.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
