@@ -155,6 +155,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled)
         { throw new FleetLaunchDenied("kill-switch"); }
         if (context.Ungranted && settings.Agents.Restrictions) { throw new FleetLaunchDenied("grant-missing"); }
+        // With no grant the own-account boundary is the remaining fence: the host must still be signed in to the account it prepared under.
+        if (context.Ungranted && (account() is not { Length: > 0 } current || current != context.Subject.Account)) { throw new FleetLaunchDenied("policy"); }
         // Under 1 GiB free on the profile's disk (agent-launch-scope.md section 11); free space that cannot be read allows the launch.
         if ((disk ?? credentials.FleetGrant.Disk).Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
         var inbound = settings.Agents.InboundLocal.Launch;

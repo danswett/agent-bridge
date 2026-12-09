@@ -19,6 +19,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     readonly FakeLauncher launcher = new();
     readonly string request = Guid.NewGuid().ToString("D");
     Func<int, GrantProcessObservation>? inspect;
+    string? account = "123";
 
     public AgentPipeLaunchTests() => File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """
         {"agents":{"enabled":true,"launch":{"enabled":true},
@@ -52,7 +53,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var audit = new AgentAuditLog(folder) { DeviceKey = grantKey };
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
-            : new FleetGrantLaunch(folder, grantKey, () => "123", new('a', 32), credentials, launcher, inspect: inspect));
+            : new FleetGrantLaunch(folder, grantKey, () => account, new('a', 32), credentials, launcher, inspect: inspect));
         launcher.RequestRegistered += agentLaunch.Registered;
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
@@ -418,6 +419,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal((reason is null, reason, Guid.Empty), (receipt.Registered, receipt.Reason, receipt.Grant));
         Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
         Assert.Equal(reason is null ? 1 : 0, launcher.Workers);
+    }
+
+    // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", "")]
+    [InlineData("123", "456")]
+    public async Task A_launch_with_no_grant_needs_the_same_signed_in_account_at_prepare_and_dispatch(string? prepared, string? dispatched)
+    {
+        account = prepared;
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.BeforeDispatch = () => account = dispatched;
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 6392", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "policy", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
     }
 
     // #6382: an ungranted receipt reports a registered launch only with the audited process evidence a grant's receipt needs.
