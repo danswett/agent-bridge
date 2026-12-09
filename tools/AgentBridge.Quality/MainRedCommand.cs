@@ -4,9 +4,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using static AgentBridge.Quality.MainRed;
-
 namespace AgentBridge.Quality;
-
 static class MainRedCommand
 {
     const string Usage = """
@@ -30,7 +28,6 @@ static class MainRedCommand
         }, Environment.GetEnvironmentVariable("MAIN_RED_QUARANTINE"), File.Exists(script),
             summaryPath: Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY"), eventJson: eventJson);
     }
-
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
         Func<long, string, string, bool> request, string? enabled = null, bool generatorExists = false,
         string catalogPath = "quality/catalog.yml", string? summaryPath = null, string? eventJson = null)
@@ -52,13 +49,22 @@ static class MainRedCommand
         if (trigger.Id != id) throw new ArgumentException("The completed event does not match RunId.");
         if (!MainPush(trigger, repo)) return 0;
         var selection = reader.Select(trigger);
-        if (trigger.Id != selection.Publish.LastOrDefault()?.Id && trigger.Conclusion is "failure" or "timed_out" or "startup_failure" && selection.Publish.Count > 0)
+        if (trigger.Id != selection.Publish.LastOrDefault()?.Id && (trigger.Conclusion is "failure" or "timed_out" or "startup_failure") && selection.Publish.Count > 0)
             output.WriteLine($"Red evidence for run={trigger.Id} attempt={trigger.Attempt} is not backfilled: newer decisive run={selection.Publish[^1].Id} attempt={selection.Publish[^1].Attempt} determines main. A missing old-run entry keeps auto-revert fail-safe.");
         string Write(params string[] a)
         {
             if (dry) { output.WriteLine("dry run: gh " + string.Join(' ', a)); return $"https://github.com/{repo}/issues/1"; }
-            var result = gh(a);
-            return result.Exit == 0 ? result.Out.TrimEnd('\r', '\n') : throw new InvalidOperationException($"gh {a[0]} failed ({result.Exit}); no retry was attempted.");
+            var body = Array.IndexOf(a, "--body"); var file = body < 0 ? null : Path.GetTempFileName();
+            try
+            {
+                if (file is not null) {
+                    File.WriteAllText(file, a[body + 1], new UTF8Encoding(false));
+                    a[body] = "--body-file"; a[body + 1] = file;
+                }
+                var result = gh(a);
+                return result.Exit == 0 ? result.Out.TrimEnd('\r', '\n') : throw new InvalidOperationException($"gh {a[0]} failed ({result.Exit}); no retry was attempted.");
+            }
+            finally { if (file is not null) File.Delete(file); }
         }
         foreach (var run in selection.Publish)
         {
@@ -132,7 +138,6 @@ static class MainRedCommand
         if (dry) output.WriteLine("main-red: dry run; nothing written.");
         return 0;
     }
-
     static bool Bot(string author) => new[] { "github-actions[bot]", "app/github-actions", "github-actions" }.Contains(author, StringComparer.OrdinalIgnoreCase);
     static Run EventRun(string json) { using var doc = JsonDocument.Parse(json); return MainRedEvidence.ParseRun(doc.RootElement.GetProperty("workflow_run")); }
     static string Classify(Run run, Issue? issue, Comment[] comments, IReadOnlyList<Job> jobs, IReadOnlyList<Issue>? flakes,

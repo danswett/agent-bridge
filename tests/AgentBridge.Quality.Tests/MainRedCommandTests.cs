@@ -1,8 +1,6 @@
 using System.Text.Json;
 using static AgentBridge.Quality.MainRed;
-
 namespace AgentBridge.Quality.Tests;
-
 public class MainRedCommandTests
 {
     [Fact]
@@ -13,7 +11,6 @@ public class MainRedCommandTests
         Assert.Contains("--run-id N", output.ToString());
         Assert.Contains("--dry-run", output.ToString());
     }
-
     [Theory]
     [InlineData("unknown flag: --allow-escape-sequences")] [InlineData("unexpected EOF")]
     public void Opens_the_incident_with_legacy_text_and_renames_a_blocking_recurrence(string readFailure)
@@ -34,7 +31,6 @@ public class MainRedCommandTests
         fake.Run();
         Assert.Contains("FLAKE-REPEATED", fake.Field(fake.Writes[^1], "--body"));
     }
-
     [Theory]
     [InlineData(false)] [InlineData(true)]
     public void Recovery_comments_once_and_retries_a_failed_close(bool recorded)
@@ -48,7 +44,6 @@ public class MainRedCommandTests
         if (!recorded) Assert.Contains("flake confirmed, passed on retry: A.B.Test", fake.Field(fake.Writes[0], "--body"));
         Assert.DoesNotContain(fake.Reads, p => p.Contains("/jobs", StringComparison.Ordinal));
     }
-
     [Theory]
     [InlineData("on", true, true)] [InlineData("off", true, false)] [InlineData("ON", true, false)] [InlineData("on", false, false)]
     public void Stores_intent_before_the_guarded_generator_and_completion(string flag, bool exists, bool requested)
@@ -67,7 +62,6 @@ public class MainRedCommandTests
         fake.Run(flag: "on", exists: true);
         Assert.Single(fake.Writes);
     }
-
     [Theory]
     [InlineData("failure", false)] [InlineData("failure", true)] [InlineData("success", true)]
     public void Dry_run_never_writes_issues_summary_or_quarantine(string conclusion, bool existing)
@@ -79,7 +73,6 @@ public class MainRedCommandTests
         Assert.Empty(fake.Writes); Assert.Equal(0, fake.Requests); Assert.False(File.Exists(summary));
         Assert.Contains("dry run", fake.Output.ToString());
     }
-
     [Fact]
     public void Replayed_entries_and_bad_inputs_make_no_effects()
     {
@@ -89,7 +82,6 @@ public class MainRedCommandTests
             ["--run-id", "1", "--run-id", "2"], ["--wat"] })
             Assert.Throws<ArgumentException>(() => MainRedCommand.Run(args, TextWriter.Null, fake.Execute, (_, _, _) => false));
     }
-
     [Fact]
     public void Completed_event_keeps_red_evidence_before_a_newer_retry_recovery()
     {
@@ -101,22 +93,22 @@ public class MainRedCommandTests
         Assert.Single(fake.Reads, p => p.StartsWith("actions/workflows/", StringComparison.Ordinal));
         Assert.DoesNotContain("actions/runs/100", fake.Reads);
     }
-
-    [Fact]
-    public void Large_classification_replaces_partial_comments_before_committing_the_entry()
+    [Theory]
+    [InlineData(false)] [InlineData(true)]
+    public void Large_classification_replaces_partial_comments_before_committing_the_entry(bool existing)
     {
-        var fake = new Fake { Incident = new(9, "github-actions", "old"), Comments = [
+        var fake = new Fake { Incident = existing ? new(9, "github-actions", "old") : null, Comments = [
             new("github-actions", "classification continuation: run=100 attempt=1 part=2\nstale", Id: 12)],
-            Log = string.Join("\n", Enumerable.Range(1, 800).Select(n => $"  Failed A.B.Test{n} [1 ms]")) };
+            Log = string.Join("\n", Enumerable.Range(1, 800).Select(n => $"  Failed A.B.Test{n}\u00e9 [1 ms]")) };
         fake.Run();
-        Assert.Equal(new[] { "api", "-X", "DELETE", "repos/o/r/issues/comments/12" }, fake.Writes[0]);
-        var bodies = fake.Writes.Skip(1).Select(a => fake.Field(a, "--body")).ToArray();
+        if (existing) Assert.Equal(new[] { "api", "-X", "DELETE", "repos/o/r/issues/comments/12" }, fake.Writes[0]);
+        var bodies = fake.Writes.Where(a => a.Contains("--body")).Select(a => fake.Field(a, "--body")).ToArray();
         Assert.True(bodies.Length > 1);
         Assert.All(bodies, b => Assert.True(System.Text.Encoding.UTF8.GetByteCount(b) < 60000));
+        Assert.Contains("Test800\u00e9", string.Join('\n', bodies));
         Assert.StartsWith("classification continuation:", bodies[0]);
         Assert.StartsWith("main-red: run=100 attempt=1", bodies[^1]);
     }
-
     [Fact]
     public void New_failures_rank_suspects_from_one_batched_pull_file_read()
     {
@@ -130,10 +122,8 @@ public class MainRedCommandTests
         Assert.Contains("- abcdef01 #5 fix &#91;at&#93;mention (touches NewTests)", fake.Field(fake.Writes[^1], "--body"));
         Assert.Single(fake.Reads, p => p == "graphql");
     }
-
     static Fake Repeated() => new() { Attempt = 2, PostMerge = true, Log = "  Failed A.B.Test [1 ms]",
         Incident = new(9, "github-actions", "main-red: run=100 attempt=1 sha=abcdef01\n```\nJob (post-merge-tier): pwa\n  A.B.Test\n```") };
-
     sealed class Fake
     {
         internal Issue? Incident;
@@ -143,13 +133,19 @@ public class MainRedCommandTests
         internal string? ReadFailure;
         internal bool PostMerge, FailWrite, GeneratorResult = true;
         internal readonly List<string[]> Writes = [];
-        internal readonly List<string> Reads = [];
+        internal readonly List<string> BodyFiles = [], Reads = [];
         internal readonly Dictionary<string, string> Answers = [];
         internal readonly StringWriter Output = new();
         internal string Field(string[] args, string name) => args[Array.IndexOf(args, name) + 1];
         internal string RunJson() => $$$"""{"id":100,"run_number":100,"run_attempt":{{{Attempt}}},"conclusion":"{{{Conclusion}}}","head_sha":"abcdef0123456789","status":"completed","path":".github/workflows/ci.yml","event":"push","head_branch":"main","head_repository":{"full_name":"o/r"}}""";
         internal (int Exit, string Out, string Err) Execute(IReadOnlyList<string> args)
         {
+            Assert.True(args.Sum(a => a.Length + 3) < 32767, "Mutation exceeded the Windows command-line limit.");
+            var file = args.ToList().IndexOf("--body-file");
+            if (file >= 0) {
+                BodyFiles.Add(args[file + 1]);
+                args = [.. args.Take(file), "--body", File.ReadAllText(args[file + 1]), .. args.Skip(file + 2)];
+            }
             if (FailWrite && (args[0] != "api" || args.Contains("-X"))) { FailedWrites++; return (1, "", "unexpected EOF"); }
             if (ReadFailure is not null && args.Contains(ReadFailure == "unexpected EOF" ? "repos/o/r/actions/runs/100" : "repos/o/r/actions/jobs/1/logs") && ReadFailures++ == 0)
                 return (1, "", ReadFailure);
@@ -190,7 +186,7 @@ public class MainRedCommandTests
                 MainRedCommand.Run(["--run-id", "100", "--repository", "o/r", .. dry ? new[] { "--dry-run" } : []], Output, Execute,
                     (_, _, _) => { Assert.NotEmpty(Writes); Requests++; return GeneratorResult; }, flag, exists, catalog, summary, eventJson);
             }
-            finally { File.Delete(catalog); }
+            finally { File.Delete(catalog); Assert.All(BodyFiles, path => Assert.False(File.Exists(path))); }
         }
     }
 }
