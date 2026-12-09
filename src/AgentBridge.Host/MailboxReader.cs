@@ -35,7 +35,11 @@ internal sealed class MailboxReader
     readonly HashSet<(InboxSession Bound, Guid Id)> held = [];
     readonly Dictionary<InboxSession, DateTimeOffset> missing = [];
 
-    sealed record Page(string Token, InboxSession Bound, Guid[] Ids, Guid[] Expired, InboxReply Reply, int Part = 0)
+    // Closed reasons a message is held from a page (#6417), in the order the held line lists them.
+    static readonly string[] HeldReasons = ["unloadable", "mismatch", "incarnation", "authority"];
+
+    // Plain: the text without its held line, which is live state; the commit evidence hashes it, so Durable rebuilds it.
+    sealed record Page(string Token, InboxSession Bound, Guid[] Ids, Guid[] Expired, InboxReply Reply, int Part = 0, string? Plain = null)
     { public bool Committed { get; set; } public bool Empty => Ids.Length + Expired.Length == 0; }
 
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, Func<Guid, DeliveryQueueItem?> load, Func<DeliveryQueueItem, bool> authorized,
@@ -119,13 +123,20 @@ internal sealed class MailboxReader
         var summary = Summary(expired);
         // Escaping is per character, so a reply's size is its wrapper plus the escaped size of each piece of text;
         // more=false is the longer flag, so this bounds the reply that is finally sent.
+        var tally = new int[HeldReasons.Length];
         int Size(long last, int text) =>
-            Wire(new(Text: "", Page: token, Through: "m" + last, More: false)) + text + Escaped(summary + End(token, last, false));
+            Wire(new(Text: "", Page: token, Through: "m" + last, More: false)) + text + Escaped(HeldLine(tally) + summary + End(token, last, false));
         List<(MailboxEntry Entry, string Frame)> chosen = [];
         var (more, used, top, part) = (false, 0, 0L, 0);
         foreach (var e in ordered)
         {
-            if (Fenced(e, bound) is not { } fenced) { continue; }
+            var before = tally.ToArray();
+            if (Fenced(e, bound, tally) is not { } fenced)
+            {
+                // A held message whose count no longer fits ends the page uncounted; the next read examines it again.
+                if (chosen.Count > 0 && Size(top, used) > ProtocolJson.MaxMessageBytes) { (tally, more) = (before, true); break; }
+                continue;
+            }
             var frame = $"{fenced.Head}] {fenced.Body}";
             var cost = Escaped(frame + "\n\n") + (chosen.Any(c => c.Entry.Class == e.Class) ? 0 : Escaped(Heading(e.Class)));
             if (e.Parts || Size(Math.Max(top, e.M), used + cost) > ProtocolJson.MaxMessageBytes)
@@ -145,9 +156,12 @@ internal sealed class MailboxReader
         // Sender groups follow the shown messages only, as Durable rebuilds them; the size is order-independent.
         var frames = chosen.ToDictionary(c => c.Entry.Id, c => c.Frame);
         chosen = Ordered(chosen.Select(c => c.Entry).OrderBy(e => e.M).ToArray()).Select(e => (e, frames[e.Id])).ToList();
-        var reply = new InboxReply(Body(chosen) + summary + End(token, last, more), token, "m" + last, more);
+        // Held messages are counted, never shown: a page of only held ones starts with the held line, never "No unread messages."
+        var (plain, line) = (Body(chosen) + summary + End(token, last, more), HeldLine(tally));
+        var text = line.Length == 0 ? plain : (chosen.Count == 0 ? line : Body(chosen) + line) + summary + End(token, last, more);
+        var reply = new InboxReply(text, token, "m" + last, more);
         if (Wire(reply) > ProtocolJson.MaxMessageBytes) { return Refuse("pageBudget", $"session={bound.Id} page={token}"); }
-        pages.Add(new(token, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(), reply, part));
+        pages.Add(new(token, bound, chosen.Select(c => c.Entry.Id).ToArray(), expired.Select(e => e.Id).ToArray(), reply, part, plain));
         // Per session, never the newest; empty pages go first, then committed ones. An evicted unread page may hold
         // messages no newer page has (a narrower `through`), so they stay in flight until they leave mailboxed.
         var kept = pages.Where(p => p.Bound == bound).SkipLast(1).ToArray();
@@ -170,7 +184,7 @@ internal sealed class MailboxReader
     internal InboxReply Commit(string? session, ProcessAncestry caller, string token) => Locked(session, caller, (bound, _) =>
     {
         if (token == "last" || Find(bound, token) is not { } page) { return Refuse("page", $"session={bound.Id}"); }
-        var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {journal.PageHash(page.Reply.Text!)}";
+        var evidence = $"{token} {page.Reply.Through} {(page.Reply.More == true ? "true" : "false")} {journal.PageHash(page.Plain ?? page.Reply.Text!)}";
         // A summary-only page's expiry count is not bounded by its wire size, so membership is a set lookup.
         var (entries, ids, expired) = (journal.Mailbox(bound.Id), page.Ids.ToHashSet(), page.Expired.ToHashSet());
         // A part of a message whose sender's authority was revoked mid-parts is refused, never acked: the rest is never served.
@@ -252,19 +266,22 @@ internal sealed class MailboxReader
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
         return null;
     }
-    // Checked from the journal (never the index); anything unverifiable is held, logged by id, and not shown.
-    // Head is the frame up to its closing bracket, so a part can add its `|part=k/n` field.
-    (string Head, string Body)? Fenced(MailboxEntry e, InboxSession bound)
+    // Checked from the journal (never the index); anything unverifiable is held, logged by id, counted in `tally` by its
+    // HeldReasons index, and not shown. Head is the frame up to its closing bracket, so a part can add its `|part=k/n` field.
+    (string Head, string Body)? Fenced(MailboxEntry e, InboxSession bound, int[]? tally = null)
     {
         var f = e.Accepted.Mailbox!;
         var item = load(e.Id);
         // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
         // SameOffer does not see the blob's owner flag, so Accept's own rule binds it to the journal class before `authorized`.
         // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
-        if (item is null || item.Request != e.Id || journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ||
-            !Owns(bound, f) || !authorized(item))
+        var reason = item is null || item.Request != e.Id ? 0
+            : journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ? 1
+            : !Owns(bound, f) ? 2 : !authorized(item) ? 3 : -1;
+        if (item is null || reason >= 0)
         {
             log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}");
+            if (tally is not null) { tally[Math.Max(reason, 0)]++; }
             return null;
         }
         // DeliveryEnvelope.Format only admits u/q seqs, so the m frame is written here in the same layout.
@@ -323,6 +340,8 @@ internal sealed class MailboxReader
     static string Heading(string cls) => $"[ab:section={cls}]\n{Sections.First(s => s.Class == cls).Heading}\n\n";
     static string End(string token, long through, bool more) =>
         string.Create(CultureInfo.InvariantCulture, $"end page={token} through=m{through} more={(more ? "true" : "false")}");
+    static string HeldLine(int[] tally) => tally.Sum(t => (long)t) is var n and > 0 ? string.Create(CultureInfo.InvariantCulture,
+        $"[ab:held={n}{string.Concat(HeldReasons.Select((r, i) => tally[i] > 0 ? $"|{r}={tally[i]}" : ""))}] Unread messages the host could not verify: not shown, still unread.\n\n") : "";
     static int Wire(InboxReply reply) => ProtocolJson.ByteCount(new { re = long.MaxValue, ok = true, result = reply });
     static int Escaped(string text) => ProtocolJson.ByteCount(text) - 2;
 }
