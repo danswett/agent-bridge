@@ -268,7 +268,9 @@ host-management op it gains.
 The local app and person-invoked host CLI may send `{ "id", "title" }` to `session.title`;
 blank clears. The result is `{ "id", "displayTitle" }`, with `displayTitle: null` when cleared.
 Fresh caller classification refuses agents, MCP children and credentialed script principals.
-Unlike `session.rename`, a current person-pinned relay device may also call it.
+Unlike `session.rename`, a relay device of the owner's account may also call it:
+with pin enforcement on, it needs a current person pin; with pins off, the relay must
+list it as a person app (`app`, `pwa` or `phone`).
 See [the session-title contract](v1-sessions.md#sessiontitle) for validation, durable storage and
 cross-device snapshots: the fleet name and the display title are separate.
 
@@ -688,7 +690,12 @@ refused `page`. A refusal returns no messages and commits nothing. Its log line 
 reason only, never a body or a sender.
 
 **Page text.** `text` holds the host-headed `owner`, `system` and `agent` sections. An empty mailbox
-reads `No unread messages.`. Expired messages appear only as per-sender counts. The text always ends
+reads `No unread messages.`. Expired messages appear only as per-sender counts. Unread messages the
+host could not verify are never shown; they are counted by closed reason (`unloadable`, `mismatch`,
+`incarnation`, `authority`) in one line, `[ab:held=<n>|<reason>=<k>...] Unread messages the host could
+not verify: not shown, still unread.`, after the sections. A page of only held messages starts with
+that line instead of `No unread messages.` Bodies cannot forge it (the body escape turns any `[` before
+`ab:` into `(`), and a committed page replayed after a restart omits it. The text always ends
 with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pipe message (48 KiB).
 
 #### The `inbox read` command
@@ -705,6 +712,7 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
 | 10 | no unread messages |
 | 11 | no unread messages, only expired counts |
+| 12 | no readable messages: only held ones the host could not verify (the page starts with `[ab:held=`) |
 | 20 | refused `unavailable`, or the host could not be reached or answered something unexpected |
 | 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
 | 29 | refused for a reason this command does not know |
@@ -813,7 +821,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `machine` | As in hello: id, name, OS |
 | `account` | `{ login, accountId }` once signed in, else absent |
 | `relay` | `{ state, url?, detail?, since? }`; `state` is `off` (`--local-only`), `signedOut`, `connecting`, `connected` or `refused` (sign in again) |
-| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`), never exception text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
+| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`; `discovery-held` means a partial record was published without the held agents' rows), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`), never exception text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
 | `signIn` | `{ state, userCode?, verificationUri?, expiresAt?, error? }`; `state` is `idle`, `pending` or `failed` |
 | `agentHaBridge` | Why answering, replying and stopping are off: agent-ha-bridge runs for this user (design G5). Absent when not |
 | `homeAssistant` | Why the Home Assistant connector is not reaching Home Assistant: it rejected the token, or has banned this machine's address, with what to do and when it is next tried ([ha-connector.md](../ha-connector.md#troubleshooting)). Absent when nothing is refused |

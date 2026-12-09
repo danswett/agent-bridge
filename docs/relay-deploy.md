@@ -110,6 +110,9 @@ replicas no stable addresses to forward to, so that step is the `standard` size 
    blocking (ci.yml's `relay-image-sarif` reports those to code scanning from main). It also
    writes the image's CycloneDX SBOM (artifact `relay-image-sbom`). CI's `product` job runs the
    same check on every pull request, so this catches only what was published since.
+   The runtime image upgrades only `apt`, `libapt-pkg6.0t64`, `libc6` and `libc-bin`,
+   then refuses a build below the Dockerfile's fixed-version floors; scan severity and
+   the unprivileged runtime user are unchanged.
 4. **attest** (`main` only, beside staging): SLSA build provenance and the SBOM, bound to the
    pushed digest, in GitHub's attestation store (nothing is pushed to the registry). To check
    the image a revision runs, after `az acr login -n abrelaywus2`:
