@@ -1,9 +1,11 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Relay;
 using AgentBridge.Transport;
 using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 public sealed class LocalFleetRegistryTests
@@ -25,6 +27,46 @@ public sealed class LocalFleetRegistryTests
         public void Registry() => RegistryChanged?.Invoke();
         public void Presence() => PresenceChanged?.Invoke(Snapshot.Presence);
         public void Presence(PresenceSnapshot snapshot) { Snapshot = snapshot; Presence(); }
+    }
+
+    [Fact]
+    public async Task Relay_restart_preserves_recovered_sessions_as_non_actionable_until_the_host_confirms()
+    {
+        var store = new MemoryRosterStore();
+        var key = P256KeyPair.Generate();
+        JsonNode record = JsonSerializer.SerializeToNode(Frame(50).GetProperty("record"))!;
+        string machine;
+        await using (var relay = await TestRelay.StartAsync(o =>
+        { o.Roster.RegistryStore = store; o.Roster.FlushEvery = TimeSpan.FromHours(1); }))
+        {
+            var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "desk", "host", key);
+            machine = host.Id;
+            record["v"] = 1; record["machine"] = machine; record["truncated"] = false;
+            record["sessions"]![0]!["id"] = "aaaaaaaaaaaaaaaa";
+            await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+            await relay.App.Services.GetRequiredService<RegistrySnapshot>().FlushAsync(default);
+        }
+        await using var again = await TestRelay.StartAsync(o => o.Roster.RegistryStore = store);
+        var phone = await again.ConnectAsync(again.TokenFor(1, "octo"), "phone", "pwa");
+        phone.Relay.StartRegistryStream();
+        await Wait.UntilAsync(() => phone.Relay.RegistrySnapshot is not null, "recovered baseline");
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now.AddMinutes(2)));
+        reader.Attach(phone.Relay);
+        var recovered = Assert.Single(await reader.ReadAsync(default));
+        Assert.Single(recovered.Sessions);
+        Assert.False(recovered.Online);
+        Assert.False(recovered.HasRegistryRecord);
+        Assert.False(recovered.Verified);
+        var back = await again.ConnectAsync(again.TokenFor(1, "octo"), "desk", "host", key);
+        record["seq"] = 1; record["at"] = Now.AddMinutes(2);
+        await back.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+        await Wait.UntilAsync(() => phone.Relay.RegistrySnapshot!.Frames.Any(f =>
+            f.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && r.GetProperty("seq").GetInt64() == 1), "host confirmation");
+        var confirmed = Assert.Single(await reader.ReadAsync(default));
+        Assert.Single(confirmed.Sessions);
+        Assert.True(confirmed.Online);
+        Assert.True(confirmed.HasRegistryRecord);
+        Assert.Equal(1, confirmed.Order!.Value.Seq);
     }
 
     [Fact]

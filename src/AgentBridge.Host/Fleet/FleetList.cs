@@ -18,6 +18,7 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [property: JsonIgnore] (string Epoch, long Seq, DateTimeOffset At)? Order = null)
 {
     [JsonIgnore] internal string? MessagingTrust { get; init; }
+    [JsonIgnore] internal bool Rehydrated { get; init; }
     JsonElement? launch;
     [JsonIgnore] public JsonElement? Launch { get => Online && HasRegistryRecord ? launch : null; init => launch = value; }
     MachineHealth? health;
@@ -104,7 +105,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 if (enforceFreshness && m.HasRegistryRecord && (m.Order is not { } order || (order.At - clock.GetUtcNow()).Duration() > FleetRegistryReader.LiveWindow))
                 { machines[i] = m = m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }; }
                 FleetMachine? held = cache.TryGetValue(m.Id, out var c) ? c.Machine : null;
-                if (m.Online && m.HasRegistryRecord && (held?.Order is not { } a || m.Order is { } b && (a.Epoch == b.Epoch ? b.Seq >= a.Seq : b.At > a.At)))
+                if (m.Rehydrated && held is null || m.Online && m.HasRegistryRecord && (held?.Rehydrated == true || held?.Order is not { } a || m.Order is { } b && (a.Epoch == b.Epoch ? b.Seq >= a.Seq : b.At > a.At)))
                 {
                     cache[m.Id] = (m, now);
                 }
@@ -186,6 +187,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             }
             if (!f.TryGetProperty("machine", out var m) || m.GetString() is not { } id || members?.Contains(id) == false) { continue; }
             var name = MachineName(f);
+            var stale = f.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True;
             var sessions = new List<FleetSession>();
             var truncated = false;
             var hasRegistryRecord = false;
@@ -214,10 +216,11 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                     { Decisions = FleetDecisionFields.Read(s) });
                 }
             }
+            hasRegistryRecord &= !stale;
             JsonElement? launch = hasRegistryRecord && rec.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
             var healthRecord = hasRegistryRecord && rec.TryGetProperty("health", out _) ? rec.Clone() : (JsonElement?)null;
-            machines.Add(new FleetMachine(id, f.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(f), HasRegistryRecord: hasRegistryRecord, Order: order)
-            { Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null });
+            machines.Add(new FleetMachine(id, !stale && f.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(f), HasRegistryRecord: hasRegistryRecord, Order: order)
+            { Rehydrated = stale, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null });
         }
         foreach (var entry in known)
         {

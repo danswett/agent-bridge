@@ -18,6 +18,7 @@ public sealed class RegistrySnapshot(RelayHub hub, RelayOptions options, RelayMe
     public const long MaxBytes = 16 * 1024 * 1024;
     string? etag;
     long written;
+    int writtenRows;
 
     // Memory or off keeps the registry volatile, as before; azure uses the roster container.
     public static IRosterStore? CreateStore(RosterOptions o) => o.RegistryStore
@@ -66,7 +67,8 @@ public sealed class RegistrySnapshot(RelayHub hub, RelayOptions options, RelayMe
         var version = hub.Registry.Version;
         var rows = hub.Registry.Snapshot();
         // Checked after the snapshot: a drain that began during it has already dropped sockets.
-        if (hub.Draining || version == written) { return; }
+        // Expiry shrinks the snapshot even without a subscriber's sweep bumping Version.
+        if (hub.Draining || version == written && rows.Count == writtenRows) { return; }
         var body = JsonSerializer.SerializeToUtf8Bytes(new Doc(1, [.. rows.Select(r => new Row(r.Account, r.Machine, r.Json))]));
         if (body.Length > MaxBytes)
         {
@@ -78,7 +80,7 @@ public sealed class RegistrySnapshot(RelayHub hub, RelayOptions options, RelayMe
         {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(options.Roster.StoreTimeout);
-            if (await store.WriteAsync(Name, body, etag, cts.Token) is { } next) { (etag, written) = (next, version); metrics.Roster("registry-write", "ok"); return; }
+            if (await store.WriteAsync(Name, body, etag, cts.Token) is { } next) { (etag, written, writtenRows) = (next, version, rows.Count); metrics.Roster("registry-write", "ok"); return; }
             // Another writer got there first: take its ETag, and overwrite it on the next tick.
             etag = (await store.ReadAsync(Name, cts.Token))?.ETag;
             metrics.Roster("registry-write", "conflict");

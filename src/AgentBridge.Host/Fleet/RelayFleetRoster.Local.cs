@@ -89,12 +89,13 @@ public sealed partial class RelayFleetRoster
             online.TryGetValue(id, out var host);
             KnownMachine? offline = null;
             known?.TryGetValue(id, out offline);
-            var live = host is not null && (!hasRecord || frame.GetProperty("online").GetBoolean());
+            var stale = frame.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True;
+            var live = !stale && host is not null && (!hasRecord || frame.GetProperty("online").GetBoolean());
             yield return JsonSerializer.SerializeToElement(new
             {
                 machine = id, name = host?.Name ?? offline?.Name ?? Text(frame, "name"), online = live,
                 lastSeen = offline?.LastSeen ?? (frame.TryGetProperty("lastSeen", out var seen) && seen.ValueKind == JsonValueKind.String ? seen.GetDateTimeOffset() : (DateTimeOffset?)null),
-                record = live && hasRecord ? record : (JsonElement?)null,
+                stale, record = (live || stale) && hasRecord ? record : (JsonElement?)null,
             });
         }
         foreach (var host in online.Values.Where(p => !listed.Contains(p.Id) && !removed.Contains(p.Id)))

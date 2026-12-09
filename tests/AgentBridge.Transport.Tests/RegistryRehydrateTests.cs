@@ -2,6 +2,7 @@ using AgentBridge.Relay;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
@@ -112,6 +113,26 @@ public sealed class RegistryRehydrateTests
         await relay.App.Services.GetRequiredService<RegistrySnapshot>().FlushAsync(CancellationToken.None);
         Assert.Contains(relay.Logs, l => l.Contains("Registry snapshot not written"));
         Assert.Equal(host.Id, Assert.Single(await host.Relay.RegistryGetAsync()).GetProperty("machine").GetString());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Expiry_is_persisted_without_a_subscriber_even_after_a_read_erases_the_record(bool read)
+    {
+        var store = new MemoryRosterStore();
+        var time = new FakeTimeProvider();
+        await using var relay = await TestRelay.StartAsync(o =>
+        { o.Roster.RegistryStore = store; o.Roster.Time = time; o.Roster.FlushEvery = TimeSpan.FromHours(1); });
+        var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "desk", "host");
+        await host.Relay.RegistryPutAsync(Record(host.Id, 1));
+        var snapshot = relay.App.Services.GetRequiredService<RegistrySnapshot>();
+        await snapshot.FlushAsync(default);
+        time.Advance(TimeSpan.FromSeconds(61));
+        if (read) { Assert.False(Assert.Single(await host.Relay.RegistryGetAsync()).GetProperty("online").GetBoolean()); }
+        await snapshot.FlushAsync(default);
+        using var stored = JsonDocument.Parse((await store.ReadAsync(RegistrySnapshot.Name, default))!.Body);
+        Assert.Empty(stored.RootElement.GetProperty("rows").EnumerateArray());
     }
 
     // Reads hang until the caller gives up; writes fail.
