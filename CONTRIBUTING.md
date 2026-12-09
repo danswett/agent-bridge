@@ -38,6 +38,12 @@ CI's `setup-dotnet` steps in `ci.yml` install exactly 10.0.404 through explicit
 policy. SDK resolution can still select a newer installed stable SDK; the
 installer request does not float. The projects continue to target .NET 10.
 
+SDK roll-forward does not enable runtime major-version roll-forward. To run the
+framework-dependent .NET 10 Quality CLI and tests with a newer-major SDK, also
+retain or install the .NET 10 SDK, or install both the .NET 10 Runtime
+(`Microsoft.NETCore.App`) and ASP.NET Core Runtime (`Microsoft.AspNetCore.App`).
+Check `dotnet --list-runtimes` for both shared frameworks' 10.x entries.
+
 ### Validation
 
 Use the existing patterns and add focused tests for changed behavior. Update related
