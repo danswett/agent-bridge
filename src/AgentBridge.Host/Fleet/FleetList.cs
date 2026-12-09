@@ -486,7 +486,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
-    static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException
+    static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
         || e is InvalidOperationException && (e.Message is "refused: lookupUnavailable" or PublicationPending
             || e.Message != "refused: local fleet registry unavailable: unsupported"
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));

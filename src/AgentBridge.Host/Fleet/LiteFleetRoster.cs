@@ -33,13 +33,19 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
     {
         CheckOn();
         var mayRetry = pinned is null;
-        var captured = connection() ?? throw new InvalidOperationException($"refused: {NotConnected}: this host has no relay connection right now"
-            + $" (signed in as {Redact(identityAccount())}); nothing was sent. Retry after it reconnects; if `agent-bridge whoami` shows it"
-            + " is not signed in, the person runs `agent-bridge sign-in` at this machine");
+        var identity = identityAccount();
+        CheckLookupAccount(identity);
+        var captured = connection();
+        if (captured is null)
+        {
+            var message = $"refused: {NotConnected}: this host has no relay connection right now"
+                + $" (signed in as {Redact(identity)}); nothing was sent. Retry after it reconnects; if `agent-bridge whoami` shows it"
+                + " is not signed in, the person runs `agent-bridge sign-in` at this machine";
+            throw id is not null && !string.IsNullOrWhiteSpace(identity) ? new ReconnectPending(message) : new InvalidOperationException(message);
+        }
         if (!mayRetry && captured.Account != pinned) { throw Mismatch(pinned, captured.Account, "its relay reconnected for"); }
         CheckAccount(captured, mayRetry);
-        if (RegistryReads.LookupAccount is { } first && (first.Value ??= captured.Account) != captured.Account)
-        { throw Mismatch(first.Value, captured.Account, "its relay reconnected for"); }
+        CheckLookupAccount(captured.Account);
         FleetRosterSnapshot snapshot;
         try { snapshot = await (id is not null && captured.ReadForIdAsync is { } find ? find(id, machine, ct) : captured.ReadAsync(ct)); }
         finally { CheckOn(); CheckAccount(captured, mayRetry); }
@@ -91,6 +97,14 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
                 + " changed again during lookup; nothing was sent. Retry once the host stays connected");
         }
     }
+
+    static void CheckLookupAccount(string? account)
+    {
+        if (!string.IsNullOrWhiteSpace(account) && RegistryReads.LookupAccount is { } first && (first.Value ??= account) != account)
+        { throw Mismatch(first.Value, account, "its relay reconnected for"); }
+    }
+
+    internal sealed class ReconnectPending(string message) : InvalidOperationException(message);
 
     static InvalidOperationException Mismatch(string? host, string? other, string relation) => new(
         $"refused: notSameAccount: this host is signed in as {Redact(host)} but {relation} {Redact(other)}; nothing was sent."

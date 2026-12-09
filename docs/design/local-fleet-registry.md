@@ -19,10 +19,11 @@ Exact-ID queries require the latest local publication through completion. A comp
 fresh, verified or own-account registry with no live match reports `notFound`, including
 an ended ID. Empty/unverified registries, missing/stale records and uncertain matching
 session evidence report `lookupUnavailable`; truncation retains `incomplete`.
-The host retries transient registry/publication and I/O failures after
+The host retries transient registry/publication, signed-in connection gaps and I/O failures after
 1, 2 and 4 seconds (seven seconds of injected/cancellable delay, at most four attempts).
 Publication lag exhausts as `registryIncomplete`, other outages as `lookupUnavailable`.
-Authority/account refusals and unsupported registry-stream capability are not retried.
+The signed-in account is pinned before a connection gap; recovery cannot change accounts.
+Sign-out, authority/account refusals and unsupported registry-stream capability are not retried.
 The `unsupported` refusal is preserved. This bounded recovery does not promise to
 cover a 30-second outage. Each ID query writes one text/token-free `host.log` line,
 `fleet.find outcome=<found|notFound|unavailable|registryIncomplete|ambiguous>`, after
