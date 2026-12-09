@@ -42,12 +42,13 @@ internal sealed partial class MailboxStore
 
     internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
         : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
-            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps, () => queue.ScratchDebt, queue.TryLoad)
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps, () => queue.ScratchDebt, queue.TryLoad,
+            () => queue.ProtectLegacyScratch(log))
     { queue.CollectScratch(journal, log); }
 
     internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
         Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null, Func<long>? scratchDebt = null,
-        Func<Guid, DeliveryQueueItem?>? load = null)
+        Func<Guid, DeliveryQueueItem?>? load = null, Action? protectScratch = null)
     {
         (this.journal, this.save, this.remove, this.freeDisk, this.log) = (journal, save, remove, freeDisk, log);
         this.time = time ?? TimeProvider.System;
@@ -57,10 +58,13 @@ internal sealed partial class MailboxStore
         void OpenIndex()
         {
             PrivateFolder.Ensure(indexFolder, "the mailbox index folder", "no mailbox index is written");
-            foreach (var marker in journal.ScratchHistoryAvailable ? [] : Directory.EnumerateFiles(indexFolder, "*.pending").ToArray())
+            foreach (var marker in journal.ScratchHistoryAvailable && !journal.NeedsScratchEpoch ? [] : Directory.EnumerateFiles(indexFolder, "*.pending").ToArray())
             { using var held = new FileStream(Path.ChangeExtension(marker, ".held"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); held.Flush(true); }
         }
-        if (journal.ScratchHistoryAvailable) { OpenIndex(); }
+        _ = journal.VerifyScratchHistory(load);
+        if (protectScratch is not null && journal.NeedsScratchEpoch)
+        { journal.EstablishScratchEpoch(() => { OpenIndex(); protectScratch(); }); }
+        else if (journal.ScratchHistoryAvailable) { OpenIndex(); }
         else { journal.ProtectScratch(OpenIndex); }
         TransactionScratch.Collect(indexFolder, target => target.EndsWith(".json", StringComparison.Ordinal) &&
             SessionId.IsMatch(target[..^5]), log);

@@ -27,13 +27,20 @@ internal sealed class DeliveryQueueStore
 
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
-    internal long ScratchDebt => TransactionScratch.Debt(folder);
+    internal long ScratchDebt => checked(TransactionScratch.Debt(folder) + TransactionScratch.HeldDebt(folder));
+    internal void ProtectLegacyScratch(Action<string> log)
+    {
+        if (!TransactionScratch.Quarantine(folder, OwnsScratch, log, historyMissing: true))
+        { throw new IOException("Legacy scratch protection is incomplete; no upgrade epoch is written."); }
+    }
+
     internal void CollectScratch(DeliveryJournal journal, Action<string> log) => journal.ProtectScratch(() =>
     {
         if (!TransactionScratch.Quarantine(folder, OwnsScratch, log, !journal.ScratchHistoryAvailable) ||
-            journal.Uncertain || !journal.VerifyScratchHistory(TryLoad)) { return; }
+            !journal.ScratchHistoryAvailable || journal.Uncertain || !journal.VerifyScratchHistory(TryLoad)) { return; }
         TransactionScratch.Collect(folder, target => OwnsScratch(target) &&
-            !journal.Routed(Guid.ParseExact(target[..^4], "N")), log, (file, target) =>
+            !journal.Routed(Guid.ParseExact(target[..^4], "N")), log);
+        TransactionScratch.Collect(TransactionScratch.HeldFolder(folder), _ => false, log, (file, target) =>
         {
             if (!OwnsScratch(target)) { return false; }
             var id = Guid.ParseExact(target[..^4], "N");

@@ -229,11 +229,25 @@ payloads, unrelated files, links or active transactions. Queue collection additi
 present, replayed, certain journal history proving the UUID is unreferenced. Typed records
 carry a separate metadata-only `scratchHmac`, not delivery authority, so their UUIDs remain
 verifiable after their bodies are removed. Legacy body-bound records are verified against
-available queued bodies; truly unverifiable legacy history still keeps possible bodies.
-Missing history durably holds queue scratch (still-charged `*.held.tmp`; a mark keeps
+available queued bodies. Before a one-time legacy upgrade boundary is appended, startup
+durably holds every existing pending body and recognized queue scratch independently of
+unverifiable legacy UUIDs. The authenticated boundary binds the ordered journal prefix;
+it attests protection, not legacy truth or delivery authority. New or zero-body signature
+damage, damage after upgraded records, and invalid or repeated boundaries cannot re-baseline.
+Subsequent crash scratch and pending bodies can be collected without re-verifying payloads
+that were removed before the upgrade. A terminal successor alone is not proof of an earlier
+record: a grafted UUID must not hide an existing possible body.
+Missing history durably holds queue scratch (`*.held.tmp`; a mark keeps
 collection off until every rename lands) and pending markers (a flushed `*.held` exempts the
 UUID, even when renewed). A pending hold is removed only after the body is gone or matches
 an authenticated route.
+Held scratch lives in the private `.transactions/held` folder, outside the queue staging
+budget but still charged to mailbox admission. It is bounded to 64 MiB including overhead
+and 1024 files; exhausting either limit leaves staging charged and refuses a required upgrade
+boundary without disabling existing-history typed fallback. A failed boundary append still
+refuses every later journal write until reopen. Pre-boundary orphan bodies stay held; later
+orphan sweeping resumes. Missing-history
+holds from prior builds are moved into that same bounded area. Links are never renamed.
 Quarantined scratch is reclaimed only when its decrypted item matches an authenticated
 durable final copy; opaque or different possible bodies remain held and charged.
 Any failure to establish protection refuses every journal append, including typed fallback,

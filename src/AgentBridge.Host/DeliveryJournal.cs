@@ -23,6 +23,7 @@ public sealed partial class DeliveryJournal : IDisposable
 {
     static readonly UTF8Encoding StrictUtf8 = new(false, true);
     const string ScratchDomain = "scratch-history-v1";
+    const string ScratchEpoch = "scratch-epoch-v1:";
     readonly object gate = new();
     readonly HMACSHA256 hmac;
     readonly Action<byte[]> append;
@@ -39,6 +40,8 @@ public sealed partial class DeliveryJournal : IDisposable
     internal bool ScratchHistoryAvailable { get; private set; }
     bool scratchBlocked;
     readonly List<DeliveryJournalRecord> scratchHistory = [];
+    byte[] scratchStamp = [];
+    bool scratchEpoch, scratchModern, scratchDamaged;
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
@@ -67,6 +70,7 @@ public sealed partial class DeliveryJournal : IDisposable
         {
             if (scratchBlocked) { throw new IOException("Scratch protection failed; reopen before writing delivery history."); }
             append(bytes);
+            TrackScratch(bytes);
         };
         this.log = log;
         var records = (reservations ?? []).ToArray();
@@ -77,9 +81,24 @@ public sealed partial class DeliveryJournal : IDisposable
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
+            var epoch = r.Session is "" && r.Reason?.StartsWith(ScratchEpoch, StringComparison.Ordinal) == true;
+            var boundary = epoch && !scratchEpoch && !scratchDamaged && r.State == "dropped" && r.Header.N == 0 &&
+                r.Header.From == "system" && r.Reason == ScratchEpoch + Convert.ToHexString(scratchStamp) && Matches(r, "");
+            TrackScratch(JsonSerializer.SerializeToUtf8Bytes(r, ProtocolJson.Options));
+            if (epoch)
+            {
+                if (boundary) { scratchHistory.Clear(); scratchEpoch = true; }
+                else { scratchDamaged = true; scratchHistory.Add(r); log("delivery scratch epoch rejected; cleanup deferred"); }
+                continue;
+            }
             if (r.Mailbox is not null) { ReplayMailbox(r); continue; }
-            if (r.Header.N != 0 && !(r.ScratchHmac is { } proof && Matches(r with { Hmac = proof }, ScratchDomain)) &&
-                !Authentic(r)) { scratchHistory.Add(r); }
+            var modern = r.ScratchHmac is { } proof && Matches(r with { Hmac = proof }, ScratchDomain);
+            if (!(r.Header.N == 0 && Matches(r, "") || modern || Authentic(r)))
+            {
+                scratchHistory.Add(r);
+                scratchDamaged |= r.Header.N == 0 || r.ScratchHmac is not null || scratchModern || scratchEpoch;
+            }
+            scratchModern |= modern;
             RememberTerminal(r);
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
@@ -123,6 +142,34 @@ public sealed partial class DeliveryJournal : IDisposable
 
     static string JournalFile(string diagnosticsFile) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.jsonl");
+
+    void TrackScratch(byte[] bytes) => scratchStamp = SHA256.HashData([.. scratchStamp, .. bytes]);
+
+    internal bool NeedsScratchEpoch
+    {
+        get { lock (gate) { return !Uncertain && !scratchEpoch && !scratchDamaged && scratchHistory.Count > 0 && !mailboxDamaged; } }
+    }
+
+    internal void EstablishScratchEpoch(Action protect)
+    {
+        lock (gate)
+        {
+            if (!NeedsScratchEpoch) { throw new InvalidOperationException("Legacy scratch protection is not eligible."); }
+            try { protect(); }
+            catch { log("legacy scratch upgrade deferred; history kept and no epoch written"); throw; }
+            ProtectScratch(() =>
+            {
+                // This boundary attests protection of existing artifacts, never the truth of legacy UUIDs.
+                var now = time.GetUtcNow();
+                var record = new DeliveryJournalRecord("", new("system", Guid.NewGuid().ToString("D"), null, now, "normal", 0),
+                    "dropped", now, "", Reason: ScratchEpoch + Convert.ToHexString(scratchStamp));
+                record = record with { Hmac = Convert.ToBase64String(Mac(record, "")) };
+                append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options));
+                scratchHistory.Clear();
+                scratchEpoch = true;
+            });
+        }
+    }
 
     internal bool VerifyScratchHistory(Func<Guid, DeliveryQueueItem?>? load = null)
     {

@@ -4,6 +4,12 @@ internal static class TransactionScratch
 {
     static readonly Lock Gate = new();
     const string Suffix = ".stage.tmp";
+    const long HeldBudget = 64L << 20;
+
+    internal static string HeldFolder(string folder) =>
+        PrivateFolder.Ensure(Path.Combine(PrivateFolder.Ensure(Path.Combine(PrivateFolder.Ensure(folder), ".transactions")), "held"));
+
+    internal static long HeldDebt(string folder) => Debt(HeldFolder(folder));
 
     internal static long Debt(string folder, string? target = null)
     {
@@ -79,24 +85,42 @@ internal static class TransactionScratch
 
     // Scratch seen without history stays a possible body: a later unrelated append recreates the journal, which then
     // cannot account for it (#6461 review). A held slot needs a verified durable duplicate before collection;
-    // a mark written first keeps collection off until every rename has landed. True: ordinary collection is safe.
+    // a mark written first keeps collection off until every rename has landed. True: protection is complete.
     internal static bool Quarantine(string folder, Func<string, bool> owns, Action<string> log, bool historyMissing)
     {
         lock (Gate)
         {
+            if (new DirectoryInfo(folder).Attributes.HasFlag(FileAttributes.ReparsePoint) || !PrivateFolder.IsPrivate(folder))
+            { throw new IOException("Scratch folder is not owned."); }
             var mark = Path.Combine(folder, ".transactions", "quarantine");
-            if (!historyMissing && !File.Exists(mark)) { return true; }
+            var holdAll = historyMissing || File.Exists(mark);
+            if (!holdAll && !Directory.EnumerateFiles(folder, "*.held.tmp").Any()) { return true; }
             using var ownership = Own(folder);
-            using (var marker = new FileStream(mark, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None)) { marker.Flush(true); }
+            if (holdAll)
+            { using var marker = new FileStream(mark, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); marker.Flush(true); }
+            var archive = HeldFolder(folder);
+            var bytes = Debt(archive);
+            var count = Directory.EnumerateFiles(archive).Take(1024).Count();
             var held = true;
-            foreach (var file in Directory.EnumerateFiles(folder, "*.tmp").Where(f => Target(Path.GetFileName(f)) is { } target && owns(target)).ToArray())
+            foreach (var file in Directory.EnumerateFiles(folder, "*.tmp").ToArray())
             {
-                try { File.Move(file, file[..^4] + $".{Guid.NewGuid():N}.held.tmp"); }
+                try
+                {
+                    if (File.GetAttributes(file).HasFlag(FileAttributes.ReparsePoint)) { continue; }
+                    var name = Path.GetFileName(file);
+                    var prior = HeldTarget(name);
+                    var target = Target(name);
+                    if (!(prior is not null && owns(prior) || holdAll && target is not null && owns(target))) { continue; }
+                    var charge = checked(new FileInfo(file).Length + 4096);
+                    if (count >= 1024 || charge > HeldBudget - bytes) { throw new IOException("Scratch hold capacity is full."); }
+                    File.Move(file, Path.Combine(archive, prior is not null ? name : name[..^4] + $".{Guid.NewGuid():N}.held.tmp"));
+                    bytes += charge; count++;
+                }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 { held = false; log("transaction scratch quarantine deferred; debt stays charged"); }
             }
-            if (held) { File.Delete(mark); }
-            return held && !historyMissing;
+            if (held && holdAll) { File.Delete(mark); }
+            return held;
         }
     }
 
