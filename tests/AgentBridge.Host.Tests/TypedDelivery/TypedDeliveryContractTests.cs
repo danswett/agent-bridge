@@ -220,12 +220,13 @@ public sealed class TypedDeliveryContractTests
 
     // #6159/#6176 outcome change: an Ask-mode lite launch was refused before typing; now it receives the message. It must
     // receive it exactly once with only its own words, and a person's draft in its box is refused, never submitted. A draft
-    // typed after the first chunk (ForeignParagraph), or an edit that leaves the border/footer unchanged (SameRowEdit),
+    // after the first chunk (ForeignParagraph), an edit leaving the border/footer unchanged (SameRowEdit) or only a space (SpaceEdit),
     // stops the send before Enter. A swallowed Enter (no lane to park in) gets the handoff's one fenced recovery Enter.
     [Theory]
     [InlineData(AgentKind.Claude, ComposerFault.None, false)]
     [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false)]
     [InlineData(AgentKind.Claude, ComposerFault.EnterSwallowed, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.SpaceEdit, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.None, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.ForeignParagraph, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
@@ -273,7 +274,7 @@ public sealed class TypedDeliveryContractTests
             return;
         }
         Assert.NotEmpty(console.HostTyped);
-        if (fault is ComposerFault.ForeignParagraph or ComposerFault.SameRowEdit)
+        if (fault is ComposerFault.ForeignParagraph or ComposerFault.SameRowEdit or ComposerFault.SpaceEdit)
         {
             Assert.DoesNotContain(console.Recorded, r => r.Contains(ComposerConsole.Foreign, StringComparison.Ordinal));
             Assert.Empty(console.Recorded);

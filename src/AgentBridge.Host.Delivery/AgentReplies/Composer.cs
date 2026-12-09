@@ -54,6 +54,21 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     public bool Begins(string words) => Dense(Content) is { Length: > 0 } dense && dense.Length < Dense(words).Length
         && Dense(words).StartsWith(dense, StringComparison.Ordinal);
 
+    // #6176 review: what a handoff's Enter submits. Each row holds the words exactly, white space included; only a wrap,
+    // between rows, may drop white space (or fall inside a word), so a person's added or removed space is refused.
+    internal bool HoldsExactly(AgentKind agent, string words)
+    {
+        var at = 0;
+        foreach (var (row, i) in (agent == AgentKind.Claude ? Rows.Skip(1).SkipLast(1) : Rows).Select((r, i) => (r.Text, i)))
+        {
+            var line = i == 0 ? row[Math.Min(2, row.Length)..].TrimEnd() : row.Trim();
+            while (i > 0 && at < words.Length && char.IsWhiteSpace(words[at])) { at++; }
+            if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return false; }
+            at += line.Length;
+        }
+        return at > 0 && words.AsSpan(at).IsWhiteSpace();
+    }
+
     static string Dense(string text) => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
 }
 

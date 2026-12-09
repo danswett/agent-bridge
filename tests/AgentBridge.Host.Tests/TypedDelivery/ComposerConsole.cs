@@ -7,7 +7,7 @@ using AgentBridge.Protocol;
 // DimSuggestion is a Claude session this host started, AdoptedDimSuggestion one it did not (adopted or manual), whose
 // suggestions follow the person's own settings. StaleIdleTurn is a transcript that already reads idle while the screen
 // still shows the turn's interrupt footer (#5922).
-public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn, SameRowEdit }
+public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn, SameRowEdit, SpaceEdit }
 
 // A composer that behaves like the agent's: typed text shows in its box, an Enter it takes clears the box and the agent
 // records the prompt, and a send whose fence no longer reads types nothing, as the worker does. The fault fires once, at
@@ -156,6 +156,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             case ComposerFault.PickerOpen when text.Contains('#'): picker = true; break;
             case ComposerFault.ForeignParagraph: Box += "\n\n" + Foreign; break;
             case ComposerFault.SameRowEdit: Box = "X" + Box[1..]; break;
+            case ComposerFault.SpaceEdit: Box = Box[..^1] + " " + Box[^1..]; break;
             case ComposerFault.UnreadableScreen: unreadable = true; break;
             default: return;
         }
