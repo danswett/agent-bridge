@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -9,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using AgentBridge.Host.Delivery.Staging;
+using PeMachine = System.Reflection.PortableExecutable.Machine;
 
 namespace AgentBridge.App.Core;
 
@@ -25,7 +27,8 @@ public static class SlotPreparation
 
     // Preparation has no activation side effects. Existing slots are only read, never repaired.
     public static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity) =>
-        Prepare(root, version, package, digest, releaseIdentity, static path => PrivateFolder.Ensure(path, "slot staging", "no slot is prepared"));
+        Prepare(root, version, package, digest, releaseIdentity, static path =>
+        { if (!PrivateFolder.IsPrivate(path)) throw new IOException("Slot staging is not private; no slot is prepared."); });
 
     internal static Prepared Prepare(string root, string version, string package, PackageDigest digest, Func<string, string?> releaseIdentity, Action<string> secureStaging)
     {
@@ -51,6 +54,9 @@ public static class SlotPreparation
         if (Directory.Exists(destination)) { return Winner(); }
         if (File.Exists(destination)) { throw new InvalidDataException("A file already occupies the slot path."); }
         var slots = Path.GetDirectoryName(destination)!;
+        var install = Path.GetDirectoryName(slots)!;
+        if (!Directory.Exists(install)) throw new InvalidDataException("Slot preparation requires an existing install root.");
+        NoLinks(install, custody: true);
         NoLinks(slots);
         Directory.CreateDirectory(slots);
         NoLinks(slots, custody: true);
@@ -86,12 +92,32 @@ public static class SlotPreparation
     {
         if (OperatingSystem.IsWindows() && !path.StartsWith(@"\\?\", StringComparison.Ordinal) && !path.StartsWith(@"\\.\", StringComparison.Ordinal))
             path = path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
-        if (OperatingSystem.IsWindows() ? CreateDirectory(path, 0) == 0 : Mkdir(path, 0x1C0) != 0)
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var user = identity.User ?? throw new IOException("Slot staging requires a current Windows user.");
+            var security = new DirectorySecurity();
+            security.SetOwner(user);
+            security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            var pinned = GCHandle.Alloc(security.GetSecurityDescriptorBinaryForm(), GCHandleType.Pinned);
+            try
+            {
+                var attributes = new SecurityAttributes { Length = Marshal.SizeOf<SecurityAttributes>(), Descriptor = pinned.AddrOfPinnedObject(), InheritHandle = 0 };
+                if (CreateDirectory(path, ref attributes) == 0)
+                    throw new IOException("Cannot exclusively claim slot staging.", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+            }
+            finally { pinned.Free(); }
+        }
+        else if (Mkdir(path, 0x1C0) != 0)
             throw new IOException("Cannot exclusively claim slot staging.", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecurityAttributes { public int Length; public nint Descriptor; public int InheritHandle; }
     [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    static extern int CreateDirectory(string path, nint security);
+    static extern int CreateDirectory(string path, ref SecurityAttributes security);
     [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
     static extern int Mkdir([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
@@ -247,6 +273,18 @@ public static class SlotPreparation
                 if (actual.Length != entry.Length || !helper && !digest.Matches(actual))
                 { throw new InvalidDataException($"Slot payload differs from the verified package: {name}"); }
                 if (helper) { HostwBundle.Verify(actual, digest, runtime); }
+                else if (Required.Contains(name, StringComparer.OrdinalIgnoreCase) && name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    actual.Position = 0;
+                    try
+                    {
+                        using var pe = new PEReader(actual, PEStreamOptions.LeaveOpen);
+                        var machine = runtime.EndsWith("/win-x64", StringComparison.Ordinal) ? PeMachine.Amd64 : PeMachine.Arm64;
+                        if (pe.PEHeaders.PEHeader is null || pe.PEHeaders.CorHeader is not null || pe.PEHeaders.CoffHeader.Machine != machine)
+                            throw new InvalidDataException("Slot executable is not a matching native Windows image: " + name);
+                    }
+                    catch (BadImageFormatException e) { throw new InvalidDataException("Slot executable has malformed PE headers: " + name, e); }
+                }
             }
         }
         if (matched.Count != expected.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
