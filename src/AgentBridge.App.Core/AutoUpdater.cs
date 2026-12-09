@@ -944,12 +944,18 @@ public sealed class AutoUpdater
                 if (checkDue) { (checksHeldUntil, checksHeld, lastCheckAt, lastCheckFailed) = (null, null, null, null); }
             }
             // Or one put off while a download or an install was under way: a newer release is looked for as soon as it ends.
-            else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred || await PolledAsync(now); }
+            else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred; }
+            if (!checkDue) { checkDue = await PolledAsync(now); }
             if (checkNow || checkDue)
             {
+                var probeTriggered = relayChanged && !checkNow;
                 checkNow = false;
+                var previous = checkedAt;
+                var copied = updater.DiscoveredAt;
                 checkedAt = now;
                 await CheckAsync(now);
+                // A rejected relay refresh answered by the old shared copy must not postpone the backstop.
+                if (probeTriggered && copied is not null && updater.DiscoveredAt == copied) { checkedAt = previous; }
             }
             // A download that failed is tried again as soon as its hold ends (ObservedUpdater),
             // rather than at the next check, without asking the feed again (#530).
@@ -1108,8 +1114,8 @@ public sealed class AutoUpdater
             }
             else
             {
-                // Held off after the feed's rate limit: asking again only extends it (#800).
-                if (checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
+                // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
+                if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
                 relayChanged = false;
                 try { found = await updater.CheckAsync(); }
@@ -1124,7 +1130,7 @@ public sealed class AutoUpdater
                     (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, e.Message, from);
                     throw;
                 }
-                (rateLimited, checksHeldUntil, checksHeld) = (0, null, null);
+                if (checksHeldUntil is null || updater.FoundAsOf > heldAt) { (rateLimited, checksHeldUntil, checksHeld) = (0, null, null); }
                 // As of when it was asked: a press after that, a minute on, asks again.
                 (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, null, from);
             }

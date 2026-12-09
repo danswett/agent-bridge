@@ -180,6 +180,8 @@ public sealed partial class ReleaseDiscovery : IDisposable
             // raises it, so a forged high version can't make later genuine lists look old.
             var floor = channel is not null && state.Url == url && state.Floors?.TryGetValue(Floor(channel, prereleases), out var f) == true ? f : null;
             var askCdn = cdn && url == GitHubList && channel is not null;
+            var relayRefresh = url == GitHubList && refreshRelay;
+            if (relayRefresh) { refreshRelay = false; }
             // Only GitHub's own answer moves this, so a relay can't renew its own list's welcome.
             var revalidate = GitHubRevalidationDue(state, now);
             var press = pressed && !holding;
@@ -187,9 +189,9 @@ public sealed partial class ReleaseDiscovery : IDisposable
             // answer is used when it validates as a background one does and is at most PressCdnOldest old.
             // Not while GitHub's revalidation is due (it answers that first, as before) and under the same
             // grace as the background check while GitHub is limited. Otherwise GitHub, as before.
-            if (pressed && askCdn && RelayAllowed(state, now, holding))
+            if ((pressed || relayRefresh) && askCdn && RelayAllowed(state, now, holding))
             {
-                var (fresh, freshAge, freshRefused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, PressCdnOldest);
+                var (fresh, freshAge, freshRefused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, pressed ? PressCdnOldest : CdnOldest);
                 now = time.GetUtcNow();
                 holding = state.NotBefore is { } retry && now < retry;
                 press = pressed && !holding;
@@ -199,11 +201,12 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 {
                     state = state with { Url = url, Body = fresh, ETag = null, FetchedAt = now - freshBy, FreshUntil = now + Interval + IntervalJitter * random(), Source = Sources.Cdn };
                     Write(state);
-                    log?.Invoke($"update check: the release list came from the CDN for a pressed check, from its copy of {Span(freshBy)} ago");
+                    log?.Invoke($"update check: the release list came from the CDN for a {(pressed ? "pressed" : "probe-triggered")} check, from its copy of {Span(freshBy)} ago");
                     return freshList;
                 }
-                log?.Invoke($"update check: the CDN's fresh list was not used for the pressed check, as {freshRefused ?? "it could not be read"}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
+                log?.Invoke($"update check: the CDN's fresh list was not used, as {freshRefused ?? "it could not be read"}; {(holding ? "GitHub is not asked again yet" : "using the normal shared-cache schedule")}");
                 if (holding) { throw Held(state); }
+                if (relayRefresh && !pressed) { askCdn = false; }
             }
             if (cached && now < state.FreshUntil && (!holding || state.Source == Sources.Cdn))
             {

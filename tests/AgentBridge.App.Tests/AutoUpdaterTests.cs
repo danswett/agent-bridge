@@ -2094,6 +2094,50 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(2, updater.Checks);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_relay_change_is_checked_during_a_hold_but_an_old_copy_does_not_end_the_hold(bool old)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.Found = null;
+        await StartAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.CheckEvery);
+        var refused = time.GetUtcNow();
+        updater.CheckFails = Limited(refused + TimeSpan.FromHours(1));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.PollEvery);
+        updater.CheckFails = null;
+        updater.Found = "0.3.0";
+        updater.DiscoveredAt = old ? refused - TimeSpan.FromMinutes(1) : time.GetUtcNow();
+        updater.Probe = () => new(true, null);
+        await auto.TickAsync();
+        Assert.Equal((3, "0.3.0"), (updater.Checks, auto.Pending));
+        updater.Probe = () => new(false, null);
+        time.Advance(AutoUpdater.CheckEvery);
+        await auto.TickAsync();
+        Assert.Equal(old ? 3 : 4, updater.Checks);
+    }
+
+    [Fact]
+    public async Task A_probe_answered_from_the_old_copy_does_not_postpone_the_backstop()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.Found = null;
+        updater.DiscoveredAt = time.GetUtcNow();
+        await StartAsync();
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(5));
+        updater.Probe = () => new(true, null);
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        updater.Probe = () => new(false, null);
+        time.Advance(AutoUpdater.CheckEvery - TimeSpan.FromMinutes(5));
+        await auto.TickAsync();
+        Assert.Equal(3, updater.Checks);
+    }
+
     sealed class Recording(List<Action> posted) : IUiDispatcher
     {
         public void Post(Action action) { lock (posted) { posted.Add(action); } }

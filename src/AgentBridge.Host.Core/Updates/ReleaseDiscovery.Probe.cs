@@ -13,11 +13,12 @@ public sealed partial class ReleaseDiscovery
     // The relay's ETag and its list as last read, the new list last told, and the list the last check read (memory's).
     string? probeTag, probeList, seen, served;
     State? probed;
+    bool refreshRelay;
 
     // Between checks, the relay alone is asked (conditionally, with its ETag) whether the release list has moved,
     // so a new release is known within about a minute of the relay's copy, not at the next half-hourly check.
-    // Never GitHub, and the relay's list is never adopted here: a change only ends the kept copy's freshness, so
-    // the next check reads the relay (and validates it as ever); its rate is bounded by the relay's own changes.
+    // Never GitHub, and the relay's list is never adopted here: a change asks the next check to read the relay
+    // (and validate it as ever), without expiring GitHub's shared answer or changing its backoff.
     // Null when nothing can be said (no relay, no list read yet, the relay out of reach or its answer unusable).
     public async Task<ReleaseProbe?> ProbeAsync(CancellationToken cancellationToken)
     {
@@ -35,6 +36,7 @@ public sealed partial class ReleaseDiscovery
             bounded.CancelAfter(CdnWait);
             using var response = await cdnHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded.Token);
             if (response.RequestMessage?.RequestUri?.AbsoluteUri is { } answered && answered != CdnList) { return null; }
+            var received = time.GetTimestamp();
             string? relay;
             if (response.StatusCode == HttpStatusCode.NotModified && probeList is not null) { relay = probeList; }
             else if (response.StatusCode == HttpStatusCode.OK)
@@ -56,17 +58,9 @@ public sealed partial class ReleaseDiscovery
             var now = time.GetUtcNow();
             var changed = relay != served && relay != seen;
             seen = relay;
-            if (changed)
-            {
-                try
-                {
-                    using var held = await LockAsync(cancellationToken);
-                    var state = Read();
-                    if (state.Url == GitHubList && Listed(state.Body) != relay && state.FreshUntil > now) { Write(state with { FreshUntil = now }); }
-                }
-                catch (ReleaseDiscoveryException) { }
-            }
-            return new(changed, !changed && relay == served && response.Headers.Age is { } age && age <= CdnFreshFor ? now - age : null);
+            refreshRelay |= changed;
+            var age = response.Headers.Age + time.GetElapsedTime(received);
+            return new(changed, !changed && relay == served && age is { } old && old <= CdnFreshFor ? now - old : null);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
