@@ -960,7 +960,7 @@ jobs:
       - name: The published app draws the demo's cards and answers one
         id: selftest
         # win-arm64 only (#2026): one self-test flake holds no release; a second failure still fails
-        # the job, so quality-gate's app output and publish-gate are unchanged in what they require.
+        # the job, so app-gate's app output and publish-gate are unchanged in what they require.
         continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
         shell: pwsh
         # build/app-self-test.ps1 says how the app ended when it did not end with 0 (#240).
@@ -1151,7 +1151,7 @@ jobs:
           retention-days: 7
 
   publish-gate:
-    # A main run publishes when it built and checked the app (quality-gate's app output): a run
+    # A main run publishes when it built and checked the app (app-gate's app output): a run
     # whose change left the app alone, docs only say, has no packages and publishes nothing; the
     # last release stays the newest build of the app. Release order doesn't rest on the order
     # main's runs start or finish, which GitHub doesn't promise (and an old run can be re-run):
@@ -1166,16 +1166,13 @@ jobs:
     # version over it (#4104). Releases are 15 minutes apart: a run inside that is deferred, and
     # publish-pending.yml re-runs its publish (docs/app-windows.md, "Spacing"). A critical-release
     # dispatch on main, with a reason, is a publish path too.
-    # quality-gate must have passed: every ci.yml check job the plan selected (product, app, the
-    # PWA, Home Assistant and spike jobs, light) ran and succeeded, since a release is what
-    # installed copies take within the half hour. That's this workflow's jobs only; CodeQL, perf
-    # and the relay workflow run apart and don't hold a release. Needing quality-gate, rather than
-    # a second copy of its list, keeps the two from drifting apart (#512); the catalog check fails
-    # if this need goes. !cancelled() replaces the default success(), so the result is checked here.
-    needs: [quality-gate]
+    # Both gates must pass: the shorter product/HA/light path and the app/installer path.
+    # CodeQL, perf and the relay workflow run apart and don't hold a release.
+    # The catalog check pins both links; !cancelled() replaces the implicit success().
+    needs: [quality-gate, app-gate]
     if: >-
       !cancelled() && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
-      && needs.quality-gate.result == 'success' && needs.quality-gate.outputs.app == 'success'
+      && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -1749,15 +1746,15 @@ jobs:
     # true. A pull request skips post-merge jobs (PR_OFF below, quality/catalog.yml tiers, #3209), so they aren't
     # selected there. A job the plan skipped isn't selected, so no run waits on it, but any job that failed or was
     # cancelled fails this, and so does a selected job that was skipped (#487). The plan itself is
-    # in needs, since when it fails every other job is skipped. The catalog check fails when any
-    # check job is missing here. publish-gate, sign, publish, attest and relay-image-sarif are
-    # not: they deliver rather than check, and run only on main.
+    # in needs, since when it fails every other job is skipped. App and installer are checked by
+    # app-gate instead, so packaging doesn't delay main's required quality check. merge-rule
+    # still requires all PR checks; publish-gate requires both gates before anything ships.
     # A draft's gate has another name, so the required check, quality-gate, only ever comes from
     # ring 1 or 2. Ready for review reruns this workflow on the same head, and GitHub creates the
     # new gate's check only once every job it needs is done; under the same name, the draft's
     # green gate would stand for the whole head until then, and a merge could go through on it.
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
-    needs: [plan, runner-pool, product, product-complete, ha-integration, app, app-installer, light]
+    needs: [plan, runner-pool, product, product-complete, ha-integration, light]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1765,16 +1762,11 @@ jobs:
       # Only the waiver step reads this run's jobs, which needs can't show: a matrix is one result.
       actions: read
       contents: read
-    outputs:
-      # Whether this run built and checked the app (x64 and its packages): publish-gate publishes only
-      # then. Arm64 legs may be red (#2454), so this is the waiver-adjusted result below; publish-gate
-      # still requires both architectures' package artifacts.
-      app: ${{ steps.app.outputs.result }}
-    steps:
-      # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md §4.7): only app
-      # (win-arm64), app-installer (win-arm64) and product (windows-11-arm) failures count as success
-      # below, on main and PRs, with no switch and no date. Raw jobs stay red; x64, every other failure
-      # and any API error block. publish-gate needs both architectures' package artifacts.
+    # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md §4.7): only app
+    # (win-arm64), app-installer (win-arm64) and product (windows-11-arm) failures count as success
+    # below, on main and PRs, with no switch and no date. Raw jobs stay red; x64, every other failure
+    # and any API error block. publish-gate needs both architectures' package artifacts.
+    steps: &check-gate-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
@@ -1867,5 +1859,19 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
         run: |
           msg="Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects."
-          echo "::notice title=quality-gate (partial)::$msg"
-          echo "### quality-gate: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=$GITHUB_JOB (partial)::$msg"
+          echo "### $GITHUB_JOB: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
+
+  app-gate:
+    # Keep selected/skipped checks and the exact Arm64 waiver identical in both paths.
+    # This runs on PRs too: the existing merge-rule requires every check to pass.
+    needs: [plan, app, app-installer]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      app: ${{ steps.app.outputs.result }}
+    steps: *check-gate-steps
