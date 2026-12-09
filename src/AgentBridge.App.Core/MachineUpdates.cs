@@ -16,6 +16,9 @@ public sealed class MachineUpdateViewModel : Observable
     readonly TimeProvider time;
     bool busy;
     string? note;
+    UpdateState? replyState;
+    UpdateState? replyOf;
+    long replyConnection;
 
     public MachineUpdateViewModel(Machine machine, TimeProvider time)
     {
@@ -25,7 +28,8 @@ public sealed class MachineUpdateViewModel : Observable
 
     public string Key => machine.Key;
     public string Name => machine.Name;
-    UpdateState? State => machine.Host.Update;
+    UpdateState? State => replyState is not null && replyConnection == machine.Host.ConnectionNumber
+        && ReferenceEquals(replyOf, machine.Host.Update) ? replyState : machine.Host.Update;
 
     // The host's own line for an update held back for a question waiting (AutoUpdater.QuestionLine).
     const string QuestionLinePrefix = "Update ready \u00b7 ";
@@ -73,14 +77,19 @@ public sealed class MachineUpdateViewModel : Observable
     public bool HasLast => LastText is not null;
 
     // What a press came to, when the machine refused it or could not be reached.
-    public string? Note => note;
-    public bool HasNote => note is not null;
+    string? CannotUpdateNow => State is { Available: not null, CanUpdateNow: false, Phase: UpdatePhase.Idle, RequestNow: false } s
+        ? s.UpdateNowWhy == UpdateNowWhy.OldApp ? "Update now needs a newer app there."
+            : UpdateNowWords.Reason(s.UpdateNowWhy, s.UpdateNowAt) : null;
+    public string? Note => note ?? CannotUpdateNow;
+    public bool HasNote => Note is not null;
 
     bool Settled => State is { Installer: true, Phase: UpdatePhase.Idle };
     public bool CanCheck => !busy && Settled;
     public bool CanInstall => !busy && Settled && State?.Available is not null;
     public string InstallName => $"Install {State?.Available ?? "the update"} on {Name} when no session there is busy";
     public string CheckName => $"Check {Name} for updates";
+    public string UpdateNowName => $"Update {State?.Available ?? "the update"} now on {Name}";
+    public Func<MachineUpdateNowChoice, string, SignedCommand?>? SignNow { get; init; }
 
     MachineUpdateNowPrompt? nowPrompt;
     UpdateState? nowState;
@@ -155,8 +164,42 @@ public sealed class MachineUpdateViewModel : Observable
     public void Check() => _ = AskAsync(UpdateProtocol.Check);
     public void Install() => _ = AskAsync(UpdateProtocol.Install);
 
+    public async Task InstallNowAsync(Func<MachineUpdateNowPrompt, Task<bool>> confirm)
+    {
+        if (busy) { return; }
+        note = null;
+        try
+        {
+            if (PrepareNow() is not { } prompt)
+            {
+                note = CannotUpdateNow ?? UpdateNowWords.NotSent;
+                return;
+            }
+            if (prompt.Sheet is not null && !await confirm(prompt).WaitAsync(TimeSpan.FromSeconds(40), time))
+            {
+                if (prompt.Cancelled) { note = UpdateNowWords.NotSent; }
+                return;
+            }
+            if (TakeNow(prompt, confirmed: true) is not { } choice
+                || SignNow?.Invoke(choice, Guid.NewGuid().ToString()) is not { } signed)
+            {
+                note = UpdateNowWords.NotSent;
+                return;
+            }
+            await SendAsync(UpdateProtocol.Install, new UpdateCommand { Now = signed });
+        }
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException or InvalidOperationException
+            or System.Runtime.InteropServices.COMException)
+        {
+            note = $"{Name} did not take it: {Words.Sentence(e.Message)}";
+        }
+        finally { CancelNow(); Changed(); }
+    }
+
     // The machine's answer: Accepted, its app takes it from there; or why not.
-    public async Task AskAsync(string op)
+    public Task AskAsync(string op) => SendAsync(op, new UpdateCommand(Guid.NewGuid().ToString()));
+
+    async Task SendAsync(string op, UpdateCommand command)
     {
         if (busy) { return; }
         busy = true;
@@ -164,8 +207,20 @@ public sealed class MachineUpdateViewModel : Observable
         Changed();
         try
         {
-            var result = await machine.Host.ReadAsync<UpdateCommandResult>(op, new UpdateCommand(Guid.NewGuid().ToString()), TimeSpan.FromSeconds(15));
-            note = result.Outcome == UpdateAck.Accepted ? null : Line(result.Reason ?? "it refused");
+            var before = machine.Host.Update;
+            var connection = machine.Host.ConnectionNumber;
+            var result = await machine.Host.ReadAsync<UpdateCommandResult>(op, command, TimeSpan.FromSeconds(15));
+            // A later event or reconnect always outranks the state returned by this press.
+            if (result.Outcome == UpdateAck.Accepted && result.State is { } state
+                && connection == machine.Host.ConnectionNumber && ReferenceEquals(before, machine.Host.Update))
+            {
+                replyState = state;
+                replyOf = before;
+                replyConnection = connection;
+            }
+            note = result.Outcome == UpdateAck.Accepted ? null
+                : command.Now is not null ? UpdateNowWords.NotUpdated(result.Code, result.RetryAt ?? State?.UpdateNowAt)
+                : Line(string.IsNullOrWhiteSpace(result.Reason) ? "it refused" : result.Reason);
         }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException or InvalidOperationException
             or System.Text.Json.JsonException or ObjectDisposedException)
@@ -198,6 +253,7 @@ public sealed class MachineUpdateViewModel : Observable
         Raise(nameof(CanInstall));
         Raise(nameof(InstallName));
         Raise(nameof(CheckName));
+        Raise(nameof(UpdateNowName));
     }
 }
 

@@ -332,7 +332,33 @@ public sealed partial class MainWindow : Window
         if (ViewModel.Settings is { Busy: false } s) { _ = s.CheckForUpdatesAsync(); }
     }
     void OnCheckMachine(object sender, RoutedEventArgs e) => RowOf(sender)?.Update?.Check();
-    void OnInstallMachine(object sender, RoutedEventArgs e) => RowOf(sender)?.Update?.Install();
+    async void OnInstallMachine(object sender, RoutedEventArgs e)
+    {
+        if (RowOf(sender)?.Update is { } update) { await update.InstallNowAsync(ConfirmMachineUpdateAsync); }
+    }
+
+    async Task<bool> ConfirmMachineUpdateAsync(MachineUpdateNowPrompt prompt)
+    {
+        var sheet = prompt.Sheet ?? throw new InvalidOperationException("The update confirmation is no longer available.");
+        var lines = sheet.Sessions.Select(s => $"{s.Name}: {s.State}")
+            .Concat(new[] { sheet.More, sheet.Unknown, sheet.Pause, sheet.Warn, sheet.Policy }.OfType<string>());
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Root.XamlRoot,
+            Title = sheet.Title,
+            Content = new TextBlock { Text = string.Join("\n", lines), TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = UpdateNowWords.ConfirmButton,
+            CloseButtonText = UpdateNowWords.CancelButton,
+            DefaultButton = ContentDialogButton.Close,
+        };
+        System.ComponentModel.PropertyChangedEventHandler withdrawn = (_, _) =>
+        {
+            if (prompt.Cancelled) { DispatcherQueue.TryEnqueue(dialog.Hide); }
+        };
+        prompt.PropertyChanged += withdrawn;
+        try { return !prompt.Cancelled && await dialog.ShowAsync() == ContentDialogResult.Primary; }
+        finally { prompt.PropertyChanged -= withdrawn; }
+    }
     void OnDiagnoseMachine(object sender, RoutedEventArgs e) => RowOf(sender)?.Diagnosis?.Diagnose();
     void OnCopyMachineDiagnosis(object sender, RoutedEventArgs e) => RowOf(sender)?.Diagnosis?.Copy(text => MarkdownView.PutText(text));
     void OnCloseMachineDiagnosis(object sender, RoutedEventArgs e)

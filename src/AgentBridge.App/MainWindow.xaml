@@ -400,11 +400,11 @@
                                                             Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}"
                                                             Click="OnCheckMachine" />
                                                         <Button
-                                                            Content="Install"
+                                                            Content="Update now"
                                                             Tag="{x:Bind}"
                                                             AutomationProperties.AutomationId="InstallMachineUpdate"
-                                                            AutomationProperties.Name="{x:Bind Update.InstallName, Mode=OneWay}"
-                                                            IsEnabled="{x:Bind Update.CanInstall, Mode=OneWay}"
+                                                            AutomationProperties.Name="{x:Bind Update.UpdateNowName, Mode=OneWay}"
+                                                            IsEnabled="{x:Bind Update.CanUpdateNow, Mode=OneWay}"
                                                             Visibility="{x:Bind local:Ui.Show(HasUpdate), Mode=OneWay}"
                                                             Click="OnInstallMachine" />
                                                         <Button

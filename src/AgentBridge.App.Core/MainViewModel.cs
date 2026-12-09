@@ -223,7 +223,11 @@ public sealed partial class MainViewModel : Observable
         }
         else if (row is null)
         {
-            MachineUpdates.Add(new MachineUpdateViewModel(m, Time));
+            MachineUpdates.Add(new MachineUpdateViewModel(m, Time)
+            {
+                SignNow = (choice, request) => fleet?.SignUpdateNow(m.Host.PeerKey, m.Key, choice.Release,
+                    choice.Accept, request, choice.Unchecked),
+            });
         }
         else { row.Changed(); }
         Raise(nameof(ShowMachineUpdates));
