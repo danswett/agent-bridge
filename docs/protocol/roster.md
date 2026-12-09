@@ -337,7 +337,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   container, written at most every `FlushEvery` when changed, never while draining) of the
   fresh records hosts confirmed to it. A restarted relay loads it before it listens and holds
   each row as stale: shown at once, replaced by the host's next put whatever its order, and
-  gone after 60 quiet seconds like any record. Fleet readers retain recovered sessions as
+  gone after 60 quiet seconds like any record. Unknown recovered `lastSeen` is omitted, never set to relay startup. Fleet readers retain recovered sessions as
   offline, non-actionable history until confirmed; checkpoints retain unconfirmed rows until removal or expiry, even without subscribers.
   Forgetting the machine drops it, and public
   counts skip it until confirmed. A failed read starts empty, a failed write

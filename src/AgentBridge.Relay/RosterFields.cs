@@ -166,11 +166,11 @@ public sealed class SessionRegistry(TimeProvider time)
         }
     }
 
-    // Rows a host has confirmed to this relay and that are still fresh: what a snapshot keeps.
+    // Unexpired checkpoint rows, including unconfirmed recovery, captured in one traversal.
     public List<(string Account, string Machine, string Json)> Snapshot()
     {
         var now = time.GetUtcNow();
-        return [.. held.Where(h => !h.Value.Stale && !h.Value.Erased && now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow)
+        return [.. held.Where(h => !h.Value.Erased && now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow)
             .Select(h => (h.Key.Account, h.Key.Machine, h.Value.Json))];
     }
 
@@ -220,7 +220,7 @@ public sealed class SessionRegistry(TimeProvider time)
     }
     // The account's held machines. Fresh is false once a host has gone a minute without a new
     // snapshot: its sessions are then withheld and it reads as offline, whatever its socket says.
-    public List<(string Machine, string Json, DateTimeOffset LastSeen, bool Fresh)> Read(string account)
+    public List<(string Machine, string Json, DateTimeOffset? LastSeen, bool Fresh)> Read(string account)
     {
         var now = time.GetUtcNow();
         return [.. held.Where(h => h.Key.Account == account)
@@ -230,7 +230,7 @@ public sealed class SessionRegistry(TimeProvider time)
                 // Keep only completeness and ordering metadata after expiry, never session payloads.
                 var json = fresh ? h.Value.Json : ExpiredJson(h.Value);
                 if (!fresh && !h.Value.Erased) { held.TryUpdate(h.Key, h.Value with { Json = json, Erased = true }, h.Value); }
-                return (h.Key.Machine, json, h.Value.ReceivedAt, fresh);
+                return (h.Key.Machine, json, h.Value.Stale ? (DateTimeOffset?)null : h.Value.ReceivedAt, fresh);
             })];
     }
 }

@@ -16,7 +16,7 @@ public static class PublicFleetStats
     static readonly PublicRoleCounts Empty = new(null, null, null);
 
     public static PublicWorkingMetric Reduce(
-        IReadOnlyList<(string Machine, string Json, DateTimeOffset LastSeen, bool Fresh)> records,
+        IReadOnlyList<(string Machine, string Json, DateTimeOffset? LastSeen, bool Fresh)> records,
         DateTimeOffset now)
     {
         var sessions = new Dictionary<(string Machine, string Session), (string? Role, string State)>();
@@ -26,7 +26,7 @@ public static class PublicFleetStats
             using var doc = JsonDocument.Parse(json);
             var record = doc.RootElement;
             if (record.GetProperty("truncated").GetBoolean()) { return Missing(); }
-            if (!fresh || now - lastSeen > RosterFields.HeartbeatWindow) { continue; }
+            if (!fresh || lastSeen is null || now - lastSeen.Value > RosterFields.HeartbeatWindow) { continue; }
             if (lastSeen > now) { return Missing(); }
             if (watermark is null || lastSeen < watermark) { watermark = lastSeen; }
             foreach (var s in record.GetProperty("sessions").EnumerateArray())

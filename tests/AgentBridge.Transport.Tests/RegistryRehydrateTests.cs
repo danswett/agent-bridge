@@ -161,6 +161,8 @@ public sealed class RegistryRehydrateTests
         await snapshot.StartAsync(default);
         await snapshot.FlushAsync(default);
         Assert.Null(Registry(hub).Put("1", "other", Record("other", 1)));
+        if (remove) { Assert.Null(Registry(hub).Read("1").Single(r => r.Machine == "desk").LastSeen); }
+        else { Assert.Equal(2, Registry(hub).Snapshot().Count); }
         await snapshot.FlushAsync(default);
         var restarted = Hub();
         using var again = Snapshot(restarted);

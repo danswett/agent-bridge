@@ -557,6 +557,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     var stale = registry.IsStale(account, machine);
                     var online = (host is not null || stale) && fresh;
                     parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
+                    if (lastSeen is null) { parts[^1].Remove("lastSeen"); }
                     if (stale && online) { parts[^1]["stale"] = true; }
                 }
                 known = (roster.Known(account, _ => false) ?? [])
