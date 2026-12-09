@@ -140,13 +140,16 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         Assert.Equal(0, console.Calls);
     }
 
-    [Fact]
-    public async Task Remembered_mail_is_not_typed_by_a_new_replier_when_the_mode_is_now_off()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Remembered_mail_is_not_typed_or_refused_by_a_new_replier_when_the_mode_is_now_off_or_history_unreadable(bool unreadable)
     {
         var request = Request();
         Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
-        enabled = false;
-        Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
+        enabled = false; mailbox.FailLookup = unreadable;
+        var retry = await Replier().ReplyAsync(request, Peer);
+        Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.NoKeysSent), (retry.Outcome, retry.KeyDisposition));
         Assert.Equal(1, mailbox.Submissions);
         Assert.Equal(0, console.Calls);
     }
@@ -205,17 +208,17 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         var request = Request();
         var replier = Replier();
         var result = await replier.ReplyAsync(request, Peer);
-        var uncertain = failure is "submit" or "commit";
+        var uncertain = failure is "submit" or "commit" or "lookup";
         Assert.Equal(uncertain ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, result.Outcome);
         Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
         Assert.Equal(0, console.Calls);
         if (uncertain)
         {
-            Assert.Contains("mailbox acceptance could not be confirmed", result.Reason);
+            Assert.Contains(failure == "lookup" ? "mailbox history could not be checked" : "mailbox acceptance could not be confirmed", result.Reason);
             Assert.Equal(result, await replier.ReplyAsync(request, Peer));
             Assert.Equal(AnswerOutcome.Refused, (await replier.ReplyAsync(request with { Text = "different" }, Peer)).Outcome);
             Assert.Equal(result, await replier.ReplyAsync(request, Peer));
-            Assert.Equal(1, mailbox.Submissions);
+            Assert.Equal(failure == "lookup" ? 0 : 1, mailbox.Submissions);
         }
         else { Assert.Contains(logs, line => line.Contains("before typing", StringComparison.Ordinal)); }
         Assert.DoesNotContain(logs, line => line.Contains("person's complete reply", StringComparison.Ordinal));
