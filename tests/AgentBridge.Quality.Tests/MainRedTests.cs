@@ -137,6 +137,24 @@ public class MainRedTests
     }
 
     [Theory]
+    [InlineData("app (win-arm64)", true)]
+    [InlineData("app-installer (win-x64)", true)]
+    [InlineData("app (win-x64)", false)]
+    [InlineData("pwa-e2e", false)]
+    public void Packaging_gate_echoes_preserve_post_merge_classification_without_hiding_its_own_failure(string job, bool postOnly)
+    {
+        var evidence = E with
+        {
+            Jobs = [J(job), J("app-gate") with { Tests = [] }, J("quality-gate") with { Tests = [] }],
+            Tiers = [new() { Tier = "post-merge", TierJobs = ["app (win-arm64)", "app-installer (win-x64)", "pwa-e2e"] }]
+        };
+        var plan = Eval(evidence);
+        Assert.Contains(postOnly ? "post-merge tier only" : "CI failing", plan.Title);
+        Assert.Equal(postOnly ? Test : null, SingleTest(plan.Body!));
+        Assert.Contains("CI failing", Eval(evidence with { Jobs = [J("app-gate")] }).Title);
+    }
+
+    [Theory]
     [InlineData("A.B.C.Method", true)] [InlineData("login.spec.mjs:43", true)] [InlineData("path/a.spec.mjs:1", true)]
     [InlineData("A.B.C.M\u200beth", false)] [InlineData("login.spec.mjs:0", false)] [InlineData("log was unreadable", false)]
     [InlineData("A.B", false)] [InlineData("A.B.C\n  A.B.Other", false)] [InlineData("A.B.C [sanitized]", false)]

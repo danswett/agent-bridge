@@ -959,7 +959,7 @@ jobs:
       - name: The published app draws the demo's cards and answers one
         id: selftest
         # win-arm64 only (#2026): one self-test flake holds no release; a second failure still fails
-        # the job, so quality-gate's app output and publish-gate are unchanged in what they require.
+        # the job, so app-gate's app output and publish-gate are unchanged in what they require.
         continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
         shell: pwsh
         # build/app-self-test.ps1 says how the app ended when it did not end with 0 (#240).

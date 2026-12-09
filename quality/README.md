@@ -605,7 +605,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      steps: shard jobs first run beside the whole self-test, which `app` still runs and which still decides, until three main
      runs of every shard agree with it (a shard that left out state a later stage needs, such as the launched session or
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
-     The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `quality-gate` reads and the arm64
+     The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app`, downloads that
@@ -735,17 +735,18 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `ci-main` (item 7). A named test job cancelled after its tests or build started holds
      merge-rule's main_green check until it succeeds; one cancelled earlier is infra-only (item 9).
 
-   A final `quality-gate` job (`if: always()`) needs all of them. It fails if any failed or was
-   cancelled, and if any job the plan selected didn't succeed: when the whole ring runs, that's
+   `quality-gate` and `app-gate` (`if: always()`) together need all check jobs: the latter owns
+   app and installer, the former everything else. Each fails if any of its inputs failed or was
+   cancelled, or a job the plan selected didn't succeed: when the whole ring runs, that's
    every job except unselected app and installer; otherwise, on `main` as on a pull request,
    every job the plan gave true (and a
    plan that passed must have given each job, and `whole-ring`, exactly true or false). A job the plan
-   skipped is fine. It's the required check (on `main` since 2026-11-03, with `merge-rule` beside
+   skipped is fine. `quality-gate` is the required check (on `main` since 2026-11-03, with `merge-rule` beside
    it in main's ruleset, item 9), so skipped jobs never leave a pull request waiting.
-   `publish-gate` needs `quality-gate` and its success, rather than a second copy of its list
+   `publish-gate` needs both gates and their successes, rather than a second copy of their lists
    (#512), so on `main` every ci.yml check job the plan selected must have run and passed before
    a release publishes, and a selection miss, or any red suite, is caught first. It also needs
-   this run to have built the app (`quality-gate`'s `app` output, both pinned by the catalog
+   this run to have built the app (`app-gate`'s `app` output, both pinned by the catalog
    check): a main run whose change left
    the app alone publishes nothing. Release order doesn't rest on the order main's runs go in,
    which GitHub doesn't promise: `publish` runs one at a time, and inside it
@@ -949,9 +950,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      and manual runs only (#3209): a pull request leaves out app's post-merge legs
      (their matrix include adds them only when the event isn't `pull_request`), skips a job whose
      every leg is post-merge (`github.event_name != 'pull_request' &&` before its gate shape) and
-     its quality-gate doesn't count those jobs as selected (the check step's `PR_OFF`). The catalog
+     its gates don't count those jobs as selected (the shared check step's `PR_OFF`). The catalog
      check holds all three to the catalog's `tier_jobs`. Required checks still run on every pull
-     request, so the ruleset needs no change; main's quality-gate still needs every leg to publish.
+     request, so the ruleset needs no change; main's publish-gate still requires both test and packaging gates.
    - The standing rule (owner decision 2026-11-08, replacing the 2026-11-05 label of #955):
      Copilot and Codex reviews are optional extras, and the receipts are the gate. A PR needs a
      success independent-review receipt on its head from a listed poster and no Copilot review,
@@ -1956,9 +1957,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 
 - **The win-arm64 waiver** (#2564, owner decision 2026-11-13; **made permanent by the owner on Nov 22**,
   [#2454](https://github.com/danswett/agent-bridge/issues/2454#issuecomment-7091772336), applying his
-  Nov 18 tiered gating): `quality-gate` counts a failed needed job as success when its only failures are
+  Nov 18 tiered gating): both gates count a failed needed job as success when its only failures are
   `app (win-arm64)`, `app-installer (win-arm64)` or `product (windows-11-arm)`, matched exactly (no
-  pattern), on main and PRs, and every other leg of that job succeeded. Once the workflow change lands (a separate patch: until then `ci.yml` still guards its waiver step with `vars.ARM64_WAIVER` and the date), there is no switch and no
+  pattern), on main and PRs, and every other leg of that job succeeded. There is no switch and no
   expiry: `ARM64_WAIVER` and the date are ignored. A leftover `until:` or `switch:`
   in `merge-rule.yml`'s `arm64_waiver` block fails the config load (the block takes only `jobs`). The warning and
   summary identify each waived job and
@@ -1966,9 +1967,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
   merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. This change does not touch
-  publishing: `publish-gate` still reads `app`'s raw result, so a red Arm64 leg still blocks a release
-  until the separate workflow change (#2454) lands, which makes it need both architectures' package
-  artifacts instead. This is not proof of Arm64 runtime correctness or landing authorization.
+  release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
+  successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
+  never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.
   **Should win-arm64 gate publishing? Yes** (B3b, #3210): a release ships and signs both architectures
   whole, and the Arm64 package is uploaded only after its own self-test passes, so publishing without
   it would ship nothing, or an untested build, to Arm64 copies. But one self-test flake (#2026) should not

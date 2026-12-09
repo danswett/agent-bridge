@@ -84,7 +84,8 @@ static class MainRed
         if (evidence.Jobs is null) return new(Step.Jobs, issue);
         var post = (evidence.Tiers ?? []).Where(s => Eq(s.Tier, "post-merge")).SelectMany(s => s.TierJobs).ToHashSet(StringComparer.Ordinal);
         var jobs = evidence.Jobs.Where(j => Eq(j.Conclusion, "failure") || Eq(j.Conclusion, "timed_out")).ToArray();
-        var own = jobs.Where(j => j.Name != "quality-gate").ToArray();
+        var echoes = CiGateJobs.Echoes(jobs.Select(j => j.Name), StringComparer.Ordinal);
+        var own = jobs.Where(j => !echoes.Contains(j.Name)).ToArray();
         var postOnly = own.Length > 0 && own.All(j => post.Contains(j.Name));
         var body = Body(run, repository, jobs, post, postOnly);
         var test = SingleTest(body);
@@ -135,14 +136,17 @@ static class MainRed
     {
         if (entry.Contains("[evidence truncated]", StringComparison.Ordinal)) return null;
         var perJob = new List<List<string>>();
+        var names = Regex.Matches(entry, @"^Job(?: \(post-merge-tier\))?: (.*)$", RegexOptions.Multiline)
+            .Select(m => m.Groups[1].Value.TrimEnd('\r'));
+        var echoes = CiGateJobs.Echoes(names, StringComparer.Ordinal);
         var post = false;
         foreach (var line in Regex.Split(entry, @"\r?\n"))
         {
             var m = Regex.Match(line, @"^Job( \(post-merge-tier\))?: (.*)$");
             if (m.Success)
             {
-                if (m.Groups[2].Value != "quality-gate" && !m.Groups[1].Success) return null;
-                post = m.Groups[2].Value != "quality-gate";
+                if (!echoes.Contains(m.Groups[2].Value) && !m.Groups[1].Success) return null;
+                post = !echoes.Contains(m.Groups[2].Value);
                 if (post) perJob.Add([]);
             }
             else if (post && Regex.IsMatch(line, @"^  \S")) perJob[^1].Add(line[2..]);
