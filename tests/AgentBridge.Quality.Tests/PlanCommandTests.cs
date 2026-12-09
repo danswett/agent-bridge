@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
@@ -7,6 +9,10 @@ namespace AgentBridge.Quality.Tests;
 public sealed class PlanCommandTests : GitRepoTestBase
 {
     const string Jobs = "product,ha-integration,app,app-installer,light";
+    [Fact]
+    public void The_native_planner_needs_no_retired_script() =>
+        Assert.False(File.Exists(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "plan.ps1")));
+
     const string CatalogYaml = """
         global_triggers: [.github/workflows/**, .github/actions/**, quality/**, tests/AgentBridge.Quality.Tests/**, '**/Directory.Build.*']
         no_test_paths: [docs/*.md, .github/CODEOWNERS]
@@ -50,12 +56,12 @@ public sealed class PlanCommandTests : GitRepoTestBase
 
     [Theory]
     [MemberData(nameof(Cases))]
-    public Task Native_outputs_and_summary_match_the_unchanged_wrapper_byte_for_byte(
+    public Task Native_outputs_and_summary_match_frozen_legacy_fingerprints(
         string eventName, string changed, bool whole, string another, string ringOverride, bool earlier) =>
         Check(eventName, changed, whole, another, ringOverride, earlier);
 
     [Fact]
-    public Task Multiple_whole_ring_reasons_match_the_wrappers_summary_order_byte_for_byte() =>
+    public Task Multiple_whole_ring_reasons_preserve_the_legacy_summary_order() =>
         Check("pull_request", "quality/merge-rule.yml", false, "z/Directory.Build.props", "1", false);
 
     [Theory]
@@ -92,7 +98,6 @@ public sealed class PlanCommandTests : GitRepoTestBase
             : variant == "fast" ? CatalogYaml.Replace("ring: 1", "ring: 0", StringComparison.Ordinal)
             : variant == "escaped" ? CatalogYaml.Replace("id: checks", "id: 'checks|\"\\\u00e9'", StringComparison.Ordinal) : CatalogYaml;
         Commit("base", ("quality/catalog.yml", catalog), (".github/actions/install-trivy/action.yml", "rename me"),
-            ("quality/plan.ps1", File.ReadAllText(Path.Combine(source, "quality", "plan.ps1"))),
             ("src/AgentBridge.App/App.csproj", """<Project><ItemGroup><EmbeddedResource Include="../../docs/protocol/examples/*.json" /><Compile Include="../../tests/Example.Tests/Shared.cs" /></ItemGroup></Project>"""),
             ("tests/Example.Tests/Tests.csproj", """<Project><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup></Project>"""));
         Git("tag", "base");
@@ -108,32 +113,19 @@ public sealed class PlanCommandTests : GitRepoTestBase
         var ring = ringOverride == "fast" ? "0" : ringOverride.Length > 0 ? ringOverride : whole ? "2" : "1";
         var jobs = variant == "lists" ? "light, product\tapp app-installer,ha-integration product" : Jobs;
         var native = new List<string> { "plan", "--repo", Repo, "--base", baseRef, "--head", "HEAD", "--jobs", jobs };
-        var script = new List<string> { "-Base", baseRef, "-Head", "HEAD", "-Jobs", jobs };
-        void Flag(string n, string s) { native.Add(n); script.Add(s); }
-        if (ringOverride == "fast") Flag("--fast-ring", "-FastRing");
-        else { native.AddRange(["--ring", ring]); script.AddRange(["-Ring", ring]); }
-        if (eventName == "pull_request") Flag("--pull-request", "-PullRequest");
-        if (eventName == "push") Flag("--main-push", "-MainPush");
-        if (ring is "2" or "3" or "4") Flag("--compare-ring1", "-CompareRing1");
+        if (ringOverride == "fast") native.Add("--fast-ring");
+        else native.AddRange(["--ring", ring]);
+        if (eventName == "pull_request") native.Add("--pull-request");
+        if (eventName == "push") native.Add("--main-push");
+        if (ring is "2" or "3" or "4") native.Add("--compare-ring1");
         if (eventName is "pull_request" or "push" && ringOverride != "fast")
-        { native.AddRange(["--narrow", "app,app-installer"]); script.AddRange(["-Narrow", "app,app-installer"]); }
+            native.AddRange(["--narrow", "app,app-installer"]);
         if (eventName == "pull_request" && ringOverride != "fast")
-        { native.AddRange(["--exclude-platform", "win-arm64"]); script.AddRange(["-ExcludePlatform", "win-arm64"]); }
-        var expected = Path.Combine(Repo, "script-output");
-        var summary = Path.Combine(Repo, "script-summary");
+            native.AddRange(["--exclude-platform", "win-arm64"]);
         var actual = Path.Combine(Repo, "native-output");
         var actualSummary = Path.Combine(Repo, "native-summary");
         if (variant == "append")
-            foreach (var file in new[] { expected, summary, actual, actualSummary }) File.WriteAllText(file, "existing\n");
-        var start = new ProcessStartInfo("pwsh") { WorkingDirectory = Repo, RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", Path.Combine(Repo, "quality", "plan.ps1") }.Concat(script)) start.ArgumentList.Add(arg);
-        start.Environment["GITHUB_OUTPUT"] = expected;
-        start.Environment["GITHUB_STEP_SUMMARY"] = summary;
-        using var process = Process.Start(start)!;
-        var stdout = process.StandardOutput.ReadToEndAsync();
-        var stderr = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        Assert.True(process.ExitCode == 0, (await stderr) + (await stdout));
+            foreach (var file in new[] { actual, actualSummary }) File.WriteAllText(file, "existing\n");
         using var output = new StringWriter();
         if (workflow)
         {
@@ -190,9 +182,19 @@ public sealed class PlanCommandTests : GitRepoTestBase
             native.AddRange(["--github-output", actual, "--summary", actualSummary]);
             Assert.Equal(0, Program.Run(native.ToArray(), output));
         }
-        Assert.Equal(File.ReadAllBytes(expected), File.ReadAllBytes(actual));
-        Assert.Equal(File.ReadAllBytes(summary), File.ReadAllBytes(actualSummary));
         Assert.Empty(output.ToString());
+        var mergeBase = Git("merge-base", baseRef, "HEAD").Trim()[..10];
+        var summary = Encoding.UTF8.GetString(File.ReadAllBytes(actualSummary));
+        Assert.Contains($"(merge base {mergeBase})", summary, StringComparison.Ordinal);
+        // Frozen from the passing script oracle; only fixture commit identity and OS newlines vary.
+        string Normalize(string text) => text.Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace($"(merge base {mergeBase})", "(merge base COMMIT)", StringComparison.Ordinal);
+        var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            Normalize(Encoding.UTF8.GetString(File.ReadAllBytes(actual))) + "\0" + Normalize(summary))));
+        var key = string.Join('|', eventName, changed, whole, another, ringOverride, earlier, variant);
+        var expected = File.ReadLines(Path.Combine(source, "tests", "AgentBridge.Quality.Tests", "PlanParity.tsv"))
+            .Select(line => line.Split('\t')).Single(row => row[0] == key)[1];
+        Assert.Equal(expected, fingerprint);
     }
 
     [Theory]
