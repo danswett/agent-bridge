@@ -67,6 +67,44 @@ public sealed partial class DeliveryLaneSchedulerTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    [Fact]
+    public async Task A_failed_orphan_delete_never_collects_the_same_UUID_readmitted_while_busy()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-body-gc-readmit-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            var saved = Saved(Guid.NewGuid(), "readmitted body", new("user"));
+            Assert.True(store.Save(saved));
+            using var original = new Fake(dispatch: true, store: store) { Screen = (false, true) };
+            var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue"), "*.bin"));
+            using (var held = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Assert.Throws<IOException>(() => store.Remove(saved.Request));
+                original.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
+                Assert.True(store.Exists(saved.Request));
+                Assert.Empty(original.Scheduler.PendingTargets());
+            }
+            Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender,
+                saved.Body, () => true, durable: saved).State);
+            Assert.Equal(LaneResult.Waiting, await original.Next());
+            Assert.Equal("busy", original.Scheduler.ReadDeferral(saved.Target)!.Reason);
+            Assert.Empty(original.Sent);
+            Assert.Equal(saved, store.TryLoad(saved.Request));
+            var reopened = new DeliveryQueueStore(folder);
+            using var restarted = new Fake(original.Records, dispatch: true, store: reopened);
+            restarted.Scheduler.Restore(reopened.ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.Equal(DeliveryOfferState.Queued, restarted.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
+            Assert.Equal(LaneResult.HandedOff, await restarted.Next());
+            var delivered = Assert.Single(DeliveryEnvelope.Parse(saved.Target, restarted.LastFrame!, restarted.Journal.VerifyHandoff));
+            Assert.Equal(saved.Request.ToString(), delivered.Header!.Id);
+            Assert.Equal(saved.Body, delivered.Text);
+            Assert.Empty(Bins(folder));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     sealed class CountingLatest : Dictionary<(string, string), DeliveryJournalRecord>, IDictionary<(string, string), DeliveryJournalRecord>
     {
         public int Scans;
