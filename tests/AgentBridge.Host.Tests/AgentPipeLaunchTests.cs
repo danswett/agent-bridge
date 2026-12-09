@@ -252,7 +252,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         using var key = P256KeyPair.Generate();
         var (pipe, grant, _) = Granted(key, grantOnly: true);
         var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with
-        { Claim = "agent-bridge#2743|builder", EndWhenIdle = true, QueueDeadline = DateTimeOffset.UtcNow.AddMinutes(10) };
+        { Claim = "agent-bridge#2743|builder", DisplayRole = "builder", EndWhenIdle = true, QueueDeadline = DateTimeOffset.UtcNow.AddMinutes(10) };
         await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
         var record = Assert.Single(pipe.Launch.Requests!.All());
         Assert.Equal(input.Claim, record.Claim);

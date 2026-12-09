@@ -63,7 +63,10 @@ owns it. Damaged state fails closed; failed writes retain the previous live stat
 Queued, held and unknown evidence never clear a marker, including across restart.
 Clearance requires verified delivery and a later Working observation attributed
 to that exact request and incarnation, or a separately authorized person stop.
-No expiry, eviction, routing, grants or session termination are introduced.
+A marker unsettled a day after it was written expires (https://github.com/danswett/agent-bridge/issues/6430):
+open and each new marker reclaim expired ones, so a full file refuses only while every
+marker is younger; open also deletes temp writes a crash left. No eviction,
+routing, grants or session termination are introduced.
 S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
 First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
 `send --session-id <id> --expects-reply` has the host write the marker
@@ -77,7 +80,7 @@ or `notReplyTarget` when keys may have been typed), any other outcome or an
 error keeps it. `expectsReply` must be a
 JSON boolean or the send is refused (`badExpectsReply`) before audit or delivery.
 A kept receiver refusal reports `unconfirmed` (exit 2, do not resend) with its
-code and correlation; marker expiry is a follow-up, so busy refusals keep markers.
+code and correlation; busy refusals keep markers until they expire.
 A refusal the sending host made before anything left it carries
 `nothingSent: true` and stays `refused` (exit 1). An older host ignores
 `expectsReply`, writes no marker and cannot tell its refusals apart, so the CLI
@@ -86,7 +89,8 @@ reports any `refused` without `nothingSent` (such as `deliveryFailed`, `busy` or
 reply without a correlation also reports `unconfirmed`.
 Limits: the host checks only that the full id names the routed node, and a
 marker binds the account signed in when it is written, even if a sign-in
-switch lands mid-send. Delivery attribution and Observe wiring come later.
+switch lands mid-send. `ReplyMarkers.Delivered` and `Observe` route settlement to
+the shared store; the inbound reply attribution that calls them comes later.
 `HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
 https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
 An incomplete process binding returns unknown (`null`), not a false clear signal.
@@ -339,6 +343,9 @@ retries: unchanged binding/body returns the original ciphertext without key look
 or resealing, not fresh authority. Admission, durable sender retention and runtime
 wiring remain deferred; no capability is advertised.
 
+## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
+
+`Control/TurnControl` cancels the turn the sender saw, or sends a next turn only while the session is idle; it never types Escape or Ctrl+C and adds no vendor hooks. Every control names a fence (runtime epoch, turn id, owner revision) checked against `TurnLedger` after the claim, right before the call. `ControlJournal` keeps one write-through file per control id, publishes it with a no-replace write-through rename on Windows and a hard link on Unix (both fail atomically if the id exists; outcomes then replace it) and flushes its folder and its links (fsync of every ancestor to the root on Unix; `FlushFileBuffers` back to the nearest existing ancestor on Windows, where NTFS logs metadata in order), failing closed if it cannot, before any effect: a claim never overwrites, so one caller in any process owns an id. A replay returns the stored outcome; an unreadable or outcome-less record replays `Uncertain` and is never issued again; the same id with a different request is `IdentityConflict`. A runtime that compares the fence at the effect (`ExactFence`) reports `Cancelled`, `AlreadyCompleted`, `Stale` or `Started`. None does today: Copilot `session.abort`, Claude `interrupt()` and Codex `turn/interrupt` (check and abort not atomic) or `turn/start` (starts or steers). So results are best effort, verified from runtime events: `CancelledUnfenced` or `StartedUnfenced` only for exactly the expected turn, else a labelled `PossiblyAffectedSuccessor` or `SteeredSuccessor`, never a silent hit. A wrapper mutex is not a fence.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
