@@ -338,7 +338,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   fresh records hosts confirmed to it. A restarted relay loads it before it listens and holds
   each row as stale: shown at once, replaced by the host's next put whatever its order, and
   gone after 60 quiet seconds like any record. Fleet readers retain recovered sessions as
-  offline, non-actionable history until confirmed; expiry is persisted even without subscribers.
+  offline, non-actionable history until confirmed; checkpoints retain unconfirmed rows until removal or expiry, even without subscribers.
   Forgetting the machine drops it, and public
   counts skip it until confirmed. A failed read starts empty, a failed write
   retries, and neither blocks a put; memory and off backends keep the registry volatile. The

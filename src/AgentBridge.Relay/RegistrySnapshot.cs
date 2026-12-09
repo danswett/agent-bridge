@@ -5,20 +5,16 @@ using Microsoft.Extensions.Logging;
 
 namespace AgentBridge.Relay;
 
-// Keeps a copy of the session registry in the relay's roster container, one blob, so a restarted
-// relay shows every machine at once instead of an empty fleet until each host reconnects (#6420).
-// Rehydrated rows are stale until their host puts again and expire after a quiet minute like any
-// other. The store is best effort: a failed read starts empty, a failed write keeps memory as is,
-// and neither ever blocks a put. Last writer wins; a draining relay never writes, so its emptied
-// registry is never kept. The blob holds account ids and records at rest (controls: #6406).
+// Best-effort checkpoint in the roster container (#6420). Recovery stays stale until a host put,
+// removal or expiry; flushing must not erase unconfirmed recovery. Draining never overwrites it.
 public sealed class RegistrySnapshot(RelayHub hub, RelayOptions options, RelayMetrics metrics, ILogger<RegistrySnapshot> log, IRosterStore? store) : BackgroundService
 {
     public const string Name = "registry/v1.json";
-    // About 2 KiB a machine: thousands of machines, and far below what a read would trust.
     public const long MaxBytes = 16 * 1024 * 1024;
     string? etag;
     long written;
     int writtenRows;
+    string[] rehydratedAccounts = [];
 
     // Memory or off keeps the registry volatile, as before; azure uses the roster container.
     public static IRosterStore? CreateStore(RosterOptions o) => o.RegistryStore
@@ -40,7 +36,11 @@ public sealed class RegistrySnapshot(RelayHub hub, RelayOptions options, RelayMe
                 etag = stored?.ETag;
                 var doc = stored is { Body.Length: > 0 } ? JsonSerializer.Deserialize<Doc>(stored.Body) : null;
                 var added = doc is { V: 1, Rows: not null } ? hub.Registry.Rehydrate(doc.Rows.Where(r => r is { Account: not null, Machine: not null, Json: not null }).Select(r => (r.Account, r.Machine, r.Json))) : 0;
-                if (doc is { V: 1, Rows: not null }) { writtenRows = doc.Rows.Count; }
+                if (doc is { V: 1, Rows: not null })
+                {
+                    writtenRows = doc.Rows.Count;
+                    rehydratedAccounts = [.. doc.Rows.Select(r => r?.Account).OfType<string>().Distinct(StringComparer.Ordinal)];
+                }
                 log.LogInformation("Registry rehydrated with {Count} machines", added);
                 metrics.Roster("registry-load", "ok");
             }
@@ -67,6 +67,9 @@ public sealed class RegistrySnapshot(RelayHub hub, RelayOptions options, RelayMe
         if (store is null) { return; }
         var version = hub.Registry.Version;
         var rows = hub.Registry.Snapshot();
+        rows.AddRange(rehydratedAccounts.SelectMany(account => hub.Registry.Read(account)
+            .Where(r => r.Fresh && hub.Registry.IsStale(account, r.Machine))
+            .Select(r => (account, r.Machine, r.Json))));
         // Checked after the snapshot: a drain that began during it has already dropped sockets.
         // Expiry shrinks the snapshot even without a subscriber's sweep bumping Version.
         if (hub.Draining || version == written && rows.Count == writtenRows) { return; }
