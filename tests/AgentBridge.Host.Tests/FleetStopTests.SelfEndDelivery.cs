@@ -1,12 +1,20 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed partial class FleetStopTests
 {
-    Task<StopResult> SelfEndDelivery(Func<int, DateTimeOffset, bool>? guard = null) =>
-        StopAudit.StopAsync(stops, source, new AgentAuditLog(Folder),
+    // The class's 10 ms real-time grace can lapse before a slow runner reaches a self-end's screen reads, which
+    // refuse once it has: here the grace ends only when a test advances this clock.
+    readonly FakeTimeProvider selfEndTime = new();
+    StopService? selfEndStops;
+    StopService SelfEndStops => selfEndStops ??= new(deliveryGate, source, f.Processes, probe, injector, control,
+        new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Time = selfEndTime });
+
+    Task<StopResult> SelfEndDelivery(Func<int, DateTimeOffset, bool>? guard = null, StopService? via = null) =>
+        StopAudit.StopAsync(via ?? SelfEndStops, source, new AgentAuditLog(Folder),
             new() { Id = id, Request = Guid.NewGuid().ToString() }, "local", credentials.PrincipalOf(caller),
             actor: "agent", guard: guard ?? ((_, _) => true));
 
@@ -129,11 +137,15 @@ public sealed partial class FleetStopTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public async Task Self_end_whose_box_read_outlasts_the_deadline_is_refused_before_enter(int read)
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(0, true)]
+    [InlineData(1, true)]
+    public async Task Self_end_whose_box_read_outlasts_the_deadline_is_refused_before_enter(int read, bool lateRows)
     {
         injector.StallRead = read;
+        injector.LateRows = lateRows;
+        injector.Stalled = () => selfEndTime.Advance(TimeSpan.FromMinutes(1));
         var result = await SelfEndDelivery();
         Assert.Equal(StopOutcome.Refused, result.Outcome);
         Assert.Equal((read, 0), (injector.Calls, control.Terminations));
@@ -155,10 +167,12 @@ public sealed partial class FleetStopTests
         }
         try
         {
-            var result = await SelfEndDelivery();
+            // A held slot waits out the real 10 ms grace, so the slot timeout keeps the class's own service.
+            var via = slotTimeout ? stops : SelfEndStops;
+            var result = await SelfEndDelivery(via: via);
             if (!slotTimeout)
             {
-                result = await StopAudit.StopAsync(stops, source, new AgentAuditLog(Folder),
+                result = await StopAudit.StopAsync(via, source, new AgentAuditLog(Folder),
                     new() { Id = id, Request = Guid.NewGuid().ToString(), Confirm = result.Confirm }, "local", credentials.PrincipalOf(caller),
                     actor: "agent", guard: (_, _) => true);
             }

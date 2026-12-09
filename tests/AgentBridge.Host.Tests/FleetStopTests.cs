@@ -1465,10 +1465,18 @@ public sealed partial class FleetStopTests : IDisposable
         public int Reads;
         // The read (by index) that waits for the injector's slot until the stop's deadline cancels it.
         public int? StallRead;
+        // The stalled read gets the slot as the deadline cancels and still returns its rows, as WorkerInjector can.
+        public bool LateRows;
+        public Action? Stalled;
         public async Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default)
         {
             BeforeRead?.Invoke();
-            if (Reads++ == StallRead) { await Task.Delay(Timeout.Infinite, cancellationToken); }
+            if (Reads++ == StallRead)
+            {
+                Stalled?.Invoke();
+                try { await Task.Delay(Timeout.Infinite, cancellationToken); }
+                catch (OperationCanceledException) when (LateRows) { }
+            }
             return new ConsoleScreen(Screen, Screen is null ? "fixture" : null);
         }
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)

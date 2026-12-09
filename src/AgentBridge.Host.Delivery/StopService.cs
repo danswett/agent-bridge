@@ -368,6 +368,9 @@ public sealed class StopService : ISessionStopper
                         // Only the deadline cancels this keyless read, before any Enter: an unreadable box, so refused (#6202 review).
                         try { screen = session.Agent == AgentKind.Copilot ? await injector.ReadScreenAsync(pid, deadline.Token) : null; }
                         catch (Exception e) when (e is not OperationCanceledException || deadline.IsCancellationRequested) { }
+                        // The read honours the deadline only while waiting for the slot, so rows it returns after the
+                        // deadline are no evidence: an Enter planned on them would fail unstarted and read as uncertain.
+                        if (deadline.IsCancellationRequested) { return default; }
                         return screen?.Rows is { } rows && CopilotInputBoxReader.Read(rows) is var read ? (read.Box, read.State) : default;
                     }
                     // The footer under a box must still show a mode a typed key or Enter is safe in, and still be the bottom.
