@@ -310,6 +310,8 @@ public sealed partial class LaunchReplyActivityTests
         public bool Gone;
         public readonly HashSet<DateTimeOffset> Exited = [];
         public DateTimeOffset LastStartedAt;
+        public Guid LastRequest;
+        public bool SupportsStartupTrees { get; }
         // This machine lets the device "phone" answer folder-trust questions.
         public bool Remote;
         public DateTimeOffset Now => f.Time.GetUtcNow();
@@ -335,8 +337,10 @@ public sealed partial class LaunchReplyActivityTests
 
         public Rig() : this(false) { }
 
-        public Rig(bool remote, int mostListed = 16, TimeSpan? screenAfter = null, TimeSpan? readyWait = null)
+        public Rig(bool remote, int mostListed = 16, TimeSpan? screenAfter = null, TimeSpan? readyWait = null,
+            Func<Started, IStartupProcessTree?>? startupTree = null)
         {
+            SupportsStartupTrees = startupTree is not null;
             Remote = remote;
             workspace = Directory.CreateDirectory(Path.Combine(f.Root, "workspace")).FullName;
             Events = f.CopilotSession(Id, null);
@@ -365,6 +369,7 @@ public sealed partial class LaunchReplyActivityTests
                 FollowFor = TimeSpan.FromMinutes(1),
                 ExitGrace = TimeSpan.Zero,
                 ProvenanceFile = Path.Combine(f.Root, "provenance.json"),
+                StartupTreeOpener = startupTree,
             }, log: Logged.Enqueue, account: this);
             Replier = new(gate, source, f.Processes, this, this, this, new ReplyOptions
             {
@@ -393,6 +398,7 @@ public sealed partial class LaunchReplyActivityTests
 
         async Task BeginLaunchAsync(LaunchRequest request)
         {
+            LastRequest = Guid.Parse(request.Request!);
             Assert.True(following.IsCompleted);
             followingStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
             atPoll = false;
@@ -489,7 +495,7 @@ public sealed partial class LaunchReplyActivityTests
                 f.CopilotSession(Id, pid, lockWrite: f.Time.GetUtcNow());
                 f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {Id}", began);
             }
-            return new(4001, began);
+            return new(4001, began) { Tree = SupportsStartupTrees ? "Local\\AgentBridge.Startup." + Guid.NewGuid().ToString("N") : null };
         }
         public Task<LaunchAccount> CheckAsync(string? login, CancellationToken ct) => Task.FromResult(LaunchAccount.Allowed("synthetic-test-token"));
         public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken ct = default) => Task.FromResult(new CommandResult(true, false, 0, """{"sessions":[]}"""));
@@ -510,6 +516,7 @@ public sealed partial class LaunchReplyActivityTests
             stopping.Cancel();
             await FinishFollowingAsync();
             await source.DisposeAsync();
+            Launcher.Startup?.Dispose();
             stopping.Dispose();
             f.Dispose();
         }

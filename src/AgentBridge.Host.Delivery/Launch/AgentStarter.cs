@@ -44,7 +44,7 @@ internal static class ConsoleStartup
         var client = WindowsCommandLine.For(spec.Executable, spec.Arguments, out problem);
         if (client is null) { return null; }
         var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
-        var helper = caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(runtime ?? (() => SessionConsoleImage.Executable));
+        var helper = runtime is not null ? Runtime(runtime) : caps is null ? Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe") : Runtime(() => SessionConsoleImage.Executable);
         var console = WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", helper, "--session-console", pipe], out problem);
         return console is { } line ? new(line, client.Value.Application, client.Value.CommandLine, hidden, caps) : null;
     }
@@ -56,12 +56,18 @@ internal static class ConsoleStartup
 
 // A started process, by id and start time (which tells it from a later one given the same id),
 // or why nothing started.
-public sealed record Started(int ProcessId, DateTimeOffset StartedAt);
+public sealed record Started(int ProcessId, DateTimeOffset StartedAt)
+{
+    public string? Tree { get; init; }
+}
+
+internal sealed class AgentNotCreatedException(int code) : Win32Exception(code);
 
 // Starts an agent in a console window of its own on the person's desktop. The real one is
 // WindowsAgentStarter; tests use a fake, so no test ever starts an agent.
 public interface IAgentStarter
 {
+    bool SupportsStartupTrees => false;
     // Null when this host can start agents here now; otherwise why it cannot.
     string? Unavailable();
 
@@ -100,6 +106,7 @@ public interface IAgentStarter
 [SupportedOSPlatform("windows")]
 public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? caps = null) : IAgentStarter
 {
+    public bool SupportsStartupTrees => true;
     public string? Unavailable()
     {
         var level = TargetGuard.IntegrityLevel(Environment.ProcessId);
@@ -119,7 +126,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
-        using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
+        using var image = ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
             ?? throw new InvalidOperationException(problem);
@@ -132,7 +139,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
         {
             if (!CreateProcessW(line.Application, command, 0, 0, false, DetachedProcess | CreateUnicodeEnvironment, environment, spec.WorkingDirectory, ref info, out var started))
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                throw new AgentNotCreatedException(Marshal.GetLastWin32Error());
             }
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
@@ -159,7 +166,8 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
                 ShowWindow(GetConsoleWindow(), shape.Show);
                 SizeConsole();
                 if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                if (client.Caps is not null) { job = new SessionJob(client.Caps); }
+                var tree = "Local\\AgentBridge.Startup." + Guid.NewGuid().ToString("N");
+                job = new SessionJob(client.Caps ?? new(), tree);
                 var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
                 extended.Startup.Size = Marshal.SizeOf<StartupInfoEx>();
                 var command = new StringBuilder(client.CommandLine);
@@ -167,7 +175,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
                     ? CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child)
                     : CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4 | 0x80000, 0, null, ref extended, out child);
                 if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                return Finish(child);
+                return Finish(child) with { Tree = tree };
             }, () =>
             {
                 if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }

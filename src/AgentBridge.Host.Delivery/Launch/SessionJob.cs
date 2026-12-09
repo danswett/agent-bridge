@@ -17,12 +17,13 @@ internal sealed class SessionJob : IDisposable
     readonly bool initialized;
     public nint Attributes => storage;
 
-    public SessionJob(SessionJobCaps caps)
+    public SessionJob(SessionJobCaps caps, string? name = null)
     {
-        handle = CreateJobObjectW(0, null);
+        handle = CreateJobObjectW(0, name);
         try
         {
             if (handle.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (name is not null && Marshal.GetLastWin32Error() == 183) { throw new IOException("startup job already exists"); }
             var limits = LimitsFor(caps);
             if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf<Limits>())) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
             if (caps.CpuPercent > 0)
@@ -49,7 +50,9 @@ internal sealed class SessionJob : IDisposable
         return new() { Basic = new() { Flags = 0x2000u | (caps.MemoryMiB > 0 ? 0x200u : 0u) }, JobMemory = checked((nuint)(caps.MemoryMiB * 1024L * 1024)) };
     }
 
-    public uint ActiveProcesses()
+    public uint ActiveProcesses() => Count(handle);
+
+    internal static uint Count(SafeFileHandle handle)
     {
         if (!QueryInformationJobObject(handle, 1, out var accounting, (uint)Marshal.SizeOf<Accounting>(), out _))
         { throw new Win32Exception(Marshal.GetLastWin32Error()); }

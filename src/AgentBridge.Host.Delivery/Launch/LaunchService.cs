@@ -186,6 +186,7 @@ public sealed class LaunchServiceOptions
     // The profile's launch-provenance.json, independent of credential storage.
     public string? ProvenanceFile { get; init; }
     public string? StatusFolder { get; init; }
+    internal Func<Started, IStartupProcessTree?>? StartupTreeOpener { get; init; }
 }
 
 // Launches and resumes agent sessions as agent-ha-bridge's Launch button does
@@ -281,6 +282,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         this.options = options;
         this.log = log ?? (_ => { });
         provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke());
+        if (starter.SupportsStartupTrees && options.ProvenanceFile is { } provenanceFile)
+        { Startup = new StartupLaunches(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(provenanceFile))!, "launch-startup"), options.StartupTreeOpener, this.log); }
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
         resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
@@ -295,6 +298,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     LaunchConfig Config => options.Config;
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
+    public StartupLaunches? Startup { get; }
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
         if (Guid.TryParseExact(request, "D", out var id))
@@ -1514,10 +1518,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Started started;
             try
             {
+                if (starter.SupportsStartupTrees && Startup is null) { throw new IOException("startup identity storage is unavailable"); }
                 lock (pendingGate) { creatingConsole = plan.Launcher.Kind == AgentKind.Copilot ? new(sessionId, 0, options.Time.GetUtcNow(), DateTimeOffset.MaxValue) : null; }
                 // The bootstrap waits for registration before resuming the suspended client.
                 started = await starter.StartAsync(spec, identity =>
                 {
+                    Startup?.Capture(key, identity);
                     lock (pendingGate)
                     {
                         creatingConsole = null;
@@ -1532,7 +1538,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e)
             {
                 if (credentialIssued) { credentials!.Abandon(launchId); }
-                provenance.Abandon(key);
+                if (e is AgentNotCreatedException) { Startup?.NoProcess(key); provenance.Abandon(key); }
+                else if (!starter.SupportsStartupTrees) { provenance.Abandon(key); }
                 if (e is SessionConsoleUnavailableException) { throw; }
                 var (code, detail) = e switch
                 {
@@ -1544,6 +1551,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         ("accessDenied", ": access to a launch resource was denied"),
                     _ => ("processStartFailed", ""),
                 };
+                if (starter.SupportsStartupTrees && e is not AgentNotCreatedException) { code = "abort-unverified"; }
                 log($"launch {Short(key)}: {plan.Launcher.Label} could not be started: code={code}");
                 return new LaunchResult(LaunchOutcome.Failed, $"{plan.Launcher.Label} couldn't be started{detail}") { Code = code, Launched = launched };
             }
@@ -1831,6 +1839,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // The transcript proves this assigned id ran. Keep the known launch identity even if
         // discovery never lists it; follow a running launcher until discovery can refine it.
         provenance.Bound(p.Key, p.SessionId, process is { StartedAt: not null } ? process : new SessionProcess(p.Started.ProcessId, p.Started.StartedAt));
+        Startup?.ReleaseHandle(p.Key);
         p.Ready = process is { StartedAt: not null };
         if (p.StartedDecided == 0) { log($"launch {Short(p.Key)}: {p.Launcher.Label} one-shot turn started as session {Short(p.SessionId)}"); }
         Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = p.SessionId, Launched = p.Launched });
@@ -2010,6 +2019,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     void Decide(Pending p, LaunchResult result)
     {
         if (result.Outcome == LaunchOutcome.Started && Interlocked.Exchange(ref p.StartedDecided, 1) != 0) { return; }
+        if (result.Outcome == LaunchOutcome.Failed && Startup is not null
+            && Startup.Observe(p.Key) is not (StartupExit.NoProcess or StartupExit.Exited or StartupExit.Aborted))
+        { result = result with { Code = "abort-unverified" }; }
         PublishStatus(p.Principal, p.Key, result.Outcome.ToString().ToLowerInvariant(), result);
         // Before the outcome is told, so the record has it by the time anyone hears of the session.
         if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
@@ -2020,7 +2032,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             try { RequestRegistered?.Invoke(p.Key, id); }
             finally { lock (pendingGate) { registering.Remove(p.Key); } }
         }
-        if (result.Outcome == LaunchOutcome.Failed)
+        if (result.Outcome == LaunchOutcome.Failed && result.Code != "abort-unverified")
         {
             // A proven failure gives a fleet reservation back at once (a worker that exited before its session registered); a bound launch is not touched (#2770).
             try { provenance.ReleaseFleetReservation(p.Key); } catch (InvalidOperationException) { /* the record is unavailable: the lifetime frees it */ }
@@ -2045,7 +2057,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         if (source.ProcessOf(id) is { StartedAt: not null } process)
         {
-            try { provenance.Bound(p.Key, id, process); }
+            try { provenance.Bound(p.Key, id, process); Startup?.ReleaseHandle(p.Key); }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }
