@@ -147,7 +147,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
                 confirmed = (inner.DiscoveredAt, asOf);
                 Raise();
             }
-            return probe;
+            return probe is not null && !confirmable ? new ReleaseProbe(true, null) : probe;
         }
         finally { checking.Release(); }
     }

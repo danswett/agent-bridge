@@ -1155,9 +1155,9 @@ public sealed class AutoUpdater
     {
         if (checkedAt is null || polledAt is { } at && now >= at && now - at < PollEvery) { return false; }
         polledAt = now;
-        if (relayChanged) { return true; }
-        try { return relayChanged = (await updater.ProbeAsync())?.Changed == true; }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+        try { relayChanged |= (await updater.ProbeAsync())?.Changed == true; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"auto-update: relay probe failed ({e.GetType().Name})"); }
+        return relayChanged;
     }
 
     async Task CheckAsync(DateTimeOffset now)
@@ -1186,6 +1186,7 @@ public sealed class AutoUpdater
                 if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
                 var changed = relayChanged;
+                polledAt = now;
                 try
                 {
                     found = await updater.CheckAsync();
@@ -1335,6 +1336,7 @@ public sealed class AutoUpdater
         var now = updater.Source;
         if (seenSource == now) { return; }
         seenSource = now;
+        (relayChanged, polledAt) = (false, null);
         (lastCheckAt, lastCheckFailed, checkedAt, Pending) = (null, null, null, null);
         // A rate-limit hold is the old source's answer too (a feed.txt elsewhere has no such
         // limit); rateLimited stays, so a GitHub source that refuses again is held off longer.

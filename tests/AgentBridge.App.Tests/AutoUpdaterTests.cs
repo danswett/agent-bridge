@@ -2345,14 +2345,26 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(checks + 1, updater.Checks);
     }
 
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task A_probe_checks_at_once_for_a_new_relay_list_and_one_confirming_the_last_moves_the_last_checked_time_on()
+    void StartWithoutHost()
+    {
+        connection = new(_ => throw new InvalidOperationException("no host connection expected"), new LockedDispatcher());
+        manager = new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
+            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")));
+        auto = new(shared ?? new ObservedUpdater(updater, time), connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+    }
+
+    [Theory]
+    [InlineData(false, false, "changed")]
+    [InlineData(true, false, "unchanged")]
+    [InlineData(false, false, "failed")]
+    [InlineData(false, false, "unavailable")]
+    [InlineData(false, true, "changed")]
+    public async Task Probes_keep_freshness_and_retry_failed_checks_without_losing_later_lists_or_crossing_sources(bool scheduled, bool moved, string next)
     {
         shared = new ObservedUpdater(updater, time);
         updater.Found = null;
         updater.DiscoveredAt = time.GetUtcNow();
-        await StartAsync();
+        StartWithoutHost();
         await auto.TickAsync();
         var checkedAt = shared.CheckedAt;
         Assert.Equal((1, 0), (updater.Checks, updater.Probes));
@@ -2379,21 +2391,36 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.Equal((4, 2), (updater.Checks, updater.Probes));
 
-        time.Advance(AutoUpdater.PollEvery);
+        time.Advance(scheduled ? AutoUpdater.CheckEvery : AutoUpdater.PollEvery);
         updater.Probe = () => new(true, null);
         updater.DiscoveredAt = time.GetUtcNow();
         updater.CheckFails = new IOException("channel feed unavailable after list adoption");
         await auto.TickAsync();
-        Assert.Equal((5, 3), (updater.Checks, updater.Probes));
+        Assert.Equal((5, scheduled ? 2 : 3), (updater.Checks, updater.Probes));
+        if (moved)
+        {
+            updater.Source = "other-feed";
+            updater.Probe = () => null;
+            updater.CheckFails = Limited(time.GetUtcNow() + TimeSpan.FromHours(1));
+            await auto.TickAsync();
+            time.Advance(AutoUpdater.PollEvery);
+            await auto.TickAsync();
+            Assert.Equal(6, updater.Checks);
+            return;
+        }
         updater.CheckFails = null;
-        updater.Found = "0.3.0";
-        updater.Probe = () => new(false, null);
+        updater.Found = next == "changed" ? "0.2.0" : "0.3.0";
+        updater.Probe = () =>
+        {
+            if (next == "changed") { updater.Found = "0.3.0"; }
+            return next switch { "failed" => throw new IOException("probe unavailable"), "unavailable" => null, _ => new(next == "changed", null) };
+        };
         time.Advance(AutoUpdater.PollEvery / 2);
         await auto.TickAsync();
         Assert.Equal(5, updater.Checks);
         time.Advance(AutoUpdater.PollEvery / 2);
         await auto.TickAsync();
-        Assert.Equal((6, 3, "0.3.0"), (updater.Checks, updater.Probes, auto.Pending));
+        Assert.Equal((6, scheduled ? 3 : 4, "0.3.0"), (updater.Checks, updater.Probes, auto.Pending));
     }
 
     [Fact]
