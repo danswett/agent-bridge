@@ -15,18 +15,22 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 {
     // Each message filed this run keeps its offer's authority.
     readonly ConcurrentDictionary<Guid, (Func<bool> Current, Func<bool> Revoked)> authority = new();
+    internal void Remember(Guid id, Func<bool> current, Func<bool> revoked) => authority[id] = (current, revoked);
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
+
+    MailboxHealth Health => journal.Uncertain ? MailboxHealth.SharedRefuses
+        : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
+    bool Fleet(string session, string setting, AgentKind kind) =>
+        setting == MessageDeliverySettings.Fleet && kind == AgentKind.Copilot && fleetLaunched(session);
 
     // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
     // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
     internal Choice Choose(DeliveryQueueItem item)
     {
         var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
-        var health = journal.Uncertain ? MailboxHealth.SharedRefuses
-            : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
-        var setting = mode();
-        var route = MailboxRouting.Decide(setting, agent(item.Target), fleetLaunched(item.Target), health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
+        var setting = mode(); var kind = agent(item.Target);
+        var route = MailboxRouting.Decide(setting, kind, Fleet(item.Target, setting, kind), Health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
         var code = route != MessageRoute.Refused && setting != MessageDeliverySettings.Off
             ? store.Shared(item, MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender))) : null;
         return new(code is null ? route : MessageRoute.Refused, incarnation, code);
@@ -46,6 +50,32 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
 
+    // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
+    // True defers this pass after a TTL batch; the move must wait for another journal millisecond.
+    internal bool Migrate(string session, DeliveryLaneScheduler lane, Func<Guid, DeliveryQueueItem?> load)
+    {
+        var setting = mode(); var kind = agent(session);
+        if (Current?.Invoke(session) is not { } target ||
+            !MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target)) { return false; }
+        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Id == target.Pid &&
+            item.Process.StartedAt?.UtcTicks == target.StartedAt && Current(session) == target ? item : null);
+        return store.TtlBatchedNow(session);
+    }
+
+    // A source change can reveal a retired pointer even when the pump owes no delivery. Only that ring's
+    // bound transcript may settle it; the replacement's pending state and all message states are untouched.
+    internal void ObserveRetired(string session)
+    {
+        var rings = journal.Rings(session).Where(r => r.State == "ring-retired" && r.Reason != "not-typed" &&
+            Time.GetUtcNow() - r.Closed!.Value < TimeSpan.FromHours(24)).ToArray();
+        if (rings.Length == 0 || Current?.Invoke(session) is not { } target ||
+            !rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt)) { return; }
+        if (Seen?.Invoke(target) is { Text: { } text } seen && Current(session) == target &&
+            rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt &&
+                text == Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session))))
+        { ringer.Sighted(target, text, seen.Position); }
+    }
+
     // Outside the scheduler lock: a pending ring settles on its text in a later turn of its incarnation or retires on positive evidence;
     // unknown keeps it parked. `enter` fences a recovery Enter, which also needs the ring's incarnation still bound.
     internal string Settle(string session, bool ended, bool? idle, bool? empty, Func<bool>? enter = null)
@@ -59,8 +89,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         { clearSince.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
         if (current is null && !ended) { clearSince.TryRemove(session, out _); return "doorbell-parked"; } // #6191: unknown breaks the window
         var (target, seen) = (rung, Seen?.Invoke(rung));
-        if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
         var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
+        if (seen is { Text: { } text } s && text == rang && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
         // #6191: a prompt consumed after the ring ends its episode (the box may hold a recall), so recovery ownership is given up for good.
         bool Owned((string? Text, long Position)? s) { if (s?.Position > ring.Position) { ringer.Relinquish(ring.Id); return false; } return true; }
         Owned(seen); bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
@@ -79,7 +109,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         code = null;
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
-        authority[item.Request] = (current, revoked); // before filing, so live mail never looks recovered
+        Remember(item.Request, current, revoked); // before filing, so live mail never looks recovered
         code = store.Accept(item, MailboxSenderClass.Name(sender), priority) switch { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", _ => null };
         if (code is null) { return MessageRoute.Mailbox; }
         authority.TryRemove(item.Request, out _);

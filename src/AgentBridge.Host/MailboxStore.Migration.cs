@@ -1,6 +1,6 @@
 namespace AgentBridge.Host;
 
-// #5934 (docs/design/doorbell-mailbox-delivery.md, section 5, Migration). Unwired: #5865 calls it under its
+// #5934 (docs/design/doorbell-mailbox-delivery.md, section 5, Migration). #6192 calls it under its
 // setting, reader proof and dispatch gate. Items come in typed lane order; each keeps its lane class, re-checked
 // against the authenticated owner flag, so an agent is never filed as owner. An item the caps refuse, or one not
 // provably still pending, stays typed and in order. Logs carry ids and classes, never bodies.

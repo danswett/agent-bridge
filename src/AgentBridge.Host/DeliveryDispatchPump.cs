@@ -108,6 +108,13 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         {
             if (!lane.Initialized) { foreach (var target in lane.RecoverTargets()) { Wake(target); } }
         }
+        try { lane.ObserveRetired(change.Id); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            Stop(true, lane.JournalUncertain ? "journal" : "pump-exception");
+            log($"retired doorbell observation failed ({e.GetType().Name}); stopped for this host run, no retry");
+            return;
+        }
         // Removal wakes the final journaled refusal; it must not abandon accepted pending work.
         Wake(change.Id);
     }

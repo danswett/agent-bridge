@@ -1,9 +1,33 @@
 namespace AgentBridge.Host;
 
-// #5934: moves a session's typed lanes into the mailbox (MailboxStore.Migrate). Unwired; #5865 calls it.
+// #5934: moves a session's typed lanes into the mailbox (MailboxStore.Migrate), wired by #6192.
 // Refused while a handoff is dispatching or parked, so a reserved or handed-off item is never moved or replayed.
 internal sealed partial class DeliveryLaneScheduler
 {
+    internal bool MigrateMailbox(string session, CancellationToken cancellation)
+    {
+        if (Mailbox is null) { return false; }
+        using var admission = gate.TryEnterDelivery();
+        lock (sync)
+        {
+            using var fence = BeginFence?.Invoke();
+            try
+            {
+                LatchJournalUncertainty();
+                return admission is not null && !cancellation.IsCancellationRequested && !uncertain && !gate.Uncertain && Head(session) is not null &&
+                    TargetFailure?.Invoke(session) is null && QueueStore is { } queue && Mailbox.Migrate(session, this,
+                        id => fences.TryGetValue((session, id.ToString("D")), out var a) && !a.Revoked() && a.Current() ? queue.TryLoad(id) : null) == true;
+            }
+            finally { LatchJournalUncertainty(); }
+        }
+    }
+
+    internal void ObserveRetired(string session)
+    {
+        try { Mailbox?.ObserveRetired(session); }
+        finally { lock (sync) { LatchJournalUncertainty(); } }
+    }
+
     internal int MigrateToMailbox(string session, MailboxStore store, Func<Guid, DeliveryQueueItem?> load)
     {
         lock (sync)
@@ -22,6 +46,7 @@ internal sealed partial class DeliveryLaneScheduler
             finally { LatchJournalUncertainty(); }
             foreach (var id in moved)
             {
+                if (fences.TryGetValue((session, id.ToString("D")), out var a)) { Mailbox?.Remember(id, a.Current, a.Revoked); }
                 RemoveItem(session, id.ToString("D"));
                 fences.Remove((session, id.ToString("D")));
                 recoverable.Remove(id);

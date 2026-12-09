@@ -253,6 +253,7 @@ internal sealed partial class DeliveryLaneScheduler
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         await ObserveAsync(session);
+        if (MigrateMailbox(session, cancellation)) { return LaneResult.Waiting; }
         // Before the parked and doorbell paths, so a held lane's stale backlog still expires.
         List<LaneNotice> expired = [];
         try { lock (sync) { using var fence = BeginFence?.Invoke(); if (!uncertain) { DropRefused(session); Expire(session, expired); } } }
