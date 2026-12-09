@@ -395,7 +395,7 @@ public sealed class DevBoxTests : IDisposable
         Assert.Single(runner.Runs);
         var (program, arguments) = runner.Runs[0];
         Assert.Equal(@"C:\fake\az.cmd", program);
-        Assert.Equal(["account", "get-access-token",
+        Assert.Equal(["account", "get-access-token", "--tenant", "fake-tenant",
             "--resource", "https://devcenter.azure.com", "--query", "accessToken", "-o", "tsv"], arguments);
         Assert.All(dc.Calls, c => Assert.Equal(token, c.Token));
         Assert.DoesNotContain(log, l => l.Contains(token, StringComparison.Ordinal));
@@ -443,6 +443,41 @@ public sealed class DevBoxTests : IDisposable
         Assert.Equal(KeepAwakeResult.NoAction, (await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync()).Outcome);
         Assert.Equal("get-access-token", Assert.Single(runner.Runs).Arguments[1]);
         Assert.DoesNotContain("--subscription", runner.Runs[0].Arguments);
+        Assert.Equal(Box.TenantId, runner.Runs[0].Arguments[runner.Runs[0].Arguments.ToList().IndexOf("--tenant") + 1]);
+    }
+
+    [Fact]
+    public async Task A_tenant_token_for_another_user_is_refused_with_a_plain_mismatch_line()
+    {
+        const string tenant = "11111111-1111-1111-1111-111111111111", owner = "22222222-2222-2222-2222-222222222222";
+        const string other = "44444444-4444-4444-4444-444444444444";
+        var runner = new FakeRunner(new(true, false, 0, AccountToken(tenant, other))) { Accounts = "[]" };
+        var dc = new FakeDevCenter();
+        var result = await Pass(dc, Box with { TenantId = tenant, UserObjectId = owner }, token: new AzCliToken(runner, () => "fake-az"));
+        Assert.Equal(KeepAwakeResult.Failed, result.Outcome);
+        Assert.Empty(dc.Calls);
+        Assert.Contains($"tenant token exit=0 class=tenant-mismatch tenant={tenant} oid={other}", result.Detail);
+        Assert.Contains("can never match the owner", result.Detail);
+        Assert.Contains($"expected tenant={tenant} oid={owner}", result.Detail);
+    }
+
+    [Theory]
+    [InlineData(true, false, 1, "", "exit=1 class=az-error")]
+    [InlineData(true, false, 0, "", "exit=0 class=no-token")]
+    [InlineData(true, false, 0, "garbled output\r\n", "exit=0 class=parse-error")]
+    [InlineData(true, false, 0, "a.not-base64!.c", "exit=0 class=parse-error")]
+    [InlineData(true, true, -1, "", "class=timeout")]
+    [InlineData(false, false, -1, "", "class=not-started")]
+    public async Task A_failed_tenant_token_logs_its_exit_code_and_class_not_unavailable(bool ran, bool timedOut, int exit, string output, string expected)
+    {
+        var runner = new FakeRunner(new(ran, timedOut, exit, output)) { Accounts = "[]" };
+        var dc = new FakeDevCenter();
+        var result = await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync();
+        Assert.Equal(KeepAwakeResult.Failed, result.Outcome);
+        Assert.Empty(dc.Calls);
+        Assert.Contains("tenant token " + expected, result.Detail);
+        Assert.DoesNotContain("found tenant=unavailable", result.Detail);
+        Assert.Contains(log, l => l.Contains("failed:") && l.Contains(expected));
     }
 
     [Fact]
@@ -486,14 +521,14 @@ public sealed class DevBoxTests : IDisposable
     }
 
     [Theory]
-    [InlineData("default token", false)]
+    [InlineData("tenant token", false)]
     [InlineData("account list", false)]
     [InlineData("subscription token", false)]
     [InlineData("Dev Center", false)]
     [InlineData("Dev Center skip", false)]
     [InlineData("Dev Center delay", false)]
     [InlineData("Dev Center immediate", false)]
-    [InlineData("default token", true)]
+    [InlineData("tenant token", true)]
     [InlineData("account list", true)]
     [InlineData("subscription token", true)]
     [InlineData("Dev Center", true)]
@@ -510,7 +545,7 @@ public sealed class DevBoxTests : IDisposable
         {
             AsyncAnswer = args =>
             {
-                var step = args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "default token";
+                var step = args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "tenant token";
                 if (step == stage) { reached.TrySetResult(); return pending.Task; }
                 clock.Advance(TimeSpan.FromSeconds(20));
                 elapsed += 20;
