@@ -304,7 +304,7 @@ public sealed class AutoUpdater
     {
         var p = prefs();
         if (p.UpdateAccepted is { } kept && kept.Request == p.UpdateInstallAsked && kept.Request != p.LastUpdate?.Request
-            && !p.UpdateHandedOver && p.UpdatedFrom is null)
+            && !kept.Departing && !p.UpdateHandedOver && p.UpdatedFrom is null)
         {
             accepted = kept;
             (installRequest, installNow, installBy) = (kept.Request, kept.Terms, kept.By);
@@ -333,7 +333,8 @@ public sealed class AutoUpdater
         {
             (install, check) = (installRequest, checkRequest);
             kept = accepted is { } a && a.Request == install
-                ? a with { WaitsForQuiet = nowWaitsForQuiet, QuietCode = quietCode, UsageHoldSince = usageHoldSince } : null;
+                ? a with { WaitsForQuiet = nowWaitsForQuiet, QuietCode = quietCode, UsageHoldSince = usageHoldSince,
+                    Departing = departing == a.Request } : null;
         }
         var p = prefs();
         if (take is not null || p.UpdateInstallAsked != install || p.UpdateCheckAsked != check || p.UpdateAccepted != kept)
@@ -623,6 +624,8 @@ public sealed class AutoUpdater
         Changed();
         return TickAsync();
     }
+
+    internal bool HasTaken(string request) => prefs().UpdateTaken?.Contains(request) == true;
 
     // How an Update now ends that passed its life (15 minutes from its signature), its download
     // kept and offered as before; and one a Codex usage check held past UsageCheckAtMost.
@@ -1692,6 +1695,7 @@ public sealed class AutoUpdater
             if (installRequest != request || installNow != terms) { return; }
             departing = request;
         }
+        Keep();
         UpdateDepartResult left;
         try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request), timeout: DepartWait); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))

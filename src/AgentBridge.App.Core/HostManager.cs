@@ -570,6 +570,7 @@ public sealed class HostManager
     Task? updateStop;
     Task? updateRestart;
     bool installing;
+    bool restoreUpdateHost;
     bool quitting;
     // Quitting gives up an update's waits for usage probes (never the probes), so Quit can start
     // a host already stopped for the update within its own short wait.
@@ -603,20 +604,20 @@ public sealed class HostManager
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
-        var restoreHost = false;
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
             if (installing) { throw new UpdateUnderWayException(); }
             begin();
             installing = true;
+            restoreUpdateHost = false;
             // On the thread pool, so Quit can wait for it from the UI thread.
             // The other profiles' hosts first, which the update ends without a stop of their own.
             var giveUp = quit.Token;
             updateStop = stop = Task.Run(async () =>
             {
                 (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
-                restoreHost = own is not null;
+                if (own is not null) { restoreUpdateHost = true; }
                 await OthersDoneAsync(own, giveUp, abandonUsageProbes);
                 await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
@@ -653,7 +654,7 @@ public sealed class HostManager
             lock (updating)
             {
                 updateStop = null;
-                restart = quitting || !restoreHost ? null : updateRestart = Task.Run(() => StartAsync());
+                restart = quitting || !restoreUpdateHost ? null : updateRestart = Task.Run(() => StartAsync());
             }
             if (restart is null) { throw; }
             try { await restart; }
@@ -698,7 +699,7 @@ public sealed class HostManager
                 // A stop that failed or was refused still leaves the host to be started, or running.
                 try { await stop!; }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
-                await StartAsync();
+                if (restoreUpdateHost) { await StartAsync(); }
             }).Wait(wait);
             if (!back) { log($"the host stopped for an update was not back within {wait.TotalSeconds:0} s"); }
         }
@@ -841,6 +842,7 @@ public sealed class HostManager
             // running, and a marker left then (the app ending, or the host crashing meanwhile) kept
             // a crashed host down (#238 review). Still before the stop, so a host that crashes while
             // stopping is not started again.
+            if (installing) { restoreUpdateHost = true; }
             MarkStopped();
             try
             {
@@ -900,6 +902,7 @@ public sealed class HostManager
         var deadline = Time.GetUtcNow() + StartTimeout;
         while (LauncherRunning())
         {
+            if (installing) { restoreUpdateHost = true; }
             if (Time.GetUtcNow() > deadline)
             {
                 if (tasks.Exists(TaskName)) { tasks.Stop(TaskName); }

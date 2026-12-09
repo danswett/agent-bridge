@@ -135,7 +135,7 @@ public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
 public sealed record AcceptedUpdate(string Request, UpdateNowAsk? Terms, string? By, string? Account, string? Relay,
     string Profile, string Folder, string Machine, string AppProfile, bool WaitsForQuiet = false,
-    string? QuietCode = null, DateTimeOffset? UsageHoldSince = null);
+    string? QuietCode = null, DateTimeOffset? UsageHoldSince = null, bool Departing = false);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
 // the host may do (that is the host's config.json, changed through host.settings).

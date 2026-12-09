@@ -48,13 +48,11 @@ longer, and the caveat stays until no such app is left.
 
 ## Accepted-install recovery
 
-Accepted installs are kept in the app's preferences with the original account, relay,
-profile folder and machine, plus Update now's terms, expiry and waiting state. Transient
-host/status loss before departure retains that ownership across app restart: the app retries
-on its normal ticks, revalidating identity, read-only and expiry before proceeding without a
-second press. It reconnects only; it never starts an absent host for recovery. Departure,
-consent and quiet rules are unchanged; a lost departure answer grants no apply authority.
-Failed apply restores a host only if that profile's host was observed before the stop.
+Accepted installs durably retain the original account, relay, profile folder, machine and Update now terms,
+expiry and waiting state before ownership is acknowledged. Transient pre-departure host/status loss retries
+across restart, revalidating identity, read-only and expiry without a second press or starting an absent host.
+Departure-in-flight is saved before sending; only a saved Waiting result allows resumption, never a lost answer.
+Consent and quiet rules are unchanged. Failed apply or quit restores only a host or launcher observed before/during stop.
 
 ## How often
 

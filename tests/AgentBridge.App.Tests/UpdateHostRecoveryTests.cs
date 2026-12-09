@@ -10,6 +10,7 @@ using Xunit;
 public sealed class UpdateHostRecoveryTests : IAsyncLifetime
 {
     const string Request = "5bb933dc-c33f-4879-b125-189fe3733a90";
+    const string Other = "57cc11ae-281c-4447-82d0-81d800902026";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-update-recovery-" + Guid.NewGuid().ToString("N"));
     MemoryHost channel = new();
     readonly FakeProcesses processes = new();
@@ -18,6 +19,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     readonly List<string> log = [];
     FakeTimeProvider clock = new(Make.T0);
     AppPreferences prefs = new();
+    bool saveFails;
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -42,7 +44,8 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Create();
     }
 
-    void Create() => auto = new(package, connection, manager, () => prefs, p => prefs = p,
+    void Create() => auto = new(package, connection, manager, () => prefs, p =>
+        { if (saveFails && p.UpdateTaken?.Contains(Other) == true) { throw new IOException("fake preferences write failure"); } prefs = p; },
         log.Add, _ => null, clock, new LockedDispatcher());
     Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0,
         new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
@@ -65,18 +68,30 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(3)]
-    public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt)
+    [InlineData(1, false, false)]
+    [InlineData(2, false, false)]
+    [InlineData(3, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(3, true, true)]
+    public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt, bool restart, bool plain)
     {
+        if (plain)
+        {
+            connection.Sessions.BeginSnapshot();
+            connection.Sessions.EndSnapshot();
+            await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
+            clock.Advance(TimeSpan.FromMinutes(3));
+        }
         channel.FailAt = failAt;
-        await Press();
+        if (plain) { await auto.TickAsync(); } else { await Press(); }
         Retained();
+        if (restart) { Restart(); Retained(); }
         channel.FailAt = null;
+        if (plain) { await auto.TickAsync(); Assert.False(package.Applied); clock.Advance(TimeSpan.FromMinutes(3)); }
         await auto.TickAsync();
         Assert.True(package.Applied, string.Join("\n", log));
-        Assert.Equal(1, channel.Departures);
+        Assert.Equal(plain ? 0 : 1, channel.Departures);
+        Assert.Equal(Request, prefs.UpdateRequest);
         Assert.Empty(processes.Started);
     }
 
@@ -100,34 +115,19 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    [Fact]
-    public async Task A_plain_install_also_keeps_its_acceptance_when_the_final_status_read_is_lost()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_restart_never_replays_a_departure_without_a_durable_waiting_result(bool interrupted)
     {
-        connection.Sessions.BeginSnapshot();
-        connection.Sessions.EndSnapshot();
-        await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
-        clock.Advance(TimeSpan.FromMinutes(3));
-        channel.FailAt = 3;
-        await auto.TickAsync();
-        Retained();
-        channel.FailAt = null;
-        Restart();
-        await auto.TickAsync();
-        Assert.False(package.Applied);
-        clock.Advance(TimeSpan.FromMinutes(3));
-        await auto.TickAsync();
-        Assert.True(package.Applied, string.Join("\n", log));
-        Assert.Equal(0, channel.Departures);
-    }
-
-    [Fact]
-    public async Task A_restart_preserves_a_departure_sent_back_to_wait_rather_than_creating_fresh_consent()
-    {
+        AppPreferences? inFlight = null;
+        channel.OnDeparture = () => inFlight = prefs;
         channel.Departure = new(UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown);
         await Press();
         Retained();
+        if (interrupted) { prefs = inFlight!; }
         Restart();
-        Retained();
+        if (!interrupted) { Retained(); }
         channel.Departure = new(UpdateDepartOutcome.Committed);
         await auto.TickAsync();
         Assert.False(package.Applied);
@@ -135,18 +135,21 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_retained_press_and_its_original_terms_survive_an_app_restart()
+    public async Task Ownership_is_reported_only_after_a_failed_acceptance_write_is_retried()
     {
-        channel.FailAt = 1;
-        await Press();
-        Retained();
-        Restart();
-        Retained();
-        channel.FailAt = null;
-        await auto.TickAsync();
-        Assert.True(package.Applied, string.Join("\n", log));
-        Assert.Equal(Request, prefs.UpdateRequest);
-        Assert.Equal(1, channel.Departures);
+        channel.Status = channel.Status with { UpdateAsks = [new(Request, UpdateAskKind.Install, "test", Make.T0), new(Other, UpdateAskKind.Install, "test", Make.T0)] };
+        await connection.RefreshStatusAsync();
+        saveFails = true;
+        using var reporter = new UpdateReporter(connection, auto, log.Add);
+        await reporter.ReportAsync();
+        Assert.All(channel.Reports, report => Assert.DoesNotContain(Other, report.Taken ?? []));
+        Assert.DoesNotContain(Other, prefs.UpdateTaken ?? []);
+        saveFails = false;
+        await connection.RefreshStatusAsync();
+        await reporter.ReportAsync();
+        Assert.Contains(Other, channel.Reports[^1].Taken ?? []);
+        Assert.Contains(Other, prefs.UpdateTaken ?? []);
+        Assert.NotNull(prefs.UpdateAccepted);
     }
 
     [Theory]
@@ -222,12 +225,22 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    [Fact]
-    public async Task Failed_apply_never_starts_a_host_that_was_absent_before_apply()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Failed_apply_or_quit_never_starts_a_host_that_was_absent_before_apply(bool quitting)
     {
-        var error = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(
-            () => { }, () => throw new IOException("fake failed apply")));
-        Assert.Equal("fake failed apply", error.Message);
+        var quitDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task Apply() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("fake failed apply"),
+            preflight: _ =>
+            {
+                if (quitting && File.Exists(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker)))
+                { manager.Quit(TimeSpan.FromSeconds(10), log.Add); quitDone.SetResult(); }
+                return null;
+            });
+        if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(Apply); }
+        else { Assert.Equal("fake failed apply", (await Assert.ThrowsAsync<IOException>(Apply)).Message); }
+        if (quitting) { await quitDone.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
         Assert.Empty(processes.Started);
         Assert.Empty(tasks.Ran);
     }
@@ -261,6 +274,8 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         int reads;
         public int Departures;
         public bool LoseDeparture;
+        public Action? OnDeparture;
+        public readonly List<UpdateReport> Reports = [];
         public UpdateDepartResult Departure = new(UpdateDepartOutcome.Committed);
         public string PeerId => "host-id";
         public string PeerName => "test";
@@ -272,12 +287,14 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
         {
             if (op == HostOps.Status && ++reads == FailAt) { throw new IOException("fake transient status loss"); }
+            if (op == HostOps.UpdateReport) { Reports.Add((UpdateReport)data!); }
             object answer = op switch
             {
                 Ops.Hello => new HelloResult(1, Status.Machine, [HostOps.Capability]),
                 HostOps.Subscribe or HostOps.Status => Status,
                 HostOps.ProbeHold => new ProbeHoldResult(false),
                 HostOps.UpdateDepart => Depart(),
+                HostOps.UpdateReport => new { },
                 _ => throw new InvalidOperationException("unexpected fake operation: " + op),
             };
             return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result = answer }, ProtocolJson.Options));
@@ -285,6 +302,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         UpdateDepartResult Depart()
         {
             Departures++;
+            OnDeparture?.Invoke();
             if (LoseDeparture) { throw new IOException("fake lost departure answer"); }
             return Departure;
         }

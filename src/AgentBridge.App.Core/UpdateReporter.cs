@@ -56,12 +56,20 @@ public sealed class UpdateReporter : IDisposable
                 if (!UpdateProtocol.IsRequest(ask.Request)) { continue; }
                 if (updater is null || taken.Contains(ask.Request)) { listed |= updater is not null; continue; }
                 taken.Add(ask.Request);
-                order.Enqueue(ask.Request);
+                if (!order.Contains(ask.Request)) { order.Enqueue(ask.Request); }
                 while (order.Count > Remembered) { taken.Remove(order.Dequeue()); }
                 fresh.Add(ask);
             }
         }
-        foreach (var ask in fresh) { _ = updater!.Ask(ask.Kind, ask.Request, ask.At, ask.Now, ask.By); }
+        foreach (var ask in fresh)
+        {
+            try { _ = updater!.Ask(ask.Kind, ask.Request, ask.At, ask.Now, ask.By); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                lock (taken) { taken.Remove(ask.Request); }
+                log($"update: acceptance not saved; will retry: {e.Message}");
+            }
+        }
         if (fresh.Count > 0 || listed || Connection() != Volatile.Read(ref triedTo)) { Report(); }
     }
 
@@ -78,7 +86,7 @@ public sealed class UpdateReporter : IDisposable
             var instance = Connection();
             Volatile.Write(ref triedTo, instance);
             List<string> done;
-            lock (taken) { done = [.. (status.UpdateAsks ?? []).Select(a => a.Request).Where(taken.Contains)]; }
+            lock (taken) { done = [.. (status.UpdateAsks ?? []).Select(a => a.Request).Where(r => taken.Contains(r) && updater?.HasTaken(r) == true)]; }
             // Carries Update now (#1159) wherever it updates at all: the host then offers it, and
             // hands this app the presses (an older app says nothing, and is told old-app).
             var report = new UpdateReport(State, done.Count > 0 ? done : null, CarriesUpdateNow: updater is not null);
