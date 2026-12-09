@@ -233,7 +233,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Empty(f.Sent);
         f.Screen = (true, true);
         Assert.Equal(LaneResult.HandedOff, await f.Next());
-        Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError);
+        Assert.Null(f.Scheduler.ReadDeferral("target")?.LaneError); // #6335: the box read empty, so no draft warning remains
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal(new[] { first.ToString(), second.ToString() }, f.Sent.Select(h => h.Id));
     }
@@ -263,6 +263,41 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "third", () => true);
         f.Screen = (true, false); await f.Next();
         Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
+    }
+
+    // Owner P0 (#6335): a busy turn whose box reads empty, or that hides the box ("Waiting for background agents"), is not a
+    // draft. The lane says busy, never "lane-parked; clear the input box", and delivers once the box reads idle and empty.
+    [Theory]
+    [InlineData(false, true, false), InlineData(false, null, false), InlineData(null, null, false), InlineData(false, true, true)]
+    [InlineData(false, null, true)]
+    public async Task A_busy_or_unread_empty_box_is_never_reported_as_a_draft(bool? idle, bool? empty, bool textFirst)
+    {
+        using var f = new Fake(dispatch: true) { Screen = textFirst ? (false, false) : (idle, empty) };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "body", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        // Text seen in the busy box, then the same turn's box read empty inside the minute's refresh.
+        if (textFirst) { Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError); f.Screen = (idle, empty); await f.ObservingFor(TimeSpan.FromSeconds(2)); }
+        else { await f.ObservingFor(TimeSpan.FromMinutes(3)); }
+        var state = f.Scheduler.ReadDeferral("target")!;
+        Assert.Equal((idle == false ? "busy" : "other", (string?)null, false), (state.Reason, state.LaneError, state.DraftBlocked));
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Single(f.Sent);
+    }
+
+    // #6335: a draft seen once, then a box read idle and empty that takes the next send, leaves no draft warning on the rest of the queue.
+    [Fact]
+    public async Task A_box_read_empty_and_ready_after_a_draft_clears_the_draft_warning_for_the_items_still_queued()
+    {
+        using var f = new Fake(dispatch: true) { Screen = (false, false) };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "a", () => true);
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "b", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Equal("composer-unverified", f.Scheduler.ReadDeferral("target")!.LaneError);
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Single(f.Sent);
+        Assert.Null(f.Scheduler.ReadDeferral("target")?.LaneError);
     }
 
     [Fact]
