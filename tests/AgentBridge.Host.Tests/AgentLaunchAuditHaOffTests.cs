@@ -10,9 +10,9 @@ using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // HA retirement row 19 ("agent started this session" marker and attribution of writes to the agent), HA off (#1396): the functional half of
-// HaOffAttributionTests. An agent launches a session through the pipe on a fake host with every Home Assistant variable absent; the launch
-// starts, the started process gets no Home Assistant variable, and the audit log's launch row names the launching agent as the actor, never
-// the owner or a person. Same collection as the Home Assistant launch-environment tests because it changes process environment variables.
+// HaOffAttributionTests. An agent launches through the pipe on a fake host with matching Home Assistant variables absent; the launch starts,
+// the fake starter's environment overlay has no matching Home Assistant variable, and both launch audit rows name the launching agent, never
+// the owner or a person. This does not test child-process inheritance. Same collection as the launch-environment tests: process variables change.
 [Collection("Launch HA environment")]
 [Trait("Category", "Process")]
 public sealed class AgentLaunchAuditHaOffTests : LaunchFlowFixture
