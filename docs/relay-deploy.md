@@ -456,14 +456,15 @@ No enforce-flag, kill-switch, repository-setting, variable or credential changes
 
 ## Rollback
 
-Device-roster removal evidence is kept outside the legacy stored `entries` list.
-A previous relay cannot reconstruct that account's dependent removal, so refuses writes
-without losing evidence; in `enforce` it fails closed as unavailable, even after restart.
-Accounts without that evidence remain compatible; observe-mode transport remains observe.
-An old relay's `roster-get` omits evidence parents: hosts may refuse the removal with
-`parent` and retain the removed device until roll-forward, so do not rely on it for revocation.
-Automatic and manual rollback preserve data, not affected-account roster availability.
-Recovery is a roll-forward to an evidence-aware image, never deleting evidence or resetting mode.
+Device-roster storage keeps the complete parent-first V1 `entries` list, including ancestors
+admitted through the byte reserve; `roster-get` returns that same log. A previous relay can
+replay and rewrite it without losing removal parents, but lacks the ordinary-byte reserve
+and larger append-frame limit: rollback does not preserve those new admission bounds.
+Superseded split-format blobs with a nonempty stored `evidence` list are refused as
+`unavailable` by the current relay on reads and appends; enforced admission fails closed,
+including after restart. Observe-mode transport remains observe. Roll-forward alone does
+not migrate that format. Preserve all signed ancestry for a separately reviewed migration;
+never delete evidence or reset mode to regain availability.
 
 - **Failed production smoke:** automatically restore the validated pre-rollout latest-ready digest; RelaySmoke checks its restored version
   and enabled `relay.slipgates.com`. The run stays failed. Inspect errors/summary; failed rollback/recovery smoke needs SRE.

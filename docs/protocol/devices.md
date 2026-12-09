@@ -585,24 +585,26 @@ Both messages are text frames from an admitted device of any kind, counted again
   wrapper JSON raise the stored reserve to 108 KiB, including 4 KiB of encoding overhead.
   A valid removal requiring more than four unstored ancestors, or any larger ancestor, is
   refused `removal-ancestry`, never truncated. Only ancestors needed by an accepted removal
-  enter the reserve, under the target/subtree, keep and signer limits of §3.3.
-  Their results become `accepted` with reason `evidence`. On the relay they remain
-  evidence-only across replay and restart, not ordinary grants. Removals can use the full
-  hard cap; once that reserve is spent, a removal exceeding 224 KiB is still refused `cap`.
+  enter the reserve; their results become `accepted` with reason `evidence`.
+  This byte-reserve eligibility is relay-local, not itself the verifier's evidence-only
+  status. Before persistence, the complete signed log is replayed with normal protocol
+  semantics; actual cap/budget evidence still obeys §3.3's target/subtree, keep and signer
+  limits. Removals can use the full hard cap; once that reserve is spent, a removal exceeding
+  224 KiB is still refused `cap`.
   Each entry is judged separately: a refused ordinary entry does not roll back an accepted
   removal in that append. If a refused entry succeeds on retry, all its refused result slots
   are updated and later children use its stored copy, not a second copy as unstored evidence.
-* Evidence wrappers are stored separately from the legacy `entries` list, with the index of
-  the removal before which each must replay. `roster-get` restores the complete dependency
-  order; clients still verify signed entries themselves, without relay evidence markers.
-  Old relays can decode the unchanged V1 envelope, but cannot reconstruct a removal whose
-  evidence parents are outside `entries`: they refuse any write rather than strip evidence.
-  For affected accounts in `enforce`, an old relay latches enforce before reconstruction fails
-  and returns `Unavailable`, including after restart; record/message admission also refuses.
-  Observe mode remains observe. An old relay's `roster-get` omits evidence parents, so hosts
-  may refuse the removal with `parent` and retain the removed device until roll-forward.
-  Roll forward to an evidence-aware relay to restore affected
-  roster availability; do not delete or rewrite evidence to make an older binary accept it.
+* The stored V1 `entries` list and `roster-get` contain the same complete parent-first log,
+  including byte-reserve ancestors. Clients verify the signed entries themselves, without
+  relay evidence markers. Older relays can replay and rewrite this log without losing removal
+  parents, but lack the ordinary-byte reserve and larger append-frame limit.
+  Superseded split-format data with a nonempty stored `evidence` list is refused as
+  `unavailable` on reads and appends, not reconstructed or silently omitted. For an account
+  stored in `enforce`, admission latches enforce before reconstruction fails and returns
+  `Unavailable`, including after restart; record/message admission also refuses.
+  Observe-mode transport remains observe. This binary does not migrate split-format data:
+  preserve it for a separately reviewed migration retaining all signed ancestry, never
+  deleting evidence or resetting mode to regain availability.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
 
 ## Sealed record client operations
