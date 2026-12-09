@@ -32,11 +32,14 @@ public sealed class GrantStoreTests : IDisposable
     void DropHeads() { foreach (var name in new[] { "agents.head", "launches.head" }) { File.Delete(Path.Combine(Folder, "audit", name)); } }
     public void Dispose() { key.Dispose(); Directory.Delete(root, true); }
 
-    [Fact]
-    public async Task Concurrent_transactions_wait_without_latching_a_transient_file_lock_failure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Concurrent_transactions_wait_without_latching_a_transient_file_lock_failure(bool anotherStore)
     {
         var grant = Issued();
         var store = Open();
+        var other = anotherStore ? new GrantStore(Path.Combine(Folder, "."), key, Audit, Scope, clock) : store;
         using var release = new ManualResetEventSlim();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var competing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -53,7 +56,7 @@ public sealed class GrantStoreTests : IDisposable
             second = Task.Factory.StartNew(() =>
             {
                 competing.SetResult();
-                return store.TryGetUsable(grant.Id);
+                return other.TryGetUsable(grant.Id);
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             await competing.Task.WaitAsync(TimeSpan.FromSeconds(15));
             await Task.WhenAny(second, Task.Delay(TimeSpan.FromSeconds(3)));
@@ -61,6 +64,19 @@ public sealed class GrantStoreTests : IDisposable
         }
         finally { release.Set(); await first; if (second is not null) { await second; } }
         Assert.True((await second!).Usable);
+        Assert.True(store.TryGetUsable(grant.Id).Usable);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void A_verified_cross_process_lock_timeout_does_not_latch_store_failure(bool auditLock, bool readOnly)
+    {
+        var grant = Issued();
+        var store = Open();
+        using (AgentAuditLog.Lock(auditLock ? Path.Combine(Folder, "audit") : PathName))
+        { Assert.Equal(GrantStoreProblem.Unreadable, store.Transaction(_ => (null, new(GrantStoreProblem.None)), readOnly: readOnly).Problem); }
         Assert.True(store.TryGetUsable(grant.Id).Usable);
     }
 

@@ -1392,7 +1392,7 @@ public sealed partial class FleetStopTests : IDisposable
         public Func<string, SessionProcess?> Binding = _ => null;
         public Func<Task>? BeforeEnding;
         public Action? BeforeGet;
-        bool ending;
+        readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> ending = new();
         public DiscoveryHeld? Held { get; set; }
         public SessionProcess? ProcessOf(string id) => Binding(id);
         public long Revision => 0;
@@ -1404,10 +1404,14 @@ public sealed partial class FleetStopTests : IDisposable
         public Session? Get(string id)
         {
             BeforeGet?.Invoke();
-            return GetForStop(id) is { } s && ending ? s with { Status = SessionStatus.Ending } : GetForStop(id);
+            return GetForStop(id) is { } s && ending.ContainsKey(id) ? s with { Status = SessionStatus.Ending } : GetForStop(id);
         }
         public SessionSubscription Subscribe() => throw new NotSupportedException();
-        public async Task SetEndingAsync(string id, bool value) { if (value && BeforeEnding is not null) { await BeforeEnding(); } ending = value; }
+        public async Task SetEndingAsync(string id, bool value)
+        {
+            if (value && BeforeEnding is not null) { await BeforeEnding(); }
+            if (value) { ending.TryAdd(id, 0); } else { ending.TryRemove(id, out _); }
+        }
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -1418,6 +1422,7 @@ public sealed partial class FleetStopTests : IDisposable
         public int Terminations, Trees, Opens, Captures;
         public bool TreeExited = true, TreeComplete = true, ProvesRootExit = true;
         public Action? Before, BeforeWait, BeforeTree;
+        public Func<int, Task>? BeforeExit;
         public string? TerminationFailure;
         public HeldOpen Open(int pid, DateTimeOffset at)
         {
@@ -1429,8 +1434,12 @@ public sealed partial class FleetStopTests : IDisposable
         {
             public int Id => pid;
             public bool RootExited => owner.ProvesRootExit && owner.Exited;
-            public Task<bool> WaitForExitAsync(TimeSpan timeout)
-            { owner.BeforeWait?.Invoke(); return Task.FromResult(owner.Exited && (owner.Trees == 0 && owner.Captures == 0 || owner.TreeExited)); }
+            public async Task<bool> WaitForExitAsync(TimeSpan timeout)
+            {
+                owner.BeforeWait?.Invoke();
+                if (owner.BeforeExit is not null) { await owner.BeforeExit(pid); }
+                return owner.Exited && (owner.Trees == 0 && owner.Captures == 0 || owner.TreeExited);
+            }
             public ProcessTreeTermination CaptureTree() { owner.Captures++; return new(owner.TreeComplete, null); }
             public ProcessTreeTermination TerminateTree(Func<bool> authorized)
             {

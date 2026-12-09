@@ -11,6 +11,9 @@ internal static class FleetEndGates
     static readonly Dictionary<string, Entry> entries = new(OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
+    internal static Task<IDisposable> RequestAsync(string folder, Guid request) => EnterAsync(folder, $"end-request-{request:D}");
+    internal static Task<IDisposable> SessionAsync(string folder, string session) => EnterAsync(folder, $"end-session-{session.Replace("-", "")[..16]}");
+
     internal static async Task<IDisposable> EnterAsync(string folder, string domain, int permits = 1)
     {
         var key = Path.Combine(Path.GetFullPath(folder), domain);
@@ -20,7 +23,7 @@ internal static class FleetEndGates
             if (!entries.TryGetValue(key, out entry!)) { entries.Add(key, entry = new(permits)); }
             entry.Users++;
         }
-        await entry.Semaphore.WaitAsync();
+        await entry.Semaphore.WaitAsync().ConfigureAwait(false);
         return new Lease(key, entry);
     }
 

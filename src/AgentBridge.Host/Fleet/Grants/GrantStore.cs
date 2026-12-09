@@ -37,7 +37,6 @@ public sealed class GrantStore
     readonly TimeProvider time;
     readonly Action<string, byte[]> write;
     readonly int maxBytes;
-    readonly object transactionGate = new();
     GrantStoreProblem failure;
     string? failureDiagnostic;
 
@@ -106,7 +105,8 @@ public sealed class GrantStore
 
     internal GrantStoreResult Transaction(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew = true, bool readOnly = false, Guid? firstGrant = null)
     {
-        lock (transactionGate) { return TransactionCore(change, allowNew, readOnly, firstGrant); }
+        using var transaction = FleetEndGates.EnterAsync(folder, "grant-transaction").GetAwaiter().GetResult();
+        return TransactionCore(change, allowNew, readOnly, firstGrant);
     }
 
     GrantStoreResult TransactionCore(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew, bool readOnly, Guid? firstGrant)
@@ -167,6 +167,10 @@ public sealed class GrantStore
         // A read must not create its missing lock, nor latch a first-use read failure into a later person issue.
         catch (Exception e) when (readOnly && step == "grant-lock" && e is FileNotFoundException or DirectoryNotFoundException)
         { return new(GrantStoreProblem.Missing) { Diagnostic = $"{step}: {e.GetType().Name}" }; }
+        // A verified lock collision precedes all reads/effects and can be retried; integrity faults still latch.
+        catch (IOException e) when ((step is "grant-lock" or "audit-lock")
+            && (OperatingSystem.IsWindows() ? (e.HResult & 0xffff) is 32 or 33 : e.HResult is 11 or 35))
+        { return new(GrantStoreProblem.Unreadable) { Diagnostic = $"{step}: LockContention" }; }
         catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired) { return new(e.Problem) { Diagnostic = e.Diagnostic }; }
         catch (StoreFault e) { return Failed(e.Problem, e.Diagnostic ?? step); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
@@ -177,6 +181,10 @@ public sealed class GrantStore
 
     State Load(bool allowNew, bool readOnly, Action<string> step)
     {
+        // Keep projection and verification on one snapshot; release before any rotation or append.
+        step("audit-lock");
+        using var auditHeld = readOnly ? null : AgentAuditLog.Lock(
+            PrivateFolder.Ensure(Path.Combine(folder, "audit"), "the agent audit folder", "agent actions are not recorded"), read: true);
         byte[]? body = null;
         State state;
         try
@@ -209,7 +217,7 @@ public sealed class GrantStore
         string? rotation = null;
         // Rotation is read under the same audit lock as the rows, so a concurrent write never makes it look absent.
         step("audit-projection");
-        var (rows, complete) = GateAuditProjection.Load(folder, alreadyLocked: readOnly, boundary: (floor, unproven) =>
+        var (rows, complete) = GateAuditProjection.Load(folder, alreadyLocked: true, boundary: (floor, unproven) =>
         { retained = floor; adopted = unproven; step("audit-rotation-read"); rotation = AgentAuditLog.Rotation(folder, key); step("audit-projection"); });
         // Heads never prove a cutoff: grants need both streams to start with one verified rotation genesis. Only a
         // profile with no grant history can still rotate; for any other, a lost genesis is lost evidence.
@@ -217,7 +225,7 @@ public sealed class GrantStore
             && !rows.Any(r => r.Action is "grant.issue" or "grant.revoke") ? GrantStoreProblem.RotationRequired : GrantStoreProblem.AuditIncomplete); }
         // Adopted history is unproven, and per-stream chains cannot see a rollback of one stream: require one global gated sequence.
         step("audit-verification");
-        if (!complete || adopted || retained > 0 || !audit.Verify(readOnly: readOnly, key: key).Intact || !audit.Verify(launch: true, readOnly: readOnly, key: key).Intact
+        if (!complete || adopted || retained > 0 || !audit.Verify(readOnly: true, key: key).Intact || !audit.Verify(launch: true, readOnly: true, key: key).Intact
             || rows.Where(r => r.Gate is not null).Select(r => r.Gate!.Sequence).Order().Where((s, i) => s != i + 1L).Any())
         { throw new StoreFault(GrantStoreProblem.AuditIncomplete); }
         var history = rows.Where(r => r.Action is "grant.issue" or "grant.revoke" or "grant.reserve" or "grant.update").ToArray();

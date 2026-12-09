@@ -27,8 +27,10 @@ public sealed class FleetEndBatchTests : IDisposable
     public FleetEndBatchTests() => Directory.CreateDirectory(Folder);
     public void Dispose() => fixture.Dispose();
 
-    [Fact]
-    public async Task A_blocked_stop_does_not_hold_independent_items_or_another_batch()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_blocked_stop_does_not_hold_independent_items_or_another_batch(bool synchronousPreparation)
     {
         var release = new TaskCompletionSource<FleetStopReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
         FleetStopInput? blocked = null;
@@ -36,17 +38,17 @@ public sealed class FleetEndBatchTests : IDisposable
         {
             if (input.Session != ids[0]) { return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null)); }
             blocked = input;
+            if (synchronousPreparation) { return Task.FromResult(release.Task.GetAwaiter().GetResult()); }
             return release.Task;
         });
-        var first = handler.HandleAsync(caller, Request() with { Sessions = ids[..2] });
+        var first = Task.Run(() => handler.HandleAsync(caller, Request() with { Sessions = ids[..2] }));
         Task<FleetEndBatchReceipt>? other = null;
         try
         {
-            Assert.Equal(2, calls.Count);
+            await HostWait.UntilAsync(() => { lock (calls) { return calls.Count == 2; } }, "independent preparation");
             Assert.False(first.IsCompleted);
             other = handler.HandleAsync(caller, Request() with { Sessions = [ids[2]] });
-            Assert.True(other.IsCompleted);
-            Assert.Equal("ended", (await other).Results.Single().Outcome);
+            Assert.Equal("ended", (await other.WaitAsync(TimeSpan.FromSeconds(15))).Results.Single().Outcome);
         }
         finally
         {
@@ -68,7 +70,7 @@ public sealed class FleetEndBatchTests : IDisposable
         }
         var first = Open(Stop).HandleAsync(caller, Request() with { Sessions = targets[..10] });
         var second = Open(Stop).HandleAsync(caller, Request() with { Sessions = targets[10..] });
-        try { Assert.Equal(8, calls.Count); }
+        try { await HostWait.UntilAsync(() => { lock (calls) { return calls.Count == 8; } }, "eight active stops"); }
         finally { release.TrySetResult(); await Task.WhenAll(first, second); }
         Assert.Equal(20, calls.Count);
         Assert.All((await first).Results.Concat((await second).Results), row => Assert.Equal("ended", row.Outcome));
@@ -84,14 +86,17 @@ public sealed class FleetEndBatchTests : IDisposable
             if (input.Session == ids[0]) { await release.Task; }
             return new(input.Request, input.Grant, 1, "ended", null);
         }).HandleAsync(caller, request);
+        Task<FleetEndBatchReceipt>? replay = null;
         try
         {
-            var replay = await Open().HandleAsync(caller, request);
-            Assert.Null(replay.Reason);
-            Assert.Equal(["unproved", "ended"], replay.Results.Select(row => row.Outcome));
+            await HostWait.UntilAsync(() => GateAuditProjection.Load(Folder).Rows.Any(row => row.Target == ids[1]), "committed independent result");
+            replay = Open().HandleAsync(caller, request);
+            var receipt = await replay.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Null(receipt.Reason);
+            Assert.Equal(["unproved", "ended"], receipt.Results.Select(row => row.Outcome));
             Assert.Equal(2, calls.Count);
         }
-        finally { release.TrySetResult(); await first; }
+        finally { release.TrySetResult(); await first; if (replay is not null) { await replay; } }
         Assert.Equal((await first).Results, (await Open().HandleAsync(caller, request)).Results);
         Assert.Equal(2, calls.Count);
     }
@@ -157,7 +162,10 @@ public sealed class FleetEndBatchTests : IDisposable
         var request = Request();
         var audit = new AgentAuditLog(Folder);
         var failed = new AgentAuditLog(Folder) { OpenAppendStream = (path, options) => calls.Count > 0 ? throw new IOException("fixture result write") : new(path, options) };
-        var first = await Open(audit: failed).HandleAsync(caller, request);
+        var slots = await Task.WhenAll(Enumerable.Range(0, 7).Select(_ => FleetEndGates.EnterAsync(Folder, "end-batch-dispatch", permits: 8)));
+        FleetEndBatchReceipt first;
+        try { first = await Open(audit: failed).HandleAsync(caller, request); }
+        finally { foreach (var slot in slots) { slot.Dispose(); } }
         Assert.Equal(ids.Select(_ => "unproved"), first.Results.Select(r => r.Outcome));
         var replay = await Open(audit: audit).HandleAsync(caller, request);
         Assert.Equal(ids.Select(_ => "unproved"), replay.Results.Select(r => r.Outcome));
@@ -169,6 +177,7 @@ public sealed class FleetEndBatchTests : IDisposable
     {
         var request = Request();
         FileStream? held = null;
+        var slots = await Task.WhenAll(Enumerable.Range(0, 7).Select(_ => FleetEndGates.EnterAsync(Folder, "end-batch-dispatch", permits: 8)));
         FleetEndBatchReceipt result;
         try
         {
@@ -178,7 +187,7 @@ public sealed class FleetEndBatchTests : IDisposable
                 return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null));
             }).HandleAsync(caller, request);
         }
-        finally { held?.Dispose(); }
+        finally { held?.Dispose(); foreach (var slot in slots) { slot.Dispose(); } }
         Assert.Null(result.Reason);
         Assert.All(result.Results, row => Assert.Equal("unproved", row.Outcome));
         Assert.Equal(result.Results, (await Open().HandleAsync(caller, request)).Results);
@@ -341,6 +350,34 @@ public sealed class FleetEndBatchTests : IDisposable
 
 public sealed partial class FleetStopTests
 {
+    [Fact]
+    public async Task Waiters_for_one_session_cannot_consume_independent_batch_slots()
+    {
+        var secondId = AddIndependentTarget();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        control.BeforeExit = pid => { if (pid != 700) { return Task.CompletedTask; } entered.TrySetResult(); return release.Task; };
+        var handler = Provenance((_, _) => true);
+        var first = EndByRecord(handler);
+        Task<FleetEndBatchReceipt>[] waiters = [];
+        Task<FleetEndBatchReceipt>? other = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            waiters = Enumerable.Range(0, 8).Select(_ => handler.HandleBatchAsync(caller,
+                new(Guid.NewGuid(), Guid.Empty, [id]))).ToArray();
+            other = handler.HandleBatchAsync(caller, new(Guid.NewGuid(), Guid.Empty, [secondId]));
+            Assert.Equal("ended", (await other.WaitAsync(TimeSpan.FromSeconds(5))).Results.Single().Outcome);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await first;
+            await Task.WhenAll(waiters);
+            if (other is not null) { await other; }
+        }
+    }
+
     string AddIndependentTarget()
     {
         var secondId = Guid.NewGuid().ToString("D");
@@ -364,16 +401,19 @@ public sealed partial class FleetStopTests
             Assert.True(store.Issue(grant).Usable);
         }
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var entries = 0;
-        source.BeforeEnding = () => Interlocked.Increment(ref entries) == 1 ? release.Task : Task.CompletedTask;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        control.BeforeExit = pid => { if (pid != 700) { return Task.CompletedTask; } entered.TrySetResult(); return release.Task; };
         var handler = Provenance((_, _) => true);
         var first = useGrant ? End(handler) : EndByRecord(handler);
         Task<FleetStopReceipt>? second = null;
         try
         {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
             Assert.False(first.IsCompleted);
             second = useGrant ? End(handler, session: secondId) : EndByRecord(handler, secondId);
             Assert.Equal("ended", (await second.WaitAsync(TimeSpan.FromSeconds(15))).Outcome);
+            Assert.Equal(2, injector.Calls);
+            Assert.Equal(0, control.Terminations);
         }
         finally
         {

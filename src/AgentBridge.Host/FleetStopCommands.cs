@@ -47,7 +47,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         && s.SourceHost.Length == 32 && s.SourceHost.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
         && !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Credential) && s.ProcessInstance.Pid > 0
         ? s : throw new FleetLaunchDenied("policy");
-    async Task<FleetStopReceipt> HandleCoreAsync(StopCaller caller, JsonElement data)
+    async Task<FleetStopReceipt> HandleCoreAsync(StopCaller caller, JsonElement data, bool ownsLeases = false)
     {
         IDisposable? requestLease = null, sessionLease = null;
         FleetStopInput? input = null;
@@ -85,9 +85,11 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
                     && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
             { input = null; return Refused("bad-argument"); }
-            requestLease = await FleetEndGates.EnterAsync(folder, $"end-request-{input.Request:D}");
-            // Aliases and canonical IDs share the same exclusion domain.
-            sessionLease = await FleetEndGates.EnterAsync(folder, $"end-session-{input.Session.Replace("-", "")[..16]}");
+            if (!ownsLeases)
+            {
+                requestLease = await FleetEndGates.RequestAsync(folder, input.Request);
+                sessionLease = await FleetEndGates.SessionAsync(folder, input.Session);
+            }
             // No grant: the session is ended on the host's own launch record alone (#2741), by its exact id.
             var byRecord = input.Grant == Guid.Empty;
             var subject = caller.Remote is { } remote ? RemoteSubject(remote) : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!);

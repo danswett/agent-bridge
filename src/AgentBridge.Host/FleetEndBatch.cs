@@ -59,14 +59,17 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 if (!audit.Append(Entry(input.Request.ToString(), "reserved", digest))) { return Refused("audit-unavailable"); }
             }
             var recording = 1;
-            var results = await Task.WhenAll(input.Sessions.Select(EndAsync));
+            var results = await Task.WhenAll(input.Sessions.Select(session => Task.Run(() => EndAsync(session))));
             return new(input.Request, results);
 
             async Task<FleetEndBatchResult> EndAsync(string session)
             {
+                var child = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{Op}/1|{input.Request}|{session}"))[..16]);
+                // Conflicting waiters must not occupy execution slots needed by independent targets.
+                using var requestLease = await FleetEndGates.RequestAsync(folder, child);
+                using var sessionLease = await FleetEndGates.SessionAsync(folder, session);
                 using var slot = await FleetEndGates.EnterAsync(folder, "end-batch-dispatch", permits: 8);
                 if (Volatile.Read(ref recording) == 0) { return Missing(session); }
-                var child = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{Op}/1|{input.Request}|{session}"))[..16]);
                 FleetStopReceipt receipt;
                 try { receipt = await stop(caller, new(1, child, input.Grant, session, input.Target)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -145,7 +148,9 @@ public sealed partial class FleetStopCommands
     }
 
     internal Task<FleetEndBatchReceipt> HandleBatchAsync(AgentCredential caller, FleetEndBatchRequest input) =>
-        (batch ??= new(folder, audit, (agent, item) => HandleAsync(agent, JsonSerializer.SerializeToElement(item, ProtocolJson.Options)),
+        (batch ??= new(folder, audit, (agent, item) => HandleCoreAsync(
+            new(credentials.PrincipalOf(agent), agent.Chain, "local", agent, null),
+            JsonSerializer.SerializeToElement(item, ProtocolJson.Options), ownsLeases: true),
             Standing, credentials.PrincipalOf)).HandleAsync(caller, input);
     (string?, long) Standing(AgentCredential caller, Guid grant)
     {

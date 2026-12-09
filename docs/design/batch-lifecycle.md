@@ -31,7 +31,10 @@ Those are not Phase 1 requirements. Existing live guards are not disabled by a d
 
 The [implementation foundation][implementation] preserves v1 replay identities and
 safety checks. Independent single-end requests use request/session exclusion;
-batch replays return committed rows and `unproved` for missing results without
+conflict waiters take no batch execution slot, and synchronous preparation runs
+on the bounded executor. `/exit` typing stays exclusive; typing-queue time still
+consumes the existing grace budget and can lead to forced termination.
+Batch replays return committed rows and `unproved` for missing results without
 waiting for other stops or redispatching. This is not v2 admission, account-scoped
 Q/watch, launch parallelism, filter end, technical-store migration or Phase 1
 gate-removal completion; those remain the shared-service implementation work below.
