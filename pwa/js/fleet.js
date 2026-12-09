@@ -234,9 +234,11 @@ export class FleetStatus {
     const reg = this.connection.registry?.snapshot().find((x) => x.id === id && x.record);
     const m = this.#machines.get(id) ?? (reg ? { hostVersion: null, dev: false, sessions: null } : null);
     if (!m) { return null; }
+    const offline = !this.connection.presence.some((d) => d.id === id) && this.connection.known?.some((d) => d.id === id);
+    const count = reg?.record.truncated && Number.isInteger(reg.record.total) ? reg.record.total : reg?.record.sessions.length;
+    if (offline) { return reg ? { sessions: count, registry: 'stale' } : null; }
     const registryLive = this.connection.ready && reg?.live;
     const from = !live && reg && (registryLive || m.sessions === null) ? (registryLive ? 'live' : 'stale') : null;
-    const count = reg?.record.truncated && Number.isInteger(reg.record.total) ? reg.record.total : reg?.record.sessions.length;
     return { ...m, sessions: live ? link.store.size : from ? count : m.sessions, registry: from, held: live && this.#heldLong(id) ? link.store.held?.reason : null };
   }
 

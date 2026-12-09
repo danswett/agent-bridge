@@ -8,6 +8,8 @@ import { ReadDwell, DWELL_MS } from '../../js/read-dwell.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { matchesSessionId } from '../../js/session-id-search.js';
 import { displayName } from '../../js/protocol.js';
+import { ago } from '../../js/ui/time.js';
+import { loadBars } from '../../js/load-bars.js';
 
 const document = { activeElement: null, addEventListener() {} };
 
@@ -110,23 +112,27 @@ test('Fleet keeps reported names during reconnect grace, then clears stale or un
   assert.equal(shown.length, 0, 'unheld machines do not invent session names');
 });
 
-test('Fleet keeps its controls when activity reorders otherwise unchanged sessions', () => {
+test('Fleet keeps unchanged controls while redrawing changed offline registry counts', () => {
   const render = vm.runInNewContext(`${source}\nrenderMachines`, {
     h: (tag, props, ...children) => ({
       tag, props, children: children.flat(Infinity).filter((c) => c != null), style: {}, querySelectorAll: () => [],
     }),
-    icon: () => null, signInDevicesLines: () => null, ALL: 'all', displayName,
+    icon: () => null, signInDevicesLines: () => null, ALL: 'all', displayName, ago, loadBars,
   }, { filename: 'views.js' });
   const store = new SessionsStore();
   for (const [id, updatedAt] of [['a', '2026-11-12T20:00:00Z'], ['b', '2026-11-12T20:00:01Z']]) {
     store.upsert({ id, title: id, agent: 'copilot', status: 'idle', updatedAt, activity: {} });
   }
   const list = { querySelectorAll: () => [], replaceChildren(...rows) { this.children = rows; } };
+  let cached = '2 sessions \u00b7 stale \u00b7 unverified';
   const draw = () => render(list, {
     presence: [{ id: 'host', name: 'Test machine', kind: 'host' }], current: 'host',
+    known: [{ id: 'offline', name: 'Away', kind: 'host', lastSeen: '2026-11-12T20:00:00Z' }],
+    facts: (id) => id === 'offline' ? { sessions: cached } : null,
     sessions: () => store.list(), onSelect() {},
   });
   draw();
+  assert.ok(elements(list.children[1], 'span').some((el) => el.children.includes(cached)));
   const controls = elements(list.children[0], 'button');
   const before = store.list().map((s) => s.id);
   store.upsert({ ...store.get('a'), updatedAt: '2026-11-12T20:00:02Z', activity: { turnCount: 1 } });
@@ -134,6 +140,10 @@ test('Fleet keeps its controls when activity reorders otherwise unchanged sessio
   draw();
   const after = elements(list.children[0], 'button');
   controls.forEach((button, i) => assert.equal(after[i], button, 'activity alone must not replace a control'));
+  cached = '1 session \u00b7 stale \u00b7 unverified'; draw();
+  assert.ok(elements(list.children[1], 'span').some((el) => el.children.includes(cached)));
+  cached = null; draw();
+  assert.ok(!elements(list.children[1], 'span').some((el) => el.children.some((text) => typeof text === 'string' && text.includes('unverified'))));
 });
 
 for (const pinned of [false, true]) {

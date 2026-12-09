@@ -474,10 +474,7 @@ test('the registry is watched once per relay socket and its frames build one sna
   const events = [];
   conn.on('registry', () => events.push(1));
   const machine = 'aaaaaaaaaaaaaaaa';
-  const at = new Date().toISOString();
-  const record = { v: 1, machine, epoch: '0123456789abcdef', seq: 1, at, truncated: false, sessions: [] };
-  // A get reply is applied whole, when its `known` frame arrives; a change is applied at once.
-  relays[0].onRegistry(registryPart(machine, { record }, at));
+  relays[0].onRegistry(registryPart(machine));
   assert.deepEqual(conn.registry.snapshot(), []);
   relays[0].onRegistry(registryKnown());
   assert.equal(conn.registry.snapshot()[0].live, true);

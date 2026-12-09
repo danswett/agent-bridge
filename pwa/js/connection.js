@@ -299,10 +299,7 @@ export class BridgeConnection {
 
   #registryGet(r, subscribe = false) {
     this.#registryOffline();
-    this.#registryBatch = [];
     this.#registryEarly = [];
-    this.#registryBytes = 0;
-    this.#registryMark = null;
     this.#registryRequest = r.watchRegistry(subscribe);
   }
 

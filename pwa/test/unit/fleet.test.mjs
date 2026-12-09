@@ -5,7 +5,7 @@ import { UsageBook } from '../../js/usage.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { readUpdateState } from '../../js/update.js';
 import { HostClient } from '../../js/host-client.js';
-import { FleetRegistryView } from '../../js/fleet-registry-view.js';
+import { CACHE_AGE_MS, FleetRegistryView } from '../../js/fleet-registry-view.js';
 
 const flush = async () => { for (let i = 0; i < 10; i++) { await new Promise((r) => setImmediate(r)); } };
 const usage = (percent) => ({ agents: [{ agent: 'copilot', label: 'GitHub Copilot', account: 'octo', source: 'api', measuredAt: '2026-10-28T20:00:00.000Z', windows: [{ key: 'plan', label: 'Plan', percent }] }] });
@@ -683,27 +683,25 @@ test("a registry-only count is labelled unverified, redrawn, and discarded at si
   assert.deepEqual(connection.registry.snapshot(), []);
 });
 
-test('a live registry record beats an older probe count, and keeps the host version from the probe', async () => {
-  const { fleet, put, session } = withRegistry({ a: { machine: { hostVersion: '0.1.0', sessions: 3 }, capabilities: ['sessions.read'] } });
-  fleet.probe();
-  await fleet.idle();
-  put('a', [session(1)]);
-  assert.equal(fleet.status('a'), '1 session · 0.1.0 · unverified');
-});
-
-test('a stale registry copy is a last resort and says so; a probe count is preferred over it', async () => {
-  const stale = withRegistry({ a: { fail: true } });
-  stale.put('a', [stale.session(1)]);
-  stale.wall.t += 61_000;
-  assert.equal(stale.fleet.status('a'), '1 session · stale · unverified');
-
-  const probed = withRegistry({ a: { machine: { hostVersion: '0.1.0', sessions: 3 }, capabilities: ['sessions.read'] } });
-  probed.fleet.probe();
-  await probed.fleet.idle();
-  probed.put('a', [probed.session(1)]);
-  probed.wall.t += 61_000;
-  assert.equal(probed.fleet.status('a'), '3 sessions · 0.1.0');
-});
+for (const [state, age, fail, ready, offline, expected] of [
+  ['live registry beats a probe', 0, false, true, false, '1 session · 0.1.0 · unverified'],
+  ['stale registry is a last resort', 61_000, true, true, false, '1 session · stale · unverified'],
+  ['a probe beats stale registry', 61_000, false, true, false, '3 sessions · 0.1.0'],
+  ['a disconnected relay cannot validate registry', 0, false, false, false, '3 sessions · 0.1.0'],
+  ['an offline machine keeps a stale count', 61_000, false, true, true, '1 session · stale · unverified'],
+  ['offline presence overrides a fresh record', 0, false, true, true, '1 session · stale · unverified'],
+  ['an offline probe without registry is hidden', null, false, true, true, ''],
+  ['an offline registry count disappears when its cache expires', CACHE_AGE_MS + 1, false, true, true, ''],
+]) {
+  test(`registry count selection: ${state}`, async () => {
+    const { connection, fleet, put, session, wall } = withRegistry({ a: { fail, machine: { hostVersion: '0.1.0', sessions: 3 }, capabilities: ['sessions.read'] } });
+    fleet.probe(); await fleet.idle();
+    if (age !== null) { put('a', [session(1)]); wall.t += age; }
+    connection.ready = ready;
+    if (offline) { connection.presence = []; connection.known = [{ id: 'a', kind: 'host' }]; }
+    assert.equal(fleet.status('a'), expected);
+  });
+}
 
 test("a machine shown keeps its live channel count over the registry's", async () => {
   const { hosts, fleet, put, session } = withRegistry({ a: { machine: { hostVersion: '0.1.0' }, capabilities: ['sessions.read'] } });
@@ -712,14 +710,6 @@ test("a machine shown keeps its live channel count over the registry's", async (
   store.upsert({ id: 's1', agent: 'copilot', status: 'idle', updatedAt: '2026-10-28T20:00:00.000Z', activity: {} });
   put('a', [session(1), session(2), session(3)]);
   assert.equal(fleet.status('a'), '1 session · 0.1.0');
-});
-
-test('a disconnected relay cannot make a fresh registry count beat the last probe', async () => {
-  const { connection, fleet, put, session } = withRegistry({ a: { machine: { sessions: 3 }, capabilities: [] } });
-  fleet.probe(); await fleet.idle();
-  put('a', [session(1)]);
-  connection.ready = false;
-  assert.equal(fleet.status('a'), '3 sessions');
 });
 
 test('quiet registry rows redraw at freshness and cache expiry, catch up on foreground return, and stop on clear', (t) => {
