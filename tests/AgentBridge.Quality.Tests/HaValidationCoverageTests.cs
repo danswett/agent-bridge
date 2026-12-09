@@ -102,10 +102,10 @@ public class HaValidationCoverageTests
         var jobs = CiJobs();
 
         Assert.Equal(
-            new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
-                "app-installer", "light" },
+            new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "light" },
             Needs(jobs, "quality-gate"));
-        Assert.Equal(new[] { "quality-gate" }, Needs(jobs, "publish-gate"));
+        Assert.Equal(new[] { "plan", "app", "app-installer" }, Needs(jobs, "app-gate"));
+        Assert.Equal(new[] { "quality-gate", "app-gate" }, Needs(jobs, "publish-gate"));
         Assert.Equal("${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}",
             ((YamlMappingNode)jobs["quality-gate"])["name"].ToString());
     }

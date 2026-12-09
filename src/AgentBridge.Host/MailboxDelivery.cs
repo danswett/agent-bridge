@@ -20,15 +20,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
     // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
-    internal Choice Choose(DeliveryQueueItem item)
+    // A probe (a route lookup, not an offer) asks the store without trimming it (#6335 review).
+    internal Choice Choose(DeliveryQueueItem item, bool probe = false)
     {
         var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
         var health = journal.Uncertain ? MailboxHealth.SharedRefuses
             : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
         var setting = mode();
         var route = MailboxRouting.Decide(setting, agent(item.Target), fleetLaunched(item.Target), health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
-        var code = route != MessageRoute.Refused && setting != MessageDeliverySettings.Off
-            ? store.Shared(item, MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender))) : null;
+        var sender = MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender));
+        var code = route == MessageRoute.Refused || setting == MessageDeliverySettings.Off ? null : probe ? store.Fits(item, sender) : store.Shared(item, sender);
         return new(code is null ? route : MessageRoute.Refused, incarnation, code);
     }
 
@@ -37,6 +38,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal string? ParkedRing(string session) => ringer.ParkedRing(session);
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
     internal string[] RingingSessions() => journal.RingingSessions();
+    // Whether messageDelivery.mailbox is off, so every offer keeps the typed route; any mode string this host lacks is off.
+    internal bool Off => IsOff(mode());
+    internal static bool IsOff(string mode) => mode is not (MessageDeliverySettings.All or MessageDeliverySettings.Fleet);
 
     // #5865: the transcript's latest user message and turn position (null unknown), #6191 that incarnation's only; and the clear-window clock.
     internal Func<DoorbellTarget, (string? Text, long Position)?>? Seen { get; init; }
