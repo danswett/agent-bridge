@@ -377,6 +377,14 @@ deadline and host-stop cancellation. A reader ignoring cancellation blocks
 further reads until it completes; its late result is never published.
 Each tick is one attempt, without immediate retries. This job can only replace
 an idempotent local projection; it is not a retry engine for uncertain effects.
+Missed minute slots are counted against the startup monotonic timestamp and
+audited in the host log on the next wake, without catching up skipped work.
+Delayed or coalesced timer notifications run at most once per minute slot;
+the accounting stays aligned to startup rather than drifting after a late wake.
+Slot attribution allows one second for timer-clock quantization, so a slightly
+early notification is not dropped or later reported as a missed wake.
+This is in-process scheduling evidence, not an off-host observer: it cannot
+report a stopped host or prove that a legacy task is safe to retire.
 
 The current host's account/membership-fenced registry supplies the rows, without
 network reads or PowerShell. A same-folder flushed temporary file atomically
