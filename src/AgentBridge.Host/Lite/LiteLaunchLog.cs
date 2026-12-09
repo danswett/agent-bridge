@@ -18,7 +18,8 @@ public sealed class LiteLaunchLog : ILiteLaunches
     readonly string? path;
     readonly P256KeyPair? key;
     readonly Action<string> log;
-    internal sealed record Entry(string Permissions, SessionProcess Process);
+    internal sealed record Entry(string Permissions, SessionProcess Process, string? LaunchSession = null);
+    internal sealed record CapturedLaunch(string Session, string Permissions, SessionProcess Process);
 
     public LiteLaunchLog(Func<string, SessionProcess?> process, string? folder = null, P256KeyPair? key = null, Action<string>? log = null, Func<SessionProcess, bool>? ended = null)
     {
@@ -37,6 +38,7 @@ public sealed class LiteLaunchLog : ILiteLaunches
             if (!CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32), Mac(body))) { throw new InvalidDataException(); }
             var saved = JsonSerializer.Deserialize<Dictionary<string, Entry>>(body) ?? throw new InvalidDataException();
             if (saved.Any(e => string.IsNullOrWhiteSpace(e.Key) || e.Key.Length > 1024 || e.Value is not { Process: { Id: > 0, StartedAt: not null } }
+                || e.Value.LaunchSession is { } original && (string.IsNullOrWhiteSpace(original) || original.Length > 1024)
                 || e.Value.Permissions is not (LaunchProtocol.Ask or LaunchProtocol.AllowAll))) { throw new InvalidDataException(); }
             foreach (var entry in saved) { entries.Add(entry.Key, entry.Value); }
             Prune();
@@ -54,25 +56,41 @@ public sealed class LiteLaunchLog : ILiteLaunches
             Prune();
             if (process(session) is not { Id: > 0, StartedAt: not null } bound || with.Permissions is not (LaunchProtocol.Ask or LaunchProtocol.AllowAll))
             { log("lite launch record: launch has no verified process or permission mode; not a reply target"); return; }
+            if (entries.TryGetValue(session, out var previous) && previous.Process != bound)
+            {
+                // A host-resume of the old ID must not replace another live process's lineage.
+                string retained;
+                do { retained = Guid.NewGuid().ToString("D"); } while (retained == session || entries.ContainsKey(retained));
+                entries.Add(retained, previous with { LaunchSession = previous.LaunchSession ?? session });
+            }
             entries[session] = new(with.Permissions, bound);
             Save();
         }
     }
 
     public string? PermissionsOf(string session) => Capture(session)?.Permissions;
+    public string? LaunchSessionOf(string session) => Capture(session)?.Session;
 
-    internal Entry? Capture(string session)
+    internal CapturedLaunch? Capture(string session)
     {
-        lock (gate) { Prune(); return entries.TryGetValue(session, out var entry) && process(session) == entry.Process ? entry : null; }
+        lock (gate)
+        {
+            Prune();
+            if (process(session) is not { Id: > 0, StartedAt: not null } bound) { return null; }
+            // /resume changes the discovered session ID, not the launched process. Keep the
+            // authenticated launch ID for exact owner grants; never infer a new launch.
+            var matches = entries.Where(e => e.Value.Process == bound).Take(2).ToArray();
+            return matches.Length == 1 ? new(matches[0].Value.LaunchSession ?? matches[0].Key, matches[0].Value.Permissions, bound) : null;
+        }
     }
 
     public void Prune()
     {
         lock (gate)
         {
-            // Unknown discovery retains authenticated evidence, but Capture never grants it authority.
-            var dead = entries.Where(e => process(e.Key) is { Id: > 0, StartedAt: not null } current && current != e.Value.Process
-                || ended?.Invoke(e.Value.Process) == true).Select(e => e.Key).ToArray();
+            // A reused session ID can belong to another live process after /resume.
+            // Only verified exit or PID reuse invalidates the recorded process's lineage.
+            var dead = entries.Where(e => ended?.Invoke(e.Value.Process) == true).Select(e => e.Key).ToArray();
             foreach (var id in dead) { entries.Remove(id); }
             if (dead.Length > 0) { Save(); }
         }
