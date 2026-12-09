@@ -614,8 +614,8 @@ public sealed class LaunchPieceTests : IDisposable
         if (manifest) { runtime.ManifestStamp = new(runtime.ManifestStamp.Length + 1, runtime.ManifestStamp.LastWriteTicks); }
         else { runtime.AssemblyStamp = new(2, 2); }
 
-        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root),
-            "fixture-pipe", true, out var problem, new SessionJobCaps(), () => prepared.Executable);
+        var plan = ConsoleStartup.PreparedCommand(new(@"C:\bin\copilot.exe", [], root),
+            "fixture-pipe", true, out var problem, new SessionJobCaps(), prepared);
 
         Assert.Null(problem);
         Assert.NotNull(plan);
