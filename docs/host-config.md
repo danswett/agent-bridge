@@ -952,16 +952,23 @@ instead of as a task of its own:
   or the agent installed with no settings file found or searchable under it) are a Dev Box that
   cannot be kept awake: with keep-awake on, every pass is `failed` and says so, and the app keeps
   showing the section with the alarm.
-* **As whom.** The tenant and owning user in the agent's `devBoxDataplaneId`, not the Azure CLI's
-  default account. Each pass reads `az account list --all`, tries only that tenant's cached
-  subscriptions with explicit `--subscription` on `az account get-access-token --resource
-  https://devcenter.azure.com`, and checks the token's tenant/user against the identity
-  before sending it. A missing sign-in or mismatched token fails visibly; there is no default-account
-  fallback and no `az account set`, login or account change. `--subscription` selects both account
+* **As whom.** Only the tenant and owning user in the agent's `devBoxDataplaneId`. Each pass first
+  tries `az account get-access-token --resource https://devcenter.azure.com` for the default
+  account and accepts it only when its `tid` and `oid` match that identity (one CLI call).
+  Otherwise it reads `az account list --all` and tries at most five distinct non-default cached
+  subscriptions in the owning tenant with explicit `--subscription`, checking each token again.
+  Failures name the step and expected/found tenant and owner object IDs only, never token bytes
+  or other claim text. A different user's or directory's object ID cannot match the owner;
+  a guest login must have the owning directory's object ID. The host's per-user logon task inherits
+  that user's Azure CLI profile (`AZURE_CONFIG_DIR`, or `USERPROFILE\.azure`), not another
+  Windows user's sign-in. There is no `az account set`, login or account change. `--subscription` selects both account
   and tenant; the CLI refuses combining it with `--tenant`. Run with no window (`az.cmd` through
   `cmd.exe`). Dev Center's
   developer API under `users/me` is the only scope that lets a user skip or delay their own Dev
   Box's actions; nothing on the Dev Box agent is reconfigured. The token is never logged.
+  One overall **60-second deadline** covers token lookup and all Dev Center requests, including
+  `devbox dry-run`; expiry logs `failed` with the current step, releases the pass lock and leaves
+  later scheduled passes free to retry.
 * **What a pass does.** It lists this Dev Box's actions (`api-version=2024-02-01`) and, for each
   `Stop` action with an occurrence scheduled, asks to **skip** it; if that is refused, to
   **delay** it by 8, 6, 4, 2 or 1 hours, largest first (a delay may not land more than 8 hours past
