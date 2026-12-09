@@ -7,7 +7,7 @@ namespace AgentBridge.Quality.Tests;
 [Trait("Category", "Process")]
 public class PlanScriptTests
 {
-    // The installer rows each start the plan script, about 2 to 6 s apiece, and a class runs its tests one after
+    // The installer rows each start the native workflow step, and a class runs its tests one after
     // another: four nested classes (each its own xUnit collection, so they run in parallel) hold every row once,
     // in its order, under the same method name (#2454). Each repeats the class's Process trait, which nesting drops.
     [Trait("Category", "Process")]
@@ -155,7 +155,6 @@ public class PlanScriptTests
                 step.Children.TryGetValue(new YamlScalarNode("id"), out var id) && id.ToString() == "select");
             var whole = steps.Children.Cast<YamlMappingNode>().Single(step =>
                 step.Children.TryGetValue(new YamlScalarNode("id"), out var id) && id.ToString() == "whole-ring");
-            Write("quality/plan.ps1", File.ReadAllText(Path.Combine(root, "quality", "plan.ps1")));
             Write("src/AgentBridge.App/App.csproj", """<Project><ItemGroup><EmbeddedResource Include="../../docs/protocol/examples/*.json" /><Compile Include="../../tests/Example.Tests/Shared.cs" /></ItemGroup></Project>""");
             Write("tests/Example.Tests/Tests.csproj", """<Project><ItemGroup><PackageReference Include="Microsoft.NET.Test.Sdk" /></ItemGroup></Project>""");
             Write("quality/catalog.yml", """
@@ -230,7 +229,7 @@ public class PlanScriptTests
                 File.Copy(file, Path.Combine(target, Path.GetFileName(file)));
 
             ChangedFiles.Git(folder, "init", "-q", "-b", "main");
-            Commit("base", "quality/plan.ps1", "quality/catalog.yml", "src/AgentBridge.App/App.csproj", "tests/Example.Tests/Tests.csproj");
+            Commit("base", "quality/catalog.yml", "src/AgentBridge.App/App.csproj", "tests/Example.Tests/Tests.csproj");
             ChangedFiles.Git(folder, "tag", "v0.1.1");
             if (runsUnreadable.HasValue || unpaidApp)
             {

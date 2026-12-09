@@ -109,6 +109,11 @@ Execution/evidence group: `efficiency-active-session.ps1`,
 `product-test-retry.ps1`, `product-test-shards.ps1`, `run.ps1`,
 `stage-ci-diagnostics.ps1`, `stage-test-results.ps1`, `watchdog.ps1`.
 
+Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
+`ci.yml`, reusing `trx-sanitize`. The staging scripts and regression remain for
+`app-full.yml`; that caller cutover and deletion are tracked in
+[6299](https://github.com/danswett/agent-bridge/issues/6299).
+
 Regression group: `efficiency-active-session.Tests.ps1`,
 `test-ci-diagnostics.ps1`, `test-ci-speed.ps1`, `test-halts-upload.ps1`,
 `test-main-red.ps1`, `test-merge-rule-backstop.ps1`,
@@ -128,8 +133,10 @@ Pure evaluators are not whole gather/publish/execute parity.
 The two `ci.yml` mirror callers use the dependency-free Quality bootstrap,
 which compiles the same `NugetMirrorConfigCommand` source as Quality. It can
 generate the strict, byte-identical config before package restore without
-downloading a tool or weakening package/audit/signature policy. The retained
-mirror script's other callers and the signed-tool delivery boundary are unchanged.
+downloading a tool or weakening package/audit/signature policy. The local `quality/run.ps1` caller uses the same package-free bootstrap in generic
+mode before selector restore. `quality/nuget-mirror.ps1` is deleted; native tests
+retain its configuration/signature assertions and Quality/bootstrap byte parity.
+The signed-tool delivery boundary is unchanged.
 The allow-listed environment input keeps the source in memory and avoids stdin
 encoding/newline changes; its value is never a command-line argument.
 [PR 5359][p5359] owns the known-flake workflow caller, not deletion of its

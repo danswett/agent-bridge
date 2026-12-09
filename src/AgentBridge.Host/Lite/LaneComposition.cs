@@ -39,11 +39,11 @@ internal sealed class LaneComposition : IDisposable
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     DeliveryJournal? priorityJournal;
+    MailboxDelivery? mailbox;
     long? recoveryProbe;
     ITimer? recoveryWake;
     bool disposed;
     DeliveryLaneScheduler? scheduler;
-    MailboxDelivery? mailbox;
     Func<bool>? pumpAccepting;
     Func<(string Reason, DateTimeOffset Since)?>? pumpStopped;
     (string Reason, DateTimeOffset Since)? laneStopped;
@@ -74,7 +74,7 @@ internal sealed class LaneComposition : IDisposable
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
-    internal Func<DeliveryJournal, MailboxDelivery>? OpenMailbox { get; init; }
+    internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -162,19 +162,19 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal) };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
+                StopSweep();
                 journal?.Dispose();
                 priorityJournal?.Dispose();
                 priorityJournal = null;
                 journal = null;
                 scheduler = null;
-                mailbox = null;
                 refusal = "the delivery journal or queue could not be opened, so lane delivery is refused";
                 log($"lane delivery refused for this run: the delivery journal or queue could not be opened ({e.GetType().Name}); there is no fallback");
                 return new(LaneStatus.Refused, null, refusal);
@@ -300,7 +300,8 @@ internal sealed class LaneComposition : IDisposable
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
 
-    // #5874: a person reply's route now. Typed when the mailbox is unwired, lane delivery or the mailbox setting is off, or the
+    // #5874: a person reply's route now. Typed when the mailbox is unwired or could not open (main's factory then returns null
+    // and delivery stays typed), lane delivery or the mailbox setting is off, or the
     // lane would type it; Mailbox to offer when the mailbox is chosen or the shared store refuses (the lane records that, so the
     // cap holds on both routes); Refused, never offered or typed, when a wired lane is refused, stopped or its journal is in doubt.
     // A look only; the scheduler's Offer decides again under its lock.
@@ -311,10 +312,10 @@ internal sealed class LaneComposition : IDisposable
         if (status == LaneStatus.Off) { return MessageRoute.Typed; }
         MailboxDelivery? mail;
         lock (sync) { mail = mailbox; }
-        if (status != LaneStatus.Ready || mail is null) { return MessageRoute.Refused; }
+        if (status != LaneStatus.Ready) { return MessageRoute.Refused; }
         // Resolve says Ready once the scheduler is built, even after the pump stops; ask again.
         if (!Accepting || Uncertain) { return MessageRoute.Refused; }
-        if (mail.Off) { return MessageRoute.Typed; }
+        if (mail is null || mail.Off) { return MessageRoute.Typed; }
         return mail.Choose(item) switch
         {
             { Route: MessageRoute.Refused, Code: null } => MessageRoute.Refused,
@@ -379,5 +380,6 @@ internal sealed class LaneComposition : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; journal?.Dispose(); priorityJournal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
+    void StopSweep() { mailbox?.Sweep?.DisposeAsync().AsTask().GetAwaiter().GetResult(); mailbox = null; } // waits out a running sweep
 }

@@ -430,6 +430,16 @@ contradicts, for example), stays typed and in order, as does a granted urgent ag
 Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
 mail already overdue in the mailbox expires first, and the move waits a millisecond. A moved UUID's query or unchanged retry answers from the mailbox.
 
+**Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
+`inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful
+`inbox.read` proves that session's reader, and the Copilot CLI doorbell composer types the pointer.
+Both initial and recovery Enter require the whole pointer on one exact drawn row; ambiguous wraps
+or hard-newline edits park without submitting. Every key also rechecks the launch-readiness hold.
+Only the `default` profile activates mailbox routing and doorbells: the bounded pointer's read command
+addresses that profile. Named profiles stay typed, even with a proven reader; already accepted mail
+remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed. Still to come: the
+migration batch, `inbox.person`, fleet-launch detection, launch prompt text and other CLIs' composers.
+
 ## 6. Person-only inbox commands
 
 `agent-bridge-host inbox show|spill|purge|ring --session-id <id> [--sender <id>] [--through m<N>]`

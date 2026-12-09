@@ -25,7 +25,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     DeliveryJournal? journal;
     MailboxDelivery? mailbox;
     string mode = MessageDeliverySettings.All;
-    bool failAppend, failOpen;
+    bool failAppend, failOpen, unavailable;
     long freeDisk = 2L << 30;
     string? readOnly, g5;
     Exception fault = new IOException("disk full");
@@ -52,8 +52,10 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
             // The typed route's durable queue needs DPAPI; elsewhere the lane queues without it.
             recovery: OperatingSystem.IsWindows() ? _ => (() => true, () => false) : null)
         {
-            OpenMailbox = j =>
+            // Main's factory answers null when the mailbox cannot open, and delivery then stays typed.
+            OpenMailbox = (j, _) =>
             {
+                if (unavailable) { return null; }
                 var store = new MailboxStore(Path.Combine(folder, "mail"), j, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
                     blobs.ContainsKey, id => blobs.Remove(id), () => freeDisk, _ => { }, time, null);
                 return mailbox = new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
@@ -254,12 +256,14 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     [InlineData("attachments")]
     [InlineData("slash")]
     [InlineData("process")]
+    [InlineData("unavailable")]
     public async Task Anything_the_lane_would_type_keeps_todays_typed_path_and_files_nothing(string why)
     {
         var intent = why == "agent" ? ReplyIntent.Unknown : ReplyIntent.Steer;
         if (why == "off") { mode = MessageDeliverySettings.Off; }
         if (why == "unproven") { doors.Close(target); }
         if (why == "process") { sessions.Process = null; }
+        unavailable = why == "unavailable";
         var request = Guid.NewGuid().ToString("D");
         object data = why switch
         {
@@ -322,7 +326,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     sealed class NoComposer : IDoorbellComposer
     {
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) => throw new InvalidOperationException("rang");
-        public bool SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
+        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
     }
 
     sealed class Channel(string peer) : IProtocolChannel
