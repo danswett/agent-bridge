@@ -105,8 +105,8 @@ public sealed class RemoteAuthorization : IDisposable
         if (op == DisplayTitles.Op && !MayRename(channel))
         {
             throw new InvalidOperationException(Enabled
-                ? "This machine takes renames only from a device pinned to it as yours, and this one isn't (or its pin has expired). Rename the session in Slipgates on that machine instead."
-                : "Only your Slipgates app on a phone, browser or computer can rename a session. Rename it there instead.");
+                ? $"This machine takes renames only from a device pinned to it as yours, and this one isn't (or its pin has expired). Rename the session in {Product.Name} on that machine instead."
+                : $"Only your {Product.Name} app on a phone, browser or computer can rename a session. Rename it there instead.");
         }
         if (op == SessionWindows.Show && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
