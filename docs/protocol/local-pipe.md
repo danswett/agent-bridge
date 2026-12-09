@@ -655,24 +655,6 @@ An unwritable attempt or terminal audit fails closed as `refused: auditUnwritabl
 never a successful receipt. Older hosts with no op also fail closed; absence of
 support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
-### `session.endself` (#2908)
-
-After `agent.hello`, a session may end itself, never another, once this host has delivered a report it sent:
-
-```json
-{ "id": 4, "op": "session.endself", "data": { "request": "<UUID>", "receipt": "<delivered agent.send relay request UUID>" } }
-```
-
-Only `request`, `receipt`, optional `session` (its own id) and `confirm` (the second press's token) are taken, all strings.
-It is refused for a lead, a credential that is not live or not the session's running process, and a `receipt` this
-host did not record delivering for this credential's principal in memory (audit files are not proof; a restarted host
-remembers none). The stop is the audited `session.stop` with the agent as actor; `/exit` is typed only into a readable,
-empty Copilot input box, held to its rows and footer mode. The box is then re-read and must hold exactly `/exit` in a
-safe mode before a separate Enter, held to that relocated box, is sent; the grant is rechecked before each. A `/exit`
-that does not go through whole, or that cannot be typed (no typing turn, asking, not ready), is refused, never
-terminated. Reply: `{ "outcome", "reason"?,
-"confirm"?, "confirmSeconds"? }`; refusals are `refused` outcomes.
-
 ### `inbox.read` and `inbox.commit` (#5918)
 
 The host side of the mailbox read path ([design §3](../design/doorbell-mailbox-delivery.md#3-the-read-path)).

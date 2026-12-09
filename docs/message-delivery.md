@@ -588,6 +588,16 @@ retains tool-boundary semantics only with laneDelivery off.
 Claude/Codex lane handoffs fence each chunk and recheck reserved text and authority after the paste delay.
 Submit is separate, screen-guarded and immediate. Lost proof stops keys as unconfirmed, without retries or replay.
 No live qualification, flag-default change, or native capability advertisement is included.
+
+Self-end delivery groundwork ([#2908](https://github.com/danswett/agent-bridge/issues/2908)):
+the guarded stop types `/exit` into an empty Copilot box, then re-reads and holds exactly
+that command and its safe footer mode for a separate Enter. An interrupted Enter may mean
+the console closed successfully: the held process must prove exit for `ended`; otherwise
+the outcome is `failed`/uncertain ("may have ended"), never a refusal claiming nothing ended.
+No forced termination or Enter retry follows that uncertainty, and an unproven worker keeps
+its input fence and process handle. The host API, caller/lead checks and delivered-receipt
+admission remain deferred to the next slice; this groundwork exposes no `session.endself` op.
+
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix
   submission at a time via `DeliveryGate`, under the burst budget above. The prefix preserves class
   precedence (owner, system, agent), then arrival within each class; every selected member's current

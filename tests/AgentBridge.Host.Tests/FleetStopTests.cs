@@ -1415,7 +1415,8 @@ public sealed partial class FleetStopTests : IDisposable
     sealed class Control : IProcessControl
     {
         public bool Exited, GoneOnSecond, ExitOnTyping = true, ExitOnTermination = true;
-        public int Terminations, Trees, Opens, Captures;
+        public int Terminations, Trees, Opens, Captures, Disposals;
+        public TaskCompletionSource Released = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool TreeExited = true, TreeComplete = true, ProvesRootExit = true;
         public Action? Before, BeforeWait, BeforeTree;
         public string? TerminationFailure;
@@ -1445,7 +1446,7 @@ public sealed partial class FleetStopTests : IDisposable
                 if (owner.TerminationFailure is null && owner.ExitOnTermination) { owner.Exited = true; }
                 return owner.TerminationFailure;
             }
-            public void Dispose() { }
+            public void Dispose() { if (++owner.Disposals == 2) { owner.Released.TrySetResult(); } }
         }
     }
     sealed class Injector(Control control) : IConsoleInjector
@@ -1455,6 +1456,8 @@ public sealed partial class FleetStopTests : IDisposable
         public Func<Task>? BeforeSlot;
         public Action? BeforeFinal;
         public InjectionResult? Result;
+        public InjectionResult? SubmitResult;
+        public Exception? SubmitFailure;
         public List<KeyPlan> Plans = [];
         public IReadOnlyList<string>? Screen = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
         // What the screen shows once keys are typed without a submit.
@@ -1472,6 +1475,8 @@ public sealed partial class FleetStopTests : IDisposable
             Calls++; control.Exited = control.ExitOnTyping && submits;
             if (Failure is not null) { throw Failure; }
             if (!submits) { Screen = Typed; }
+            if (submits && SubmitFailure is not null) { throw SubmitFailure; }
+            if (submits && SubmitResult is not null) { return SubmitResult; }
             return new(InjectionStatus.Typed, "fixture");
         }
     }

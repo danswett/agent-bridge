@@ -306,6 +306,7 @@ public sealed class StopService : ISessionStopper
         try
         {
             var typed = false;
+            var uncertainEnter = false;
             var ownsTyping = false;
             try { await gate.WaitToTypeAsync(deadline.Token); ownsTyping = true; }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
@@ -404,10 +405,11 @@ public sealed class StopService : ISessionStopper
                         typing = await InjectAsync(new KeyPlan(
                             [new KeySend("", true, 0, 0, exit.Rows, [.. Mode(exit), new(exit.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)])])
                             { Proceed = Proceed, Final = Proceed });
+                        uncertainEnter = typing.Status == InjectionStatus.Interrupted;
                     }
                     if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
                     // A self-end whose /exit did not go through whole is never turned into a termination.
-                    if (stillAllowed is not null && pendingWorker is null && typing.Status != InjectionStatus.Typed)
+                    if (stillAllowed is not null && pendingWorker is null && typing.Status != InjectionStatus.Typed && !uncertainEnter)
                     {
                         log($"self-end of {Short(session.Id)} (pid {pid}) stopped: {typing.Status} {typing.Detail}");
                         return Refused("the session's input box changed before /exit was submitted; nothing was ended");
@@ -427,11 +429,18 @@ public sealed class StopService : ISessionStopper
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }
 
             var remaining = options.Grace - options.Time.GetElapsedTime(began);
-            if ((typed || fleetRecovery) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero)
+            if ((typed || fleetRecovery || uncertainEnter) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero)
                 && (!fleetRecovery || pendingWorker is null && gate.WorkerProof() is null))
             {
                 log($"ended {Short(session.Id)}: exited cleanly (pid {pid})");
                 return Ended(false);
+            }
+            // Enter can close the console before its worker reports success. Lost acknowledgement
+            // is not proof of refusal, and must never authorize a termination or another Enter.
+            if (uncertainEnter)
+            {
+                log($"self-end of {Short(session.Id)} (pid {pid}) uncertain after Enter; no termination attempted");
+                return Failed("the /exit Enter may have been sent, so the session may have ended; check at the machine");
             }
             if (probe.Active() is { } started)
             {
