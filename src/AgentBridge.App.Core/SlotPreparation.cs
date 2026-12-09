@@ -17,6 +17,8 @@ public static class SlotPreparation
         "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
 
+    internal static void BoundArchive(Stream archive) { }
+
     internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity) Payload(
         ZipArchive zip, string version, Func<string, string?> releaseIdentity)
     {

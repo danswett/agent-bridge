@@ -14,6 +14,10 @@ internal static class HostwBundle
     static readonly byte[] Signature = Convert.FromHexString("8B1202B96A612038727B930214D7A03213F5B9E6EFAE3318EE3B2DCE24B36AAE");
     sealed record Entry(long Offset, long Size, long Compressed, byte Type, string Name);
 
+    internal static bool HasEmbeddedBundle(Stream image) => false;
+
+    internal static void RequireSelfContained(JsonElement config) { }
+
     internal static void Verify(Stream image, PackageDigest expected, string runtimeTarget)
     {
         if (!expected.Matches(image)) { throw new PackageMismatchException("Hostw bundle differs from its verified package digest."); }
