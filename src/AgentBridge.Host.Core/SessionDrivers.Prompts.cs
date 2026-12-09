@@ -9,17 +9,19 @@ public sealed partial class SessionDriver
     // Exact-word attribution outlives the short driver arm, but never becomes indefinite
     // authority for a future identical owner prompt. It is presentation only, not a driver arm.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
-    sealed record ExpectedPrompt(long Generation, DateTimeOffset At, string? Words, string? Label);
+    // Restoring an arm changes its generation, not the identity used to cancel its send.
+    long expectedSend;
+    sealed record ExpectedPrompt(long Send, DateTimeOffset At, string? Words, string? Label);
     readonly List<ExpectedPrompt> expectedPrompts = [];
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
     readonly Dictionary<string, (bool IsAgent, string? Label)> promptAttributions = new(StringComparer.Ordinal);
 
-    void ExpectPrompt(long nextGeneration, DateTimeOffset now, string? words, string? label)
+    void ExpectPrompt(long send, DateTimeOffset now, string? words, string? label)
     {
-        expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention || p.Generation == nextGeneration || (words is null && p.Words is null));
+        expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention || p.Send == send || (words is null && p.Words is null));
         if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
-        expectedPrompts.Add(new(nextGeneration, now, words, label));
+        expectedPrompts.Add(new(send, now, words, label));
     }
 
     internal (IReadOnlyList<(string Turn, string? Label)> Attributed, (DriverKind? Kind, string? Principal) Driver, (bool IsAgent, string? Label) Sender) ObservePrompts(

@@ -140,7 +140,7 @@ public sealed partial class SessionDriver
     public DateTimeOffset? PendingAt
     {
         get { lock (gate) { return pendingAt; } }
-        set { lock (gate) { pendingAt = value; if (value is null) { expectedPrompts.RemoveAll(p => p.Generation == generation); } } }
+        set { lock (gate) { pendingAt = value; if (value is null) { expectedPrompts.RemoveAll(p => p.Send == expectedSend); } } }
     }
 
     public (DriverKind? Kind, string? Principal) Shown
@@ -193,9 +193,9 @@ public sealed partial class SessionDriver
         {
             if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
             {
-                var index = expectedPrompts.FindIndex(p => p.Generation == generation);
+                var index = expectedPrompts.FindIndex(p => p.Send == expectedSend);
                 if (index >= 0) { expectedPrompts[index] = expectedPrompts[index] with { Words = said }; }
-                else if (pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null) { ExpectPrompt(generation, at, said, armedLabel); }
+                else if (pendingAt is { } at && driver == SessionDrivers.Agent && openingPrompt is null) { ExpectPrompt(expectedSend, at, said, armedLabel); }
                 (expected, wordsToCome) = (said, false);
             }
         }
@@ -217,7 +217,7 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             if (onlyAt is { } g && generation != g) { return default; }
-            was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel);
+            was = new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel, expectedSend);
             var before = ShownLocked();
             var nextExpected = words is null ? null : Collapse(words) is { Length: > 0 } said ? said : null;
             var nextLabel = by == SessionDrivers.Agent && pending is not null ? Limits.KeepStart(label ?? agentPrincipal, Limits.UserMessageLabel) : null;
@@ -233,6 +233,7 @@ public sealed partial class SessionDriver
             openingResumed = resumed;
             openingSeen = resumed ? lastMessage : null;
             generation++;
+            expectedSend = generation;
             made = generation;
             changed = before != ShownLocked();
         }
@@ -241,7 +242,7 @@ public sealed partial class SessionDriver
     }
 
     // The driver and its arm as they are, to be put back when an arm turns out to be for nothing.
-    public readonly record struct Saved(string Driver, string? Principal, DateTimeOffset? Pending, string? Expected = null, bool WordsToCome = false, string? Label = null);
+    public readonly record struct Saved(string Driver, string? Principal, DateTimeOffset? Pending, string? Expected = null, bool WordsToCome = false, string? Label = null, long Send = 0);
 
     // Keeps a waiting arm waiting (docs/message-delivery.md, #3856): moves only its time, so the words, the principal and the label stay as they were and nothing new is granted.
     // Only the arm of that generation, and only while it is still waiting; one spent, replaced or put back is left as it is.
@@ -255,7 +256,7 @@ public sealed partial class SessionDriver
         }
     }
 
-    public Saved Save() { lock (gate) { return new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel); } }
+    public Saved Save() { lock (gate) { return new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel, expectedSend); } }
 
     // onlyAt: put back only while the arm of that generation is still waiting for its prompt; one that was
     // spent, or replaced by a later arm, is left as it is.
@@ -264,12 +265,11 @@ public sealed partial class SessionDriver
         bool changed;
         lock (gate)
         {
-            expectedPrompts.RemoveAll(p => p.Generation == (onlyAt ?? generation));
+            expectedPrompts.RemoveAll(p => p.Send == (onlyAt ?? expectedSend));
             if (onlyAt is { } g && (generation != g || pendingAt is null)) { return; }
             var before = ShownLocked();
             (awaitingAgentPrompt, awaitingLabel) = (false, null);
-            (driver, principal, pendingAt, expected, wordsToCome, armedLabel) = (saved.Driver, saved.Principal, saved.Pending, saved.Expected, saved.WordsToCome, saved.Label);
-            if (saved.Pending is not null && expectedPrompts.FindIndex(p => p.Generation == generation - 1) is >= 0 and var kept) { expectedPrompts[kept] = expectedPrompts[kept] with { Generation = generation + 1 }; }
+            (driver, principal, pendingAt, expected, wordsToCome, armedLabel, expectedSend) = (saved.Driver, saved.Principal, saved.Pending, saved.Expected, saved.WordsToCome, saved.Label, saved.Send);
             generation++;
             changed = before != ShownLocked();
         }

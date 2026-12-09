@@ -542,6 +542,37 @@ public class DriverTests
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Restoring_a_newer_send_keeps_the_older_sends_identity_until_it_succeeds_or_fails(bool olderFails)
+    {
+        using var f = new Fixture();
+        await using var source = DrivenSource(f, out var drivers, out var events);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        var driver = drivers.For(Id);
+        var older = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "older", "Older");
+        var newer = driver.ArmAgent(f.Time.GetUtcNow(), Principal, "newer", "Newer");
+        driver.Restore(newer.Before, newer.Generation);
+        driver.Expect("older");
+        if (olderFails) { driver.Restore(older.Before, older.Generation); }
+        f.Time.Advance(TimeSpan.FromMinutes(11));
+        Fixture.Append(events, Copilot.User("older", 10));
+        await source.RefreshAsync();
+        var from = olderFails ? (UserMessageFrom?)null : UserMessageFrom.Agent;
+        Assert.Equal(from, source.Get(Id)!.Activity.UserMessageFrom);
+        driver.ArmAgent(f.Time.GetUtcNow(), Principal, "delivered", "Fresh");
+        Fixture.Append(events, Copilot.User("newer", 11), Copilot.User("delivered", 12));
+        await source.RefreshAsync();
+        Assert.Equal((UserMessageFrom.Agent, "Fresh"), (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
+        var history = (await source.HistoryAsync(Id, null, 20)).Turns!;
+        Assert.Equal(from, history[1].Prompt!.From);
+        Assert.Equal(olderFails ? null : "Older", history[1].Prompt!.Label);
+        Assert.Null(history[2].Prompt!.From);
+        Assert.Equal((UserMessageFrom.Agent, "Fresh"), (history[3].Prompt!.From, history[3].Prompt!.Label));
+    }
+
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
     // is known by the same record as before: the agent's stays the agent's.
     [Fact]
