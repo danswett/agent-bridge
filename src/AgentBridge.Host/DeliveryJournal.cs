@@ -37,7 +37,9 @@ public sealed partial class DeliveryJournal : IDisposable
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile), log), HeadAnchor(diagnosticsFile), time: time) { }
+            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time) =>
+        // Cut only after replay accepted every complete record: a replay refusal must leave the tail for review too.
+        CutTornTail(JournalFile(diagnosticsFile), tail, log);
 
     // HostKey has already required Windows and made this folder private.
     static IPriorityAnchor HeadAnchor(string diagnosticsFile) => OperatingSystem.IsWindows()
@@ -110,14 +112,16 @@ public sealed partial class DeliveryJournal : IDisposable
     // flushes only after the newline and Write acknowledges only after Append, so that record was never acknowledged
     // or acted on, and dropping it equals crashing just before it. Before, opening threw on it (or replayed an
     // unterminated record) and every restart failed the same way, stranding accepted traffic. Only bytes after the
-    // last newline are cut, and only once every complete line has parsed: a damaged complete line or a tail longer
-    // than one record still refuses and leaves the file as found.
-    static IEnumerable<DeliveryJournalRecord> Reservations(string file, Action<string> log)
+    // last newline are cut, and only once every complete line has parsed and replayed: a damaged complete line, a
+    // replay refusal or a tail longer than one record still refuses and leaves the file as found.
+    static IEnumerable<DeliveryJournalRecord> Reservations(string file, out JournalTail tail)
     {
+        tail = default;
         if (!File.Exists(file)) { return []; }
-        using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
         var torn = TornTail(stream);
         var complete = stream.Length - torn;
+        tail = new(stream.Length, torn);
         stream.Position = 0;
         var records = new List<DeliveryJournalRecord>();
         // Split on LF over the measured prefix only, so no byte of the cut tail is ever parsed.
@@ -139,13 +143,20 @@ public sealed partial class DeliveryJournal : IDisposable
             }
             line.Write(buffer, start, n - start);
         }
-        if (torn > 0)
-        {
-            stream.SetLength(complete);
-            stream.Flush(true);
-            log($"delivery journal torn tail dropped (bytes={torn}); every complete record is kept");
-        }
         return records;
+    }
+
+    readonly record struct JournalTail(long Length, int Torn);
+
+    static void CutTornTail(string file, JournalTail tail, Action<string> log)
+    {
+        if (tail.Torn == 0) { return; }
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        // The file was closed during replay; a different length means someone else wrote it, so cut nothing.
+        if (stream.Length != tail.Length) { throw new InvalidDataException("Delivery journal changed while it was opened; its tail is not cut."); }
+        stream.SetLength(tail.Length - tail.Torn);
+        stream.Flush(true);
+        log($"delivery journal torn tail dropped (bytes={tail.Torn}); every complete record is kept");
     }
 
     // Far above any metadata record; a longer unterminated tail is damage, not one cut append.

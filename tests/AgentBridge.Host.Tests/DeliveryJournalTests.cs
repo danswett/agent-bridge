@@ -409,6 +409,7 @@ public sealed class DeliveryJournalTests : IDisposable
     [InlineData("interior")]
     [InlineData("interior-and-torn")]
     [InlineData("oversized")]
+    [InlineData("replay-refused-and-torn")]
     public void Damage_that_is_not_one_cut_record_still_refuses_and_changes_nothing(string damage)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -421,6 +422,8 @@ public sealed class DeliveryJournalTests : IDisposable
         {
             "interior" => "{partial\n" + line,
             "interior-and-torn" => "{partial\n" + line + "{\"torn\":",
+            // Every line parses, but replay refuses the record: the tail must still be there for review.
+            "replay-refused-and-torn" => line.Replace("\"enqueued\"", "\"bogus\"", StringComparison.Ordinal) + "{\"torn\":",
             _ => line + new string('x', 64 * 1024 + 1),
         });
         var evidence = File.ReadAllBytes(file);
