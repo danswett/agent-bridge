@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -17,7 +18,51 @@ public static class SlotPreparation
         "Assets/Fonts/SlipgatesSans-OFL.txt", "Assets/Fonts/SlipgatesMono.ttc", "Assets/Fonts/SlipgatesMono-OFL.txt",
         "coreclr.dll", "hostfxr.dll", "hostpolicy.dll", "System.Private.CoreLib.dll"];
 
-    internal static void BoundArchive(Stream archive) { }
+    internal static void BoundArchive(Stream archive)
+    {
+        var tail = new byte[(int)Math.Min(archive.Length, 65557)];
+        archive.Position = archive.Length - tail.Length;
+        archive.ReadExactly(tail);
+        var end = tail.AsSpan(0, Math.Max(0, tail.Length - 18)).LastIndexOf("PK\u0005\u0006"u8);
+        if (end < 0 || tail.Length - end < 22) { throw new InvalidDataException("Missing slot archive directory."); }
+        long directory = BinaryPrimitives.ReadUInt32LittleEndian(tail.AsSpan(end + 16));
+        long entries = BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(end + 10));
+        using var reader = new BinaryReader(archive, System.Text.Encoding.UTF8, leaveOpen: true);
+        if (directory == uint.MaxValue || entries == ushort.MaxValue
+            || BinaryPrimitives.ReadUInt16LittleEndian(tail.AsSpan(end + 4)) == ushort.MaxValue)
+        {
+            var locator = archive.Length - tail.Length + end - 20;
+            if (locator < 0) { throw new InvalidDataException("Missing ZIP64 directory locator."); }
+            archive.Position = locator;
+            if (reader.ReadUInt32() != 0x07064b50) { throw new InvalidDataException("Invalid ZIP64 directory locator."); }
+            archive.Position += 4;
+            var zip64 = reader.ReadInt64();
+            if (zip64 < 0 || zip64 > archive.Length - 56) { throw new InvalidDataException("Invalid ZIP64 directory offset."); }
+            archive.Position = zip64;
+            if (reader.ReadUInt32() != 0x06064b50) { throw new InvalidDataException("Invalid ZIP64 directory."); }
+            archive.Position = zip64 + 32;
+            entries = reader.ReadInt64();
+            archive.Position += 8;
+            directory = reader.ReadInt64();
+        }
+        if (entries < 0 || entries > 10000) { throw new InvalidDataException("Slot archive exceeds the entry limit."); }
+        if (directory < 0 || directory > archive.Length - 4) { throw new InvalidDataException("Invalid slot archive directory offset."); }
+        archive.Position = directory;
+        // Bound actual headers and variable metadata before ZipArchive materializes them; footer totals are untrusted.
+        for (var count = 0; archive.Position <= archive.Length - 46 && reader.ReadUInt32() == 0x02014b50; count++)
+        {
+            if (count >= 10000) { throw new InvalidDataException("Slot archive exceeds the entry limit."); }
+            archive.Position += 24;
+            var skip = reader.ReadUInt16() + reader.ReadUInt16() + reader.ReadUInt16() + 12;
+            if (archive.Position > archive.Length - skip) { throw new InvalidDataException("Truncated slot archive directory."); }
+            archive.Position += skip;
+            if (archive.Position - directory > 4 * 1024 * 1024) { throw new InvalidDataException("Slot archive exceeds the directory byte limit."); }
+        }
+        archive.Position = 0;
+    }
+
+    static PayloadStream Metadata(ZipArchiveEntry entry) => entry.Length <= 4 * 1024 * 1024 ? new(entry)
+        : throw new InvalidDataException("Slot metadata exceeds the size limit.");
 
     internal static (Dictionary<string, ZipArchiveEntry> Files, string Identity) Payload(
         ZipArchive zip, string version, Func<string, string?> releaseIdentity)

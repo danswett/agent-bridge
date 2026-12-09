@@ -14,9 +14,49 @@ internal static class HostwBundle
     static readonly byte[] Signature = Convert.FromHexString("8B1202B96A612038727B930214D7A03213F5B9E6EFAE3318EE3B2DCE24B36AAE");
     sealed record Entry(long Offset, long Size, long Compressed, byte Type, string Name);
 
-    internal static bool HasEmbeddedBundle(Stream image) => false;
+    internal static bool HasEmbeddedBundle(Stream image)
+    {
+        Span<byte> window = stackalloc byte[8192];
+        int retained = 0, read;
+        while ((read = image.Read(window[retained..])) != 0)
+        {
+            var bytes = window[..(retained + read)];
+            for (var start = 8; start <= bytes.Length - Signature.Length;)
+            {
+                var at = bytes[start..].IndexOf(Signature);
+                if (at < 0) break;
+                at += start;
+                if (BinaryPrimitives.ReadInt64LittleEndian(bytes[(at - 8)..]) != 0) return true;
+                start = at + 1;
+            }
+            retained = Math.Min(8 + Signature.Length - 1, bytes.Length);
+            bytes[^retained..].CopyTo(window);
+        }
+        return false;
+    }
 
-    internal static void RequireSelfContained(JsonElement config) { }
+    internal static void RequireSelfContained(JsonElement config)
+    {
+        HashSet<string> names = new(StringComparer.Ordinal);
+        if (config.ValueKind != JsonValueKind.Object || !config.TryGetProperty("runtimeOptions", out var options) || options.ValueKind != JsonValueKind.Object
+            || options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
+            || !options.TryGetProperty("includedFrameworks", out var frameworks) || frameworks.ValueKind != JsonValueKind.Array
+            || !frameworks.EnumerateArray().All(f => f.ValueKind == JsonValueKind.Object
+                && f.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(n.GetString()) && !n.GetString()!.Contains('\0') && names.Add(n.GetString()!)
+                && f.TryGetProperty("version", out var v) && v.ValueKind == JsonValueKind.String && Version.TryParse(v.GetString()?.Split('-', '+')[0], out var parsed) && parsed.Build >= 0 && parsed.Revision < 0
+                && System.Text.RegularExpressions.Regex.IsMatch(v.GetString()!, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z", System.Text.RegularExpressions.RegexOptions.NonBacktracking))
+            || options.TryGetProperty("additionalProbingPaths", out var probing) && probing.ValueKind != JsonValueKind.String
+                && (probing.ValueKind != JsonValueKind.Array || !probing.EnumerateArray().All(p => p.ValueKind == JsonValueKind.String))
+            || options.TryGetProperty("rollForward", out var roll) && (roll.ValueKind != JsonValueKind.String
+                || !new[] { "Disable", "LatestPatch", "Minor", "LatestMinor", "Major", "LatestMajor" }.Contains(roll.GetString(), StringComparer.OrdinalIgnoreCase)
+                || options.TryGetProperty("applyPatches", out _) || options.TryGetProperty("rollForwardOnNoCandidateFx", out _))
+            || options.TryGetProperty("applyPatches", out var patches) && patches.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || options.TryGetProperty("rollForwardOnNoCandidateFx", out var legacy) && (legacy.ValueKind != JsonValueKind.Number || !legacy.TryGetInt32(out _))
+            || options.TryGetProperty("configProperties", out var properties) && properties.ValueKind != JsonValueKind.Object
+            || options.TryGetProperty("tfm", out var tfm) && tfm.ValueKind != JsonValueKind.String
+            || !names.Contains("Microsoft.NETCore.App"))
+        { throw new InvalidDataException("Runtime configuration is not self-contained."); }
+    }
 
     internal static void Verify(Stream image, PackageDigest expected, string runtimeTarget)
     {
@@ -149,10 +189,7 @@ internal static class HostwBundle
         if (deps.GetProperty("runtimeTarget").GetProperty("name").GetString() != runtimeTarget) { throw Bad("Embedded runtime target differs from the package."); }
         // The SDK's embedded deps defines native closure; static apphost components have no separate entry.
         foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps, runtimeTarget)) { Require(name, type); }
-        var options = documents[4].GetProperty("runtimeOptions");
-        if (options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
-            || !options.GetProperty("includedFrameworks").EnumerateArray().Any(f => f.GetProperty("name").GetString() == "Microsoft.NETCore.App"))
-        { throw Bad("Hostw bundle is not self-contained."); }
+        RequireSelfContained(documents[4]);
     }
 
     static InvalidDataException Bad(string message) => new("Hostw bundle: " + message);
