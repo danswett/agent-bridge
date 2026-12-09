@@ -1,5 +1,5 @@
-using System.Text;
 using System.Text.RegularExpressions;
+using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
@@ -26,7 +26,7 @@ internal static partial class LaunchExitDiagnostics
         output = OrphanPrivateKeyEnd.Replace(output, m => new string('\0', m.Length));
         output = UrlCredentials().Replace(output, m => m.Groups[1].Value + new string('\0', m.Length - m.Groups[1].Length - 1) + "@");
         foreach (Match m in SensitiveRows.Matches(output).Concat(Sensitive.Matches(Glued.Replace(output, "\u2028")))) { Array.Fill(hidden, true, m.Index, m.Length); } // A one-word row after a hard break continues a token.
-        foreach (Match m in JwtCandidate.Matches(Glued.Replace(output, "\u2028")).Where(m => JwtHeader(m.Groups["h"].Value))) { Array.Fill(hidden, true, m.Groups["j"].Index, m.Groups["j"].Length); } // JSON whitespace changes a JWT header's prefix (eyA, ewo, IHs), so decode it.
+        foreach (Match m in JwtCandidate.Matches(Glued.Replace(output, "\u2028").Replace("\u2029\u2029", "\n\n", StringComparison.Ordinal).Replace("\u2029\u2028", "\n\u2028", StringComparison.Ordinal))) { Array.Fill(hidden, true, m.Groups["j"].Index, m.Groups["j"].Length); }
         foreach (var m in privateOutput.Words.Where(word => word.Length >= 3).Distinct(StringComparer.OrdinalIgnoreCase)
             .SelectMany(word => Regex.Matches(output, Wrapped(word), Ignore)).Concat(Words.Matches(output).Where(m =>
                 privateOutput.Words.Concat(privateOutput.Values).Any(word => word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)))))
@@ -34,11 +34,7 @@ internal static partial class LaunchExitDiagnostics
         output = Regex.Replace(string.Concat(output.Select((c, i) => hidden[i] ? '\0' : c)), "\0+", "[redacted]");
         output = output.Replace("\u2028", "", StringComparison.Ordinal).Replace('\u2029', '\n');
         output = string.Join('\n', output.Split('\n').TakeLast(MaxLines));
-        // Cut only complete UTF-8 scalars, keeping the final error rather than a banner.
-        var runes = output.EnumerateRunes().ToArray();
-        int bytes = 0, first = runes.Length;
-        while (first > 0 && bytes + runes[first - 1].Utf8SequenceLength <= MaxBytes) { bytes += runes[--first].Utf8SequenceLength; }
-        output = string.Concat(runes.Skip(first).Select(r => r.ToString()));
+        output = Limits.KeepEnd(output, MaxBytes).Text!;
         return $"exit code {exit.Code?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unavailable"}; console stdout/stderr:\n{output}";
     }
     static readonly Regex Words = new(@"[^\W_]+", RegexOptions.CultureInvariant), Assignments = new(@"((?:""(?:\\.|[^""\\])*""|'[^']*'|[^=:\s{}.,""']+)(?:\.(?:""(?:\\.|[^""\\])*""|'[^']*'|[^=:\s{}.,""']+))*)\s*[=:]\s*(?=(""""""(?:\\[\s\S]|[^\\])*?""""""|'''[\s\S]*?'''|""(?:\\.|[^""\\])*""|'[^']*'|[^,}]*))", RegexOptions.CultureInvariant), Glued = new(@"[\n\u2029](?=\S+(?:[\n\u2028\u2029]|$))", RegexOptions.CultureInvariant);
@@ -53,14 +49,9 @@ internal static partial class LaunchExitDiagnostics
     // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
     static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
         RegexOptions.Multiline | Ignore);
-    const string Segment = @"[A-Za-z0-9_-](?:" + Row + @"[A-Za-z0-9_-])*", Dot = @"[\n\u2028\u2029]*\.[\n\u2028\u2029]*";
-    static readonly Regex JwtCandidate = new(@"(?<![A-Za-z0-9_-])(?=(?<j>(?<h>" + Segment + ")(?:" + Dot + "(?:" + Segment + ")?){2,4}))", RegexOptions.CultureInvariant); // Overlapping: a rejected "failed." must not hide a following JWT.
-    // Candidates also start after each row marker (a wrap can glue text onto the header), so only a header whose first bytes open a JSON object is fully parsed.
-    static bool JwtHeader(string header)
-    {
-        try { var text = Regex.Replace(header, @"[\n\u2028\u2029]", ""); return System.Buffers.Text.Base64Url.DecodeFromChars(text.AsSpan(0, Math.Min(4, text.Length))).SkipWhile(b => b is 9 or 10 or 13 or 32).Take(1).All(b => b == '{') && System.Text.Json.Nodes.JsonNode.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(text)) is System.Text.Json.Nodes.JsonObject; }
-        catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or ArgumentException) { return false; }
-    }
+    // Mask JSON-opening byte pairs conservatively; consume entire chains with linear work across wraps.
+    const string JwtRow = @"[\u2028\u2029]*", Segment = @"[A-Za-z0-9_-](?:" + JwtRow + @"[A-Za-z0-9_-])*", Dot = @"[\n\u2028\u2029]*\.[\n\u2028\u2029]*";
+    static readonly Regex JwtCandidate = new(@"(?:^|[^A-Za-z0-9_-])(?<j>(?:" + string.Join('|', new[] { "Cg[k-r0-3]", "CQ[k-r0-3]", "DQ[k-r0-3]", "IA[k-r0-3]", "ew[k-r0-3]", "Ci[A-D]", "CS[A-D]", "DS[A-D]", "IC[A-D]", "Cn[s-v]", "CX[s-v]", "DX[s-v]", "IH[s-v]", "e3[0-3]", "ey[A-DI-L]" }.Select(prefix => prefix[0] + JwtRow + prefix[1] + JwtRow + prefix[2..])) + @")(?:" + JwtRow + @"[A-Za-z0-9_-])*(?:" + Dot + "(?:" + Segment + ")?){2,})", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n\u2028\u2029]*[a-z0-9+.-]){0,31}[\r\n\u2028\u2029]*:[\r\n\u2028\u2029]*/[\r\n\u2028\u2029]*/)(?:[^\s/?#]|[\r\n\u2028\u2029])*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UrlCredentials();
     [GeneratedRegex(@"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")]
