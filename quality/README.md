@@ -1416,7 +1416,9 @@ the runner account, so a colocated job's compiler is not stopped. The cache-poli
 that alternative only for planning's simple, unquoted SDK command lines with `--disable-build-servers`
 before any application arguments on every build entrypoint. Shell execution syntax is rejected across
 the whole line, including after the application-argument separator; plain variable arguments such as
-`$cfg` remain allowed there. Other reused jobs still require final cleanup.
+`$cfg` remain allowed there. Unclassified or indirect `dotnet` calls require cleanup;
+only literal prebuilt Quality DLL calls with simple arguments are exempt from SDK flag validation.
+Other reused jobs still require final cleanup.
 
 * **The routing guard is required** (the repository is public and the runners persist). A job takes `ab-ci` only for a
   `push` or a pull request whose head is this repository:

@@ -35,8 +35,10 @@ static partial class CachePolicy
 
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
-    [GeneratedRegex(@"\bdotnet(?:\.exe)?['""]?\s+(?:(?:build|run|test|publish|pack|restore|clean|msbuild)(?:\s|$)|-|[`\\]\s*$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex BuildCommand();
+    [GeneratedRegex(@"\bdotnet(?:\.exe)?['""]?\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DotnetCommand();
+    [GeneratedRegex(@"\Adotnet tools/AgentBridge\.Quality/bin/Release/net10\.0/agent-bridge-quality\.dll (?:check|silent-revert|plan)(?:\s+(?:[A-Za-z0-9_./:@^$=,-]+|""[A-Za-z0-9_./:@^$=,-]+""))*\z")]
+    private static partial Regex PrebuiltQualityCommand();
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
     {
@@ -95,9 +97,11 @@ static partial class CachePolicy
     // Bare application variables such as $cfg are data; substitutions and member expressions are not.
     static bool DisablesBuildServers(IEnumerable<YamlMappingNode> steps)
     {
-        var commands = steps.SelectMany(s => Run(s).Split('\n')).Where(line => BuildCommand().IsMatch(line)).ToList();
+        var commands = steps.SelectMany(s => Run(s).Split('\n')).Where(line => DotnetCommand().IsMatch(line)).ToList();
         return commands.Count > 0 && commands.All(line =>
         {
+            // Only literal prebuilt tool calls bypass SDK flag validation; indirect commands fail closed.
+            if (PrebuiltQualityCommand().IsMatch(line.Trim())) { return true; }
             var sdk = Regex.Split(line, @"\s--\s")[0].Trim();
             return Regex.IsMatch(sdk, @"\Adotnet (?:build|run|test|publish|pack|restore|clean)\s")
                 && !line.Any(c => c is '#' or ';' or '&' or '|' or '`' or '\'' or '"' or '(' or ')')

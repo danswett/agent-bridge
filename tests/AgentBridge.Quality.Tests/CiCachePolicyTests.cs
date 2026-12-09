@@ -170,7 +170,10 @@ public sealed class CiCachePolicyTests
     public void Planning_can_disable_build_servers_without_stopping_colocated_jobs()
     {
         var steps = PerJob + "\n      - run: dotnet run --project tools/bootstrap --disable-build-servers -- config --out $cfg\n"
-            + "      - run: dotnet build tools/quality --disable-build-servers\n";
+            + "      - run: dotnet build tools/quality --disable-build-servers\n"
+            + "      - run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check\n"
+            + "      - run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --base $env:BASE @compare\n"
+            + "      - run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --pr \"$PR\" --head HEAD\n";
         Assert.Empty(Check(Ci("plan", steps, Guarded)));
         foreach (var command in new[] { "run --project tools/bootstrap", "build tools/quality" })
             Assert.Contains(Check(Ci("plan", steps.Replace(command + " --disable-build-servers", command, StringComparison.Ordinal), Guarded)),
@@ -190,6 +193,11 @@ public sealed class CiCachePolicyTests
     [InlineData("dotnet -d build x")]
     [InlineData("dotnet `\nbuild x")]
     [InlineData("dotnet \\\nbuild x")]
+    [InlineData("dotnet @buildArgs")]
+    [InlineData("dotnet $cmd")]
+    [InlineData("dotnet $tool plan")]
+    [InlineData("dotnet workload restore")]
+    [InlineData("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan; dotnet @buildArgs")]
     public void Every_planning_build_must_be_recognized_even_beside_a_flagged_command(string command)
     {
         var steps = PerJob + "\n      - run: dotnet build bootstrap --disable-build-servers\n"

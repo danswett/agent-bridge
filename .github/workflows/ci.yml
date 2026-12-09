@@ -324,23 +324,22 @@ jobs:
           JOBS: product ha-integration app app-installer light
         run: |
           $ErrorActionPreference = 'Stop'
-          $tool = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
           $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
           $compare = @(if ($ring -gt 1) { '--compare-ring1' })
           if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
-            dotnet $tool plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
+            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
-            dotnet $tool plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --exclude-platform win-arm64 --jobs $jobs
+            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --exclude-platform win-arm64 --jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
-            dotnet $tool plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --jobs $jobs
+            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --jobs $jobs
           } else {
             # Unknown main base: HEAD^1 alone cannot prove earlier app changes were packaged.
             # Keep full packaging, as on a manual whole-ring run.
-            dotnet $tool plan --ring $ring --base $env:BASE --head HEAD @compare --jobs $jobs
+            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --ring $ring --base $env:BASE --head HEAD @compare --jobs $jobs
           }
           if ($LASTEXITCODE -ne 0) { throw "The native plan failed (exit $LASTEXITCODE)." }
 
