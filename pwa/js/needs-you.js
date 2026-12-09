@@ -12,6 +12,7 @@
 import { answerability, tapToAnswer } from './answers.js';
 import { parseMarkdown } from './markdown.js';
 import { delegateTitle } from './attribution.js';
+import { displayName } from './protocol.js';
 import { hasHidden, hasRightToLeft, reveal, unescapeShown, hasPowerShellLookAlikes } from './hidden-text.js';
 
 export { reveal };
@@ -212,7 +213,7 @@ export function needsYou(entries, { capabilities = () => [], nameOf = () => '', 
       questionId: q.id,
       question: q,
       kind: q.kind,
-      title: s.title || 'Untitled session',
+      title: displayName(s),
       machine: labelled ? machine : '',
       sortName: machine,
       agent: AGENT_NAME[s.agent] ?? AGENT_NAME.unknown,

@@ -34,14 +34,50 @@ public sealed class SendCommandsTests
     }
 
     [Theory]
-    [InlineData("delivered", 0)]
-    [InlineData("refused", 1)]
-    [InlineData("off", 1)]
-    [InlineData("undeliverable", 1)]
-    [InlineData("unconfirmed", 2)]
-    [InlineData("queued", 6)]
-    [InlineData("pending", 6)]
-    public async Task Session_id_resolves_then_rechecks_fresh_once_and_preserves_closed_delivery_outcomes(string outcome, int exit)
+    [InlineData("delivered", "acknowledged", 0)]
+    [InlineData("pending", "queued", 6)]
+    [InlineData("queued", "queued", 6)]
+    [InlineData("refused", "refused", 1)]
+    [InlineData("off", "refused", 1)]
+    [InlineData("undeliverable", "refused", 1)]
+    [InlineData("unconfirmed", "unconfirmed", 2)]
+    [InlineData("discarded", "unconfirmed", 2)]
+    public async Task Cli_reports_one_of_four_outcomes_with_its_own_exit_and_never_resends_a_settled_result(
+        string hostOutcome, string outcome, int exit)
+    {
+        var request = Guid.NewGuid().ToString("D");
+        var correlation = Guid.NewGuid();
+        foreach (var args in new[] { Normal, new[] { "send", "--session-id", FullId, "--text", "hello" } })
+        {
+            var sends = 0;
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(exit, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, _) =>
+            {
+                if (op == FleetList.FindOp) { return Task.FromResult(Found(sessionId: FullId)); }
+                if (op == LiteAgentSend.Op) { sends++; }
+                return Task.FromResult(JsonSerializer.SerializeToElement(
+                    new LiteSendReply(hostOutcome, "host-code", request, correlation), ProtocolJson.Options));
+            }, busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry")));
+            var reply = SingleReply(output);
+            Assert.Equal(outcome, reply.GetProperty("outcome").GetString());
+            Assert.Equal(request, reply.GetProperty("request").GetString());
+            Assert.Equal(correlation.ToString("D"), reply.GetProperty("correlation").GetString());
+            Assert.Equal(hostOutcome == "discarded" ? null : "host-code",
+                reply.TryGetProperty("code", out var code) ? code.GetString() : null);
+            Assert.Equal(1, sends);
+        }
+    }
+
+    [Theory]
+    [InlineData("delivered", "acknowledged", 0)]
+    [InlineData("refused", "refused", 1)]
+    [InlineData("off", "refused", 1)]
+    [InlineData("undeliverable", "refused", 1)]
+    [InlineData("unconfirmed", "unconfirmed", 2)]
+    [InlineData("queued", "queued", 6)]
+    [InlineData("pending", "queued", 6)]
+    public async Task Session_id_resolves_then_rechecks_fresh_once_and_reports_the_cli_outcome(string outcome, string reported, int exit)
     {
         var calls = new List<string>();
         var finds = 0;
@@ -70,7 +106,7 @@ public sealed class SendCommandsTests
                 outcome == "off" ? "" : Guid.NewGuid().ToString("D")), ProtocolJson.Options));
         }, new StringReader(text)));
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, "fleet.find", "fleet.find", LiteAgentSend.Op }, calls);
-        Assert.Equal(outcome, SingleReply(output).GetProperty("outcome").GetString());
+        Assert.Equal(reported, SingleReply(output).GetProperty("outcome").GetString());
     }
 
     // S12b (#5658): --expects-reply needs the addressee's full session id, passes it to the host and reports the host's marker id.
@@ -99,7 +135,7 @@ public sealed class SendCommandsTests
         }));
         var reply = SingleReply(output);
         // A send that may have left with no marker came from a host without --expects-reply: never report it as handled.
-        Assert.Equal(exit == 2 ? "unconfirmed" : outcome, reply.GetProperty("outcome").GetString());
+        Assert.Equal(exit == 2 ? "unconfirmed" : outcome == "delivered" ? "acknowledged" : outcome, reply.GetProperty("outcome").GetString());
         Assert.Equal(correlation?.ToString("D"), reply.TryGetProperty("correlation", out var id) ? id.GetString() : null);
     }
 
@@ -167,7 +203,7 @@ public sealed class SendCommandsTests
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), correlation), ProtocolJson.Options));
         }));
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, "fleet.find", "fleet.find", LiteAgentSend.Op }, calls);
-        Assert.Equal(("delivered", correlation.ToString("D")), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("correlation").GetString()));
+        Assert.Equal(("acknowledged", correlation.ToString("D")), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("correlation").GetString()));
     }
 
     [Fact]
@@ -185,7 +221,7 @@ public sealed class SendCommandsTests
 
     [Theory]
     [InlineData(1, "send", "--session-id", FullId, "--expects-reply", "--expects-reply", "--text", "hi")]
-    [InlineData(2, "send", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--expects-reply", "--text", "hi")]
+    [InlineData(1, "send", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--expects-reply", "--text", "hi")]
     public async Task Expects_reply_without_one_session_id_refuses_before_sending(int exit, params string[] args)
     {
         using var output = new StringWriter();
@@ -257,7 +293,7 @@ public sealed class SendCommandsTests
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
         }, new StringReader("hello")));
         Assert.Equal(2, finds);
-        Assert.Equal("delivered", SingleReply(output).GetProperty("outcome").GetString());
+        Assert.Equal("acknowledged", SingleReply(output).GetProperty("outcome").GetString());
     }
 
     // The fence uses what hosts really publish: FleetPublisher's startedAt, read back by FleetList.Parse and projected by fleet.find.
@@ -297,7 +333,7 @@ public sealed class SendCommandsTests
         Assert.Equal(2, finds);
         Assert.Equal(resumed ? 1 : 0, exit);
         Assert.Equal(resumed ? 0 : 1, sends);
-        Assert.Equal(resumed ? "targetChanged" : "delivered", SingleReply(output).GetProperty(resumed ? "code" : "outcome").GetString());
+        Assert.Equal(resumed ? "targetChanged" : "acknowledged", SingleReply(output).GetProperty(resumed ? "code" : "outcome").GetString());
     }
 
     [Theory]
@@ -542,7 +578,7 @@ public sealed class SendCommandsTests
     {
         var run = await DeliveryTimeRun(withTime: false);
         Assert.Equal(0, run.Exit);
-        Assert.Equal("delivered", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("acknowledged", run.Reply.GetProperty("outcome").GetString());
         Assert.False(run.Reply.TryGetProperty("at", out _));
     }
 
@@ -556,15 +592,15 @@ public sealed class SendCommandsTests
     }
 
     [Theory]
-    [InlineData("pending")]
-    [InlineData("queued")]
-    [InlineData("unconfirmed")]
-    [InlineData("refused")]
-    public async Task Non_delivered_acknowledgements_never_claim_delivery_time(string status)
+    [InlineData("pending", "queued")]
+    [InlineData("queued", "queued")]
+    [InlineData("unconfirmed", "unconfirmed")]
+    [InlineData("refused", "refused")]
+    public async Task Non_delivered_acknowledgements_never_claim_delivery_time(string status, string outcome)
     {
         var run = await DeliveryTimeRun(status: status);
         Assert.False(JsonSerializer.SerializeToElement(run.Outcome, ProtocolJson.Options).TryGetProperty("at", out _));
-        Assert.Equal(status, run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal(outcome, run.Reply.GetProperty("outcome").GetString());
         Assert.False(run.Reply.TryGetProperty("at", out _));
     }
 
@@ -658,7 +694,8 @@ public sealed class SendCommandsTests
             Assert.Equal(byId
                 ? new[] { Ops.Hello, AgentProtocol.Hello, FleetList.FindOp, FleetList.FindOp, LiteAgentSend.Op }
                 : new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
-            Assert.Equal(JsonSerializer.Serialize(receipt, ProtocolJson.Options), SingleReply(output).GetRawText());
+            var reported = receipt with { Outcome = outcome == "delivered" ? "acknowledged" : "queued" };
+            Assert.Equal(JsonSerializer.Serialize(reported, ProtocolJson.Options), SingleReply(output).GetRawText());
             Assert.Equal("", error.ToString());
         }
         Assert.Equal(new[] { first, first, next }, sends);
@@ -677,7 +714,7 @@ public sealed class SendCommandsTests
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        Assert.Equal(2, await SendCommands.RunAsync([.. Normal, .. tail], "unused", output, error,
+        Assert.Equal(1, await SendCommands.RunAsync([.. Normal, .. tail], "unused", output, error,
             "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
         Assert.Equal("invalidArgument", SingleReply(output).GetProperty("code").GetString());
     }
@@ -760,14 +797,14 @@ public sealed class SendCommandsTests
     }
 
     [Theory]
-    [InlineData(false, "delivered", 0)]
-    [InlineData(true, "pending", 6)]
-    [InlineData(true, "queued", 6)]
-    [InlineData(true, "unconfirmed", 2)]
-    [InlineData(true, "refused", 1)]
-    [InlineData(false, "off", 1)]
-    [InlineData(false, "undeliverable", 1)]
-    public async Task Send_authenticates_then_forwards_priority_without_claiming_delivery(bool urgent, string outcome, int exit)
+    [InlineData(false, "delivered", "acknowledged", 0)]
+    [InlineData(true, "pending", "queued", 6)]
+    [InlineData(true, "queued", "queued", 6)]
+    [InlineData(true, "unconfirmed", "unconfirmed", 2)]
+    [InlineData(true, "refused", "refused", 1)]
+    [InlineData(false, "off", "refused", 1)]
+    [InlineData(false, "undeliverable", "refused", 1)]
+    public async Task Send_authenticates_then_forwards_priority_without_claiming_delivery(bool urgent, string outcome, string reported, int exit)
     {
         var calls = new List<string>();
         using var output = new StringWriter();
@@ -789,7 +826,7 @@ public sealed class SendCommandsTests
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
         Assert.DoesNotContain("fixture-only", output + error.ToString());
         using var reply = JsonDocument.Parse(output.ToString());
-        Assert.Equal(outcome, reply.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(reported, reply.RootElement.GetProperty("outcome").GetString());
         Assert.Equal("public-code-fixture", reply.RootElement.GetProperty("code").GetString());
     }
 
@@ -798,7 +835,7 @@ public sealed class SendCommandsTests
     [InlineData(true, null)]
     [InlineData(false, "private-discard-reason-fixture")]
     [InlineData(true, "private-discard-reason-fixture")]
-    public async Task Discarded_is_terminal_json_without_private_code_or_another_send(bool urgent, string? code)
+    public async Task Discarded_reports_unconfirmed_without_private_code_or_another_send(bool urgent, string? code)
     {
         var request = Guid.NewGuid().ToString("D").ToUpperInvariant();
         var calls = new List<string>();
@@ -829,7 +866,7 @@ public sealed class SendCommandsTests
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LiteAgentSend.Op }, calls);
         Assert.NotEmpty(output.ToString());
         using var reply = JsonDocument.Parse(output.ToString());
-        Assert.Equal("discarded", reply.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal("unconfirmed", reply.RootElement.GetProperty("outcome").GetString());
         Assert.Equal(request, reply.RootElement.GetProperty("request").GetString());
         Assert.True(!reply.RootElement.TryGetProperty("code", out var emittedCode) || emittedCode.ValueKind == JsonValueKind.Null);
         Assert.Equal("", error.ToString());
@@ -875,7 +912,7 @@ public sealed class SendCommandsTests
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        Assert.Equal(2, await SendCommands.RunAsync(Normal.Concat(tail).ToArray(), "unused", output, error,
+        Assert.Equal(1, await SendCommands.RunAsync(Normal.Concat(tail).ToArray(), "unused", output, error,
             "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
     }
 
@@ -922,7 +959,7 @@ public sealed class SendCommandsTests
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        Assert.Equal(2, await SendCommands.RunAsync(Normal[..^2].Concat(options).ToArray(), "unused", output, error,
+        Assert.Equal(1, await SendCommands.RunAsync(Normal[..^2].Concat(options).ToArray(), "unused", output, error,
             "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
     }
 
@@ -938,7 +975,7 @@ public sealed class SendCommandsTests
 
     [Theory]
     [InlineData(256, 0)]
-    [InlineData(257, 2)]
+    [InlineData(257, 1)]
     public async Task Urgent_reason_obeys_the_journal_bound(int length, int expected)
     {
         using var output = new StringWriter();
@@ -1034,7 +1071,7 @@ public sealed class SendCommandsTests
             using var input = new StringReader(text);
             using var output = new StringWriter();
             using var error = new StringWriter();
-            Assert.Equal(byId ? 1 : 2, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only",
+            Assert.Equal(1, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only",
                 (_, _) => throw new Xunit.Sdk.XunitException("must not connect"), input));
             var reply = SingleReply(output);
             Assert.Equal("refused", reply.GetProperty("outcome").GetString());
@@ -1067,18 +1104,18 @@ public sealed class SendCommandsTests
         $"refused: fleet.find sessionId {JsonSerializer.Serialize(id)} is unknown, stale or offline";
 
     [Theory]
-    [InlineData("0123456789abcdef", "delivered", 0, true)]
-    [InlineData("0123456789abcdef", "delivered", 0, false)]
-    [InlineData("agent_bridge_0123456789abcdef", "queued", 6, true)]
-    [InlineData("01234567-89ab-cdef-0123-456789abcdef", "pending", 6, true)]
-    [InlineData("0123456789abcdef", "unconfirmed", 2, true)]
-    [InlineData("0123456789abcdef", "discarded", 2, true)]
-    [InlineData("0123456789abcdef", "lost", 2, true)]
-    [InlineData("0123456789abcdef", "future", 2, true)]
-    [InlineData("0123456789abcdef", "refused", 1, true)]
-    [InlineData("0123456789abcdef", "off", 1, true)]
-    [InlineData("0123456789abcdef", "undeliverable", 1, true)]
-    public async Task A_transient_lookup_retries_the_same_selector_then_sends_only_once(string id, string outcome, int exit, bool pinned)
+    [InlineData("0123456789abcdef", "delivered", "acknowledged", 0, true)]
+    [InlineData("0123456789abcdef", "delivered", "acknowledged", 0, false)]
+    [InlineData("agent_bridge_0123456789abcdef", "queued", "queued", 6, true)]
+    [InlineData("01234567-89ab-cdef-0123-456789abcdef", "pending", "queued", 6, true)]
+    [InlineData("0123456789abcdef", "unconfirmed", "unconfirmed", 2, true)]
+    [InlineData("0123456789abcdef", "discarded", "unconfirmed", 2, true)]
+    [InlineData("0123456789abcdef", "lost", "unconfirmed", 2, true)]
+    [InlineData("0123456789abcdef", "future", "unconfirmed", 2, true)]
+    [InlineData("0123456789abcdef", "refused", "refused", 1, true)]
+    [InlineData("0123456789abcdef", "off", "refused", 1, true)]
+    [InlineData("0123456789abcdef", "undeliverable", "refused", 1, true)]
+    public async Task A_transient_lookup_retries_the_same_selector_then_sends_only_once(string id, string outcome, string reported, int exit, bool pinned)
     {
         var calls = new List<string>();
         var finds = 0;
@@ -1123,7 +1160,7 @@ public sealed class SendCommandsTests
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, "fleet.find", "fleet.find", "fleet.find", LiteAgentSend.Op }, calls);
         Assert.Equal(1, delays);
         var reply = SingleReply(output);
-        Assert.Equal(outcome is "lost" or "future" ? "unconfirmed" : outcome, reply.GetProperty("outcome").GetString());
+        Assert.Equal(reported, reply.GetProperty("outcome").GetString());
         Assert.DoesNotContain("private transport detail", output + error.ToString());
         if (outcome == "discarded") { Assert.False(reply.TryGetProperty("code", out var code) && code.ValueKind != JsonValueKind.Null); }
     }
@@ -1282,7 +1319,7 @@ public sealed class SendCommandsTests
         Assert.InRange(first, before, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         Assert.All(run.Sends.Skip(1), s => Assert.Equal(first, s.GetProperty("sentAt").GetInt64()));
         Assert.All(run.Sends, s => Assert.Equal("hello", s.GetProperty("text").GetString()));
-        Assert.Equal(outcome == "lost" ? "unconfirmed" : outcome, run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal(outcome switch { "lost" => "unconfirmed", "delivered" => "acknowledged", _ => outcome }, run.Reply.GetProperty("outcome").GetString());
         Assert.DoesNotContain("private transport detail", run.Error);
     }
 
@@ -1306,14 +1343,14 @@ public sealed class SendCommandsTests
         Assert.Equal(3, finds);
         Assert.Equal(resumed ? 1 : 0, exit);
         Assert.Equal(resumed ? 1 : 2, sends);
-        Assert.Equal(resumed ? "targetChanged" : "delivered", SingleReply(output).GetProperty(resumed ? "code" : "outcome").GetString());
+        Assert.Equal(resumed ? "targetChanged" : "acknowledged", SingleReply(output).GetProperty(resumed ? "code" : "outcome").GetString());
     }
 
     [Fact]
-    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_exit_8()
+    public async Task Four_vouched_busy_refusals_end_as_busyExhausted_with_the_refused_exit()
     {
         var run = await Busy(Enumerable.Repeat(Vouched, 4).ToArray());
-        Assert.Equal(8, run.Exit);
+        Assert.Equal(1, run.Exit);
         Assert.Equal(4, run.Sends.Count);
         Assert.Equal(new[] { 30, 90, 180 }.Select(s => TimeSpan.FromSeconds(s)), run.Delays);
         Assert.Equal("refused", run.Reply.GetProperty("outcome").GetString());
