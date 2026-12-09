@@ -258,6 +258,39 @@ public class DeviceRosterTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reserved_ancestry_survives_legacy_reads_and_writes_with_the_hosts_protocol_state(bool enforce)
+    {
+        var (w, store, roster, parent, _) = await FullOrdinaryLog(child: true);
+        var ancestor = Sized(w.Add("ancestor", "H", "N", "+F"), parent, Entry.MaxBytes);
+        var template = w.Remove("remove", "G", "+H", "+F", keep: ["+F"]);
+        var body = System.Text.Json.Nodes.JsonNode.Parse(template.Body)!;
+        body["keep"] = RosterFixture.Hashes([w.Entry("+F").Hash, ancestor.Hash]);
+        var removal = Sized(new Signed("remove", RosterFixture.Bytes(body), World.Keys("G").Sign, null, null, null), ancestor, Entry.MaxRemoveBytes);
+        Assert.All((await roster.AppendAsync(w.AccountId, [ancestor.Canonical(), removal.Canonical()]))!,
+            r => Assert.Contains(r.Verdict, new[] { "accepted", "quarantined" }));
+        if (enforce) { Assert.True(await roster.EnforceAsync(w.AccountId, w.Id("G"))); }
+        var snapshot = (await Make(w, store).GetAsync(w.AccountId))!;
+        var stored = (await store.ReadAsync(store.Names.Single(), default))!;
+        var legacy = JsonSerializer.Deserialize<LegacyStored>(stored.Body, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(snapshot.Entries, legacy.Entries);
+        foreach (var entries in new[] { snapshot.Entries, legacy.Entries })
+        {
+            var (check, verifier) = Host.HostRoster.Read(new Transport.RelayRoster(snapshot.Mode, snapshot.Generation, entries), w.AccountId, () => TimeSpan.Zero);
+            Assert.Equal(0, check.Refused);
+            Assert.False(verifier!.State.Active.ContainsKey(w.Id("H")));
+            Assert.True(verifier.State.Active.ContainsKey(w.Id("N")));
+        }
+        await store.WriteAsync(store.Names.Single(), LegacyRewrite(stored, w.AccountId), stored.ETag, default);
+        var again = Make(w, store);
+        Assert.Equal(snapshot.Entries, (await again.GetAsync(w.AccountId))!.Entries);
+        Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G")));
+        Assert.Equal(DeviceRoster.Admission.Removed, await again.AdmissionAsync(w.AccountId, w.Id("H")));
+        Assert.Equal(DeviceRoster.Admission.Approved, await again.AdmissionAsync(w.AccountId, w.Id("N")));
+    }
+
+    [Theory]
     [InlineData("outside")]
     [InlineData("kept")]
     [InlineData("self")]
