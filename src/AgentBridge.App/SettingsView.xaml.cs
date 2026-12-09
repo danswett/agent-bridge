@@ -189,11 +189,11 @@ public sealed partial class SettingsView : UserControl
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
+            Title = remove ? row.RemoveQuestion : row.ShowSetUpMcp ? $"{row.SetUpMcpName}?" : row.SetUpQuestion,
             Content = remove
                 ? "Remove only this installation's hook registrations and owned guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
                 : "Register hooks, guidance and the packaged slipgates MCP server for this CLI. MCP registration is user-wide: any session of this CLI can read local titles, latest answers, folders and questions without a token. Existing agent-bridge MCP entries migrate to slipgates; prior config is backed up first. Other settings and instructions are preserved. Copilot CLI and Agency share their setup. Restart the host yourself and start new sessions. Codex hook trust still needs your approval; nothing accepts trust automatically.",
-            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
+            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up MCP",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };

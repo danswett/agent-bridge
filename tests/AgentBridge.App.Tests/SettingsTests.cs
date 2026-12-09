@@ -787,15 +787,22 @@ public sealed partial class SettingsTests : IAsyncLifetime
         }
     }
 
-    [Fact]
-    public async Task Completed_hooks_still_offer_explicit_MCP_setup_without_claiming_hook_failure()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Completed_hooks_still_offer_explicit_MCP_setup_without_claiming_hook_failure(bool seen)
     {
         host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
-        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed)]);
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Unknown, setup: HookSetupState.Completed)
+            with { LastHookHandledAt = seen ? Make.T0 : null }]);
         var row = Assert.Single(settings.Agents);
-        Assert.Equal("Set up MCP", row.SetUpVerb);
-        Assert.True(row.CanSetUp);
-        Assert.True(row.HooksWorking);
+        Assert.Null(row.SetUpVerb);
+        Assert.False(row.CanSetUp);
+        Assert.True(row.CanSetUpMcp);
+        Assert.Equal(seen ? "Ready" : "Not tested yet", row.Status);
+        host.On(HostOps.AgentsSetup, _ => new AgentSetupResult(true, "MCP already matches", false));
+        await settings.SetUpAgentAsync("claude", registerMcp: true);
+        Assert.Equal(Tone.Ok, settings.Agents.Single().StatusTone);
     }
 
     [Fact]

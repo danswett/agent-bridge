@@ -84,7 +84,7 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
         (_, HookSetup.Incomplete) or (ReadinessState.Failed, _) => "Repair",
         (ReadinessState.Missing or ReadinessState.NeedsAction, _) => "Set up",
         (ReadinessState.Unknown, HookSetup.NotSetUp) => "Set up",
-        _ => canSetupMcp ? "Set up MCP" : null,
+        _ => null,
     };
     // Set up, with nothing to do until a new session shows the hooks work. Never "Ready": a finished
     // setup isn't evidence that hooks work (#783 D2).
@@ -109,6 +109,10 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     public bool CanSetUp => canManage && ShowSetUp;
     public string SetUpName => $"{SetUpVerb ?? "Set up"} {Label}";
     public string SetUpId => $"SetUpAgent_{Id}";
+    public bool ShowSetUpMcp => canSetupMcp && Installed && !Blocked && Setup == HookSetup.Completed && SetUpVerb is null;
+    public bool CanSetUpMcp => canManage && ShowSetUpMcp;
+    public string SetUpMcpName => $"Set up MCP for {Label}";
+    public string SetUpMcpId => $"SetUpMcpAgent_{Id}";
     // Remove undoes this profile's own setup, so it needs the owned record the host's removal starts
     // from: without one StandaloneHooks.Preflight refuses, and the refusal still asked for a restart
     // (#705 Engineering review). Not shown at all where the host would refuse it, or where it can't
