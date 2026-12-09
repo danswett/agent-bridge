@@ -801,6 +801,41 @@ test.describe('one truthful update line', () => {
     });
   }
 
+  test('machines that can take Update now share one Update all machines, which goes to each in turn and says how it went', async ({ page }) => {
+    await show(page, {});
+    await page.evaluate(async () => {
+      const { renderMachines } = await import('/js/ui/views.js');
+      const { UpdateControl, readUpdateState } = await import('/js/update.js');
+      const list = document.createElement('ul');
+      list.id = 'update-all-fixture'; list.className = 'machines';
+      document.getElementById('machines').append(list);
+      const ready = readUpdateState({ current: '0.1.0', installer: true, available: '0.2.0', checkedAt: new Date().toISOString(), phase: 'idle', canUpdateNow: true, busy: { working: 0, waiting: 0 } });
+      const states = new Map([['Workshop', ready], ['Laptop', { ...ready, phase: 'waiting', waiting: 'it waits for the update window 02:00-05:00 Pacific Time' }]]);
+      let release;
+      const first = new Promise((r) => { release = r; });
+      Object.assign(window, { releaseFirst: release, sentTo: [] });
+      const fleet = {
+        update: (id) => states.get(id) ?? null, noteUpdate: (id, s) => states.set(id, s), watch() {},
+        async call(id, op, make) { await make(new Uint8Array([4])); window.sentTo.push(id); if (id === 'Workshop') { await first; } return { outcome: 'accepted' }; },
+      };
+      const updates = new UpdateControl({ fleet, sign: async () => ({ body: 'b', by: 'y', mac: 'm' }) });
+      const draw = () => renderMachines(list, { presence: ['Workshop', 'Laptop'].map((name) => ({ id: name, name, kind: 'host' })), me: 'phone', current: 'all', onSelect() {}, updates });
+      updates.onChange(draw);
+      draw();
+    });
+    const list = page.locator('#update-all-fixture');
+    await expect(list.locator('.machine-update-now')).toHaveCount(0);
+    await expect(list.locator('[data-device-id="Laptop"] .machine-update-line')).toHaveText('Update ready \u00b7 0.2.0 \u00b7 It waits for the update window 02:00-05:00 Pacific Time.');
+    await list.getByRole('button', { name: 'Update all machines now, without waiting for the update window', exact: true }).click();
+    await expect(list.locator('[data-device-id="Laptop"] .machine-update-turn')).toHaveText('Waiting its turn in Update all machines');
+    await expect(list.locator('.machine-update-all-summary')).toHaveText('Update all machines: 1 under way, 1 waiting to go.');
+    await expect(list.locator('.machine-update-all')).toHaveAttribute('aria-disabled', 'true');
+    await page.evaluate(() => window.releaseFirst());
+    await expect.poll(() => page.evaluate(() => window.sentTo)).toEqual(['Workshop', 'Laptop']);
+    await expect(list.locator('.machine-update-all-summary')).toHaveText('Update all machines: 2 under way.');
+    await expect(list.locator('.machine-update-turn')).toHaveCount(0);
+  });
+
   for (const outcome of ['failed', 'refused']) {
     test(`a current machine with a ${outcome} limited check keeps Check now and plain retry wording`, async ({ page }) => {
       await show(page, { last: { outcome, reason: refused, at: now.toISOString() } });

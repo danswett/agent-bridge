@@ -482,6 +482,15 @@ host's own text (#826). "Bridge", never "host".
   is available again at *time*" (`updateNowAt`, in the viewer's
   local time). A read-only machine already says "View only", and offers neither. Install keeps
   its words and its wait.
+* **Update all machines** (#6365). Where two or more listed machines could take Update now, the
+  machine list has one primary **Update all machines** instead of each row's Update now: it
+  presses Update now on each of them in turn, as the person's own press (so past the update
+  window), with a busy machine's confirmation in its turn; Cancel there skips that machine.
+  Each row says how its own update goes, a machine waiting for its turn says "Waiting its turn
+  in Update all machines", and one line under the button counts the outcomes: "Update all
+  machines: *N* updated, *N* under way, *N* not updated, *N* not sent, *N* no answer, *N*
+  waiting to go" (counts of 0 left out). A row whose update waits reads "Update ready · *release*
+  · *why*", the why being `waiting` as a sentence.
 * **One press on a quiet machine** (owner): nothing working, no question or approval waiting,
   and its sessions known. No dialog.
 * **Otherwise one confirmation**, the same dialog as the confirm before a more expensive model

@@ -114,7 +114,9 @@ test('each phase reads as a line, and Install is offered only when a release is 
   assert.equal(updateLine(downloading, NOW), 'Downloading 0.5.0 (40%)\u2026');
   assert.ok(!canInstall(downloading) && underWay(downloading));
   const waiting = { ...found, phase: 'waiting', waiting: 'a session on this machine has a turn running', request: 'r1' };
-  assert.equal(updateLine(waiting, NOW), '0.5.0 installs when it can: a session on this machine has a turn running.');
+  assert.equal(updateLine(waiting, NOW), 'Update ready \u00b7 0.5.0 \u00b7 A session on this machine has a turn running.');
+  assert.equal(updateLine({ ...waiting, waiting: 'it waits for the update window 02:00-05:00 Pacific Time' }, NOW),
+    'Update ready \u00b7 0.5.0 \u00b7 It waits for the update window 02:00-05:00 Pacific Time.');
   assert.ok(underWay(waiting));
   // Waiting for idle by itself (automatic updates), asked by nobody: nothing to watch closely.
   assert.ok(!underWay({ ...waiting, request: null }));
@@ -175,7 +177,7 @@ test('Install sends one press with a request of its own, and a refusal shows on 
   await pressing;
 
   assert.deepEqual(fleet.calls, [{ id: 'a', op: 'update.install', data: { request: 'r1' } }]);
-  assert.deepEqual(control.stateOf('a'), { busy: false, asking: false, note: "Only a person's phone, browser or Windows app can ask a machine to update." });
+  assert.deepEqual(control.stateOf('a'), { busy: false, asking: false, note: "Only a person's phone, browser or Windows app can ask a machine to update.", queued: false });
 });
 
 test('an accepted press takes the state the machine answered with, and an unreachable machine says so', async () => {
@@ -523,4 +525,105 @@ test('an Update now press is signed for that machine alone, lives two minutes, a
   });
   const warned = await signUpdateNow({ key: me, deviceId, machinePublic: machine.public, release: '0.5.0', unchecked: true, request: '7d0f3a2e-1c4b-4d5e-8f60-112233445567' });
   assert.deepEqual(JSON.parse(fromUtf8.decode(fromBase64url(warned.body))).args, { now: true, release: '0.5.0', unchecked: true });
+});
+
+// ---- Update all machines (#6365) ----
+
+// a quiet, b busy (asks first), c waiting for the update window, d with nothing ready.
+function allFleet(answers = []) {
+  const fleet = nowFleet(ready, answers);
+  fleet.states.set('b', { ...ready, busy: busyTwo });
+  fleet.states.set('c', { ...ready, phase: 'waiting', waiting: 'it waits for the update window 02:00-05:00 Pacific Time' });
+  fleet.states.set('d', { ...ready, available: null, canUpdateNow: false });
+  return fleet;
+}
+
+test('Update all machines presses Update now on each machine that can take it, one at a time, window or not', async () => {
+  signs.length = 0;
+  const fleet = allFleet();
+  let n = 0;
+  const control = new UpdateControl({ fleet, newRequest: () => `r${++n}`, sign: fakeSign });
+  assert.ok(control.canUpdateAll(['a', 'b', 'c', 'd']));
+  assert.ok(!control.canUpdateAll(['a', 'd']), 'one machine alone keeps its own Update now');
+  assert.equal(control.allSummary(), null);
+  const seen = [];
+  const asked = [];
+  const run = control.updateAll(['a', 'b', 'c', 'd'], {
+    nameOf: (id) => `PC ${id}`,
+    confirm: async (sheet) => { asked.push(sheet.title); seen.push(['b', control.stateOf('b').queued, 'c', control.stateOf('c').queued]); return true; },
+  });
+  assert.ok(control.stateOf('c').queued, 'a machine waiting its turn says so');
+  assert.ok(!control.stateOf('d').queued, 'a machine with nothing to install is left out');
+  await run;
+  assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'b', 'c']);
+  assert.deepEqual(asked, ['Update PC b now?']);
+  assert.deepEqual(seen, [['b', false, 'c', true]]);
+  assert.deepEqual(signs.map((s) => [s.id, s.request]), [['a', 'r1'], ['b', 'r2'], ['c', 'r3']]);
+  assert.equal(control.allSummary(), 'Update all machines: 3 under way.');
+
+  fleet.states.set('a', { ...ready, available: null, last: { outcome: 'updated', to: '0.5.0', request: 'r1' } });
+  fleet.states.set('b', { ...ready, last: { outcome: 'refused', code: 'not-quiet', request: 'r2' } });
+  assert.equal(control.allSummary(), 'Update all machines: 1 updated, 1 under way, 1 not updated.');
+  assert.ok(control.isUpdateNow('r3'));
+
+  // A later check's result keeps what each machine's update came to.
+  fleet.states.set('a', { ...ready, available: null, last: { outcome: 'current', request: 'r9' } });
+  fleet.states.set('b', { ...ready, last: { outcome: 'current', request: 'r10' } });
+  assert.equal(control.allSummary(), 'Update all machines: 1 updated, 1 under way, 1 not updated.');
+});
+
+test('Update all machines follows its own press, not a row\'s Update now that is answered meanwhile', async () => {
+  const fleet = allFleet();
+  fleet.states.set('x', { ...ready });
+  let n = 0;
+  const control = new UpdateControl({ fleet, newRequest: () => `r${++n}`, sign: fakeSign });
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  const call = fleet.call;
+  fleet.call = async (id, op, data) => {
+    if (id === 'x') { await gate; }
+    if (id === 'a') { open(); await new Promise((r) => setTimeout(r, 0)); }
+    return call(id, op, data);
+  };
+  const row = control.pressNow('x', { machine: 'x' });
+  await control.updateAll(['a'], { nameOf: (id) => id });
+  await row;
+  assert.ok(control.isUpdateNow('r1') && control.isUpdateNow('r2'));
+  fleet.states.set('a', { ...ready, available: null, last: { outcome: 'updated', to: '0.5.0', request: 'r2' } });
+  assert.equal(control.allSummary(), 'Update all machines: 1 updated.');
+});
+
+test('Update all machines says which were not sent, refused or unanswered, and needs a person', async () => {
+  const fleet = allFleet([{ outcome: 'refused', code: 'restart-cap' }, { outcome: 'accepted' }]);
+  fleet.states.set('e', { ...ready });
+  fleet.states.set('f', { ...ready });
+  const control = new UpdateControl({ fleet, sign: fakeSign });
+  // b asks and is cancelled; f's answer never comes.
+  const failing = fleet.call;
+  fleet.call = async (id, op, data) => { if (id === 'f') { throw new Error('closed'); } return failing(id, op, data); };
+  await control.updateAll(['a', 'b', 'c', 'e', 'f'], { nameOf: (id) => id, confirm: async () => false });
+  assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'c', 'e']);
+  assert.equal(control.allSummary(), 'Update all machines: 2 under way, 1 not updated, 1 not sent, 1 no answer.');
+  assert.match(control.stateOf('a').note, /^Not updated: Update now has used its restarts/);
+
+  // No key to sign with: nothing is offered and nothing goes.
+  const unsigned = new UpdateControl({ fleet: allFleet(), sign: null });
+  assert.ok(!unsigned.canUpdateAll(['a', 'b', 'c']));
+  await unsigned.updateAll(['a', 'b', 'c'], { confirm: async () => true });
+  assert.equal(unsigned.allSummary(), null);
+});
+
+test('clearing the account ends an Update all machines run; forgetting a machine drops it', async () => {
+  const fleet = allFleet();
+  const control = new UpdateControl({ fleet, sign: fakeSign });
+  let release;
+  const run = control.updateAll(['b', 'a', 'c'], { nameOf: (id) => id, confirm: () => new Promise((r) => { release = r; }) });
+  await new Promise((r) => setTimeout(r, 0));
+  control.forget('c');
+  assert.ok(!control.stateOf('c').queued);
+  control.clear();
+  release(true);
+  await run;
+  assert.deepEqual(fleet.calls, []);
+  assert.equal(control.allSummary(), null);
 });

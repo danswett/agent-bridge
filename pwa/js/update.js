@@ -278,7 +278,7 @@ export function updateLine(s, now = Date.now()) {
       if (s.requestNow) { return `Downloading ${next}${s.progress !== null ? ` \u00b7 ${s.progress}%` : ''}`; }
       return `Downloading ${next}${s.progress !== null ? ` (${s.progress}%)` : ''}\u2026`;
     case 'installing': return s.requestNow ? RESTARTING : `Installing ${next}: its app and host restart\u2026`;
-    case 'waiting': return `${s.available ?? 'The update'} installs when it can: ${sentence(s.waiting ?? 'a session is busy')}`;
+    case 'waiting': return `Update ready \u00b7 ${next} \u00b7 ${line(s.waiting ?? 'a session is busy')}`;
     default:
       if (s.available) { return `${s.available} is available (running ${s.current ?? 'an older release'}).`; }
       // No check has finished there yet (automatic updates off, or the first one failed): nothing
@@ -390,6 +390,8 @@ export class UpdateControl {
   // policy-unreadable reopened the warning, and confirming it signed unchecked for a machine
   // already removed (#3324).
   #forgets = new Map();
+  // Update all machines (#6365): the run going or last run, or null. machines: id -> { phase, request }.
+  #all = null;
 
   // fleet: a FleetStatus (update(id), call(id, op, data), noteUpdate(id, state), watch(id)).
   // sign({ id, machineKey, release, accept, request, unchecked }): an Update now's signed command for that
@@ -406,8 +408,10 @@ export class UpdateControl {
 
   state(id) { return this.fleet.update(id); }
 
-  // { busy, asking, note } for one machine's row.
-  stateOf(id) { return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null }; }
+  // { busy, asking, note, queued } for one machine's row. queued: waiting its turn in Update all machines.
+  stateOf(id) {
+    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: this.#all?.machines.get(id)?.phase === 'queued' };
+  }
 
   // Whether this device can offer Update now at all (it has a key to sign with).
   get signs() { return typeof this.sign === 'function'; }
@@ -482,7 +486,7 @@ export class UpdateControl {
       if (!current()) { return; }
       if (result?.outcome === 'refused' && result.code === 'policy-unreadable' && !unchecked) {
         unchecked = true;
-      } else if (result?.outcome !== 'confirm') { return; }
+      } else if (result?.outcome !== 'confirm') { return result?.outcome === 'accepted' ? result.request : null; }
       busy = result.state?.busy ?? this.fleet.update(id)?.busy ?? CANT_TELL;
       ask = true;
     }
@@ -515,6 +519,7 @@ export class UpdateControl {
       if (result.state && this.fleet.update(id) === before) { this.fleet.noteUpdate(id, result.state); }
       if (result.outcome === 'accepted') {
         this.#nowRequests = [...this.#nowRequests.slice(-31), request];
+        result.request = request;
         this.fleet.watch?.(id);
       } else if (result.outcome === 'refused' && (unchecked || result.code !== 'policy-unreadable')) {
         this.#notes.set(id, notUpdated(result.code, { at: result.state?.updateNowAt ?? this.fleet.update(id)?.updateNowAt ?? null, retryAt: result.retryAt }));
@@ -569,6 +574,51 @@ export class UpdateControl {
     return Promise.all(ids.filter((id) => canCheck(this.state(id))).map((id) => this.press(id, 'check')));
   }
 
+  // Update all machines (#6365): offered on this device when it can sign and two or more machines
+  // can take an Update now; one machine keeps its own Update now.
+  canUpdateAll(ids) { return this.signs && ids.filter((id) => canUpdateNow(this.state(id))).length >= 2; }
+
+  get updatingAll() { return !!this.#all?.running; }
+
+  // Update now on every machine that can take it, one at a time, each as its own press goes: the
+  // person's click, so past the update window, with a busy machine's confirmation in its turn.
+  // nameOf(id): the machine's name, for that confirmation.
+  async updateAll(ids, { nameOf = () => null, confirm = null } = {}) {
+    if (!this.signs || this.#all?.running) { return; }
+    const machines = new Map(ids.filter((id) => canUpdateNow(this.state(id))).map((id) => [id, { phase: 'queued', request: null }]));
+    if (machines.size === 0) { return; }
+    const run = { running: true, machines };
+    this.#all = run;
+    this.#emit();
+    for (const [id, m] of machines) {
+      if (this.#all !== run) { return; }
+      m.phase = 'pressing';
+      this.#notes.delete(id);
+      const request = await this.pressNow(id, { machine: nameOf(id) ?? 'this machine', confirm });
+      if (this.#all !== run) { return; }
+      const note = this.#notes.get(id);
+      Object.assign(m, request ? { phase: 'sent', request } : { phase: note === NO_ANSWER ? 'no answer' : note ? 'refused' : 'not sent' });
+      this.#emit();
+    }
+    run.running = false;
+    this.#emit();
+  }
+
+  // The run's line, in plain words: "Update all machines: 1 updated, 2 under way." null for none.
+  allSummary() {
+    if (!this.#all) { return null; }
+    const counts = new Map();
+    for (const [id, m] of this.#all.machines) {
+      const last = this.state(id)?.last;
+      // Its outcome, kept once seen: a later check's result never takes it back to under way.
+      if (m.phase === 'sent' && last?.request === m.request) { m.phase = ['updated', 'current'].includes(last.outcome) ? 'updated' : 'refused'; }
+      const k = { queued: 'waiting to go', pressing: 'under way', sent: 'under way', refused: 'not updated' }[m.phase] ?? m.phase;
+      counts.set(k, (counts.get(k) ?? 0) + 1);
+    }
+    const parts = ['updated', 'under way', 'not updated', 'not sent', 'no answer', 'waiting to go'].filter((k) => counts.has(k)).map((k) => `${counts.get(k)} ${k}`);
+    return parts.length ? `Update all machines: ${parts.join(', ')}.` : null;
+  }
+
   forget(id) {
     this.#forgets.set(id, (this.#forgets.get(id) ?? 0) + 1);
     this.#confirming.get(id)?.abort();
@@ -576,6 +626,7 @@ export class UpdateControl {
     this.#said.delete(id);
     clearTimeout(this.#leaving.get(id)?.timer);
     this.#leaving.delete(id);
+    this.#all?.machines.delete(id);
     this.#emit();
   }
 
@@ -588,6 +639,7 @@ export class UpdateControl {
     for (const l of this.#leaving.values()) { clearTimeout(l.timer); }
     this.#leaving.clear();
     this.#nowRequests = [];
+    this.#all = null;
     this.#emit();
   }
 }
