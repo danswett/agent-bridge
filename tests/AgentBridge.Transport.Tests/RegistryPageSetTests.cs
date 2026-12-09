@@ -1,0 +1,139 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Protocol;
+using AgentBridge.Relay;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+namespace AgentBridge.Transport.Tests;
+
+// #6127 (roster cut 3): a host's page set is admitted per (account, machine) and is visible only whole, at one revision.
+public sealed class RegistryPageSetTests
+{
+    const string At = "2026-12-09T09:00:00Z";
+    readonly SessionRegistry registry = new(new FakeTimeProvider(DateTimeOffset.Parse(At)));
+
+    static JsonElement Page(int seq, int page, int pages, int rows = 1, string at = At, string machine = "m", int first = 0, bool paged = true)
+    {
+        var record = new JsonObject { ["v"] = 1, ["machine"] = machine, ["epoch"] = "0123456789abcdef", ["seq"] = seq, ["at"] = at, ["truncated"] = false,
+            ["sessions"] = new JsonArray([.. Enumerable.Range(first, rows).Select(i => (JsonNode)new JsonObject
+                { ["id"] = i.ToString("x16"), ["node"] = "agent_bridge_" + i.ToString("x16"), ["state"] = "idle", ["since"] = at })]) };
+        if (paged) { record["page"] = page; record["pages"] = pages; }
+        return JsonSerializer.SerializeToElement(record);
+    }
+
+    int[] Seqs(string account = "a") => [.. registry.Read(account).Select(r => JsonDocument.Parse(r.Json).RootElement.GetProperty("seq").GetInt32())];
+
+    [Fact]
+    public void Pages_of_one_revision_become_visible_together_only_when_the_set_is_complete()
+    {
+        Assert.Null(registry.Put("a", "m", Page(4, 0, 1)));
+        Assert.Null(registry.Put("a", "m", Page(5, 0, 3), out var committed));
+        Assert.Null(registry.Put("a", "m", Page(5, 2, 3), out var still));
+        Assert.Equal((0, 0), (committed, still));
+        Assert.Equal([4], Seqs());
+        Assert.Null(registry.Put("a", "m", Page(5, 1, 3), out committed));
+        Assert.Equal(3, committed);
+        Assert.Equal([5, 5, 5], Seqs());
+    }
+
+    [Fact]
+    public void A_newer_revision_replaces_an_incomplete_set_and_a_page_of_the_older_revision_never_joins()
+    {
+        Assert.Null(registry.Put("a", "m", Page(5, 0, 2)));
+        Assert.Null(registry.Put("a", "m", Page(6, 0, 2)));
+        Assert.Equal("stale", registry.Put("a", "m", Page(5, 1, 2)));
+        Assert.Empty(Seqs());
+        Assert.Null(registry.Put("a", "m", Page(6, 1, 2)));
+        Assert.Equal([6, 6], Seqs());
+        Assert.Equal("stale", registry.Put("a", "m", Page(6, 0, 2)));
+
+        Assert.Null(registry.Put("a", "m", Page(7, 0, 2)));
+        Assert.Null(registry.Put("a", "m", Page(8, 0, 0, paged: false), out var committed));
+        Assert.Equal(1, committed);
+        Assert.Equal("stale", registry.Put("a", "m", Page(7, 1, 2)));
+        Assert.Equal([8], Seqs());
+    }
+
+    [Fact]
+    public void Pages_that_disagree_with_their_revisions_set_are_refused_as_conflicts()
+    {
+        Assert.Null(registry.Put("a", "m", Page(5, 0, 2)));
+        Assert.Equal("conflict", registry.Put("a", "m", Page(5, 1, 3)));
+        Assert.Equal("conflict", registry.Put("a", "m", Page(5, 1, 2, at: "2026-12-09T09:00:01Z")));
+        Assert.Equal("conflict", registry.Put("a", "m", Page(5, 0, 2, rows: 2)));
+        Assert.Equal("conflict", registry.Put("a", "m", Page(5, 0, 0, paged: false)));
+        Assert.Empty(Seqs());
+        Assert.Null(registry.Put("a", "m", Page(5, 0, 2)));
+        Assert.Null(registry.Put("a", "m", Page(5, 1, 2), out var committed));
+        Assert.Equal(2, committed);
+    }
+
+    [Fact]
+    public void More_than_sixty_four_rows_per_machine_are_admitted_in_one_record_or_across_pages()
+    {
+        Assert.Null(registry.Put("a", "m", Page(1, 0, 0, rows: 65, paged: false)));
+        Assert.Null(registry.Put("a", "m", Page(2, 0, 2, rows: 64)));
+        Assert.Null(registry.Put("a", "m", Page(2, 1, 2, rows: 64, first: 64)));
+        var ids = registry.Read("a").SelectMany(r => JsonDocument.Parse(r.Json).RootElement.GetProperty("sessions").EnumerateArray())
+            .Select(s => s.GetProperty("id").GetString()).Distinct();
+        Assert.Equal(128, ids.Count());
+    }
+
+    [Theory]
+    [InlineData("""{"page":0}""", "bad-record")]
+    [InlineData("""{"pages":2}""", "bad-record")]
+    [InlineData("""{"page":2,"pages":2}""", "bad-record")]
+    [InlineData("""{"page":-1,"pages":2}""", "bad-record")]
+    [InlineData("""{"page":0,"pages":0}""", "bad-record")]
+    [InlineData("""{"page":0,"pages":"2"}""", "bad-record")]
+    [InlineData("""{"page":0,"pages":33}""", "too-large")]
+    public void Page_members_must_come_together_in_range_and_within_the_set_bound(string members, string error)
+    {
+        var record = JsonNode.Parse(Page(1, 0, 0, paged: false).GetRawText())!.AsObject();
+        foreach (var (key, value) in JsonNode.Parse(members)!.AsObject()) { record[key] = value?.DeepClone(); }
+        Assert.Equal(error, registry.Put("a", "m", JsonSerializer.SerializeToElement(record)));
+        Assert.Empty(Seqs());
+    }
+
+    [Fact]
+    public void Accounts_never_complete_each_others_page_sets_and_a_dropped_machine_loses_its_partial_set()
+    {
+        Assert.Null(registry.Put("a", "m", Page(5, 0, 2)));
+        Assert.Null(registry.Put("b", "m", Page(5, 1, 2), out var committed));
+        Assert.Equal(0, committed);
+        Assert.Empty(Seqs("a"));
+        Assert.Empty(Seqs("b"));
+        Assert.Null(registry.Put("a", "m", Page(5, 1, 2)));
+        Assert.Equal([5, 5], Seqs("a"));
+        Assert.Empty(Seqs("b"));
+
+        registry.Drop("b", "m");
+        Assert.Null(registry.Put("b", "m", Page(5, 0, 2), out committed));
+        Assert.Equal(0, committed);
+        Assert.Empty(Seqs("b"));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_relay_advertises_page_sets_and_refuses_reads_and_streams_rather_than_show_one_page()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        Assert.Contains(RegistryStreamProtocol.PagesCapability, host.Relay.Capabilities);
+        await using var watcher = await relay.ConnectAsync(token, "watcher", "app");
+        watcher.Relay.StartRegistryStream();
+        await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot is not null, "baseline before the set");
+
+        await host.Relay.RegistryPutAsync(Page(1, 0, 2, machine: host.Id));
+        await host.Relay.RegistryPutAsync(Page(1, 1, 2, machine: host.Id, first: 1));
+        await watcher.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, watcher.Relay.CloseReason);
+
+        await using var reader = await relay.ConnectAsync(token, "reader", "app");
+        Assert.DoesNotContain(RegistryStreamProtocol.RelayCapability, reader.Relay.Capabilities);
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.Relay.RegistryGetAsync());
+        Assert.Equal("refused: " + RegistryStreamProtocol.UpdateNeeded, refused.Message);
+    }
+}
