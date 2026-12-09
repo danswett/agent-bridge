@@ -154,6 +154,7 @@ static class RedMinutesCommand
             {
                 JsonException => "red-minutes: malformed run snapshot JSON.",
                 IOException or UnauthorizedAccessException => "red-minutes: cannot read run snapshot.",
+                AcquisitionBudgetException => "red-minutes: run history exceeds the 20-page acquisition budget; use --runs-file.",
                 InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception =>
                     "red-minutes: cannot acquire a complete run snapshot; check GitHub access, quota and cache.",
                 TimeZoneNotFoundException or InvalidTimeZoneException => "red-minutes: cannot format spell details without Pacific time-zone data.",
@@ -165,6 +166,7 @@ static class RedMinutesCommand
     }
 
     sealed record Cached(string? etag, string body);
+    sealed class AcquisitionBudgetException : InvalidOperationException { }
 
     static string ReadRuns(string repository, string cacheFile, Func<string, string?, string> read, out Action saveCache)
     {
@@ -175,7 +177,7 @@ static class RedMinutesCommand
         var runs = new List<JsonElement>();
         int? expectedTotal = null;
         // Server-side branch/event filters cap history at 1,000; creation order cannot bound completion time.
-        for (var page = 1; ; page++)
+        for (var page = 1; page <= 20; page++)
         {
             var path = $"repos/{repository}/actions/workflows/ci.yml/runs?per_page=100&page={page}";
             cache.TryGetValue(path, out var saved);
@@ -215,6 +217,7 @@ static class RedMinutesCommand
                 return JsonSerializer.Serialize(runs.Where(r => Text(r, "head_branch") == "main" && Text(r, "event") == "push"));
             }
         }
+        throw new AcquisitionBudgetException();
     }
 
     static DateTimeOffset Clock(JsonElement value)

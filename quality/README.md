@@ -1955,10 +1955,11 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   It emits JSON without GitHub reads or cache updates; add `--text` for Pacific spell details.
   Repository mode defaults to UTC now and 24 hours, with optional `--now`, `--hours` and
   `--cache-file` (default: `red-minutes-cache.json` in the temporary directory).
-  Acquisition reads every retained workflow page, then selects main/push locally, avoiding GitHub's
-  1,000-result filtered-search cap and unsafe completion-order assumptions. New runs can invalidate all page ETags.
-  Missing/changing totals (including new PR runs mid-crawl), short pages and unavailable quota fail explicitly.
-  Cache writes wait for record validation; read failures never replay stale data or retry the crawl.
+  Acquisition reads complete history, then selects main/push locally, avoiding GitHub's 1,000-result
+  filtered-search cap and unsafe completion-order assumptions. It allows 20 pages (2,000 workflow runs),
+  with 30 seconds per page: at most 10 minutes of transport. Larger histories require `--runs-file`.
+  Budget exhaustion, missing/changing totals, short pages and unavailable quota fail without a report or
+  cache update. New runs can invalidate all page ETags; read failures never replay stale data or retry.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the
