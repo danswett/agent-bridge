@@ -184,12 +184,14 @@ public partial class App : Application
         // The account's other machines, through the relay as a device of the app's own (the
         // demo's is a second pretend host). Remote folds are not kept across restarts.
         IFleetLink? link = null;
+        DemoFleetLink? demoFleet = null;
         Machine Remote(FleetHost h) =>
             Build(h.Id, new HostConnection(ct => link!.OpenAsync(h.Id, ct), ui, AppLog.Write) { RetryDelay = TimeSpan.FromSeconds(options.Demo ? 0.5 : 5), RefusedRetryDelay = Fleet.RefusedRetryDelay }, new FoldStore(null), () => null, link!.Blobs, link);
         if (options.Demo)
         {
             remoteDemo = DemoHost.Start(version, remote: true);
-            link = new DemoFleetLink(remoteDemo);
+            demoFleet = new DemoFleetLink(remoteDemo);
+            link = demoFleet;
             fleet = new Fleet(link, main, ui, Remote);
             fleet.Start();
         }
@@ -237,7 +239,7 @@ public partial class App : Application
                 ? SelfTest.RunHistoryScrollPreserveAsync(window, main, demo!, options.SelfTest, finished)
                 : options.HistoryScrollBudget
                 ? SelfTest.RunHistoryScrollBudgetAsync(window, main, demo!, options.SelfTest, finished)
-                : SelfTest.RunAsync(window, main, launch, options.SelfTest, demo!, remoteDemo!, finished, options.SelfTestShard);
+                : SelfTest.RunAsync(window, main, launch, options.SelfTest, demo!, remoteDemo!, demoFleet!, finished, options.SelfTestShard);
             return;
         }
 
