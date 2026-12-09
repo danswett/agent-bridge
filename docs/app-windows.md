@@ -1196,10 +1196,13 @@ controls consume that same contract; this extraction does not disable or remove 
   download included), whose Restart to update, like the banner's, also answers a device's Install
   not yet carried out. A
   press the app comes to more than ten minutes after it was made has lapsed at the host and is
-  refused, not carried out late. The presses being carried
-  out are kept too (`updateInstallAsked`, `updateCheckAsked`): one left unfinished when the app
-  stopped for anything but an update is reported `refused` by its next start, never carried out
-  then. Settings and the background updates
+  refused, not carried out late. Accepted presses commit their identities and original terms
+  together in `updatePending` alongside `updateTaken`, using an atomically replaced, flushed
+  preferences file. An interrupted press resumes on the next app start with the same identity;
+  completed installs do not replay, and Update now retains its original expiry and confirmation.
+  Recovery rechecks the normal host, package, account and policy boundaries. Legacy unfinished
+  presses without journaled terms still end refused rather than inventing authorization.
+  Settings and the background updates
   share one `ObservedUpdater`, so a check or download from Settings is reported as well, and a
   release whose download failed is still reported as there, and their downloads take turns
   (Velopack's update lock fails a second rather than waiting): the later one finds the release

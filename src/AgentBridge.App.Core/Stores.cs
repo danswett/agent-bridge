@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
@@ -187,6 +188,7 @@ public sealed record AppPreferences
     // The presses from other devices this app has taken on, the latest last: one the host still
     // lists after the app restarts (its report that it took them lost) is not carried out twice.
     public IReadOnlyList<string>? UpdateTaken { get; init; }
+    public IReadOnlyList<AcceptedUpdatePress>? UpdatePending { get; init; }
     // The presses from other devices being carried out (AutoUpdater): one the app had not finished
     // when it last stopped is reported as such by its next start.
     public string? UpdateInstallAsked { get; init; }
@@ -228,6 +230,18 @@ public sealed record AppPreferences
     public void Save(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, Json));
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, this, Json);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
     }
 }
+
+public sealed record AcceptedUpdatePress(UpdateAskKind Kind, string Request, UpdateNowAsk? Now, string? By);

@@ -55,13 +55,24 @@ public sealed class UpdateReporter : IDisposable
             {
                 if (!UpdateProtocol.IsRequest(ask.Request)) { continue; }
                 if (updater is null || taken.Contains(ask.Request)) { listed |= updater is not null; continue; }
-                taken.Add(ask.Request);
-                order.Enqueue(ask.Request);
-                while (order.Count > Remembered) { taken.Remove(order.Dequeue()); }
                 fresh.Add(ask);
             }
         }
-        foreach (var ask in fresh) { _ = updater!.Ask(ask.Kind, ask.Request, ask.At, ask.Now, ask.By); }
+        foreach (var ask in fresh)
+        {
+            try { _ = updater!.Ask(ask.Kind, ask.Request, ask.At, ask.Now, ask.By); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                log($"update: press not accepted because its journal could not be saved: {e.Message}");
+                continue;
+            }
+            lock (taken)
+            {
+                taken.Add(ask.Request);
+                order.Enqueue(ask.Request);
+                while (order.Count > Remembered) { taken.Remove(order.Dequeue()); }
+            }
+        }
         if (fresh.Count > 0 || listed || Connection() != Volatile.Read(ref triedTo)) { Report(); }
     }
 

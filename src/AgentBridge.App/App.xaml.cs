@@ -106,6 +106,16 @@ public partial class App : Application
             prefs = next;
             try { next.Save(prefsFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"settings not saved: {e.Message}"); }
         }
+        void SaveUpdatePrefs(AppPreferences next)
+        {
+            try { next.Save(prefsFile); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                AppLog.Write($"update settings not saved: {e.Message}");
+                throw;
+            }
+            prefs = next;
+        }
         if (firstInstall) { SavePrefs(prefs); }
 
         // One updater for Settings and the automatic updates alike, observed so that what either
@@ -273,7 +283,7 @@ public partial class App : Application
         {
             var announced = AutoUpdater.Announce(Prefs, SavePrefs, updater, sink, AppLog.Write, blockers: InstallBlockers.Find);
             MainWindow shownIn = window;
-            autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid), ui: ui, preflight: InstallBlockers.Find)
+            autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SaveUpdatePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid), ui: ui, preflight: InstallBlockers.Find)
             {
                 WindowOpen = () => shownIn.IsOpen,
                 // After an update that took, the new host is watched for ten minutes (#1308).
@@ -309,7 +319,17 @@ public partial class App : Application
         // What this machine's updater is doing, for the account's other devices to see, and their
         // presses of Check and Install (#51). A copy the updater cannot update says so.
         if (!options.Demo) { updateReporter = new UpdateReporter(connection, autoUpdater, AppLog.Write); }
-        if (autoUpdater is { } auto) { main.CheckLocal = () => _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+        if (autoUpdater is { } auto)
+        {
+            main.CheckLocal = () =>
+            {
+                try { _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    AppLog.Write($"update check was not accepted: {e.Message}");
+                }
+            };
+        }
     }
 
     // The app starts the host when it is not running: at first run, after an update, or after

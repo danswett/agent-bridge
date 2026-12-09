@@ -251,6 +251,7 @@ public sealed class AutoUpdater
     // answer and the install, never dropped expired meanwhile (the host reads its life itself, and
     // one it committed within it is carried out).
     string? departing;
+    bool recovering;
 
     // How long an Update now waits for a Codex usage check on the host to end (#238, settled Q5):
     // HostManager.ProbeWait, the wait every install gives one.
@@ -297,13 +298,30 @@ public sealed class AutoUpdater
         if (this.updater.InstalledVersion is not null && this.updater.Ready is { } downloaded) { Downloaded(downloaded); }
     }
 
-    // The presses the app before this start had taken and not finished (UpdateInstallAsked,
-    // UpdateCheckAsked). One an update answered was reported by Announce, with its request; the
-    // other is ended as Restarted (the install first, there being one last outcome), not carried
-    // out now: an install pressed hours ago must not go ahead on sessions never watched for it.
+    // Replay journaled intent with its original identity and confirmation terms. Older preferences
+    // without those terms retain the legacy refusal rather than guessing an authorization.
     void Resume()
     {
         var p = prefs();
+        if (p.UpdatePending is { } journal)
+        {
+            var pending = journal.Where(x => !(p.LastUpdate is { Outcome: UpdateOutcome.Updated } done && done.Request == x.Request)).ToArray();
+            var install = pending.LastOrDefault(x => x.Kind == UpdateAskKind.Install);
+            installRequest = install?.Request;
+            installNow = install?.Now;
+            installBy = install?.By;
+            checkRequest = pending.LastOrDefault(x => x.Kind == UpdateAskKind.Check)?.Request;
+            checkNow = installRequest is not null || checkRequest is not null;
+            recovering = checkNow;
+            try { Keep(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                log($"update: replay bookkeeping could not be saved; accepted intent is retained: {e.Message}");
+            }
+            if (installNow is { } terms && terms.Until > time.GetUtcNow()) { Expire(terms.Until); }
+            if (checkNow) { log("update: resuming an accepted press after the app restarted"); }
+            return;
+        }
         if (p.UpdateInstallAsked is null && p.UpdateCheckAsked is null) { return; }
         save(p with { UpdateInstallAsked = null, UpdateCheckAsked = null });
         if (new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request) is { } left)
@@ -319,7 +337,11 @@ public sealed class AutoUpdater
         string? install, check;
         lock (asks) { (install, check) = (installRequest, checkRequest); }
         var p = prefs();
-        if (p.UpdateInstallAsked != install || p.UpdateCheckAsked != check) { save(p with { UpdateInstallAsked = install, UpdateCheckAsked = check }); }
+        var pending = p.UpdatePending?.Where(x => x.Request == (x.Kind == UpdateAskKind.Install ? install : check)).ToArray();
+        if (p.UpdateInstallAsked != install || p.UpdateCheckAsked != check || pending?.Length != p.UpdatePending?.Count)
+        {
+            save(p with { UpdateInstallAsked = install, UpdateCheckAsked = check, UpdatePending = pending });
+        }
     }
 
     // The release found and downloaded, waiting for a person to install it.
@@ -561,19 +583,24 @@ public sealed class AutoUpdater
         // Taken before, by this app or the one before a restart: carried out once.
         var taken = prefs().UpdateTaken ?? [];
         if (taken.Contains(request)) { return Task.CompletedTask; }
-        save(prefs() with { UpdateTaken = [.. taken.Append(request).TakeLast(TakenKept)] });
         if (at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
         {
             log("update: a press that had lapsed was not carried out");
-            Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired);
+            Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired, take: true);
             return Task.CompletedTask;
         }
         if (now is { } terms && time.GetUtcNow() >= terms.Until)
         {
             log("update: an Update now past its 15 minutes was not carried out");
-            Remember(UpdateOutcome.Refused, Expired, null, request, ManageReason.Expired);
+            Remember(UpdateOutcome.Refused, Expired, null, request, ManageReason.Expired, take: true);
             return Task.CompletedTask;
         }
+        // Identity and replay terms commit together, before any asynchronous work can start.
+        save(prefs() with
+        {
+            UpdateTaken = [.. taken.Append(request).TakeLast(TakenKept)],
+            UpdatePending = [.. (prefs().UpdatePending ?? []).Where(x => x.Kind != kind), new AcceptedUpdatePress(kind, request, now, by)],
+        });
         lock (asks)
         {
             if (kind == UpdateAskKind.Install)
@@ -592,9 +619,9 @@ public sealed class AutoUpdater
         }
         // Dropped expired at the end of its life wherever it is, a download under way included.
         if (now is not null) { Expire(now.Until); }
+        checkNow = true;
         Keep();
         log($"update: {(now is not null ? "update now" : kind == UpdateAskKind.Install ? "install" : "check")} asked for");
-        checkNow = true;
         Changed();
         return TickAsync();
     }
@@ -620,6 +647,10 @@ public sealed class AutoUpdater
             if (request == installRequest)
             {
                 now = installNow is not null;
+            }
+            Remember(outcome, reason, to, request, now ? code : null, step);
+            if (request == installRequest)
+            {
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
             field = null;
@@ -627,14 +658,16 @@ public sealed class AutoUpdater
         Keep();
         log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}"
             + (outcome == UpdateOutcome.Refused ? $" (reason={code ?? RefusalCode(reason ?? "")})" : ""));
-        Remember(outcome, reason, to, request, now ? code : null, step);
+        Changed();
     }
 
-    void Remember(UpdateOutcome outcome, string? reason, string? to, string? request, string? code = null, string? step = null, string? from = null)
+    void Remember(UpdateOutcome outcome, string? reason, string? to, string? request, string? code = null, string? step = null, string? from = null, bool take = false)
     {
         save(prefs() with
         {
             LastUpdate = new UpdateResult { Outcome = outcome, From = from ?? updater.InstalledVersion, To = to, Reason = reason, Request = request, Code = code, Step = step, At = time.GetUtcNow() },
+            UpdatePending = prefs().UpdatePending?.Where(x => x.Request != request).ToArray(),
+            UpdateTaken = take && request is not null ? [.. (prefs().UpdateTaken ?? []).Append(request).TakeLast(TakenKept)] : prefs().UpdateTaken,
         });
         Changed();
     }
@@ -660,7 +693,14 @@ public sealed class AutoUpdater
         lock (settleGate)
         {
             expiry?.Dispose();
-            expiry = time.CreateTimer(_ => ui.Post(() => DropExpired()), null,
+            expiry = time.CreateTimer(_ => ui.Post(() =>
+            {
+                try { DropExpired(); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    log($"update: expiry could not be saved; it will be retried: {e.Message}");
+                }
+            }), null,
                 left > TimeSpan.Zero ? left : TimeSpan.Zero, Timeout.InfiniteTimeSpan);
         }
     }
@@ -928,6 +968,15 @@ public sealed class AutoUpdater
             // Restart to update and Settings own their install, including its flag and press.
             if (installing || manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1) { return; }
             SourceMoved();
+            if (recovering)
+            {
+                if (host.State != LinkState.Connected || host.Status is null)
+                {
+                    await ReattachAsync();
+                    if (host.State != LinkState.Connected || host.Status is null) { return; }
+                }
+                recovering = false;
+            }
             HoldOverIfCheckedSince();
             if (updater.InstalledVersion is null)
             {
@@ -1778,8 +1827,8 @@ public sealed class AutoUpdater
         // is ready now is offered instead, with its own notes when it is installed.
         catch (PackageReplacedException e)
         {
-            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             installing = false;
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             Pending = null;
             checkedAt = null;
             if (seenSource == updater.Source && updater.Ready is { } now) { Downloaded(now); }
@@ -1816,6 +1865,7 @@ public sealed class AutoUpdater
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
+            installing = false;
             // Still this version: nothing to announce. Still offered while the updater has it
             // downloaded, for the person to try again when they choose; never tried again by itself.
             var step = prefs().UpdateHandedOver ? "restarting" : "installing";
@@ -1824,7 +1874,6 @@ public sealed class AutoUpdater
             checkedAt = time.GetUtcNow();
             save(UpdateBackoff.Failed(prefs(), checkedAt.Value, to, out var retryAt));
             log($"auto-update: installing {to} failed: {e.Message}; update failed, retrying at {retryAt.ToLocalTime():t}");
-            installing = false;
             Changed();
             // Kept for the devices whether a device asked for it or the person here did: the old
             // release still runs, and no later start would say so.
@@ -1922,6 +1971,7 @@ public sealed class AutoUpdater
             UpdateRequest = null,
             UpdateWindowOpen = false,
             UpdateHandedOver = false,
+            UpdatePending = took || handedOver ? prefs().UpdatePending?.Where(x => x.Request != prefs().UpdateRequest).ToArray() : prefs().UpdatePending,
             UpdateReturned = took && handedOver && now is { } target && target == attempted
                 ? UpdateProtocol.Fit(new UpdateState { Back = new UpdateBack(from, target, prefs().UpdateRequest, at) }).Back : null,
             LastUpdate = new UpdateResult

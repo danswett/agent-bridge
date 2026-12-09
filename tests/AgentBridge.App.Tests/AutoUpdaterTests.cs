@@ -18,7 +18,7 @@ using Xunit;
 // however long they stay busy; and what an install never does (stop another profile's host,
 // apply what it did not download, leave the host down). A read-only host beside agent-ha-bridge
 // updates like any other. Velopack and Task Scheduler are fakes.
-public sealed class AutoUpdaterTests : IAsyncLifetime
+public sealed partial class AutoUpdaterTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly Updater updater = new();
@@ -6025,7 +6025,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_install_pressed_and_not_carried_out_when_the_app_restarts_is_reported_as_such_and_not_installed()
+    public async Task An_install_pressed_before_the_app_restarts_resumes_once_with_the_same_identity()
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
@@ -6039,11 +6039,9 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         time.Advance(AutoUpdater.IdleFor);
         await restarted.TickAsync();
 
-        var last = restarted.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Press), (last.Outcome, last.Reason, last.Request));
-        Assert.Null(restarted.State.Request);
-        Assert.False(updater.Applied);
-        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.True(updater.Applied);
+        Assert.Equal(Press, prefs.UpdateRequest);
+        Assert.Single(prefs.UpdateTaken!);
     }
 
     [Fact]
