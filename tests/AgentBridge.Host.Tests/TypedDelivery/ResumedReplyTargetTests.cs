@@ -17,15 +17,19 @@ public sealed class ResumedReplyTargetTests
     const string Resumed = "22222222-2222-4222-8222-222222222222";
 
     [Theory]
-    [InlineData(true, false, false, false)]
-    [InlineData(true, false, true, false)]
-    [InlineData(true, true, false, false)]
-    [InlineData(true, true, true, false)]
-    [InlineData(false, false, false, false)]
-    [InlineData(false, true, false, false)]
-    [InlineData(true, false, false, true)]
+    [InlineData(true, false, false, false, false)]
+    [InlineData(true, false, true, false, false)]
+    [InlineData(true, true, false, false, false)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(false, false, false, false, false)]
+    [InlineData(false, true, false, false, false)]
+    [InlineData(true, false, false, true, false)]
+    [InlineData(true, false, false, false, true)]
+    [InlineData(true, false, true, false, true)]
+    [InlineData(true, true, false, false, true)]
+    [InlineData(true, true, true, false, true)]
     public async Task An_in_process_resume_keeps_only_its_authenticated_launch_and_current_grant(
-        bool launched, bool listed, bool restart, bool reused)
+        bool launched, bool listed, bool restart, bool reused, bool replacement)
     {
         using var fixture = new Fixture();
         using var key = P256KeyPair.Generate();
@@ -53,6 +57,17 @@ public sealed class ResumedReplyTargetTests
         await source.RefreshAsync();
         Assert.Equal(Resumed, Assert.Single(source.Snapshot()).Id);
         Assert.False(oldFence());
+        if (replacement)
+        {
+            launches = new LiteLaunchLog(source.ProcessOf, profile, key);
+            fixture.CopilotSession(Original, 101, lockWrite: Fixture.T0.AddSeconds(15));
+            fixture.Processes.Run(AgentKind.Copilot, 101, $"copilot --session-id {Original}", Fixture.T0.AddSeconds(15));
+            await source.RefreshAsync();
+            Assert.Equal(100, source.ProcessOf(Resumed)!.Id);
+            Assert.Equal(101, source.ProcessOf(Original)!.Id);
+            Assert.Null(launches.PermissionsOf(Original));
+            launches.Launched(Original, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.Ask });
+        }
         if (restart) { launches = new LiteLaunchLog(source.ProcessOf, profile, key); }
 
         await using var clock = new PollClock();

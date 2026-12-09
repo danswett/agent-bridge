@@ -143,6 +143,40 @@ public sealed class LiteLaunchLogTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, LaunchProtocol.Ask)]
+    [InlineData(true, LaunchProtocol.Ask)]
+    [InlineData(false, LaunchProtocol.AllowAll)]
+    [InlineData(true, LaunchProtocol.AllowAll)]
+    public async Task Recording_a_replacement_launch_preserves_each_live_process_and_its_original_grant(bool restart, string mode)
+    {
+        const string resumed = "22222222-2222-2222-2222-222222222222";
+        var bound = process!;
+        var live = new Dictionary<string, SessionProcess> { [Id] = bound };
+        LiteLaunchLog Reopen() => new(id => live.GetValueOrDefault(id), root, key, log.Add, p => p == bound && ended);
+        var launches = Reopen(); Launch(launches, LaunchProtocol.AllowAll);
+        var settings = Enabled with { AllowAllLaunchedTargets = false, AllowAllTargets = true, AllowAllTargetSessions = [Id] };
+        var oldFence = LiteComposition.TargetFence(launches, () => settings, () => true)(Id);
+        live.Remove(Id); live[resumed] = bound;
+        launches = Reopen();
+        var resumedFence = LiteComposition.TargetFence(launches, () => settings, () => true)(resumed);
+        live[Id] = new(43, bound.StartedAt!.Value.AddMinutes(1));
+        Assert.Null(launches.Capture(Id));
+        Launch(launches, mode);
+        if (restart) { launches = Reopen(); }
+        Assert.Equal(LaunchProtocol.AllowAll, launches.PermissionsOf(resumed));
+        Assert.Equal(Id, launches.LaunchSessionOf(resumed));
+        Assert.True((await new AllowlistedAllTargetsGate(launches, () => settings).CheckAsync(null!, resumed)).Allowed);
+        Assert.True(resumedFence());
+        Assert.False(oldFence());
+        Assert.Equal(mode, launches.PermissionsOf(Id));
+        Assert.Equal(mode == LaunchProtocol.AllowAll, (await All(launches, settings)).Allowed);
+        ended = true; launches.Prune();
+        Assert.Null(Reopen().Capture(resumed));
+        Assert.Equal(mode, Reopen().PermissionsOf(Id));
+        Assert.Empty(log);
+    }
+
+    [Theory]
     [InlineData("unknown")]
     [InlineData("unknown-start")]
     [InlineData("pid")]
