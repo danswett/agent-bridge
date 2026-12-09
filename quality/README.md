@@ -1860,7 +1860,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Evidence contains capped, mention-neutralised job/test names, never raw logs; unreadable logs are noted.
   Each failure has a row in its entry/step-summary table: FLAKE for trusted exact/`class-only` matches,
   NEW if unmatched, UNKNOWN for unreadable/full flaky lists, INFRA for no test evidence. `quality-gate` is
-  AGGREGATE, as is `product-complete` only beside a failed product leg. `-REPEATED` marks previous-attempt
+  AGGREGATE, as is `app-gate` only beside a failed app/installer input, and `product-complete` only
+  beside a failed product leg. `-REPEATED` marks previous-attempt
   failures; recurrence resets on recovery. NEW failures rank up to three suspects by test/product PR paths
   since preceding green; missing/incomplete baseline, compare or PR-file evidence, or over 20 commits, says unavailable.
   Large entries publish <=60,000-byte UTF-8 continuations before the attempt marker; retries reuse identical parts or clear changed partial payloads before replacing them.
@@ -1868,12 +1869,12 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   GitHub issues and the label are the only alert channel: no assignee, owner mention or phone notification.
   Tiered gating B3 ([issue 3210](https://github.com/danswett/agent-bridge/issues/3210)): a failed job named
   in a `tier: post-merge` suite's `tier_jobs` in `catalog.yml` is listed as `Job (post-merge-tier)`. When
-  only such jobs failed (the `quality-gate` aggregate aside), the entry says so: an alert that never feeds
+  only such jobs failed (aggregate echoes aside), the entry says so: an alert that never feeds
   a pull request's merge verdict. The issue stays open until main's CI is green. Missing or unreadable tier data
   means blocking (an unreadable catalog warns; it never loses the alert). If a later entry has a blocking
   failure, a post-merge-only issue title is promoted to the ordinary main-red title before that entry is posted.
   B3b: when two entries in a row (no green between) name the same single test, and every failed job in
-  each but `quality-gate` is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
+  each but `quality-gate` and an echoing `app-gate` is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
   line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
   command. `main-red.ps1` then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
   only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078

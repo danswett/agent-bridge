@@ -1761,11 +1761,11 @@ jobs:
       # Only the waiver step reads this run's jobs, which needs can't show: a matrix is one result.
       actions: read
       contents: read
+    # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md §4.7): only app
+    # (win-arm64), app-installer (win-arm64) and product (windows-11-arm) failures count as success
+    # below, on main and PRs, with no switch and no date. Raw jobs stay red; x64, every other failure
+    # and any API error block. publish-gate needs both architectures' package artifacts.
     steps: &check-gate-steps
-      # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md §4.7): only app
-      # (win-arm64), app-installer (win-arm64) and product (windows-11-arm) failures count as success
-      # below, on main and PRs, with no switch and no date. Raw jobs stay red; x64, every other failure
-      # and any API error block. publish-gate needs both architectures' package artifacts.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ contains(needs.*.result, 'failure') }}
         with:

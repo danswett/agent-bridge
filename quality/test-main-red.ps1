@@ -13,7 +13,7 @@ suites:
   - id: pwa-ui
     where: ci.yml pwa-ui
     tier: post-merge  # WebKit after merge
-    tier_jobs: ['pwa-ui (webkit 1/3)', pwa-e2e, "probe, light"]
+    tier_jobs: ['pwa-ui (webkit 1/3)', pwa-e2e, "probe, light", 'app-installer (win-x64)']
   - id: product
     tier_jobs: [product]
   - id: lab
@@ -347,7 +347,7 @@ try { Detect } catch { $catalogError = $_.Exception } finally { $lock.Dispose() 
 Assert ($null -eq $catalogError -and $s.writes -contains 'create' -and
     $s.title -match '^Main red: CI failing' -and $s.body -match '(?m)^Job: pwa-ui') 'a locked catalog still writes an issue with every failure blocking'
 $names = @((Get-PostMergeJobs $tierPath) | Sort-Object)
-$expected = @('pwa-ui (webkit 1/3)', 'pwa-e2e', 'probe, light') | Sort-Object
+$expected = @('pwa-ui (webkit 1/3)', 'pwa-e2e', 'probe, light', 'app-installer (win-x64)') | Sort-Object
 Assert (($names -join '|') -eq ($expected -join '|')) "only post-merge suites' tier_jobs are post-merge ($($names -join '|'))"
 # Tiered gating B3b (#3210): the same post-merge test failing twice in a row proposes one quarantine.
 $genDir = Join-Path ([IO.Path]::GetTempPath()) "main-red-gen-$PID"
@@ -364,6 +364,22 @@ function Reset-Quarantine([string]$Script = 'quarantine-pr.ps1', [string]$Switch
 }
 function Get-Requests { @((@($s.body) + @($s.comments | ForEach-Object { $_.body })) -split '\r?\n' | Where-Object { $_ -clike 'quarantine-request: *' }) }
 function Get-GeneratorCalls { if (Test-Path -LiteralPath $genLog) { @(Get-Content -LiteralPath $genLog) } else { @() } }
+Reset-Quarantine; $s.jobName = 'app-installer (win-x64)'
+$s.extraJobs = @(@{ id = 8; name = 'app-gate'; conclusion = 'failure' }); Detect
+Assert ($s.title -match 'post-merge tier only' -and $s.body -match '\| app-gate \| - \| AGGREGATE \|') 'the active detector treats app-gate as the failed installer echo'
+$s.attempt = 2; Detect
+Assert (@(Get-Requests).Count -eq 1 -and @(Get-GeneratorCalls).Count -eq 1) 'an installer test repeated beside app-gate still reaches the quarantine generator'
+foreach ($other in @('', 'light', 'app-other', 'App')) {
+    Reset-Quarantine; $s.jobName = 'app-gate'
+    if ($other) { $s.extraJobs = @(@{ id = 8; name = $other; conclusion = 'failure' }) }
+    Detect; $s.attempt = 2; Detect
+    Assert ($s.title -match '^Main red: CI failing' -and @(Get-Requests).Count -eq 0 -and
+        @(Get-GeneratorCalls).Count -eq 0 -and $s.body -notmatch '\| app-gate \| - \| AGGREGATE \|') "app-gate without a failed packaging input stays blocking (other=$other)"
+}
+Reset-Quarantine; $s.jobName = 'app-installer (win-x64)'
+$s.extraJobs = @(@{ id = 8; name = 'app-gate'; conclusion = 'failure' }, @{ id = 9; name = 'light'; conclusion = 'failure' })
+Detect; $s.attempt = 2; Detect
+Assert ($s.title -match '^Main red: CI failing' -and @(Get-Requests).Count -eq 0) 'a blocking failure beside installer and app-gate still prevents quarantine'
 Reset-Quarantine; Detect
 Assert (@(Get-Requests).Count -eq 0 -and @(Get-GeneratorCalls).Count -eq 0) 'one post-merge tier flake proposes no quarantine'
 $s.attempt = 2; Detect
@@ -483,6 +499,10 @@ Assert ($null -eq (Find-FlakyFamily 'FakeHostTests' $issues) -and (Find-FlakyFam
 $issues = @((Issue 10 'Flaky: A.B.C.Method'), (Issue 11 'Flaky: DTests.Other'))
 $aggregate = @(Get-RedClassification @((Job 'quality-gate' @() $false)) $null $null)
 Assert ($aggregate.Count -eq 1 -and $aggregate[0].Verdict -ceq 'AGGREGATE') 'quality-gate is aggregate even when its log and the flaky list are unreadable'
+foreach ($inputJob in @('app', 'app (win-x64)', 'app-installer', 'app-installer (win-x64)')) {
+    $rows = @(Get-RedClassification @((Job 'app-gate' @() $false), (Job $inputJob @('A.B.C.Method'))) $issues $null)
+    Assert ($rows.Count -eq 2 -and $rows[0].Verdict -ceq 'AGGREGATE' -and $rows[1].Verdict -ceq 'FLAKE') "app-gate echoes the failed $inputJob input even with an unreadable aggregate log"
+}
 foreach ($product in @('product', 'product (windows-latest, 2/4)')) {
     $rows = @(Get-RedClassification @((Job 'product-complete' @() $false), (Job $product @('A.B.C.Method'))) $issues $null)
     Assert ($rows.Count -eq 2 -and $rows[0].Verdict -ceq 'AGGREGATE' -and $rows[1].Verdict -ceq 'FLAKE') "product-complete echoes the failed $product leg without inventing an infrastructure failure"
