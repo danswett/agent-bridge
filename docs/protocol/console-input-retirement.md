@@ -29,7 +29,7 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 | `AgentBridge.Host.Delivery/Copilot/CopilotReply.cs:14` | Copilot reply plan | Copilot adapter | r-c |
 | `AgentBridge.Host.Delivery/Copilot/CopilotPermissionAnswer.cs:45,223,284-290` | Arrow and Enter on permission prompts | App question via the SDK permission callback (slice g) | r-q |
 | `AgentBridge.Host.Delivery/Claude/ClaudePlanner.cs:101-124` | Claude composer keys | Claude adapter | r-k |
-| `AgentBridge.Host.Delivery/Codex/CodexApproval.cs:22-23` | Codex approval keys | Codex server approval response | r-x |
+| `AgentBridge.Host.Delivery/Codex/CodexApproval.cs:22-23` | Codex approval keys | Codex server approval response (slice g) | r-q |
 
 ### Replies
 
@@ -111,15 +111,15 @@ Target <=400 WHOLE, hard <=460 per implementation cut; subdivide estimated large
 | r-0 reply ingress seam | e | Owns the shared `ReplyService.cs` edit: one runtime-keyed branch to the inbox | 150–300 |
 | r-c Copilot replies | b, h, r-0 | Copilot reply route-off, including ReplyClear | 300–460 |
 | r-k Claude replies | c, h, r-0, r-c | Claude reply route-off | 200–400 |
-| r-x Codex replies and approvals | d, g, h, r-0, r-k | Codex route-off | 200–400 |
-| r-q answers | b, c, d, g | Every answer path through `Answer(questionId)` | 300–460 |
+| r-x Codex replies | d, g, h, r-0, r-k | Codex reply route-off; no question/approval paths | 200–400 |
+| r-q answers (serial provider cuts) | b, c, d, g | Every answer/permission/approval path through `Answer(questionId)`; r-q-copilot -> r-q-claude -> r-q-codex | 300–460 each |
 | r-t launch | b, c, d, f | Headless launch default; trust typing route-off | 300–460 |
 | r-s stop and recovery | f, h, r-t | Exit keys and deaf-session recovery (shares `LaunchService.cs` with r-t) | 200–400 |
 | r-l lanes and Lite | b, c, d, e, f, h | Doorbell and lane typed route-off | 300–460 |
 | r-z1…r-zN delete | all of the above | Files and tests by file | at most 460 each |
 
 **File ownership:** r-c -> r-k -> r-x serialize `ReplyService.cs` after r-0.
-r-t -> r-s serialize `LaunchService.cs`; r-q owns `AnswerService.cs`, r-l lane/Lite files, so those can parallel the reply chain.
+r-t -> r-s serialize `LaunchService.cs`; the r-q provider cuts serialize `AnswerService.cs` and exclusively own permission/approval planners, including `CodexApproval.cs`. r-l owns lane/Lite files; both families can parallel the reply chain.
 
 **Deletion estimate at the pinned snapshot:** ~3,700 whole-file production lines plus ~3,000–4,500 typed-branch lines.
 Matching test names cover 29,377 lines/63 files but include retained behavior; estimated console-only tests are 10,000–15,000 lines.
