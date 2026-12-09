@@ -1100,10 +1100,11 @@ public sealed class AutoUpdater
             }
             finally { Volatile.Write(ref claimed, 0); }
         }
+        catch (OperationCanceledException e) when (InternalCancellation(e)) { RetryInterrupted(e); }
         catch (StatusReadDeferredException) { Changed(); }
         // A check that cannot reach the network, a download cut off: tried again at the next check.
         // InstallAsync handles its own failures, so the installing flag is not this catch's.
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             // Said once, not at every press answered with the same failure.
             tickFailure = e.Message;
@@ -1187,7 +1188,7 @@ public sealed class AutoUpdater
             // An explicit Install retries once; Checks and background work keep the download hold.
             if (found is not null && updater.Ready != found) { await DownloadAsync(check, install, found); }
         }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             var outcome = checksHeldUntil is { } until && now < until && KnownCurrent(prefs().LastUpdate) ? UpdateOutcome.Refused : UpdateOutcome.Failed;
             Finish(ref checkRequest, check, outcome, e.Message);
@@ -1215,7 +1216,7 @@ public sealed class AutoUpdater
     async Task DownloadAsync(string? check, string? install, string to)
     {
         try { await updater.DownloadAsync(_ => { }, retryRelease: install is not null ? to : null); }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             Finish(ref checkRequest, check, UpdateOutcome.Failed, e.Message, to, step: "downloading");
             Finish(ref installRequest, install, UpdateOutcome.Failed, e.Message, to, step: "downloading");
@@ -1289,7 +1290,7 @@ public sealed class AutoUpdater
         if (host.State == LinkState.Connected)
         {
             try { fresh = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
             {
                 if (retry) { return StatusReadFailed(e.Message); }
                 if (!local) { return ($"the host's status could not be read: {e.Message}", ManageReason.Unavailable); }
@@ -1491,10 +1492,17 @@ public sealed class AutoUpdater
     public async Task<string?> RestartToUpdateAsync(Func<string, Task<bool>>? confirm = null)
     {
         log("auto-update: manual Restart to update requested");
+        var ownerDeclined = false;
         try
         {
-            var why = await RestartToUpdateCoreAsync(confirm);
-            if (why is not null) { LogManualRefusal(why); }
+            var why = await RestartToUpdateCoreAsync(confirm is null ? null : async warning =>
+            {
+                var accepted = await confirm(warning);
+                ownerDeclined = !accepted;
+                return accepted;
+            });
+            if (ownerDeclined) { log($"auto-update: manual Restart to update refused reason={ManageReason.Cancelled}: {NotNow}"); }
+            else if (why is not null) { LogManualRefusal(why); }
             return why;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -1509,7 +1517,7 @@ public sealed class AutoUpdater
 
     static string RefusalCode(string why) => why switch
     {
-        NotNow => ManageReason.Cancelled,
+        NotNow or Interrupted => "interrupted",
         NotInstalled or DevelopmentCopy or HostGone or SessionsUnread => ManageReason.Unavailable,
         SwitchedOff => ManageReason.Disabled,
         PolicyHold => UpdateCode.PolicyUnreadable,
@@ -1640,6 +1648,7 @@ public sealed class AutoUpdater
         }
         UpdateDepartResult left;
         try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request), timeout: DepartWait); }
+        catch (OperationCanceledException e) when (InternalCancellation(e)) { Undepart(); throw; }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             Undepart();
@@ -1687,7 +1696,20 @@ public sealed class AutoUpdater
 
     // The person, warned what a restart would interrupt, chose not to: nothing to report.
     public const string NotNow = "not now";
+    public const string Interrupted = "the update was interrupted internally";
     int claimed;
+
+    // HttpClient timeouts also use cancellation exceptions, but remain visible failures.
+    static bool InternalCancellation(Exception error) =>
+        error is OperationCanceledException && error.InnerException is not TimeoutException;
+
+    void RetryInterrupted(OperationCanceledException error)
+    {
+        checkNow = true;
+        (lastCheckAt, lastCheckFailed) = (null, null);
+        log($"auto-update: {Interrupted}: {error.Message} (reason=interrupted)");
+        Changed();
+    }
 
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
     {
@@ -1738,7 +1760,11 @@ public sealed class AutoUpdater
                 if (local && WaitingOnYou is { } warning)
                 {
                     if (confirm is null) { return warning; }
-                    if (!await confirm(warning)) { return NotNow; }
+                    if (!await confirm(warning))
+                    {
+                        Finish(ref installRequest, request, UpdateOutcome.Refused, NotNow, code: ManageReason.Cancelled);
+                        return NotNow;
+                    }
                     confirmed = warning;
                     vetted = await VetAsync(local: true);
                     if (vetted.Why is { } since) { throw new InstallRefusedException(since, vetted.Code); }
@@ -1773,6 +1799,14 @@ public sealed class AutoUpdater
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
             return null;
+        }
+        catch (OperationCanceledException e) when (InternalCancellation(e) && !prefs().UpdateHandedOver)
+        {
+            installing = false;
+            lock (asks) { if (departing == request) { departing = null; } }
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            RetryInterrupted(e);
+            return Interrupted;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
         // is ready now is offered instead, with its own notes when it is installed.

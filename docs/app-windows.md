@@ -977,7 +977,14 @@ controls consume that same contract; this extraction does not disable or remove 
     at the machine. It asks last, after any download and every check, just before the host stops,
     so a session that became busy since the press is counted (and a host reconnecting, or refusing
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
-    and says nothing went wrong. After Restart to update is chosen, another profile running from
+    and says nothing went wrong. Only that explicit local response is logged as an owner
+    cancellation; an internal interruption or a bare `not now` reason never proves one.
+    Declining also ends the device press that this restart was answering, not a newer press.
+    An internally cancelled check, download or pre-handoff install keeps its accepted request
+    in preferences and retries on a later tick without a new press or failure backoff.
+    HTTP timeouts remain reported failures, not internal cancellations.
+    Signed presses retain their original expiry and every install rechecks the existing gates.
+    After Restart to update is chosen, another profile running from
     the installation is looked for again, since the dialog may have stayed open a while. One
     install at a time: a second press (the banner and Settings at once, or a device's Install) is
     refused and leaves the first alone, and a press during a background check waits for it, then
