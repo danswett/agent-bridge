@@ -20,15 +20,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
     // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
-    internal Choice Choose(DeliveryQueueItem item)
+    // A probe (a route lookup, not an offer) asks the store without trimming it (#6335 review).
+    internal Choice Choose(DeliveryQueueItem item, bool probe = false)
     {
         var incarnation = new DoorbellTarget(item.Target, item.Process.Id, item.Process.StartedAt?.UtcTicks ?? 0);
         var health = journal.Uncertain ? MailboxHealth.SharedRefuses
             : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
         var setting = mode();
         var route = MailboxRouting.Decide(setting, agent(item.Target), fleetLaunched(item.Target), health, readers, incarnation, new(0, 1, 1, 1, item.Target)).Route;
-        var code = route != MessageRoute.Refused && setting != MessageDeliverySettings.Off
-            ? store.Shared(item, MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender))) : null;
+        var sender = MailboxSenderClass.Name(MailboxSenderClass.Of(item.Sender));
+        var code = route == MessageRoute.Refused || setting == MessageDeliverySettings.Off ? null : probe ? store.Fits(item, sender) : store.Shared(item, sender);
         return new(code is null ? route : MessageRoute.Refused, incarnation, code);
     }
 
@@ -37,6 +38,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal string? ParkedRing(string session) => ringer.ParkedRing(session);
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
     internal string[] RingingSessions() => journal.RingingSessions();
+    // Whether messageDelivery.mailbox is off, so every offer keeps the typed route; any mode string this host lacks is off.
+    internal bool Off => IsOff(mode());
+    internal static bool IsOff(string mode) => mode is not (MessageDeliverySettings.All or MessageDeliverySettings.Fleet);
 
     // #5865: the transcript's latest user message and turn position (null unknown), #6191 that incarnation's only; and the clear-window clock.
     internal Func<DoorbellTarget, (string? Text, long Position)?>? Seen { get; init; }
@@ -86,9 +90,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return MessageRoute.Refused;
     }
 
-    // True only while every unread message may be announced, since the doorbell's range covers them all. Revoked mail takes
-    // the typed route's drop unless the reader holds its page, also mid-parts, then the rest is judged again; a failed drop rings
-    // nothing this round. Unknown or not-current authority holds.
+    // True only while the unread messages may be announced. Revoked mail takes the typed route's drop unless the reader holds its
+    // page, also mid-parts, then the rest is judged again; a failed drop rings nothing this round. A message whose authority is
+    // unknown (its payload cannot be loaded) is held alone: the reader never shows it, so the rest still rings (#6417). Any known
+    // message whose authority is not current holds the whole ring, since session-wide fences live in that authority.
     internal bool Authorized(string session)
     {
         var mail = journal.Mailbox(session);
@@ -96,11 +101,18 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: authority.TryGetValue(e.Id, out var a) ? a
             : recover(e) is { } r ? authority[e.Id] = r : default((Func<bool> Current, Func<bool> Revoked)?))).ToArray();
         var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
-        if (revoked.Length == 0) { return unread.All(u => u.A is { } a && a.Current() && !a.Revoked()); }
+        if (revoked.Length == 0) { return Eligible(unread.Select(u => u.A)); }
         try { store.Commit(session, revoked); } catch (Exception x) when (x is InvalidOperationException or IOException) { return false; }
         // Judged once more without another drop: mail filed meanwhile has no judged authority, so it holds.
-        return journal.Mailbox(session).Where(e => e.State == "mailboxed")
-            .All(e => unread.Any(u => u.Id == e.Id && u.A is { } a && a.Current() && !a.Revoked()));
+        var judged = unread.ToDictionary(u => u.Id, u => u.A);
+        var rest = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToArray();
+        return rest.All(judged.ContainsKey) && Eligible(rest.Select(id => judged[id]));
+    }
+
+    static bool Eligible(IEnumerable<(Func<bool> Current, Func<bool> Revoked)?> authorities)
+    {
+        var known = authorities.OfType<(Func<bool> Current, Func<bool> Revoked)>().ToArray();
+        return known.Length > 0 && known.All(a => a.Current() && !a.Revoked());
     }
 
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
