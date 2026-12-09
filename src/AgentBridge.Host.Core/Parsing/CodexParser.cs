@@ -106,10 +106,10 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
                     case "task_started":
                         S.Prompt(Json.Time(e, "timestamp"));
                         break;
-                    case "user_message" when Text.NonBlank(Json.Str(payload, "message")) is { } said:
+                    case "user_message" when ReadPrompt(payload) is { } said:
                         Skimmed(said, Json.Time(e, "timestamp"));
                         break;
-                    case "item_completed" when Json.Obj(payload, "item") is { } item && Json.Str(item, "type") == "UserMessage" && ContentText(item) is { } said:
+                    case "item_completed" when Json.Obj(payload, "item") is { } item && Json.Str(item, "type") == "UserMessage" && ReadPrompt(item, completed: true) is { } said:
                         Skimmed(said, Json.Time(e, "timestamp"));
                         break;
                     case "item_completed" when Json.Obj(payload, "item") is { } item && Json.Str(item, "type") == "CollabAgentToolCall":
@@ -185,7 +185,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
                 S.Abandon(at);
                 S.Activity(at);
                 break;
-            case "user_message" when Text.NonBlank(Json.Str(p, "message")) is { } text:
+            case "user_message" when ReadPrompt(p) is { } text:
                 UserMessage(text, at, reply);
                 break;
             case "agent_message" when Text.NonBlank(Json.Str(p, "message")) is { } text:
@@ -244,7 +244,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
     {
         switch (Json.Str(item, "type"))
         {
-            case "UserMessage" when ContentText(item) is { } text:
+            case "UserMessage" when ReadPrompt(item, completed: true) is { } text:
                 UserMessage(text, at, reply);
                 break;
             case "AgentMessage" when ContentText(item) is { } text:
@@ -453,6 +453,13 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
     // agent's.
     static string? Key(DateTimeOffset? at) => at?.UtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+    string? ReadPrompt(JsonElement e, bool completed = false)
+    {
+        var text = completed ? ContentText(e, complete: true) : Text.NonBlank(Json.Str(e, "message"));
+        if (text is null) { Unreadable(); }
+        return text;
+    }
+
     void Skimmed(string text, DateTimeOffset? at)
     {
         S.UserMessage = text;
@@ -470,7 +477,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
         return Json.Str(p, "type") switch
         {
             "user_message" => Text.NonBlank(Json.Str(p, "message")),
-            "item_completed" when Json.Obj(p, "item") is { } item && Json.Str(item, "type") == "UserMessage" => ContentText(item),
+            "item_completed" when Json.Obj(p, "item") is { } item && Json.Str(item, "type") == "UserMessage" => ContentText(item, complete: true),
             _ => null,
         };
     }
@@ -561,13 +568,17 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
     internal static string? Files(JsonElement p) =>
         Json.Obj(p, "changes") is { } changes ? ToolSummary.Cut(string.Join(", ", changes.EnumerateObject().Select(c => Path.GetFileName(c.Name)))) : null;
 
-    internal static string? ContentText(JsonElement item)
+    internal static string? ContentText(JsonElement item, bool complete = false)
     {
-        if (Json.Arr(item, "content") is not { } content) { return Text.NonBlank(Json.Str(item, "text")); }
+        if (Json.Arr(item, "content") is not { } content)
+        { return complete && Json.Get(item, "content") is not null ? null : Text.NonBlank(Json.Str(item, "text")); }
         var sb = new StringBuilder();
         foreach (var c in content.EnumerateArray())
         {
             var text = c.ValueKind == JsonValueKind.String ? Json.Text(c) : Json.Str(c, "text");
+            if (complete && c.ValueKind != JsonValueKind.String && (c.ValueKind != JsonValueKind.Object
+                || Json.Get(c, "text") is { ValueKind: not JsonValueKind.String }
+                || Json.Str(c, "type") is "Text" or "text" or "input_text" && text is null)) { return null; }
             if (string.IsNullOrEmpty(text)) { continue; }
             if (sb.Length > 0) { sb.Append('\n'); }
             sb.Append(text);

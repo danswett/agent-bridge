@@ -176,7 +176,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         {
             case "user" when Json.Bool(e, "isMeta") != true && Json.Bool(e, "isCompactSummary") != true:
                 S.StartedAt ??= Json.Time(e, "timestamp");
-                if (Prompt(e) is not { } text || IsInterrupt(text)) { break; }
+                if (Prompt(e, Unreadable) is not { } text || IsInterrupt(text)) { break; }
                 // Which turn the last is, a prompt's or a notice's, holds past the skim: the
                 // window may begin inside it.
                 if (IsNotice(e, text)) { S.UncountedTurn = true; break; }
@@ -189,7 +189,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 S.UncountedTurn = false;
                 break;
             // The person's message sent while the agent worked: not a user entry (below), a prompt all the same.
-            case "attachment" when QueuedPrompt(e) is { } queuedText:
+            case "attachment" when QueuedPrompt(e, Unreadable) is { } queuedText:
                 S.StartedAt ??= Json.Time(e, "timestamp");
                 S.FirstUserMessage ??= queuedText;
                 S.UserMessage = queuedText;
@@ -236,7 +236,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             case "assistant":
                 Assistant(e, at);
                 return true;
-            case "attachment" when QueuedPrompt(e) is { } queuedText:
+            case "attachment" when QueuedPrompt(e, Unreadable) is { } queuedText:
                 ResetReplyIdentity(known: true);
                 UserPrompt(queuedText, at);
                 return true;
@@ -482,7 +482,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             S.Activity(at);
             return;
         }
-        if (Prompt(e) is not { } text) { return; }
+        if (Prompt(e, Unreadable) is not { } text) { return; }
         if (IsNotice(e, text))
         {
             _responseContiguous = false;
@@ -618,17 +618,18 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     // attachment (type "queued_command", origin.kind "human", commandMode "prompt") after the queue's
     // enqueue and remove, and no user entry. A notice (origin task-notification) is not one; the
     // attachment's own prompt is the text, as the person typed it.
-    internal static string? QueuedPrompt(JsonElement e)
+    internal static string? QueuedPrompt(JsonElement e, Action? unreadable = null)
     {
         if (Json.Str(e, "type") != "attachment" || Json.Bool(e, "isSidechain") == true || Json.Obj(e, "attachment") is not { } a
             || Json.Str(a, "type") != "queued_command" || Json.Str(a, "commandMode") != "prompt"
             || Json.Obj(a, "origin") is not { } origin || Json.Str(origin, "kind") != "human") { return null; }
-        return Text.NonBlank(Json.Str(a, "prompt")) is { } text && !IsInterrupt(text) && !text.StartsWith("<command-", StringComparison.Ordinal) ? text : null;
+        if (Text.NonBlank(Json.Str(a, "prompt")) is not { } text) { unreadable?.Invoke(); return null; }
+        return !IsInterrupt(text) && !text.StartsWith("<command-", StringComparison.Ordinal) ? text : null;
     }
 
     // The text of a prompt, or null for an entry that is not one: tool results, and the
     // echoes of slash commands, which Claude writes as user entries.
-    internal static string? Prompt(JsonElement e)
+    internal static string? Prompt(JsonElement e, Action? unreadable = null)
     {
         var message = Json.Obj(e, "message");
         string? text;
@@ -640,13 +641,14 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             var sb = new StringBuilder();
             foreach (var b in blocks.Where(b => Json.Str(b, "type") == "text"))
             {
+                if (Json.Str(b, "text") is not { } part) { unreadable?.Invoke(); return null; }
                 if (sb.Length > 0) { sb.Append('\n'); }
-                sb.Append(Json.Str(b, "text"));
+                sb.Append(part);
             }
             text = sb.ToString();
         }
         text = Text.NonBlank(text);
-        if (text is null) { return null; }
+        if (text is null) { unreadable?.Invoke(); return null; }
         if (text.StartsWith("<command-", StringComparison.Ordinal) || text.StartsWith("<local-command-", StringComparison.Ordinal)) { return null; }
         return text;
     }

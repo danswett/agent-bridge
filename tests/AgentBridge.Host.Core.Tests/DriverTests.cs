@@ -28,13 +28,37 @@ public class DriverTests
         Activity = new Activity { TurnCount = turns, UserMessage = message },
     };
 
-    static SessionSource CopilotSource(Fixture f, out SessionDrivers drivers, out string events, long tailBytes = 4 * 1024 * 1024)
+    static SessionSource DrivenSource(Fixture f, out SessionDrivers drivers, out string events, long tailBytes = 4 * 1024 * 1024, AgentKind agent = AgentKind.Copilot)
     {
         drivers = new SessionDrivers();
-        events = f.CopilotSession(Id, 100);
-        f.Processes.Run(AgentKind.Copilot, 100);
+        events = agent == AgentKind.Copilot ? f.CopilotSession(Id, 100)
+            : agent == AgentKind.Claude ? Path.Combine(f.Root, "claude.jsonl") : f.CodexTranscript(Id);
+        if (agent == AgentKind.Claude) { f.ClaudeRegistration(Id, 100, events); }
+        if (agent == AgentKind.Codex)
+        {
+            f.CodexRegistration(Id, 100, events);
+            Fixture.Append(events, Codex.Line("session_meta", new { id = Id, timestamp = Copilot.At(0), cwd = "/work/codex" }, 0));
+        }
+        f.Processes.Run(agent, 100);
         return f.Source(tailBytes: tailBytes, drivers: drivers);
     }
+
+    static string User(AgentKind agent, string text, int s, bool alternate = false) => agent switch
+    {
+        AgentKind.Copilot => Copilot.User(text, s),
+        AgentKind.Claude when alternate => System.Text.Json.JsonSerializer.Serialize(new { type = "attachment", timestamp = Copilot.At(s),
+            attachment = new { type = "queued_command", commandMode = "prompt", prompt = text, origin = new { kind = "human" } } }),
+        AgentKind.Claude => Claude.User(text, s),
+        _ when alternate => Codex.Event(new { type = "item_completed", item = new { type = "UserMessage", content = new[] { new { type = "Text", text } } } }, s),
+        _ => Codex.Event(new { type = "user_message", message = text }, s),
+    };
+
+    static string Padding(AgentKind agent, string text, int s) => agent switch
+    {
+        AgentKind.Copilot => Copilot.Assistant(text, s),
+        AgentKind.Claude => Claude.Assistant(s, null, Claude.Text(text)),
+        _ => Codex.Event(new { type = "agent_reasoning", text }, s),
+    };
 
     [Fact]
     public void A_prompt_whose_text_is_read_after_its_count_is_one_turn_not_two()
@@ -68,15 +92,10 @@ public class DriverTests
     public async Task A_resumed_Codex_launch_keeps_its_sender_when_the_prompt_arrives_after_the_turn_start(bool split)
     {
         using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = f.CodexTranscript(Id);
-        f.CodexRegistration(Id, 100, events);
-        f.Processes.Run(AgentKind.Codex, 100);
+        await using var source = DrivenSource(f, out var drivers, out var events, agent: AgentKind.Codex);
         var padding = new string('x', 1000);
-        Fixture.Append(events, Codex.Line("session_meta", new { id = Id, timestamp = Copilot.At(0), cwd = "/work/codex" }, 0),
-            Codex.Event(new { type = "task_started" }, 1), Codex.Event(new { type = "user_message", message = "Fix the build" }, 1),
+        Fixture.Append(events, Codex.Event(new { type = "task_started" }, 1), Codex.Event(new { type = "user_message", message = "Fix the build" }, 1),
             Codex.Event(new { type = "task_complete", last_agent_message = padding }, 2));
-        await using var source = f.Source(drivers: drivers);
         await source.RefreshAsync();
         drivers.For(Id).ArmLaunch(f.Time.GetUtcNow(), "Fix the build", resumed: true, Principal);
         Fixture.Append(events, Codex.Event(new { type = "task_started" }, 10));
@@ -372,43 +391,28 @@ public class DriverTests
     public async Task Two_agent_messages_to_a_busy_session_keep_each_sender_live_and_when_read_again(AgentKind agent, bool together, int delayMinutes)
     {
         using var f = new Fixture();
-        var drivers = new SessionDrivers();
-        var events = agent == AgentKind.Copilot ? f.CopilotSession(Id, 100)
-            : agent == AgentKind.Claude ? Path.Combine(f.Root, "claude.jsonl") : f.CodexTranscript(Id);
-        if (agent == AgentKind.Claude) { f.ClaudeRegistration(Id, 100, events); }
-        if (agent == AgentKind.Codex)
-        {
-            f.CodexRegistration(Id, 100, events);
-            Fixture.Append(events, Codex.Line("session_meta", new { id = Id, timestamp = Copilot.At(0), cwd = "/work/codex" }, 0));
-        }
-        f.Processes.Run(agent, 100);
-        await using var source = f.Source(tailBytes: 4096, drivers: drivers);
-        Fixture.Append(events, User("the person's task", 1));
+        await using var source = DrivenSource(f, out var drivers, out var events, tailBytes: 4096, agent: agent);
+        Fixture.Append(events, User(agent, "the person's task", 1));
         await source.RefreshAsync();
         Assert.Equal(SessionStatus.Working, source.Get(Id)!.Status);
         drivers.For(Id).ArmDriver(SessionDrivers.Agent, f.Time.GetUtcNow(), "first", words: "first report", label: "Builder");
         drivers.For(Id).ArmDriver(SessionDrivers.Agent, f.Time.GetUtcNow(), "second", words: "second report", label: "SRE");
         f.Time.Advance(TimeSpan.FromMinutes(delayMinutes));
-        Fixture.Append(events, User("first report", 10));
+        Fixture.Append(events, User(agent, "first report", 10));
         if (!together)
         {
             await source.RefreshAsync();
             Assert.Equal((UserMessageFrom.Agent, "Builder"), (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
         }
-        Fixture.Append(events, User("second report", 12));
+        Fixture.Append(events, User(agent, "second report", 12));
         // Put both prompts before the parsed window as well as in one refresh.
         var padding = new string('x', 10000);
-        Fixture.Append(events, agent switch
-        {
-            AgentKind.Copilot => Copilot.Assistant(padding, 13),
-            AgentKind.Claude => Claude.Assistant(13, null, new System.Text.Json.Nodes.JsonObject { ["type"] = "text", ["text"] = padding }),
-            _ => Codex.Event(new { type = "agent_reasoning", text = padding }, 13),
-        });
+        Fixture.Append(events, Padding(agent, padding, 13));
         await source.RefreshAsync();
         Assert.Equal((UserMessageFrom.Agent, "SRE"), (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
         await CheckHistory();
 
-        Fixture.Append(events, User("the person's next task", 14));
+        Fixture.Append(events, User(agent, "the person's next task", 14));
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
         // Shrinking below the read cursor forces reconstruction, unlike appending unchanged bytes.
@@ -416,13 +420,6 @@ public class DriverTests
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
         await CheckHistory();
-
-        string User(string text, int s) => agent switch
-        {
-            AgentKind.Copilot => Copilot.User(text, s),
-            AgentKind.Claude => Claude.User(text, s),
-            _ => Codex.Event(new { type = "user_message", message = text }, s),
-        };
 
         async Task CheckHistory()
         {
@@ -445,7 +442,7 @@ public class DriverTests
     public async Task Complete_owner_prompts_do_not_match_a_truncated_agents_reply(string suffix, bool malformed, bool launch)
     {
         using var f = new Fixture();
-        await using var source = CopilotSource(f, out var drivers, out var events);
+        await using var source = DrivenSource(f, out var drivers, out var events);
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
         await source.RefreshAsync();
         var prefix = new string('a', Limits.UserMessage);
@@ -465,24 +462,23 @@ public class DriverTests
 
     // An unreadable agent prompt (torn even in its turn mark), a reread repairing an owner's row, or
     // prompts past the size budget.
+    public static IEnumerable<object[]> PromptLosses =>
+        new[] { "malformed", "torn", "repaired", "budget", "missing", "nonstring", "skim", "launch", "count", "fresh", "seen" }
+            .Select(loss => new object[] { loss, AgentKind.Copilot, false })
+            .Concat(from shape in new[] { (AgentKind.Claude, false), (AgentKind.Claude, true), (AgentKind.Codex, false), (AgentKind.Codex, true) }
+                    from loss in (shape is (AgentKind.Claude, false) or (AgentKind.Codex, true)
+                        ? new[] { "missing", "nonstring", "skim", "skim-nonstring", "partial", "skim-partial" }
+                        : new[] { "missing", "nonstring", "skim", "skim-nonstring" })
+                    select new object[] { loss, shape.Item1, shape.Item2 });
+
     [Theory]
-    [InlineData("malformed")]
-    [InlineData("torn")]
-    [InlineData("repaired")]
-    [InlineData("budget")]
-    [InlineData("missing")]
-    [InlineData("nonstring")]
-    [InlineData("skim")]
-    [InlineData("launch")]
-    [InlineData("count")]
-    [InlineData("fresh")]
-    [InlineData("seen")]
-    public async Task Lost_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt(string loss)
+    [MemberData(nameof(PromptLosses))]
+    public async Task Lost_prompt_evidence_cannot_leave_a_send_armed_for_an_owner_prompt(string loss, AgentKind agent, bool alternate)
     {
         using var f = new Fixture();
-        await using var source = CopilotSource(f, out var drivers, out var events, tailBytes: loss == "skim" ? 4096 : 4 * 1024 * 1024);
+        await using var source = DrivenSource(f, out var drivers, out var events, tailBytes: loss.StartsWith("skim", StringComparison.Ordinal) ? 4096 : 4 * 1024 * 1024, agent: agent);
         var owner = Copilot.User("continue", 2);
-        Fixture.Append(events, Copilot.User("go", 1), loss == "repaired" ? owner[..^2] : loss == "seen" ? owner : Copilot.User("go on", 2));
+        Fixture.Append(events, User(agent, "go", 1), loss == "repaired" ? owner[..^2] : loss == "seen" ? owner : User(agent, "go on", 2));
         var first = File.ReadAllText(events);
         if (loss == "seen") { Fixture.Append(events, Copilot.User("go on", 3)); }
         await source.RefreshAsync();
@@ -493,11 +489,27 @@ public class DriverTests
         if (loss is "malformed" or "launch") { Fixture.Append(events, Copilot.User("continue", 3)[..^2]); }
         if (loss == "torn") { Fixture.Append(events, Copilot.User("continue", 3).Replace("\"user.message\"", "\"user.mess", StringComparison.Ordinal)); }
         if (loss == "budget") { Fixture.Append(events, Copilot.User("continue", 3), Copilot.User(new string('y', HistoryLimits.Kept * HistoryLimits.Prompt), 4)); }
-        if (loss is "missing" or "skim") { Fixture.Append(events, Copilot.Event("user.message", new { }, 3)); }
-        if (loss == "nonstring") { Fixture.Append(events, Copilot.Event("user.message", new { content = 42 }, 3)); }
-        if (loss == "skim") { Fixture.Append(events, Copilot.Assistant(new string('x', 10000), 4)); }
+        if (loss is "missing" or "nonstring" or "skim" or "skim-nonstring" or "partial" or "skim-partial")
+        {
+            var broken = System.Text.Json.Nodes.JsonNode.Parse(User(agent, "continue", 3, alternate))!;
+            var body = (agent == AgentKind.Claude ? broken[alternate ? "attachment" : "message"]! : agent == AgentKind.Codex
+                ? alternate ? broken["payload"]!["item"]! : broken["payload"]! : broken["data"]!).AsObject();
+            var field = agent == AgentKind.Claude && alternate ? "prompt" : agent == AgentKind.Codex && !alternate ? "message" : "content";
+            if (loss is "missing" or "skim") { body.Remove(field); }
+            else if (loss is "partial" or "skim-partial")
+            {
+                var type = agent == AgentKind.Claude ? "text" : "Text";
+                body[field] = new System.Text.Json.Nodes.JsonArray(
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = type, ["text"] = "continue" },
+                    new System.Text.Json.Nodes.JsonObject { ["type"] = type, ["text"] = 42 });
+            }
+            else { body[field] = 42; }
+            Fixture.Append(events, broken.ToJsonString());
+        }
+        if (loss.StartsWith("skim", StringComparison.Ordinal)) { Fixture.Append(events, Padding(agent, new string('x', 10000), 4)); }
         if (loss is "count" or "fresh") { Fixture.Append(events, [Copilot.User("continue", 3), .. Enumerable.Range(0, HistoryLimits.Kept).Select(i => Copilot.User("other " + i, 4 + i))]); }
         await source.RefreshAsync();
+        if (loss is "partial" or "skim-partial") { Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
         if (loss == "seen") { Assert.Equal("continue", source.Get(Id)!.Activity.UserMessage); Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
         if (loss == "fresh")
         {
@@ -505,7 +517,7 @@ public class DriverTests
             await Until(source, s => s.DriverPrincipal == "Fresh");
         }
         f.Time.Advance(TimeSpan.FromMinutes(loss == "launch" ? 1 : 11));
-        Fixture.Append(events, Copilot.User("continue", 600));
+        Fixture.Append(events, User(agent, "continue", 600));
         await source.RefreshAsync();
         var sender = loss == "fresh" ? UserMessageFrom.Agent : (UserMessageFrom?)null;
         Assert.Equal(sender, source.Get(Id)!.Activity.UserMessageFrom);
@@ -552,7 +564,7 @@ public class DriverTests
     public async Task A_failed_older_send_cannot_leave_its_words_armed_or_cancel_a_newer_agent_message(bool refused)
     {
         using var f = new Fixture();
-        await using var source = CopilotSource(f, out var drivers, out var events);
+        await using var source = DrivenSource(f, out var drivers, out var events);
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
         await source.RefreshAsync();
         var driver = drivers.For(Id);
