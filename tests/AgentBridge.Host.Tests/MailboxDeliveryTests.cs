@@ -21,7 +21,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     Action? onMode, onAdapter; // onAdapter: inside the lane's own fence, as it reads the target's adapter
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
-    long position; bool current = true, revoked, recoverable = true, failAppend; Action? onRing; string? failure;
+    long position; bool current = true, revoked, recoverable = true, failAppend, failRemove; Action? onRing; string? failure;
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
 
@@ -76,7 +76,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             new { kind = "not-responding", code = "lane-parked", reason = deferral!.LaneError })));
     }
 
-    sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate, MailboxStore Store);
+    sealed record Rig(DeliveryJournal Journal, DeliveryLaneScheduler Lane, List<byte[]> Lines, Dictionary<Guid, DeliveryQueueItem> Blobs, DoorbellRinger Ringer, DeliveryGate Gate, MailboxStore Store, MailboxDelivery? Mail);
     sealed class Fence(Action end) : IDisposable { public void Dispose() => end(); }
 
     Rig Open(bool withMailbox = true, MailboxCaps? caps = null, string? sub = null, Rig? from = null)
@@ -87,7 +87,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             from?.Lines.Select(l => System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
         journals.Add(journal);
         var store = new MailboxStore(Path.Combine(folder, sub ?? "a"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
-            blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
+            blobs.ContainsKey, id => { if (failRemove) { throw new IOException("locked"); } blobs.Remove(id); }, () => 2L << 30, _ => { }, time, caps);
         var gate = new DeliveryGate(time);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
@@ -102,7 +102,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
                 typed.Add(request.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
         };
-        return new(journal, lane, lines, blobs, ringer, gate, store);
+        return new(journal, lane, lines, blobs, ringer, gate, store, mail);
     }
 
     DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42, Func<string, bool>? budget = null, bool keep = true)
@@ -671,5 +671,16 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal("doorbell-parked", rig.Ringer.Check(target, new(false, true, false, false, time.GetUtcNow())));
         Assert.Equal((1, doubt ? 0 : 1), (composer.Prefixed, composer.Entered));
         Assert.Equal(doubt, rig.Ringer.ParkedRing(S) is not null);
+    }
+
+    // #6192: a read page's fence stays while it can be replayed, and goes once its payload is trimmed; a failed trim keeps it.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_read_pages_fence_goes_once_its_payload_is_trimmed_and_stays_when_the_trim_fails(bool fails)
+    {
+        var rig = Open(); var id = Guid.NewGuid(); Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
+        rig.Store.Commit(S, [new(id, "read")]); (current, failRemove) = (false, fails);
+        Assert.True(rig.Mail!.Authorized(S)); Assert.False(rig.Mail.Readable(id, () => true));
+        time.Advance(TimeSpan.FromDays(8)); rig.Store.Trim();
+        Assert.True(rig.Mail.Authorized(S)); Assert.Equal(!fails, rig.Mail.Readable(id, () => true));
     }
 }
