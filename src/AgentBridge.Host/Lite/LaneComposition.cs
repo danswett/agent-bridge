@@ -331,6 +331,23 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         };
     }
 
+    // This run's lane journal, once opened.
+    DeliveryJournal? Known() { lock (sync) { return journal; } }
+
+    // Whether this run's lane journal knows the UUID, under any sender or route.
+    internal bool Holds(Guid request) => Known() is { } known && (known.MailboxOwns(request) || known.Find(request) is not null);
+
+    // Whether the UUID's record in this run's lane journal carries this normalized body: a repeat with other words is not it.
+    internal bool SameBody(Guid request, string body) => Known() is { } known &&
+        (known.Find(request) is { } record ? known.MatchesOffer(record, body) : known.MailboxOwns(request) && known.MailboxBody(request, body));
+
+    // Mail outcomes retain their authenticated acceptance's account binding, including after restart.
+    internal bool SameAccount(Guid request, string? account) => account is { Length: > 0 } &&
+        Known()?.Mailbox().Any(e => e.Id == request && e.Accepted.Mailbox!.Account == account) == true;
+
+    // Whether the UUID was filed as mail, rather than queued to type.
+    internal bool Mailed(Guid request) => Known()?.MailboxOwns(request) == true;
+
     // The scheduler can raise a notice while it holds its own lock, so subscribers are never called here.
     void Capture(LaneNotice notice)
     {
