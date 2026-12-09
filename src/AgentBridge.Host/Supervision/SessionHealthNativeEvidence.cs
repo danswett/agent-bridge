@@ -8,10 +8,18 @@ internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentia
 {
     readonly Guid run = Guid.NewGuid();
 
-    public SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at)
+    public Func<SessionStopSafety, long, DateTimeOffset, SessionReaperHealthFact> Capture()
+    {
+        var live = credentials?.ObserveLiveLaunches();
+        return (row, revision, at) => Read(row, revision, at, live);
+    }
+
+    public SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at) => Capture()(row, revision, at);
+
+    SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at, IReadOnlySet<AgentCredential>? live)
     {
         var process = row.Process ?? new(0, null);
-        var launch = credentials?.ObserveLaunch(row.Session.Id, process, at);
+        var launch = live is null ? null : credentials?.ObserveLaunch(row.Session.Id, process, at, live);
         var identity = new SessionHealthIdentity(profile, run, row.Session.Id, launch ?? Guid.Empty, process);
         if (launch is null || !row.TranscriptRead || !row.TranscriptComplete
             || row.Session.Agent is not (AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex))

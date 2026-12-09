@@ -11,7 +11,8 @@ public static class SessionReaperHost
         var health = new SessionHealthNativeEvidence(profile ?? folder, credentials);
         // Native evidence provides guarded quiescence only; durable stop observations are deny-only and cannot prove coverage.
         // Roles, custody/completion, git/PR state and verdicts remain unproved.
-        return new(folder, machine, ct => SessionReaperNativeEvidence.ReadAsync(machine, source, TimeProvider.System, ct, health), () =>
+        return new(folder, machine, (config, ct) => SessionReaperNativeEvidence.ReadAsync(machine, source, TimeProvider.System, ct,
+            config.StalePolicy ? health : null), () =>
         {
             var (settings, problem) = HostSettings.Load(folder);
             if (problem is not null) { throw new InvalidDataException("host config unavailable"); }

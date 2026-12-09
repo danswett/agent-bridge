@@ -135,5 +135,15 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         Assert.Null(fact.Observation);
     }
 
+    [Fact]
+    public void Revocation_after_the_process_probe_invalidates_the_captured_launch()
+    {
+        var read = producer.Capture();
+        credentials.Revoke(Idle.Id, "fixture");
+        var fact = read(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+        Assert.Null(fact.Observation);
+        Assert.Equal(Guid.Empty, fact.Identity.Launch);
+    }
+
     public void Dispose() => fixture.Dispose();
 }

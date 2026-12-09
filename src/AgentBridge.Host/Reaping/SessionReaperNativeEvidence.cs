@@ -10,6 +10,7 @@ internal static class SessionReaperNativeEvidence
         TimeProvider clock, CancellationToken ct, SessionHealthNativeEvidence? health = null)
     {
         var began = clock.GetUtcNow();
+        var readHealth = health?.Capture();
         await source.RefreshAsync(ct);
         var revision = source.Revision;
         var snapshot = source.CaptureStopSafety()
@@ -35,7 +36,7 @@ internal static class SessionReaperNativeEvidence
                 AskingQuestion = !known ? null : current.Question is not null || current.WaitingOn is not null
                     || current.Status == SessionStatus.Waiting ? true : current.Attention is null ? false : null,
             });
-            if (health is not null) facts!.Add(health.Read(observed, revision, began));
+            if (readHealth is not null) facts!.Add(readHealth(observed, revision, began));
         }
         CheckDiscovery();
         // Roles, custody, completion, git/PR, verdict and durable stop intents remain unproved.

@@ -25,7 +25,7 @@ public sealed record SessionReaperReceipt(int Schema, string Id, string Machine,
 public sealed class SessionReaperService : IAsyncDisposable
 {
     readonly string folder, machine;
-    readonly Func<CancellationToken, Task<SessionReaperEvidence>> read;
+    readonly Func<SessionReaperSettings, CancellationToken, Task<SessionReaperEvidence>> read;
     readonly Func<SessionReaperSettings> settings;
     readonly Action<string> log;
     readonly TimeProvider clock;
@@ -40,6 +40,10 @@ public sealed class SessionReaperService : IAsyncDisposable
     internal Func<IReadOnlyList<string>?>? ReadStopIntents { get; set; }
 
     public SessionReaperService(string folder, string machine, Func<CancellationToken, Task<SessionReaperEvidence>> read,
+        Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
+        : this(folder, machine, (_, ct) => read(ct), settings, log, time, stopping) { }
+
+    internal SessionReaperService(string folder, string machine, Func<SessionReaperSettings, CancellationToken, Task<SessionReaperEvidence>> read,
         Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
     {
         this.folder = folder; this.machine = machine; this.read = read; this.settings = settings; this.log = log;
@@ -74,7 +78,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                 {
                     var config = settings();
                     token.ThrowIfCancellationRequested();
-                    var evidence = await read(token);
+                    var evidence = await read(config, token);
                     token.ThrowIfCancellationRequested();
                     if (ReadStopIntents is { } intents)
                     {

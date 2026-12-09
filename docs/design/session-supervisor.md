@@ -163,6 +163,9 @@ launch identities are never invented. Current work, questions and classified
 faults prevent an idle display from becoming verified idle. A display watchdog
 or Ending label is not bounded-probe exhaustion or verified exit. Acquisition
 retains its start timestamp, two-minute budget, non-overlap and cancellation.
+Process probes precede discovery and run outside the credential lock; the
+guarded snapshot uses only cheap metadata revalidation. With stalePolicy off,
+the host skips health acquisition and process probes entirely.
 Receipts remain bounded to 256 files/16 MiB/seven days; increased cadence does
 not increase those budgets. Health fields are omitted with stalePolicy off.
 

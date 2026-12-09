@@ -1,4 +1,5 @@
 using AgentBridge.Host.Core;
+using AgentBridge.Host;
 using AgentBridge.Host.Reaping;
 using AgentBridge.Host.Supervision;
 using AgentBridge.Protocol;
@@ -47,6 +48,36 @@ public sealed class SessionReaperNativeEvidenceTests
         Assert.Equal(Process, fact.Identity.Process);
         Assert.Equal(result.Snapshot.At, fact.Observation!.At);
         Assert.Equal(SessionHealthKind.Idle, SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock).Kind);
+    }
+
+    [Fact]
+    public async Task Process_probes_precede_the_guarded_snapshot_so_concurrent_activity_does_not_discard_all_health()
+    {
+        using var fixture = new Fixture();
+        await using var source = new Source();
+        var clock = new FakeTimeProvider(Now);
+        var credentials = new AgentCredentials(fixture.Root, "fixture", clock,
+            rootAlive: (_, _) => { source.Revision++; return true; });
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        var result = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None,
+            new("fixture", credentials));
+        Assert.Equal(source.Revision, Assert.Single(result.Health!).Observation!.Revision);
+    }
+
+    [Fact]
+    public async Task Default_off_host_composition_does_not_probe_credential_processes()
+    {
+        using var fixture = new Fixture();
+        await using var source = new Source();
+        var probes = 0;
+        var credentials = new AgentCredentials(fixture.Root, "fixture", new FakeTimeProvider(Now),
+            rootAlive: (_, _) => { probes++; return true; });
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        await using var service = SessionReaperHost.Create(fixture.Root, "fixture", source, _ => { }, credentials: credentials);
+        var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(receipt.Problem);
+        Assert.Null(receipt.Health);
+        Assert.Equal(0, probes);
     }
 
     [Fact]
