@@ -51,7 +51,7 @@ public sealed class FleetPublication
             if (sent)
             {
                 failedAt = null;
-                Set(new(share ? "published" : "sharing-off", publisher.SkippedInvalidIds));
+                Set(new(!share ? "sharing-off" : publisher.LastSentHeld ? "discovery-held" : "published", publisher.SkippedInvalidIds));
             }
             else if (share && source.Held is not null) { Set(Status with { Result = "discovery-held", NextRetry = null }); }
             else { Set(Status with { SkippedInvalidIds = publisher.SkippedInvalidIds }); }
@@ -142,8 +142,6 @@ public sealed class FleetPublication
                     continue;
                 }
                 var heartbeat = publisher.UntilHeartbeat;
-                // An overdue heartbeat blocked by discovery must not spin; clear events still wake it.
-                if (heartbeat <= TimeSpan.Zero && share && source.Held is not null) { heartbeat = TimeSpan.FromSeconds(20); }
                 await WaitAsync(heartbeat > TimeSpan.Zero ? heartbeat : TimeSpan.Zero, token);
                 if (!removals.Reader.TryRead(out _) && wake.Reader.TryPeek(out var changedAt))
                 {
