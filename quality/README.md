@@ -1294,6 +1294,12 @@ Each leg records its status after build-server cleanup and preserves cleanup fai
 The existing latest-job failure checks and exact Arm64 waiver remain required too; records cannot replace them.
 Artifact names include the shard; existing trusted-runner routing is unchanged. The self-hosted return remains separately hygiene-gated;
 no repository variable changes here.
+On Windows Arm64 only, the `ShardVerifyTests` real-listing subprocess deadlock guard is ten minutes
+(three minutes elsewhere); `InstallationScanTimeoutTests` handoffs allow thirty seconds (five elsewhere).
+The enclosing product-test inactivity watchdog is twelve minutes on Windows Arm64 for both the
+coverage attempt and any failed-method retry (five minutes elsewhere), leaving time for listing cleanup.
+These are wall-clock test guards, not changes to the simulated 120/132-second installation scan budgets,
+test selection, result assertions or the product's timeouts.
 **Rollout:** the latest pre-activation main run lacks `product-complete`; once the new `main_green` requirement is read,
 PRs HOLD until the first successful post-merge main run supplies it. Do not waive completeness to bridge this interval.
 
