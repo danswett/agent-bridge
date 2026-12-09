@@ -7,6 +7,7 @@ import { RecentOrder } from '../../js/recent-order.js';
 import { ReadDwell, DWELL_MS } from '../../js/read-dwell.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { matchesSessionId } from '../../js/session-id-search.js';
+import { displayName } from '../../js/protocol.js';
 
 const document = { activeElement: null, addEventListener() {} };
 
@@ -50,7 +51,7 @@ class Card {
 const source = readFileSync(new URL('../../js/ui/views.js', import.meta.url), 'utf8')
   .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
 const SessionListView = vm.runInNewContext(`${source}\nSessionListView`, {
-  h: () => new Element(), SessionCard: Card, RowMenu: class {}, SessionOrder, RecentOrder, ReadDwell, matchesSessionId,
+  h: () => new Element(), SessionCard: Card, RowMenu: class {}, SessionOrder, RecentOrder, ReadDwell, matchesSessionId, displayName,
   whileVisible() {}, document, queueMicrotask, AbortController,
   flip: (_container, mutate) => mutate(),
   setTimeout: (...args) => globalThis.setTimeout(...args),
@@ -60,6 +61,7 @@ const SessionListView = vm.runInNewContext(`${source}\nSessionListView`, {
 const tile = vm.runInNewContext(`${source}\nmachineTile`, {
   h: (tag, props, ...children) => ({ tag, props, children: children.flat(Infinity).filter((c) => c != null), style: {} }),
   icon: () => null,
+  displayName,
 }, { filename: 'views.js' });
 const elements = (node, tag) => typeof node !== 'object' || node === null ? []
   : [...(node.tag === tag ? [node] : []), ...(node.children ?? []).flatMap((child) => elements(child, tag))];
@@ -67,8 +69,8 @@ const runningTile = (sessions) => tile({ name: 'Test machine', raw: { sessions: 
 
 test('the Fleet Running disclosure lists the existing session titles without interpreting them', () => {
   const titles = ['Build service', '<ready> & tests', ''];
-  const rows = elements(runningTile(titles.map((title, i) => ({ id: `running-${i}`, title }))), 'li');
-  assert.deepEqual(rows.map((row) => row.children.join('')), ['Build service', '<ready> & tests', 'Untitled session']);
+  const rows = elements(runningTile(titles.map((title, i) => ({ id: `running-${i}`, title, displayTitle: i === 0 ? 'Shared build' : null }))), 'li');
+  assert.deepEqual(rows.map((row) => row.children.join('')), ['Shared build', '<ready> & tests', 'Untitled session']);
 });
 
 for (const [name, sessions] of [['missing', undefined], ['empty', []]]) {
@@ -113,7 +115,7 @@ test('Fleet keeps its controls when activity reorders otherwise unchanged sessio
     h: (tag, props, ...children) => ({
       tag, props, children: children.flat(Infinity).filter((c) => c != null), style: {}, querySelectorAll: () => [],
     }),
-    icon: () => null, signInDevicesLines: () => null, ALL: 'all',
+    icon: () => null, signInDevicesLines: () => null, ALL: 'all', displayName,
   }, { filename: 'views.js' });
   const store = new SessionsStore();
   for (const [id, updatedAt] of [['a', '2026-11-12T20:00:00Z'], ['b', '2026-11-12T20:00:01Z']]) {
