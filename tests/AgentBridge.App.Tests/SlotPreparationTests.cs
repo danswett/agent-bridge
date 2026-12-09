@@ -31,6 +31,27 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    public void Either_feed_checksum_reuses_one_sha256_slot_and_retains_its_receipt()
+    {
+        MakePackage();
+        var sha1 = new PackageDigest(PackageDigest.Sha1, Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(Package))));
+        var first = Prepare(digest: sha1);
+        Assert.Equal(sha1, first.Digest);
+        Assert.Equal(Path.Combine("slots", Path.GetFileName(Slot)), first.RelativePath);
+        Assert.Equal(first.RelativePath, Prepare().RelativePath);
+        Assert.Single(Directory.GetDirectories(Path.Combine(Root, "slots")));
+    }
+
+    [Fact]
+    public void Staging_claims_never_adopt_an_existing_directory()
+    {
+        var existing = Directory.CreateDirectory(Path.Combine(temp, ".preparing-existing")).FullName;
+        File.WriteAllText(Path.Combine(existing, "keep"), "existing");
+        Assert.Throws<IOException>(() => SlotPreparation.ClaimStaging(existing));
+        Assert.Equal("existing", File.ReadAllText(Path.Combine(existing, "keep")));
+    }
+
+    [Fact]
     public void Failed_staging_permissions_clean_up_only_this_attempt()
     {
         MakePackage();
@@ -176,6 +197,10 @@ public sealed partial class SlotPreparationTests
     [InlineData("AgentBridge", "duplicate-name")]
     [InlineData("agent-bridge-host", "roll-forward")]
     [InlineData("agent-bridge-hostw", "roll-forward-shape")]
+    [InlineData("AgentBridge", "properties-shape")]
+    [InlineData("agent-bridge-host", "tfm-shape")]
+    [InlineData("agent-bridge-hostw", "roll-patches")]
+    [InlineData("AgentBridge", "roll-legacy")]
     public void Unbundled_runtime_configuration_must_be_valid_and_self_contained(string executable, string damage)
     {
         MakePackage();
@@ -192,6 +217,10 @@ public sealed partial class SlotPreparationTests
             "duplicate-name" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"name":"Microsoft.NETCore.App","version":"10.0.1"}]}}""",
             "roll-forward" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":"unknown"}}""",
             "roll-forward-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":false}}""",
+            "properties-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"configProperties":[]}}""",
+            "tfm-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"tfm":10}}""",
+            "roll-patches" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":"Minor","applyPatches":false}}""",
+            "roll-legacy" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":"Minor","rollForwardOnNoCandidateFx":1}}""",
             "duplicate" => """{"runtimeOptions":{},"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""",
             _ => """{"runtimeOptions":{"POLICY":{},"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""".Replace("POLICY", damage)
         };

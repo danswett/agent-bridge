@@ -77,6 +77,8 @@ public static class SlotPreparation
         }
     }
 
+    internal static void ClaimStaging(string path) => Directory.CreateDirectory(path);
+
     static void BoundArchive(Stream archive)
     {
         var tail = new byte[(int)Math.Min(archive.Length, 65557)];

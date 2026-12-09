@@ -55,6 +55,9 @@ public sealed partial class SlotPreparationTests : IDisposable
     [InlineData("/absolute")]
     [InlineData("lib/app/agentbridge.exe")]
     [InlineData("lib/app/link.__symlink")]
+    [InlineData("lib/app/AgentBridge.runtimeconfig.dev.json")]
+    [InlineData("lib/app/AGENT-BRIDGE-HOST.runtimeconfig.dev.json")]
+    [InlineData("lib/app/agent-bridge-hostw.runtimeconfig.dev.json")]
     public void Unsafe_or_case_colliding_archive_paths_are_rejected(string entry)
     {
         MakePackage(extra: entry);
