@@ -150,7 +150,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         Func<Session, bool>? answerAttempted = null, string? hostId = null)
     {
         _options = options;
-        if (options.AssistantMessageJournalFile is { } journal) { _assistantJournal = new(journal, Log); }
+        if (options.AssistantMessageJournalFile is { } journal) { _assistantJournal = new(journal, Log, time); }
         _hostId = hostId;
         _processes = processes ?? new SystemProcessInspector();
         _time = time ?? TimeProvider.System;
