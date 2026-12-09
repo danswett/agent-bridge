@@ -478,13 +478,21 @@ public sealed partial class ReplyService : ISessionReplier
         // A box drawn whole that cannot be placed, such as one over a turn's row that shows
         // neither of its hints between tool calls, is read again for a moment before the turn
         // rather than refused at once (#6307); nothing is typed meanwhile, and one that is
-        // still unplaceable is refused by the read in the turn as before.
+        // still unplaceable is refused by the read in the turn as before. The moment is elapsed
+        // time, reads included, so a slow read cannot stretch it, and a zero poll cannot spin.
         var screen = await InputBoxAsync(pid);
-        for (var waited = TimeSpan.Zero; screen is { Box: null, Seen: false, State.Complete: true } && request.ClearConfirmation is null
-            && stillCurrent is null && request.HandoffText is null && waited < options.UnreadableBoxPatience; waited += options.PollInterval)
+        var patienceFrom = options.Time.GetTimestamp();
+        while (screen is { Box: null, Seen: false, State.Complete: true } && request.ClearConfirmation is null
+            && stillCurrent is null && request.HandoffText is null)
         {
-            await Task.Delay(options.PollInterval, options.Time);
-            screen = await InputBoxAsync(pid);
+            var left = options.UnreadableBoxPatience - options.Time.GetElapsedTime(patienceFrom);
+            if (left <= TimeSpan.Zero) { break; }
+            var poll = options.PollInterval > TimeSpan.Zero ? options.PollInterval : TimeSpan.FromMilliseconds(50);
+            await Task.Delay(poll < left ? poll : left, options.Time);
+            left = options.UnreadableBoxPatience - options.Time.GetElapsedTime(patienceFrom);
+            if (left <= TimeSpan.Zero) { break; }
+            try { screen = await InputBoxAsync(pid).WaitAsync(left, options.Time); }
+            catch (TimeoutException) { break; }
         }
         if (screen is { Seen: true, Problem: { } early } && request.ClearConfirmation is null) { return Done(Unverified(request, early, screen.State)); }
         // Caught up before the typing turn is taken, so the first reply to a session with a

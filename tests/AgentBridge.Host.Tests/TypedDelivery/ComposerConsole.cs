@@ -90,10 +90,21 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         yield return line;
     }
 
+    // #6307, Copilot between tool calls: the next Hintless reads show the turn's row under the box with neither of its hints.
+    public int Hintless { get; set; }
+
     // As the worker reports a window it cannot read: a screen with no rows and the reason, never an exception.
-    public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default) =>
-        Task.FromResult(unreadable ? new ConsoleScreen(null, WorkerInjector.Explain("output", 6))
-            : new ConsoleScreen([.. Rows(lagging-- > 0 ? Box[..^undrawn] : null).Select(Worker.Read)], null));
+    public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default)
+    {
+        if (unreadable) { return Task.FromResult(new ConsoleScreen(null, WorkerInjector.Explain("output", 6))); }
+        var rows = Rows(lagging-- > 0 ? Box[..^undrawn] : null);
+        if (agent == AgentKind.Copilot && Hintless > 0 && Array.FindLastIndex(rows, r => r.Length > 0) is var footer and >= 0)
+        {
+            Hintless--;
+            rows[footer] = " \u25CB Working";
+        }
+        return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null));
+    }
 
     // As the worker: Proceed, then for each send the attached worker's Final ("ready", "go"; #5993) and its Expect and
     // Checks against the screen as it is at that send. A send held to

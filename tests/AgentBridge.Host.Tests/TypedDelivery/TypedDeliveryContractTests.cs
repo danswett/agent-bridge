@@ -106,6 +106,16 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract && end.Recorded, end.ToString());
     }
 
+    // #6307: between tool calls Copilot's row under the box briefly shows neither of a turn's hints, so the box cannot be
+    // placed. A lane send waits typing nothing while it is so, and is delivered once when the row shows its hints again.
+    [Fact]
+    public async Task A_box_over_a_briefly_hintless_turn_row_waits_typing_nothing_and_is_then_delivered_once()
+    {
+        ComposerConsole? console = null;
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, setup: c => { console = c; c.Hintless = 4; }, passes: 4);
+        Assert.True(end.MeetsContract && end.Results.StartsWith("Waiting,") && console!.Hintless == 0 && console.Recorded.Count == 1, end.ToString());
+    }
+
     // #6154, agentMessaging.copilotBusyQueue on: a lane message to a WORKING Copilot is queued with Ctrl+Q, once, and is delivered
     // only by its own words recorded as queued; it never steers the turn with Enter, and a paragraph the person adds to the box
     // after the paste is never submitted. An idle Copilot still takes Enter. Main had no busy key: it waited, typing nothing.

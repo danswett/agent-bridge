@@ -1515,10 +1515,14 @@ public sealed class ReplyFlowTests : IAsyncLifetime
             };
         }
 
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
+        // Awaited before each screen read, as a worker's attach and read take time.
+        public Func<int, Task>? Reading;
+
+        public async Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
+            if (Reading is { } reading) { await reading(processId); }
             var rows = Screen(processId);
-            return Task.FromResult(new ConsoleScreen(rows?.Select(Worker.Read).ToList(), rows is null ? "this host cannot read the session's screen; answer at the machine" : null));
+            return new ConsoleScreen(rows?.Select(Worker.Read).ToList(), rows is null ? "this host cannot read the session's screen; answer at the machine" : null);
         }
     }
 
@@ -1949,6 +1953,24 @@ public sealed class ReplyFlowTests : IAsyncLifetime
         Assert.StartsWith("Couldn't check Copilot's input box", reason);
         Assert.Empty(injector.Plans);
         Assert.Empty(injector.Refused);
+    }
+
+    // The moment is time, not a count of passes: a screen read that is itself slow (a worker
+    // waiting its turn to attach) does not stretch the two-second wait to many times that.
+    [Fact]
+    public async Task A_reply_while_Copilots_footer_stays_a_turn_row_without_hints_and_each_read_is_slow_is_refused_within_the_moment()
+    {
+        injector.Screen = pid => pid == 100 ? HintlessTurnRow : null;
+        injector.Reading = pid => pid == 100 ? Task.Delay(TimeSpan.FromSeconds(1)) : Task.CompletedTask;
+        var ch = await OpenAsync();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+
+        var (outcome, reason) = await ReplyAsync(ch, "go on");
+
+        Assert.Equal("refused", outcome);
+        Assert.StartsWith("Couldn't check Copilot's input box", reason);
+        Assert.Empty(injector.Plans);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(8), $"took {clock.Elapsed}");
     }
 
     [Fact]
