@@ -61,45 +61,49 @@ internal static class ProductTestShards
                 { shard, of = plan.Shards, selectedProjects = projects.Keys, runningProjects = jobs.Count }));
             var failed = 0;
             var summaryLock = new object();
-            var coverage = new System.Collections.Concurrent.ConcurrentBag<string>();
-            Parallel.ForEach(Partitioner.Create(jobs, EnumerablePartitionerOptions.NoBuffering),
-                new ParallelOptions { MaxDegreeOfParallelism = cap == 0 ? 4 : cap }, job =>
+            var coverage = new ConcurrentBag<string>();
+            var pending = new ConcurrentQueue<(string Target, string Filter, string Assembly, string Results)>(jobs);
+            // Dedicated workers keep draining the queue even when every other worker is blocked.
+            Task.WaitAll(Enumerable.Range(0, Math.Min(jobs.Count, cap == 0 ? 4 : cap)).Select(_ => Task.Factory.StartNew(() =>
             {
-                try
+                while (pending.TryDequeue(out var job))
                 {
-                    var summary = Path.Combine(job.Results, "summary.md");
-                    string? ChildEnv(string name) => name == "GITHUB_STEP_SUMMARY" ? (string.IsNullOrEmpty(env(name)) ? null : summary) :
-                        name == "AB_TEST_THREADS" && cap != 0 ? cap.ToString(CultureInfo.InvariantCulture) : env(name);
-                    (int Exit, string Output) Execute(ProcessStartInfo start)
-                    {
-                        if (ChildEnv("GITHUB_STEP_SUMMARY") is { } path) start.Environment["GITHUB_STEP_SUMMARY"] = path;
-                        return execute(start);
-                    }
                     try
                     {
-                        var code = windows ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
-                            output, ChildEnv, Execute, physicalCores) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
-                        if (code != 0) Interlocked.Increment(ref failed);
-                        var rows = ProductTrx.Read(job.Results, allowEmpty: true).ToArray();
-                        Require(rows.Length > 0 && rows.All(r => r.Empty || r.Assembly.Equals(job.Assembly, StringComparison.OrdinalIgnoreCase)),
-                            $"Missing or unexpected TRX evidence for {job.Assembly}.");
-                        var report = Path.Combine(job.Results, "coverage.cobertura.xml");
-                        Require(File.Exists(report), $"Missing shard coverage: {report}");
-                        coverage.Add(report);
+                        var summary = Path.Combine(job.Results, "summary.md");
+                        string? ChildEnv(string name) => name == "GITHUB_STEP_SUMMARY" ? (string.IsNullOrEmpty(env(name)) ? null : summary) :
+                            name == "AB_TEST_THREADS" && cap != 0 ? cap.ToString(CultureInfo.InvariantCulture) : env(name);
+                        (int Exit, string Output) Execute(ProcessStartInfo start)
+                        {
+                            if (ChildEnv("GITHUB_STEP_SUMMARY") is { } path) start.Environment["GITHUB_STEP_SUMMARY"] = path;
+                            return execute(start);
+                        }
+                        try
+                        {
+                            var code = windows ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
+                                output, ChildEnv, Execute, physicalCores) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
+                            if (code != 0) Interlocked.Increment(ref failed);
+                            var rows = ProductTrx.Read(job.Results, allowEmpty: true).ToArray();
+                            Require(rows.Length > 0 && rows.All(r => r.Empty || r.Assembly.Equals(job.Assembly, StringComparison.OrdinalIgnoreCase)),
+                                $"Missing or unexpected TRX evidence for {job.Assembly}.");
+                            var report = Path.Combine(job.Results, "coverage.cobertura.xml");
+                            Require(File.Exists(report), $"Missing shard coverage: {report}");
+                            coverage.Add(report);
+                        }
+                        finally
+                        {
+                            lock (summaryLock)
+                                if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } destination && File.Exists(summary))
+                                    File.AppendAllText(destination, File.ReadAllText(summary));
+                        }
                     }
-                    finally
+                    catch (Exception e) when (EvidenceError(e))
                     {
-                        lock (summaryLock)
-                            if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } destination && File.Exists(summary))
-                                File.AppendAllText(destination, File.ReadAllText(summary));
+                        output.WriteLine($"product-test-shards: {job.Assembly}: {e.Message}");
+                        Interlocked.Increment(ref failed);
                     }
                 }
-                catch (Exception e) when (EvidenceError(e))
-                {
-                    output.WriteLine($"product-test-shards: {job.Assembly}: {e.Message}");
-                    Interlocked.Increment(ref failed);
-                }
-            });
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)).ToArray());
             Require(coverage.Count == jobs.Count, "Missing or invalid project evidence; shard remains failed.");
             if (jobs.Count > 0)
             {

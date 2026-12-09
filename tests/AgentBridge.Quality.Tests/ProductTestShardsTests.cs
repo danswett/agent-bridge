@@ -169,6 +169,7 @@ public sealed class ProductTestShardsTests : IDisposable
     [InlineData(true, 0, 4)]
     [InlineData(true, 1, 1)]
     [InlineData(true, 2, 2)]
+    [InlineData(false, 2, 2)]
     public async Task Workers_obey_the_bound_and_dispatch_waiting_projects_when_any_worker_finishes(bool windows, int cap, int expected)
     {
         var names = Enumerable.Range(0, 24).Select(i => $"Project{i:00}.Tests").ToArray();
@@ -180,25 +181,23 @@ public sealed class ProductTestShardsTests : IDisposable
         File.WriteAllText(plan, JsonSerializer.Serialize(new { shards = 4, projects = new { }, whole = new Dictionary<string, string[]> { ["1"] = names } }));
         using var started = new BlockingCollection<string>();
         var gates = names.ToDictionary(n => n, _ => new ManualResetEventSlim());
+        var executing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var active = 0;
         var peak = 0;
-        ThreadPool.GetMinThreads(out var threads, out var io);
-        Assert.True(ThreadPool.SetMinThreads(Math.Max(32, threads), io));
         string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? Summary : name == "RUNNER_ENVIRONMENT" && cap > 0 ? "self-hosted" :
             name == "AB_TEST_THREADS" && cap > 0 ? cap.ToString() : null;
         var run = Task.Factory.StartNew(() => ProductTestShards.Run(
             ["--target", solution, "--plan", plan, "--shard", "1", "--of", "4", "--results", Results],
             output, Env, start =>
             {
+                executing.TrySetResult();
                 if (start.ArgumentList.Contains("merge"))
                 {
                     File.WriteAllText(Path.Combine(Results, "coverage.cobertura.xml"), "<coverage />");
                     return (0, "");
                 }
                 var command = Regex.Matches(start.ArgumentList[^1], "\"([^\"]*)\"").Select(m => m.Groups[1].Value).ToArray();
-                using var selection = JsonDocument.Parse(File.ReadAllText(command[1]));
-                var project = Assert.Single(selection.RootElement.GetProperty("solution").GetProperty("projects").EnumerateArray()).GetString()!;
-                var assembly = Path.GetFileNameWithoutExtension(project);
+                var assembly = names[int.Parse(Path.GetFileNameWithoutExtension(command[1]), System.Globalization.CultureInfo.InvariantCulture)];
                 lock (gates) { active++; peak = Math.Max(peak, active); }
                 started.Add(assembly);
                 try { Assert.True(gates[assembly].Wait(TimeSpan.FromSeconds(30)), $"Worker {assembly} was not released."); }
@@ -216,16 +215,11 @@ public sealed class ProductTestShardsTests : IDisposable
         }
         try
         {
+            await executing.Task.WaitAsync(TimeSpan.FromSeconds(30));
             var running = Enumerable.Range(0, expected).Select(_ => Next()).ToArray();
             Assert.False(started.TryTake(out _, TimeSpan.FromMilliseconds(300)), "The worker bound was exceeded.");
-            // Advance every worker past the partitioner's initial one-item chunks, then hold all but one.
-            for (var round = 0; round < 3; round++)
-            {
-                foreach (var name in running) gates[name].Set();
-                running = Enumerable.Range(0, expected).Select(_ => Next()).ToArray();
-            }
             var fast = running[^1];
-            for (var count = expected * 4; count < names.Length; count++)
+            for (var count = expected; count < names.Length; count++)
             {
                 var completed = fast;
                 gates[fast].Set();
@@ -240,15 +234,15 @@ public sealed class ProductTestShardsTests : IDisposable
             foreach (var gate in gates.Values) gate.Set();
             try
             {
-                Assert.Equal(0, await run.WaitAsync(TimeSpan.FromSeconds(10)));
-                Assert.Equal(names.Order(), File.ReadAllLines(Summary).Order());
+                await run.WaitAsync(TimeSpan.FromSeconds(10));
             }
             finally
             {
-                ThreadPool.SetMinThreads(threads, io);
                 foreach (var gate in gates.Values) gate.Dispose();
             }
         }
+        Assert.Equal(0, await run);
+        Assert.Equal(names.Order(), File.ReadAllLines(Summary).Order());
     }
 
     [Theory]
