@@ -1532,7 +1532,7 @@ transitive ProjectReference trees, literal/glob linked file items, shared props/
 manifest/icon/signing/ruleset/HintPath inputs and SDK version. NuGet also includes
 shared props/targets, editor configuration, nuget.config and the dotnet-tools manifest.
 Paths are repo-relative, ordinally sorted;
-CRLF becomes LF in recognized UTF-8 text formats; unknown/binary bytes stay exact,
+Every input is hashed byte-exact, including source newlines embedded in raw strings,
 and timestamps are not read. NuGet config filenames are matched case-insensitively;
 semicolon-separated item paths trim whitespace and ignore empty entries.
 Literal paths, restore filenames and inherited build filenames use platform casing;

@@ -20,13 +20,13 @@ public sealed class CiCacheKeysTests : IDisposable
     }
 
     [Fact]
-    public void Checkout_location_creation_order_timestamps_and_text_line_endings_do_not_change_keys()
+    public void Checkout_location_creation_order_timestamps_and_excluded_outputs_do_not_change_keys()
     {
         var before = Keys();
         using var other = new CiCacheKeysTests();
         foreach (var file in Directory.GetFiles(root, "*", SearchOption.AllDirectories).Reverse())
         {
-            other.Write(Path.GetRelativePath(root, file), File.ReadAllText(file).Replace("\n", "\r\n", StringComparison.Ordinal));
+            other.Write(Path.GetRelativePath(root, file), File.ReadAllText(file));
             File.SetLastWriteTimeUtc(file, DateTime.UnixEpoch);
         }
         Assert.Equal(before, other.Keys());
@@ -157,12 +157,17 @@ public sealed class CiCacheKeysTests : IDisposable
     [Theory]
     [InlineData("data.bin")]
     [InlineData("data.unknown")]
-    public void Binary_inputs_with_valid_utf8_and_no_null_bytes_are_hashed_verbatim(string name)
+    [InlineData("Raw.cs")]
+    [InlineData("Raw.razor")]
+    [InlineData("Raw.cshtml")]
+    [InlineData("Raw.resx")]
+    [InlineData("Raw.xaml")]
+    public void Binary_and_raw_string_source_newlines_are_hashed_verbatim(string name)
     {
-        var binary = Path.Combine(root, "src", "A", name);
-        File.WriteAllBytes(binary, [1, 13, 10, 2]);
+        const string source = "class Raw { const string Value = \"\"\"\r\nfirst\r\nsecond\r\n\"\"\"; }\r\n";
+        Write("src/A/" + name, source);
         var before = Keys();
-        File.WriteAllBytes(binary, [1, 10, 2]);
+        Write("src/A/" + name, source.Replace("\r\n", "\n", StringComparison.Ordinal));
         Assert.NotEqual(before.Build, Keys().Build);
     }
 

@@ -19,9 +19,6 @@ static class CiCacheKeysCommand
         { "Compile", "EmbeddedResource", "Content", "None", "AdditionalFiles", "Analyzer", "Resource", "Page", "ApplicationDefinition", "GlobalAnalyzerConfigFiles", "EditorConfigFiles" };
     static readonly HashSet<string> FileProperties = new(StringComparer.OrdinalIgnoreCase)
         { "ApplicationManifest", "AssemblyOriginatorKeyFile", "ApplicationIcon", "CodeAnalysisRuleSet", "HintPath" };
-    static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
-        { ".cs", ".csproj", ".props", ".targets", ".json", ".config", ".xml", ".resx", ".xaml",
-            ".razor", ".cshtml", ".txt", ".md", ".yml", ".yaml", ".rsp", ".manifest", ".ruleset" };
     static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     static readonly HashSet<string> InheritedNames = new(Paths)
         { "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props" };
@@ -96,15 +93,7 @@ static class CiCacheKeysCommand
         string Digest(string path)
         {
             if (digests.TryGetValue(path, out var cached)) return cached;
-            var bytes = File.ReadAllBytes(files[path]);
-            // Only declared text formats get checkout line-ending normalization.
-            if ((TextExtensions.Contains(Path.GetExtension(path)) || Paths.Equals(Path.GetFileName(path), ".editorconfig"))
-                && !bytes.Contains((byte)0))
-            {
-                try { bytes = Utf8.GetBytes(Utf8.GetString(bytes).Replace("\r\n", "\n", StringComparison.Ordinal)); }
-                catch (DecoderFallbackException) { /* Not UTF-8 text: hash the original binary bytes. */ }
-            }
-            return digests[path] = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            return digests[path] = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(files[path])));
         }
         string Hash(IEnumerable<string> paths, params string[] context)
         {
