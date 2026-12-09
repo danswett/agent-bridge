@@ -56,6 +56,7 @@ public class ConsoleGateTests
     [InlineData(AgentKind.Claude, 0)]
     [InlineData(AgentKind.Claude, 1)]
     [InlineData(AgentKind.Claude, 2)]
+    [InlineData(AgentKind.Claude, 3)]
     [InlineData(AgentKind.Codex, 0)]
     [InlineData(AgentKind.Codex, 1)]
     [InlineData(AgentKind.Codex, 2)]
@@ -72,7 +73,7 @@ public class ConsoleGateTests
             var writes = 0;
             if (changedWrite == 0) { Change(); }
             console.BeforeInject = () => { if (++writes == changedWrite) { Change(); } };
-            var result = await session!.SendAsync("hello gate");
+            var result = await session!.SendAsync(agent == AgentKind.Claude ? new string('x', 221) : "hello gate");
             Assert.Equal(changedWrite < 2 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, result.Status);
             Assert.Equal(Math.Max(0, changedWrite - 1), console.Sent.Count);
             Assert.All(console.Sent, s => Assert.Equal(SubmitKey.None, Assert.Single(s.Plan.Sends).Submit));
@@ -106,13 +107,15 @@ public class ConsoleGateTests
     [InlineData(AgentKind.Copilot)]
     [InlineData(AgentKind.Claude)]
     [InlineData(AgentKind.Codex)]
-    public async Task A_paste_that_is_truncated_or_edited_before_readback_is_never_submitted(AgentKind agent)
+    [InlineData(AgentKind.Claude, true)]
+    public async Task A_paste_that_is_truncated_or_edited_before_readback_is_never_submitted(AgentKind agent, bool chunked = false)
     {
-        foreach (var draft in new[] { "hello gat", "hello gate private draft" })
+        var expected = chunked ? new string('x', 221) : "hello gate";
+        foreach (var draft in new[] { expected[..^1], expected + " private draft" })
         {
             var console = new FakeConsole();
             console.Render = (_, text) => Screen(agent, text is null ? "" : draft);
-            Assert.Equal(InjectionStatus.Interrupted, (await new GateSession(agent, 42, console).SendAsync("hello gate")).Status);
+            Assert.Equal(InjectionStatus.Interrupted, (await new GateSession(agent, 42, console).SendAsync(expected)).Status);
             Assert.Single(console.Sent);
             Assert.Empty(console.Submitted);
         }
@@ -123,14 +126,31 @@ public class ConsoleGateTests
     [InlineData(AgentKind.Claude)]
     [InlineData(AgentKind.Codex)]
     [InlineData(AgentKind.Codex, false)]
-    public async Task Complete_wrapped_pastes_preserve_supported_composer_layouts(AgentKind agent, bool fullFooter = true)
+    [InlineData(AgentKind.Claude, true, true)]
+    [InlineData(AgentKind.Codex, false, false, true)]
+    [InlineData(AgentKind.Claude, true, false, false, true)]
+    [InlineData(AgentKind.Codex, true, false, false, true)]
+    [InlineData(AgentKind.Codex, false, false, false, true)]
+    public async Task Complete_wrapped_pastes_preserve_supported_composer_layouts(AgentKind agent, bool fullFooter = true,
+        bool longPayload = false, bool unsafeFooter = false, bool tall = false)
     {
-        var text = fullFooter ? "Would you like to Esc to cancel" : "hello gate wrapped";
-        var console = new FakeConsole { Render = (_, draft) => !fullFooter && draft is not null
-            ? Screen(agent, draft.Insert(12, "\n"))[..^1] : Screen(agent, draft?.Insert(12, "\n") ?? "") };
+        var text = tall ? string.Concat(Enumerable.Repeat("hello", 20)) : longPayload
+            ? new string('x', 99) + "\ud83d\ude00" + new string('y', 120) : "Would you like to Esc to cancel";
+        var console = new FakeConsole { Render = (_, draft) =>
+        {
+            var rows = Screen(agent, draft is null ? "" : tall ? string.Join('\n', Enumerable.Repeat("hello", 20)) : draft.Insert(12, "\n"));
+            if (!fullFooter && draft is not null) { rows = rows[..^1]; }
+            if (unsafeFooter && draft is not null) { rows[^1] += " Esc to cancel"; }
+            return rows;
+        } };
         var result = await new GateSession(agent, 42, console).SendAsync(text);
-        Assert.Equal(InjectionStatus.Typed, result.Status);
-        Assert.Equal(2, console.Sent.Count);
+        Assert.Equal(unsafeFooter ? InjectionStatus.Interrupted : InjectionStatus.Typed, result.Status);
+        if (unsafeFooter) { Assert.Single(console.Sent); Assert.Empty(console.Submitted); return; }
+        Assert.Equal(longPayload ? 4 : 2, console.Sent.Count);
+        var pastes = console.Sent.Select(s => Assert.Single(s.Plan.Sends)).Where(s => s.Text.Length > 0).ToArray();
+        Assert.Equal(text, string.Concat(pastes.Select(s => s.Text)));
+        Assert.All(pastes, s => { Assert.Equal(SubmitKey.None, s.Submit); Assert.False(char.IsHighSurrogate(s.Text[^1])); });
+        if (longPayload) { Assert.All(pastes, s => Assert.InRange(s.Text.Length, 1, 100)); Assert.All(pastes[..^1], s => Assert.Equal(40, s.PauseAfterMs)); }
         Assert.Contains(42, console.Submitted);
     }
 
@@ -243,19 +263,30 @@ public class ConsoleGateTests
     [InlineData(AgentKind.Copilot)]
     [InlineData(AgentKind.Claude)]
     [InlineData(AgentKind.Codex)]
-    public async Task Words_still_in_the_box_are_not_submitted_and_words_drawn_above_an_empty_box_are(AgentKind agent)
+    public async Task Submission_requires_a_matching_send_complete_sanitized_echo_and_an_empty_box(AgentKind agent)
     {
-        var console = new FakeConsole { Render = (_, _) => [Prompt(agent) + "hello gate", .. Screen(agent)] };
-        Assert.False((await new GateSession(agent, 42, console).SubmittedAsync("hello gate")).Pass);
-        var session = await SentSession(agent, console, "hello gate");
-        console.Render = (_, _) => Screen(agent, "hello gate");
-        Assert.False((await session.SubmittedAsync("hello gate")).Pass);
-        Assert.False((await session.InputBoxEmptyAsync()).Pass);
-        console.Render = (_, _) => [Prompt(agent) + "hello gate", .. Screen(agent)];
-        Assert.True((await session.SubmittedAsync("hello gate")).Pass);
-        Assert.True((await session.InputBoxEmptyAsync()).Pass);
-        console.Render = (_, _) => Screen(agent);
-        Assert.False((await session.SubmittedAsync("hello gate")).Pass);
+        foreach (var text in new[] { "hello gate", "hello\u001b\u0007gate\ud800" })
+        {
+            var expected = InjectableText.Collapse(text);
+            var console = new FakeConsole { Render = (_, _) => [Prompt(agent) + expected, .. Screen(agent)] };
+            Assert.False((await new GateSession(agent, 42, console).SubmittedAsync(text)).Pass);
+            var session = await SentSession(agent, console, text);
+            foreach (var draft in new[] { expected, "private draft" })
+            {
+                console.Render = (_, _) => Screen(agent, draft);
+                Assert.False((await session.SubmittedAsync(text)).Pass);
+                console.Render = (_, _) => [Prompt(agent) + expected, .. Screen(agent, draft)];
+                var checks = new[] { await session.SubmittedAsync(text), await session.InputBoxEmptyAsync() };
+                Assert.All(checks, c => Assert.False(c.Pass));
+                Assert.DoesNotContain("private draft", JsonSerializer.Serialize(checks));
+            }
+            console.Render = (_, _) => [Prompt(agent) + expected, .. Screen(agent)];
+            Assert.True((await session.SubmittedAsync(text)).Pass);
+            Assert.True((await session.InputBoxEmptyAsync()).Pass);
+            foreach (var empty in new[] { "", " \t\r\n\u00a0" }) { Assert.False((await session.SubmittedAsync(empty)).Pass); }
+            console.Render = (_, _) => Screen(agent);
+            Assert.False((await session.SubmittedAsync(text)).Pass);
+        }
     }
 
     [Fact]
@@ -312,35 +343,6 @@ public class ConsoleGateTests
     }
 
     [Theory]
-    [InlineData(AgentKind.Copilot)]
-    [InlineData(AgentKind.Claude)]
-    [InlineData(AgentKind.Codex)]
-    public async Task Submission_compares_the_sanitized_payload_and_requires_a_send(AgentKind agent)
-    {
-        const string text = "hello\u001b\u0007gate\ud800";
-        var console = new FakeConsole { Render = (_, _) => [Prompt(agent) + InjectableText.Collapse(text), .. Screen(agent)] };
-        Assert.False((await new GateSession(agent, 42, console).SubmittedAsync(text)).Pass);
-        var session = await SentSession(agent, console, text);
-        console.Render = (_, _) => [Prompt(agent) + InjectableText.Collapse(text), .. Screen(agent)];
-        Assert.True((await session.SubmittedAsync(text)).Pass);
-    }
-
-    [Theory]
-    [InlineData(AgentKind.Claude)]
-    [InlineData(AgentKind.Codex)]
-    [InlineData(AgentKind.Codex, false)]
-    public async Task A_complete_visible_twenty_row_paste_can_be_submitted(AgentKind agent, bool fullFooter = true)
-    {
-        var console = new FakeConsole { Render = (_, text) =>
-        {
-            var rows = Screen(agent, text is null ? "" : string.Join('\n', Enumerable.Repeat("hello", 20)));
-            return text is null || fullFooter ? rows : rows[..^1];
-        } };
-        Assert.Equal(InjectionStatus.Typed, (await new GateSession(agent, 42, console).SendAsync(string.Concat(Enumerable.Repeat("hello", 20)))).Status);
-        Assert.Contains(42, console.Submitted);
-    }
-
-    [Theory]
     [InlineData(1)]
     [InlineData(2)]
     [InlineData(1, true)]
@@ -360,26 +362,6 @@ public class ConsoleGateTests
         Assert.Equal(!unsafeMode ? InjectionStatus.Typed : changedWrite == 1 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted,
             (await new GateSession(AgentKind.Copilot, 42, console).SendAsync("hello gate")).Status);
         Assert.Equal(!unsafeMode, console.Submitted.Contains(42));
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData(" \t\r\n\u00a0")]
-    public async Task An_empty_expectation_cannot_be_submitted(string text)
-    {
-        var console = new FakeConsole { Render = (_, _) => Copilot("unchanged", "") };
-        Assert.False((await new GateSession(AgentKind.Copilot, 42, console).SubmittedAsync(text)).Pass);
-    }
-
-    [Fact]
-    public async Task Submission_requires_an_empty_box_even_when_the_complete_text_is_above_it()
-    {
-        var console = new FakeConsole { Render = (_, _) => Claude("> hello gate", "another draft") };
-        var session = new GateSession(AgentKind.Claude, 42, console);
-        var result = await session.SubmittedAsync("hello gate");
-        Assert.False(result.Pass);
-        var empty = await session.InputBoxEmptyAsync();
-        Assert.DoesNotContain("another draft", JsonSerializer.Serialize(new[] { result, empty }));
     }
 
     [Theory]
@@ -478,7 +460,7 @@ public class ConsoleGateTests
             Sent.Add((processId, plan));
             foreach (var send in plan.Sends)
             {
-                if (send.Text.Length > 0) { sent[processId] = send.Text; }
+                if (send.Text.Length > 0) { sent[processId] = sent.GetValueOrDefault(processId) + send.Text; }
                 if (send.Submit != SubmitKey.None) { Submitted.Add(processId); }
             }
             return Task.FromResult(Result);

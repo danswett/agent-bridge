@@ -81,7 +81,6 @@ internal static class DisposableVmGate
 // Screen contents and provider error text can contain account details or pasted secrets.
 internal sealed record ConsoleCheck(bool Pass, string Detail, int? RowCount = null);
 
-// One started agent console: what scenarios send through and check against.
 internal sealed class GateSession(AgentKind agent, int processId, IConsoleInjector console)
 {
     (string Text, string[] Rows)? submission;
@@ -100,11 +99,25 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
         var end = before.Length;
         while (end > 0 && string.IsNullOrWhiteSpace(before[end - 1])) { end--; }
         before = before[..end];
-        // Paste and submit are separate worker writes. Each holds the whole composer and footer,
-        // not just its borders, so a draft, dialog or mode change cannot inherit the Enter.
-        var pasted = await InjectAsync(Held(words, SubmitKey.None, 400, box, rows));
-        ct.ThrowIfCancellationRequested();
-        if (pasted.Status != InjectionStatus.Typed || submit == SubmitKey.None) { return pasted; }
+        // Each chunk and the separate submit pin the real composer so a changed draft cannot inherit later keys.
+        var chunks = agent == AgentKind.Claude ? AgentReply.Claude(words, [])!.Sends : [new AgentSend(words, false, null)];
+        var prefix = "";
+        InjectionResult pasted = new(InjectionStatus.NothingTyped, "nothing typed");
+        foreach (var chunk in chunks)
+        {
+            if (prefix.Length > 0)
+            {
+                (box, rows, _) = await BoxAsync(ct, reserved: prefix);
+                if (box is null || rows is null || box.Empty || !box.Holds(prefix))
+                { return new(InjectionStatus.Interrupted, "the partial paste changed; no further keys will be sent"); }
+            }
+            pasted = await InjectAsync(Held(chunk.Text, SubmitKey.None, chunk.PauseMs == 0 ? 400 : chunk.PauseMs, box, rows));
+            ct.ThrowIfCancellationRequested();
+            if (pasted.Status != InjectionStatus.Typed) { return prefix.Length == 0 ? pasted : pasted with
+                { Status = InjectionStatus.Interrupted, Detail = "the paste stopped after an earlier chunk; no further keys will be sent" }; }
+            prefix += chunk.Text;
+        }
+        if (submit == SubmitKey.None) { return pasted; }
         (box, rows, _) = await BoxAsync(ct, reserved: words);
         if (box is null || rows is null || box.Empty || !box.Holds(words))
         { return pasted with { Status = InjectionStatus.Interrupted, Detail = "the complete pasted text is not in a safe input box; no submit attempted" }; }
@@ -173,10 +186,29 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
         {
             AgentKind.Copilot => CopilotBox(),
             AgentKind.Claude => ClaudeComposer.Find(rows, maxInputRows: reserved is null ? null : rows.Count, reserved: reserved),
-            AgentKind.Codex => CodexComposer.Find(rows, maxRowsBelow: reserved is null ? null : rows.Count) ?? (reserved is null ? null : CodexComposer.Find(rows, maxRowsBelow: rows.Count, reserved: reserved)),
+            AgentKind.Codex => CodexBox(),
             _ => null,
         };
         return (box, rows, box is null ? $"{agent}'s input box is not on screen" : "");
+
+        Composer? CodexBox()
+        {
+            var found = CodexComposer.Find(rows, maxRowsBelow: reserved is null ? null : rows.Count)
+                ?? (reserved is null ? null : CodexComposer.Find(rows, maxRowsBelow: rows.Count, reserved: reserved));
+            if (found is not null || reserved is null) { return found; }
+            var last = rows.Count - 1;
+            while (last >= 0 && string.IsNullOrWhiteSpace(rows[last])) { last--; }
+            if (last < 2 || !rows[last].Contains(" · ", StringComparison.Ordinal) || !string.IsNullOrWhiteSpace(rows[last - 1])) { return null; }
+            var top = last - 2;
+            while (top > 0 && !rows[top].StartsWith('›') && !string.IsNullOrWhiteSpace(rows[top])) { top--; }
+            if (!rows[top].StartsWith('›')) { return null; }
+            var held = new Composer([.. Enumerable.Range(top, last - top - 1).Select(r => new ScreenRow(r, rows[r].TrimEnd(' ')))],
+                string.Join(' ', rows.Skip(top).Take(last - top - 1).Select((r, i) => i == 0 ? r[1..] : r)).Trim(), false);
+            if (!held.Holds(reserved)) { return null; }
+            // Only the proven owned paste may contain dialog words; the reader still checks the real status and padding.
+            var proof = rows.Select((r, i) => i >= top && i < last - 1 ? (i == top ? "› " : "  ") + "owned paste" : r).ToArray();
+            return CodexComposer.Find(proof, maxRowsBelow: rows.Count) is { Empty: false } ? held : null;
+        }
 
         Composer? CopilotBox()
         {
@@ -191,7 +223,6 @@ internal sealed class GateSession(AgentKind agent, int processId, IConsoleInject
     static string Dense(string text) => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
 }
 
-// Starts an agent's command in its own new console and ends only what it started.
 internal interface IConsoleStarter
 {
     int Start(string command, string workDir);
@@ -262,8 +293,6 @@ internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter s
 
     readonly TimeSpan every = poll ?? TimeSpan.FromSeconds(1);
 
-    // A session of the agent in its own new console, once its input box is on screen and empty.
-    // Refused before anything starts unless this machine is a marked disposable test VM.
     public async Task<(GateSession? Session, ConsoleCheck Ready)> StartAsync(AgentKind agent, string command, TimeSpan timeout, CancellationToken ct)
     {
         if (DisposableVmGate.Check(machine) is { } no) { return (null, new(false, $"refused ({no.Cause}): {no.Detail}")); }
@@ -279,8 +308,6 @@ internal sealed class ConsoleGateHarness(MachineFacts machine, IConsoleStarter s
 
     public void Stop(GateSession session) => starter.Stop(session.ProcessId);
 
-    // The harness's self-test: each agent started, sent one line, and judged submitted with its box
-    // left empty. It spends one short model turn per agent.
     public async Task<Outcome> SelfTestAsync(IReadOnlyDictionary<AgentKind, string> commands, TimeSpan timeout, CancellationToken ct)
     {
         if (DisposableVmGate.Check(machine) is { } no) { return Outcome.Fail($"refused ({no.Cause}): {no.Detail}", new { cause = no.Cause }); }

@@ -1,16 +1,13 @@
 # Real-console messaging gate: harness
 
-The harness for the real-console messaging acceptance gate (#6094; this part #6095). It starts
-real Copilot, Claude and Codex sessions, each in its own new console, types into them with the
-host's injector worker, and reads the result back from their screens with the host's own
-input-box readers. It never assumes what a console did.
+The harness for https://github.com/danswett/agent-bridge/issues/6095 starts real Copilot, Claude
+and Codex in separate consoles, types with the host's injector, and reads with its input-box readers.
 
 ## Where it may run
 
-Only on a disposable test VM: an Azure VM under the owner's Azure account with auto-shutdown,
-TTL cleanup and a budget, or
-a Hyper-V guest on a fleet VM. Never on an owner machine or a fleet VM itself. SRE makes the VM
-and writes its marker, `%ProgramData%\AgentBridge\console-gate\disposable-vm.json`:
+Only on an SRE-provisioned disposable Azure VM in the owner's account with auto-shutdown, TTL
+cleanup and a budget, or a Hyper-V guest on a fleet VM. Never on an owner machine or fleet VM itself.
+SRE writes `%ProgramData%\AgentBridge\console-gate\disposable-vm.json`:
 
 ```json
 { "disposable": true, "kind": "azure-vm", "machine": "<computer name>", "machineId": "<MachineGuid>", "budget": "<Azure budget name>", "resourceId": "<Azure VM resource ID>", "expiresAt": "<ISO-8601 expiry with offset>" }
@@ -27,14 +24,11 @@ another kind); `marker-other-machine` (another computer name or MachineGuid: cop
 is unavailable); `not-a-guest` (a guest's `parent` is not the
 Hyper-V host it reports, or is itself).
 
-The Azure check reads only the local IMDS resource ID, without credentials or a proxy, with a
-two-second timeout and no redirects. SRE must verify that resource's subscription is the owner's,
-the named budget exists, auto-shutdown and TTL deletion are configured, and the marker expires
-no later than the cleanup deadline. The gate verifies identity and attestation expiry; it does
-**not** query Azure billing or shutdown policy, create a budget, or delete the VM. A budget is
-an alert, not a spending cap. The SRE marker is an attestation, not proof of those Azure policies.
-Do not renew it without rechecking the real policies. Hyper-V parent fleet membership is also
-SRE-attested; the guest independently checks its reported host name.
+The Azure check reads only local IMDS identity (two-second timeout, no credentials, proxy or redirects).
+SRE verifies subscription ownership, the budget, shutdown and TTL deletion, then issues a marker
+expiring by cleanup. Admission checks identity and expiry, not those policies or provisioning.
+Budgets alert, not cap spending. Recheck policies before renewing. Hyper-V parent fleet membership
+is SRE-attested; the guest independently checks its reported host name.
 
 ## What scenarios get
 
@@ -48,11 +42,11 @@ Entry-like glyphs at a continuation's start also refuse; these layout assumption
 A collapsed payload, lost prefix, scroll or ambiguous layout fails closed. Emptiness follows each host reader's
 own verdict, including Codex's footer, not trimmed content. Each check returns only a fixed
 diagnostic and row count, never screen rows, box text, or provider error messages.
-`SendAsync` rereads the certified empty composer before pasting, then rereads the complete pasted
-text before a separate submit, allowing complete visible Claude/Codex pastes up to the viewport, including Codex's status-only footer.
+`SendAsync` rereads the certified empty composer, uses the host's surrogate-safe 100-unit/40-ms
+Claude chunks with per-chunk screen checks, and verifies the entire paste before a separate submit.
 Each worker write pins the composer; Copilot footer/mode checks allow spinner animation, while changed drafts,
 dialogs and modes refuse without further keys. Control characters become spaces, as in host replies.
-A complete paste may wrap and contain dialog-like words; Codex's status-only/dialog-word combination remains unqualified and may refuse.
+A complete paste may wrap and contain dialog-like words, including with Codex's status-only footer.
 Dialogs outside the paste and incomplete pastes still refuse without submitting or clearing it.
 The injector folder must contain the matching `agent-bridge-host.exe` with its session-long,
 kill-on-close job bootstrap. Reads target that bootstrap, not its short-lived launcher.
