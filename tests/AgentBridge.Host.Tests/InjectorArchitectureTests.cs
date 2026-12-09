@@ -27,6 +27,18 @@ public sealed class InjectorArchitectureTests
             [typeof(int), typeof(DateTimeOffset), typeof(CancellationToken)])!,
     ];
 
+    // Production injector constructors only wire dependencies; none takes or types a plan.
+    static readonly ConstructorInfo[] InjectorConstructors =
+    [
+        Constructor(typeof(WorkerInjector), typeof(string), typeof(Action<string>)),
+        Constructor(typeof(GateTrackedInjector), typeof(IConsoleInjector), typeof(DeliveryGate)),
+        Constructor(typeof(HostSettings).Assembly.GetType("NoScreens", throwOnError: true)!),
+    ];
+
+    static ConstructorInfo Constructor(Type type, params Type[] parameters) =>
+        type.GetConstructor(Declared & ~BindingFlags.Static, parameters)
+        ?? throw new InvalidOperationException($"{type} has no constructor ({string.Join(", ", parameters.Select(p => p.Name))})");
+
     // Ratchet counts down as calls disappear; never grow these budgets to admit a new path.
     static readonly (string Caller, int Sites, string Removal)[] KnownOffenders =
     [
@@ -78,6 +90,16 @@ public sealed class InjectorArchitectureTests
         }
     }
 
+    // Reflection (Activator) can reach an injector constructor without a newobj, so new implementations are pinned too.
+    [Fact]
+    public void Only_the_known_injectors_implement_the_injector_interface()
+    {
+        var injectors = ProductionAssemblies().SelectMany(assembly => assembly.GetTypes())
+            .Where(type => type != typeof(IConsoleInjector) && typeof(IConsoleInjector).IsAssignableFrom(type))
+            .Select(type => type.FullName).Order();
+        Assert.Equal(InjectorConstructors.Select(constructor => constructor.DeclaringType!.FullName).Order(), injectors);
+    }
+
     [Theory]
     [InlineData(typeof(FakeOffender))]
     [InlineData(typeof(FakeAsyncOffender))]
@@ -88,6 +110,7 @@ public sealed class InjectorArchitectureTests
     [InlineData(typeof(FakeNewApiOffender))]
     [InlineData(typeof(FakeInternalApiOffender))]
     [InlineData(typeof(Lookalikes.ReplyService))]
+    [InlineData(typeof(FakeConstructorOffender))]
     public void A_new_body_injector_outside_the_allow_list_is_rejected(Type offender)
     {
         var findings = Unexpected(TypesWithin(offender).SelectMany(InjectionCalls)).ToArray();
@@ -162,7 +185,8 @@ public sealed class InjectorArchitectureTests
     [Theory]
     [InlineData(typeof(FakeOutHelperOffender), nameof(FakePlanHelper.BuildPlan))]
     [InlineData(typeof(FakeRefHelperOffender), nameof(FakePlanHelper.ReplacePlan))]
-    public void Neither_stop_nor_the_tracking_wrapper_can_take_a_plan_from_a_ref_or_out_helper(Type offender, string helper)
+    [InlineData(typeof(FakeValueHelperOffender), nameof(FakePlanHelper.RewritePlan))]
+    public void Neither_stop_nor_the_tracking_wrapper_can_hand_a_plan_to_an_unapproved_helper(Type offender, string helper)
     {
         foreach (var trackingWrapper in new[] { false, true })
         {
@@ -198,9 +222,9 @@ public sealed class InjectorArchitectureTests
                             !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed",
                         MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) => false,
                         MethodInfo factory when ContainsPlan(factory.ReturnType) => false,
-                        // ref, out and in parameters hand a plan back through a local's address.
-                        MethodBase byRef when byRef.GetParameters().Any(parameter =>
-                            parameter.ParameterType.IsByRef && ContainsPlan(parameter.ParameterType)) => false,
+                        // A ref, out or in helper can swap the plan, and a by-value helper can edit the list behind Sends.
+                        MethodBase consumer when consumer.GetParameters().Any(parameter =>
+                            ContainsPlan(parameter.ParameterType)) => consumer == PlanInjection,
                         MethodInfo generic when generic.IsGenericMethod => !generic.GetGenericArguments().Any(ContainsPlan),
                         _ => true,
                     };
@@ -251,8 +275,11 @@ public sealed class InjectorArchitectureTests
         foreach (var method in Methods(type))
             foreach (var (offset, member) in Members(method))
             {
-                if (member is not MethodInfo target || target.DeclaringType is not { } owner ||
-                    !typeof(IConsoleInjector).IsAssignableFrom(owner) || IsReadOnly(target, owner)) { continue; }
+                // Constructors count too: one that runs private plumbing on its arguments types at newobj.
+                if (member is not MethodBase target || target.DeclaringType is not { } owner ||
+                    !typeof(IConsoleInjector).IsAssignableFrom(owner) ||
+                    target is MethodInfo read && IsReadOnly(read, owner) ||
+                    target is ConstructorInfo constructor && InjectorConstructors.Contains(constructor)) { continue; }
                 var call = new Call(method, target, offset);
                 // An injector's own non-public plumbing is its implementation; anyone else reaching it types a second way.
                 if (target.IsPublic || !owner.IsAssignableFrom(call.Owner)) { yield return call; }
@@ -445,10 +472,42 @@ public sealed class InjectorArchitectureTests
         }
     }
 
+    // A by-value helper can still edit the list behind Sends before the plan is typed.
+    sealed class FakeValueHelperOffender
+    {
+        public static Task<InjectionResult> Type(IConsoleInjector injector, KeyPlan plan, string body)
+        {
+            FakePlanHelper.RewritePlan(plan, body);
+            return injector.InjectAsync(1, plan);
+        }
+    }
+
     // Outside the inspected offenders, like a helper in another production type.
     static class FakePlanHelper
     {
         public static void BuildPlan(string body, out KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
         public static void ReplacePlan(ref KeyPlan plan, string body) => throw new NotSupportedException("IL-only fixture");
+        public static void RewritePlan(KeyPlan plan, string body) => throw new NotSupportedException("IL-only fixture");
+    }
+
+    // Constructing it types: the public constructor runs the injector's own private plumbing on the caller's plan.
+    sealed class FakeConstructorOffender
+    {
+        public static IConsoleInjector Type(string body) =>
+            new FakeConstructorInjector(new KeyPlan([new KeySend(body, true, 0, 0)]));
+    }
+
+    sealed class FakeConstructorInjector : IConsoleInjector
+    {
+        public FakeConstructorInjector(KeyPlan plan) => _ = Paste(plan);
+        Task<InjectionResult> Paste(KeyPlan plan) => throw new NotSupportedException("IL-only fixture");
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleWidth> WidenAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
+        public Task<ConsoleWidth> SizeForLaunchAsync(int processId, DateTimeOffset createdAt, int columns, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("IL-only fixture");
     }
 }
