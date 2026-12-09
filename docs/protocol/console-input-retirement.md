@@ -1,12 +1,9 @@
 # Console input retirement inventory
 
-Companion to [inbox-contract.md](inbox-contract.md) for
-[#6432](https://github.com/danswett/agent-bridge/issues/6432). The owner asked (2026-12-09
-01:47 PT) to remove the console input box from every agent path. This file lists every
-console read and keystroke at `main` 67b6b92b, what replaces it, and the slice that
-retires it. Line numbers are at that commit. The public console surface is
-`IConsoleInjector` in
-[Contracts.cs:34-55](../../src/AgentBridge.Host.Delivery/Contracts.cs).
+Companion to [inbox-contract.md](inbox-contract.md) for [#6432](https://github.com/danswett/agent-bridge/issues/6432).
+The owner asked (2026-12-09 01:47 PT) to remove every agent console-input path.
+Sites/line counts below are a historical inventory at `main` 67b6b92b, not current-main line claims.
+The public surface is `IConsoleInjector` in [Contracts.cs](../../src/AgentBridge.Host.Delivery/Contracts.cs).
 
 ## Inventory
 
@@ -103,12 +100,11 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 
 ## Retirement order
 
-1. **Route-off, one runtime at a time.** Each route-off slice sends that runtime's
-   path through the inbox adapter. The injector branch for that runtime then returns
-   `unsupported:console-retired`, never keys. Each slice is at most 460 lines, and
-   only one provider converges per slice (no dual delivery).
-2. **Delete.** When every route-off has landed, delete the dead code and the tests that
-   cover only that code.
+1. **Route-off:** one provider per cut, never dual delivery. Its old injector branch returns `unsupported:console-retired`.
+2. **Delete:** after all route-offs land, remove dead code and console-only tests; preserve tests of retained behavior.
+
+All route-offs also require qualified f-u update-independent lifetime/status and e-s sender/discovery (§7 of the contract).
+Target <=400 WHOLE, hard <=460 per implementation cut; subdivide estimated larger cuts, never assume a deletion exemption.
 
 | Slice | Depends on | Scope | Estimated WHOLE lines |
 |---|---|---|---:|
@@ -116,32 +112,19 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 | r-c Copilot replies | b, h, r-0 | Copilot reply route-off, including ReplyClear | 300–460 |
 | r-k Claude replies | c, h, r-0, r-c | Claude reply route-off | 200–400 |
 | r-x Codex replies and approvals | d, g, h, r-0, r-k | Codex route-off | 200–400 |
-| r-q answers | g | Every answer path through `Answer(questionId)` | 300–460 |
-| r-t launch | f | Headless launch default; trust typing route-off | 300–460 |
+| r-q answers | b, c, d, g | Every answer path through `Answer(questionId)` | 300–460 |
+| r-t launch | b, c, d, f | Headless launch default; trust typing route-off | 300–460 |
 | r-s stop and recovery | f, h, r-t | Exit keys and deaf-session recovery (shares `LaunchService.cs` with r-t) | 200–400 |
 | r-l lanes and Lite | b, c, d, e, f, h | Doorbell and lane typed route-off | 300–460 |
 | r-z1…r-zN delete | all of the above | Files and tests by file | at most 460 each |
 
-**File ownership.** r-c, r-k and r-x all touch `ReplyService.cs`, so they run in that
-order, one at a time, after r-0 lands the shared seam. r-t and r-s share
-`LaunchService.cs` and also run in order. r-q owns `AnswerService.cs` and r-l owns the
-lane and Lite files, so those two can run alongside the reply chain.
+**File ownership:** r-c -> r-k -> r-x serialize `ReplyService.cs` after r-0.
+r-t -> r-s serialize `LaunchService.cs`; r-q owns `AnswerService.cs`, r-l lane/Lite files, so those can parallel the reply chain.
 
-**Deletion size.** Whole-file deletions in the inventory add up to about 3,700
-production lines. Removing the typed branches from `ReplyService.cs` (1,325 lines),
-`AnswerService.cs` (2,083), `LaunchService.cs` (2,488), `StopService.cs` (550) and
-`LiteDeliver.cs` (548) adds an estimated 3,000–4,500 more. Test files whose names match
-these areas total 29,377 lines across 63 files. That overcounts, because many also test
-the protocol or other behaviour. The tests that cover only console paths are an
-estimated 10,000–15,000 lines.
-
-At 460 WHOLE lines per slice this comes to roughly 35–45 deletion slices (r-z1…r-zN).
-No deletion exemption from the size rule is assumed; if the pipeline later adopts one,
-the count drops. Deleted lines and test edits both count toward 460.
-
-Many files are larger than one slice, so they are cut down by a run of partial
-deletions on that one file, one slice at a time. Slices on different files can run in
-parallel; slices on the same file cannot. The largest are:
+**Deletion estimate at the pinned snapshot:** ~3,700 whole-file production lines plus ~3,000–4,500 typed-branch lines.
+Matching test names cover 29,377 lines/63 files but include retained behavior; estimated console-only tests are 10,000–15,000 lines.
+At 460 WHOLE per cut, roughly 35–45 deletion slices (r-z1…r-zN), more at the 400 target. Deleted lines and test edits both count.
+Large files need serial partial deletions; different files can parallel. Largest snapshot files:
 
 - tests: `AnswerFlowTests` (4,096), `AgentLiteDeliveryTests` (2,829),
   `ReplyFlowTests` (2,302), `CopilotPlannerTests` (1,485), `AgentReplyFlowTests`
@@ -150,11 +133,7 @@ parallel; slices on the same file cannot. The largest are:
 - production: `LaunchService.cs` (2,488), `AnswerService.cs` (2,083),
   `ReplyService.cs` (1,325).
 
-Each r-z slice must:
-
-- delete whole files where it can;
-- keep the build green;
-- list its deleted tests in the PR body.
+Each r-z slice deletes whole files where feasible within cap, keeps the build green, and lists deleted tests in its PR body.
 
 ## Kept after retirement
 
