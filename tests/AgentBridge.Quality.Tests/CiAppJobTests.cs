@@ -176,10 +176,14 @@ public sealed class CiAppJobTests
         var packSteps = JobSteps("app-pack");
         var sbomUpload = packSteps.FindLastIndex(s => Field(s, "name") is null && Field(s, "uses")?.StartsWith("actions/upload-artifact", StringComparison.Ordinal) == true
             && (s.Children[new YamlScalarNode("with")] as YamlMappingNode)?.Children[new YamlScalarNode("name")].ToString().StartsWith("sbom-", StringComparison.Ordinal) == true);
+        var packageUpload = packSteps.FindIndex(s => s.Children.TryGetValue("with", out var options) && options is YamlMappingNode with
+            && Field(with, "name") == "${{ matrix.artifact }}-${{ env.APP_VERSION }}");
         var recorded = steps.FindIndex(s => Field(s, "if") == "steps.selftest-retry.outcome == 'failure'");
 
         Assert.Equal("true", Field(retry, "continue-on-error"));
-        Assert.True(sbomUpload >= 0, "the producer uploads the SBOM before its dependent self-test runs");
+        Assert.True(packageUpload >= 0 && sbomUpload > packageUpload, "the producer uploads the package then SBOM before its dependent self-test runs");
+        Assert.Null(Field(packSteps[sbomUpload], "if"));
+        Assert.Null(Field(packSteps[sbomUpload], "continue-on-error"));
         Assert.True(recorded > steps.IndexOf(retry), "the second failure is explicitly recorded, not swallowed");
         Assert.Contains("exit 1", Field(steps[recorded], "run"), StringComparison.Ordinal);
         // The flake notice means the retry PASSED: with continue-on-error, success() is true even when it failed.

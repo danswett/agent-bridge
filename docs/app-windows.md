@@ -1317,8 +1317,8 @@ connector's Install button on a machine the dashboard drives.
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
   Only Quality runs it, on an owner or Chief call. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
-* **What:** `build/publish-prerelease.ps1` uploads the x64 app job's folder with `vpk upload github
-  --pre` as a draft, then the Arm64 job's into the same draft (`--merge`, its own channel), adds
+* **What:** `build/publish-prerelease.ps1` uploads `app-pack (win-x64)`'s folder with `vpk upload github
+  --pre` as a draft, then the Arm64 producer's into the same draft (`--merge`, its own channel), adds
   each `assets.<channel>.json` and the notes, and only then publishes it, creating the tag
   `v<version>` on the exact commit; a client never sees half a release, nor a release with one
   architecture (the script refuses to publish without both folders). Assets retain x64's original
@@ -1410,7 +1410,7 @@ connector's Install button on a machine the dashboard drives.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
   host it published with the native `host-build-identity` command and stops on reader failure
   or if it is not the build asked for; the
-  app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
+  `app-pack` job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
   is a release build exactly when the run publishes, and that the property makes one;
   and `publish-prerelease.ps1` refuses to publish a package whose host
   is a dev build (a dry run only says so). What a release build changes, all keyed off the host's
@@ -1583,7 +1583,7 @@ hands it to `vpk pack`, which signs through signtool and the Artifact Signing pl
 one job (on x64, since signing only reads the Arm64 files), so a release is signed whole or not
 at all; a signing failure fails the job, and `publish`, which needs it, does not run. The job
 signs out of Azure after it, and `publish` takes the signed packages. With signing off, `sign`
-only notes that on Linux and `publish` takes the `app` jobs' unsigned packages, as before.
+only notes that on Linux and `publish` takes `app-pack`'s unsigned packages, as before.
 
 **What is checked, and where.** With signing on, nothing unsigned is published:
 
@@ -1901,7 +1901,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, the host never left down and never started by it, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle with a
   fake task scheduler and launcher, the Markdown model and the demo host. Platform-neutral,
   so they run on Linux too.
-* CI (`app` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
+* CI (`app-pack` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
   `main` always, and on a pull request only when it changes the app, its packaging inputs or the
   projects `pack-app.ps1` publishes (`app-package` and `app-package-host` in the quality catalog).
   Each runs
@@ -1909,7 +1909,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   and hook into one folder for that architecture, checks for the app's `.pri`, the executables
   (each built for that machine) and the bundled Slipgates Sans
   and Slipgates Mono collections with their licences (`Assets\Fonts`; licensed separately under SIL OFL 1.1, not this project's AGPL), and packs it
-  with `vpk` into that architecture's channel, with a delta from the latest release. It then starts the published
+  with `vpk` into that architecture's channel, with a delta from the latest release. The dependent `app` job starts the published
   app with `--self-test`, which runs the demo (on CI, on a screen made 1600×1000 or more for the pass, as a
   window is never wider than its screen), finds the rows by automation id, checks each row's two lines, opens sessions from
   the list and answers a

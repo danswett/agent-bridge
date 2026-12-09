@@ -417,7 +417,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
    Native caller: `agent-bridge-quality plan --base REF --head REF
-   --jobs product,ha-integration,app,app-installer,light` preserves the wrapper's outputs and
+   --jobs product,ha-integration,app-pack,app,app-installer,light` preserves the wrapper's outputs and
    summary. Options are `--ring`, `--fast-ring`, `--pull-request`, `--main-push`,
    `--compare-ring1`, `--narrow` and `--exclude-platform`; output paths default to
    `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. All four CI caller branches use the native
@@ -482,9 +482,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
 
    **Packaging needs an app reason over a known range (#1910).** Pull requests and main pushes
    with a proven base pass
-   `--narrow app,app-installer`: a whole-ring-only workflow or quality change does not build
+   `--narrow app-pack,app,app-installer`: a whole-ring-only workflow or quality change does not build
    packages or installers. App source and dependencies, packaging inputs, shared build roots,
-   ci.yml's packaging/SBOM steps and `install-trivy` still select both jobs. Selection covers
+   ci.yml's packaging/SBOM steps and `install-trivy` still select all three jobs. Selection covers
    the entire range since the CI/released common ancestor when that base is known, so earlier
    untested or unpaid app changes still build. If no proven ancestor is found or the evidence is
    unreadable, main runs the whole ring without narrowing: the HEAD^1 fallback cannot prove
@@ -741,9 +741,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      merge-rule's main_green check until it succeeds; one cancelled earlier is infra-only (item 9).
 
    `quality-gate` and `app-gate` (`if: always()`) together need all check jobs: the latter owns
-   app and installer, the former everything else. Each fails if any of its inputs failed or was
+   app-pack, app and installer, the former everything else. Each fails if any of its inputs failed or was
    cancelled, or a job the plan selected didn't succeed: when the whole ring runs, that's
-   every job except unselected app and installer; otherwise, on `main` as on a pull request,
+   every job except unselected app-pack, app and installer; otherwise, on `main` as on a pull request,
    every job the plan gave true (and a
    plan that passed must have given each job, and `whole-ring`, exactly true or false). A job the plan
    skipped is fine. `quality-gate` is the required check (on `main` since 2026-11-03, with `merge-rule` beside
@@ -898,7 +898,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     `product`, `ha-integration`, `light`, `app-pack (win-x64)` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
      until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`

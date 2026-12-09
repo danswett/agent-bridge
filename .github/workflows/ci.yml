@@ -1194,10 +1194,10 @@ jobs:
 
   sign:
     # Signs the release with Azure Artifact Signing (#734), in a job of its own so that only it
-    # holds the signing identity: the app jobs build and run the source, and publish writes to the
+    # holds the signing identity: app-pack builds and app runs the source, and publish writes to the
     # repository, and neither can sign. This job builds the repo-side Quality tool for notes
     # and metadata checks before Azure sign-in, never the app or host. It packs the publish
-    # folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
+    # folders app-pack uploaded (pack-app.ps1 -PackOnly, which only reads
     # them), and vpk signs every executable in them, and Setup.exe, as it packs. Both
     # architectures in one job, so a release is signed whole or not at all, and pack-app.ps1 fails
     # it on any file the pinned publisher did not sign with a timestamp; publish checks every
@@ -1220,7 +1220,7 @@ jobs:
     steps:
       - name: Unsigned
         if: env.APP_SIGNING != 'true'
-        run: echo "APP_SIGNING is not set, so publish takes the app jobs' unsigned packages"
+        run: echo "APP_SIGNING is not set, so publish takes app-pack's unsigned packages"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.APP_SIGNING == 'true'
         with:
@@ -1262,7 +1262,7 @@ jobs:
         # Which account and certificate profile sign; no credential: the dlib signs in through the
         # Azure CLI session azure/login opens below, and the key never leaves Azure's HSM. The
         # values are checked, so a missing variable fails here rather than signing nothing. The
-        # notes are the app jobs' (native release-notes), made again here rather than taken
+        # notes are app-pack's (native release-notes), made again here rather than taken
         # from them.
         if: env.APP_SIGNING == 'true'
         shell: pwsh
@@ -1288,7 +1288,7 @@ jobs:
           tenant-id: ${{ vars.APP_SIGNING_TENANT_ID }}
           allow-no-subscriptions: true
       - name: Pack and sign both architectures
-        # The app jobs' -DeltaFrom and -ReleaseNotes, on the folders they published. -RequireSignature
+        # app-pack's -DeltaFrom and -ReleaseNotes, on the folders it published. -RequireSignature
         # fails the job, and so holds back publish, on any file not signed as it must be.
         if: env.APP_SIGNING == 'true'
         shell: pwsh
@@ -1324,10 +1324,10 @@ jobs:
 
   publish:
     # Every main run that built the app becomes a GitHub pre-release, which installed copies
-    # update from (docs/app-windows.md, "Releases and updates"): the app jobs' packages, x64's and
+    # update from (docs/app-windows.md, "Releases and updates"): app-pack's packages, x64's and
     # Arm64's in one release, once the product's tests pass on every system. Never a pull request
     # and never a fork, and the only job here that can write to the repository. With APP_SIGNING,
-    # the packages are the sign job's, signed, and never the app jobs' unsigned ones.
+    # the packages are the sign job's, signed, and never app-pack's unsigned ones.
     needs: [publish-gate, sign]
     # The gate's and sign's results, not the implicit success(): that also needs every job further
     # up to have succeeded, and a check the plan skipped (PWA, Home Assistant) carries its skip
