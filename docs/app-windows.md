@@ -683,8 +683,8 @@ controls consume that same contract; this extraction does not disable or remove 
   would be answered from it (its channel, pre-release choice, floor and installed version may
   differ from the check that fetched it), and by its age then (`Age` at fetch plus the time
   since), so a copy taken just under the hour isn't served past it; one that fails for that
-  check tries a fresh CDN answer before falling back to GitHub. Rejecting the kept copy
-  never suppresses a permitted live CDN read. GitHub's persisted Retry-After still binds:
+  check sends it to GitHub unless GitHub is held. During that hold, rejecting the kept copy
+  still permits a fresh CDN read under the normal source/grace checks. GitHub's persisted Retry-After still binds:
   no early GitHub request, no extension from reading the hold, and a failed fresh CDN read
   retains that deadline for the next background check. Restarts retain the same deadline.
 
