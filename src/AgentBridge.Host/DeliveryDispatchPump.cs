@@ -131,6 +131,8 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         try
         {
             lock (run.Sync) { slot.Dirty = false; }
+            // #6192: a retired ring's retry (WakeAt) returns here with no source change to look again.
+            lane.ObserveRetired(session);
             while (Current(session, slot) && Available() && lane.Enabled())
             {
                 if (!lane.HasPending(session)) { drained = true; break; }

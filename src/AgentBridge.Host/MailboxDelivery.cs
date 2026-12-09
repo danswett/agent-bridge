@@ -16,6 +16,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // Each message filed this run keeps its offer's authority.
     readonly ConcurrentDictionary<Guid, (Func<bool> Current, Func<bool> Revoked)> authority = new();
     internal void Remember(Guid id, Func<bool> current, Func<bool> revoked) => authority[id] = (current, revoked);
+    internal void Forget(Guid id) => authority.TryRemove(id, out _);
+    // #6192: a read consults the retained offer fence, not a reconstruction; `unknown` judges mail with none (a restart's recovery).
+    internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? a.Current() && !a.Revoked() : unknown();
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
@@ -40,6 +43,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal bool Ringing(string session) => journal.Rings(session).Any(r => r.Pending);
     internal string? ParkedRing(string session) => ringer.ParkedRing(session);
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
+    // The pump's next look: the ringer's, or a retired ring's retry while its incarnation or transcript is still unknown.
+    internal DateTimeOffset? Due(string session) =>
+        retired.TryGetValue(session, out var r) && (ringer.WakeAt(session) is not { } at || r.At < at) ? r.At : ringer.WakeAt(session);
     internal string[] RingingSessions() => journal.RingingSessions();
 
     // #5865: the transcript's latest user message and turn position (null unknown), #6191 that incarnation's only; and the clear-window clock.
@@ -65,16 +71,26 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // A source change can reveal a retired pointer even when the pump owes no delivery. Only that ring's
     // bound transcript may settle it; the replacement's pending state and all message states are untouched.
+    // #6192: a change seen before discovery binds the incarnation or reads its transcript would be the only look, so an
+    // unknown keeps a bounded, backed-off retry (Due) until the ring settles, ages out or is known not sighted.
+    readonly ConcurrentDictionary<string, (DateTimeOffset At, TimeSpan Delay)> retired = new(StringComparer.Ordinal);
     internal void ObserveRetired(string session)
     {
         var rings = journal.Rings(session).Where(r => r.State == "ring-retired" && r.Reason != "not-typed" &&
             Time.GetUtcNow() - r.Closed!.Value < TimeSpan.FromHours(24)).ToArray();
-        if (rings.Length == 0 || Current?.Invoke(session) is not { } target ||
-            !rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt)) { return; }
-        if (Seen?.Invoke(target) is { Text: { } text } seen && Current(session) == target &&
-            rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt &&
+        if (rings.Length == 0) { retired.TryRemove(session, out _); return; }
+        if (Current?.Invoke(session) is not { } target) { Retry(session); return; }
+        if (!rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt)) { retired.TryRemove(session, out _); return; }
+        if (Seen?.Invoke(target) is not { Text: { } text } seen) { Retry(session); return; }
+        retired.TryRemove(session, out _);
+        if (Current(session) == target && rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt &&
                 text == Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session))))
         { ringer.Sighted(target, text, seen.Position); }
+    }
+    void Retry(string session)
+    {
+        var delay = retired.TryGetValue(session, out var r) ? TimeSpan.FromTicks(Math.Min(r.Delay.Ticks * 2, TimeSpan.FromMinutes(1).Ticks)) : TimeSpan.FromSeconds(1);
+        if (retired.Count < 64 || retired.ContainsKey(session)) { retired[session] = (Time.GetUtcNow() + delay, delay); }
     }
 
     // Outside the scheduler lock: a pending ring settles on its text in a later turn of its incarnation or retires on positive evidence;
@@ -123,7 +139,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal bool Authorized(string session)
     {
         var mail = journal.Mailbox(session);
-        foreach (var e in mail.Where(e => e.State != "mailboxed")) { authority.TryRemove(e.Id, out _); }
+        // #6192: a committed ("read") page stays replayable, so its fence stays until the entry leaves that state.
+        foreach (var e in mail.Where(e => e.State is not ("mailboxed" or "read"))) { authority.TryRemove(e.Id, out _); }
         var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: authority.TryGetValue(e.Id, out var a) ? a
             : recover(e) is { } r ? authority[e.Id] = r : default((Func<bool> Current, Func<bool> Revoked)?))).ToArray();
         var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
@@ -142,7 +159,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or re-ring backoff), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>
-        journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Distinct().Where(s => WakeAt(s) is not null).ToArray();
+        journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Union(retired.Keys).Distinct().Where(s => Due(s) is not null).ToArray();
 
     // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
     // then rechecks `paste` before the ring record and the composer runs it again right before paste; `enter` runs before Enter

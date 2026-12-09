@@ -46,12 +46,20 @@ internal sealed partial class DeliveryLaneScheduler
                 .OrderBy(i => (int)i.Sender).Concat(lanes.Queueable)
                 .Select(i => (Item: Guid.TryParseExact(i.Header.Id, "D", out var id) ? load(id) : null, Class: i.Sender))
                 .Where(x => x.Item is not null).Select(x => (x.Item!, x.Class)).ToArray();
-            IReadOnlyList<Guid> moved;
+            // The offer fences are published before the move, so a reader never sees migrated mail without them;
+            // any not moved (or all, if the move throws) are forgotten again.
+            var ids = items.Select(i => i.Item1.Request).ToArray();
+            foreach (var id in ids)
+            { if (fences.TryGetValue((session, id.ToString("D")), out var a)) { Mailbox?.Remember(id, a.Current, a.Revoked); } }
+            IReadOnlyList<Guid>? moved = null;
             try { moved = store.Migrate(session, items, out deferred); }
-            finally { LatchJournalUncertainty(); }
+            finally
+            {
+                LatchJournalUncertainty();
+                foreach (var id in moved is null ? ids : ids.Except(moved)) { Mailbox?.Forget(id); }
+            }
             foreach (var id in moved)
             {
-                if (fences.TryGetValue((session, id.ToString("D")), out var a)) { Mailbox?.Remember(id, a.Current, a.Revoked); }
                 RemoveItem(session, id.ToString("D"));
                 fences.Remove((session, id.ToString("D")));
                 recoverable.Remove(id);

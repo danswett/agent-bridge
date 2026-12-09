@@ -1,5 +1,6 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -112,6 +113,53 @@ public sealed partial class MailboxActivationTests
         Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
     }
 
+    // Thread r4852442031: a read checks the migrated offer's own fences, not a reconstructed authority, while the composer stays busy.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_migrated_message_is_held_from_reads_once_its_offer_is_revoked_or_no_longer_current(bool revoke)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        laneBox = (false, false);
+        var (lane, pump) = Open(reader: false, held: true); using var owned = lane; await using var pumping = pump;
+        var (current, revoked) = (true, false);
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
+        adverts.Read(First); pump.Start(); await pump.WhenIdleAsync();
+        Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
+        if (revoke) { revoked = true; } else { current = false; }
+        var page = opened!.Read(S, new([new PeerProcess(42, Started, "node.exe")], true));
+        Assert.DoesNotContain("private words", page.Text ?? "");
+        Assert.Contains(logs, l => l.Contains($"inbox message held: session={S}", StringComparison.Ordinal));
+        Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
+    }
+
+    // #6192: a committed page keeps its messages' offer fences, so a later delivery pass never lets a replay serve a revoked body.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_committed_page_of_migrated_mail_is_held_from_replay_once_its_offer_is_revoked_or_no_longer_current(bool revoke)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        laneBox = (false, false);
+        var (lane, pump) = Open(reader: false, held: true); using var owned = lane; await using var pumping = pump;
+        var (current, revoked) = (true, false);
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
+        adverts.Read(First); pump.Start(); await pump.WhenIdleAsync();
+        ProcessAncestry caller = new([new PeerProcess(42, Started, "node.exe")], true);
+        var page = opened!.Read(S, caller);
+        Assert.Contains("private words", page.Text ?? "");
+        Assert.Null(opened.Commit(S, caller, page.Page!).Refused);
+        Assert.Equal("read", Assert.Single(journal!.Mailbox(S)).State);
+        Assert.Contains("private words", opened.Replay(S, caller, page.Page!).Text ?? "");
+        if (revoke) { revoked = true; } else { current = false; }
+        laneBox = (true, true); // idle and empty, so the next message's ring judges the session's authority
+        var next = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "later words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(next.Request, S, next.Sender, next.Body, () => true, () => false, durable: next).State);
+        source.Change(); await pump.WhenIdleAsync();
+        Assert.Contains(journal.Mailbox(S), e => e.Id == next.Request && e.State == "mailboxed");
+        Assert.NotEmpty(console.Sent); // the ring ran, so Authorized judged the session
+        Assert.DoesNotContain("private words", opened.Replay(S, caller, page.Page!).Text ?? "");
+        Assert.DoesNotContain("private words", opened.Replay(S, caller, "last").Text ?? "");
+    }
+
     [Theory]
     [InlineData("off"), InlineData("not-fleet"), InlineData("unproven"), InlineData("old-process"), InlineData("revoked"), InlineData("stop")]
     public async Task Migration_keeps_typed_work_when_its_setting_reader_incarnation_authority_or_dispatch_gate_is_not_current(string why)
@@ -170,6 +218,23 @@ public sealed partial class MailboxActivationTests
         source.Activity = new() { UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)), TurnCount = why == "position" ? 0 : 1 };
         source.Change(); await pump.WhenIdleAsync();
         Assert.Equal("ring-retired", Assert.Single(journal.Rings(S)).State);
+        Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
+    }
+
+    // #6192: a change dispatched before discovery binds the incarnation must not be the retired ring's only look.
+    [Fact]
+    public async Task A_retired_ring_seen_before_discovery_binds_is_looked_at_again_without_another_change()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var ring = journal!.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow()));
+        journal.CloseRing(S, ring, "ring-retired", "lane-clear");
+        source.Activity = new() { UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)), TurnCount = 1 };
+        var process = source.Process; source.Process = null;
+        source.Change(); await pump.WhenIdleAsync();
+        Assert.Equal("ring-retired", Assert.Single(journal.Rings(S)).State);
+        source.Process = process; time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
+        Assert.Equal("ring-settled", Assert.Single(journal.Rings(S)).State);
         Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
     }
 }
