@@ -99,6 +99,91 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.True(queue.ScratchDebt > 0);
     }
 
+    [Theory]
+    [InlineData("queue-lock", false)]
+    [InlineData("queue-mark", false)]
+    [InlineData("pending-hold", false)]
+    [InlineData("queue-lock", true)]
+    [InlineData("queue-mark", true)]
+    [InlineData("pending-hold", true)]
+    public void Failed_missing_history_protection_blocks_every_append_until_a_safe_reopen(string fault, bool typed)
+    {
+        var item = Item();
+        var queue = new DeliveryQueueStore(folder);
+        var queueFolder = Path.Combine(folder, "delivery-queue");
+        var body = Path.Combine(queueFolder, $"{item.Request:N}.bin");
+        var scratch = body + ".stage.tmp";
+        Crash(body); Crash(scratch);
+        var index = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"));
+        Crash(Path.Combine(index, $"{item.Request:N}.pending"));
+        var locks = PrivateFolder.Ensure(Path.Combine(queueFolder, ".transactions"));
+        var obstruction = fault == "queue-mark" ? Path.Combine(locks, "quarantine") : Path.Combine(index, $"{item.Request:N}.held");
+        using var owner = fault == "queue-lock" ? new FileStream(Path.Combine(locks, "lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
+        if (owner is null) { Directory.CreateDirectory(obstruction); }
+        List<byte[]> lines = [];
+        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            _ = Record.Exception(() => new MailboxStore(folder, lost, queue, _ => { }));
+            owner?.Dispose();
+            if (owner is null) { Directory.Delete(obstruction); }
+            var unrelated = Item();
+            var refused = Record.Exception(() =>
+            {
+                if (typed)
+                {
+                    lost.Write("s1", new("agent:sender", unrelated.Request.ToString("D"), null,
+                    unrelated.At, "normal", 0), unrelated.Body, DeliveryState.Enqueued);
+                }
+                else { lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated)); }
+            });
+            Assert.True(refused is IOException or InvalidOperationException);
+            Assert.True(lost.Uncertain);
+            Assert.Empty(lines);
+        }
+        using (var retry = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            _ = new MailboxStore(folder, retry, queue, Assert.Fail);
+            var unrelated = Item();
+            retry.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated));
+        }
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        _ = new MailboxStore(folder, recreated, queue, Assert.Fail);
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(body));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(Assert.Single(Directory.EnumerateFiles(queueFolder, "*.held.tmp"))));
+    }
+
+    [Fact]
+    public void Missing_history_quarantine_does_not_rename_recognized_foreign_destinations()
+    {
+        var queue = new DeliveryQueueStore(folder);
+        var queueFolder = Path.Combine(folder, "delivery-queue");
+        var paths = new[] { Path.Combine(queueFolder, "foreign.json.stage.tmp"),
+            Path.Combine(queueFolder, $"foreign.json.{Guid.NewGuid():N}.tmp") };
+        foreach (var path in paths) { Crash(path); }
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        queue.CollectScratch(journal, Assert.Fail);
+        foreach (var path in paths) { Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path)); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_unavailable_mailbox_folder_blocks_typed_fallback_only_when_history_is_missing(bool present)
+    {
+        PrivateFolder.Ensure(folder);
+        Crash(Path.Combine(folder, "mailbox"));
+        List<byte[]> lines = [];
+        using var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { }, present ? [] : null);
+        Assert.Throws<IOException>(() => new MailboxStore(folder, journal, _ => true, _ => true, _ => { }, () => long.MaxValue, _ => { }));
+        var item = Item();
+        var refused = Record.Exception(() => journal.Write("s1", new("agent:sender", item.Request.ToString("D"),
+            null, item.At, "normal", 0), item.Body, DeliveryState.Enqueued));
+        if (present) { Assert.Null(refused); Assert.Single(lines); Assert.False(journal.Uncertain); }
+        else { Assert.IsType<IOException>(refused); Assert.Empty(lines); Assert.True(journal.Uncertain); }
+    }
+
     [Fact]
     public void Legacy_body_records_whose_mac_replay_cannot_verify_never_authorize_scratch_or_pending_collection()
     {

@@ -52,7 +52,15 @@ internal sealed partial class MailboxStore
         this.time = time ?? TimeProvider.System;
         this.caps = caps ?? new();
         this.scratchDebt = scratchDebt ?? (() => 0);
-        indexFolder = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"), "the mailbox index folder", "no mailbox index is written");
+        indexFolder = Path.GetFullPath(Path.Combine(folder, "mailbox"));
+        void OpenIndex()
+        {
+            PrivateFolder.Ensure(indexFolder, "the mailbox index folder", "no mailbox index is written");
+            foreach (var marker in journal.ScratchHistoryAvailable ? [] : Directory.EnumerateFiles(indexFolder, "*.pending").ToArray())
+            { using var held = new FileStream(Path.ChangeExtension(marker, ".held"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); held.Flush(true); }
+        }
+        if (journal.ScratchHistoryAvailable) { OpenIndex(); }
+        else { journal.ProtectScratch(OpenIndex); }
         TransactionScratch.Collect(indexFolder, target => target.EndsWith(".json", StringComparison.Ordinal) &&
             SessionId.IsMatch(target[..^5]), log);
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
@@ -60,11 +68,6 @@ internal sealed partial class MailboxStore
         // blob; one a rejected record named is uncounted, so the disk floor bounds it). An uncertain journal cannot tell.
         // Missing history writes a permanent hold beside each marker, so a journal recreated by a later append never sweeps
         // its body, even under a busy or renewed marker; unverifiable legacy records cannot prove a UUID unreferenced (#6461 review).
-        foreach (var marker in journal.ScratchHistoryAvailable ? [] : Directory.EnumerateFiles(indexFolder, "*.pending").ToArray())
-        {
-            try { using (File.Open(Path.ChangeExtension(marker, ".held"), FileMode.OpenOrCreate)) { } }
-            catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log("mailbox pending marker quarantine deferred"); }
-        }
         foreach (var marker in !journal.ScratchHistoryAvailable || journal.Uncertain || journal.UnauthenticatedHistory ? []
             : Directory.EnumerateFiles(indexFolder, "*.pending"))
         { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id) &&

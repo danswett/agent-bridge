@@ -28,13 +28,16 @@ internal sealed class DeliveryQueueStore
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
     internal long ScratchDebt => TransactionScratch.Debt(folder);
-    internal void CollectScratch(DeliveryJournal journal, Action<string> log)
+    internal void CollectScratch(DeliveryJournal journal, Action<string> log) => journal.ProtectScratch(() =>
     {
-        if (!TransactionScratch.Quarantine(folder, log, !journal.ScratchHistoryAvailable) ||
+        if (!TransactionScratch.Quarantine(folder, OwnsScratch, log, !journal.ScratchHistoryAvailable) ||
             journal.Uncertain || journal.UnauthenticatedHistory) { return; }
-        TransactionScratch.Collect(folder, target => target.EndsWith(".bin", StringComparison.Ordinal) &&
-            Guid.TryParseExact(target[..^4], "N", out var id) && !journal.Routed(id), log);
-    }
+        TransactionScratch.Collect(folder, target => OwnsScratch(target) &&
+            !journal.Routed(Guid.ParseExact(target[..^4], "N")), log);
+    });
+
+    static bool OwnsScratch(string target) => target.EndsWith(".bin", StringComparison.Ordinal) &&
+        Guid.TryParseExact(target[..^4], "N", out _);
 
     internal bool Save(DeliveryQueueItem item)
     {

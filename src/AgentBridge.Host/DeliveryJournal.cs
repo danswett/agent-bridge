@@ -35,6 +35,7 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HashSet<(string, string)> unverified = [];
     internal bool Uncertain { get; private set; }
     internal bool ScratchHistoryAvailable { get; private set; }
+    bool scratchBlocked;
     // Replay cannot check a body-bound MAC, so such a record's UUID may be damaged and cannot prove another unreferenced.
     internal bool UnauthenticatedHistory { get; private set; }
 
@@ -61,7 +62,11 @@ public sealed partial class DeliveryJournal : IDisposable
         this.anchor = anchor;
         hmac = new HMACSHA256(key);
         CryptographicOperations.ZeroMemory(key);
-        this.append = append;
+        this.append = bytes =>
+        {
+            if (scratchBlocked) { throw new IOException("Scratch protection failed; reopen before writing delivery history."); }
+            append(bytes);
+        };
         this.log = log;
         var records = (reservations ?? []).ToArray();
         ScratchHistoryAvailable = reservations is not null;
@@ -116,6 +121,22 @@ public sealed partial class DeliveryJournal : IDisposable
 
     static string JournalFile(string diagnosticsFile) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.jsonl");
+
+    // Mailbox initialization can fall back to typed delivery; its journal must keep the same refusal.
+    internal void ProtectScratch(Action protect)
+    {
+        lock (gate)
+        {
+            try { protect(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Uncertain = scratchBlocked = true;
+                log("delivery scratch protection failed; all journal writes refused until reopen");
+                throw;
+            }
+        }
+    }
+
     // #6403: power loss, a full disk or an interrupted write can leave the last append without its newline. Append
     // flushes only after the newline and Write acknowledges only after Append, so that record was never acknowledged
     // or acted on, and dropping it equals crashing just before it. Before, opening threw on it (or replayed an
