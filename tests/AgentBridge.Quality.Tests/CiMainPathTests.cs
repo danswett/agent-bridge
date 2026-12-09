@@ -17,37 +17,6 @@ public sealed class CiMainPathTests
         ? list.Children.Select(n => n.ToString()).Order(StringComparer.Ordinal).ToArray()
         : [job["needs"].ToString()];
 
-    [Theory, Trait("Category", "Process")]
-    [InlineData("false", "skipped", "success", "")]
-    [InlineData("true", "skipped", "success", "app-pack (skipped)")]
-    [InlineData("true", "success", "success", "")]
-    [InlineData("false", "skipped", "skipped", "light (skipped)")]
-    public async Task Whole_ring_gate_requires_the_package_producer_only_when_selected(string selected, string result, string ordinaryResult, string expected)
-    {
-        var steps = (YamlSequenceNode)((YamlMappingNode)Jobs(Workflow)["app-gate"])["steps"];
-        var run = steps.Children.Cast<YamlMappingNode>()
-            .Select(step => step.Children.TryGetValue("run", out var command) ? command.ToString() : "")
-            .Single(command => command.Contains("missing=$(echo", StringComparison.Ordinal));
-        var query = System.Text.RegularExpressions.Regex.Match(run, """missing=.*?--arg off "\$PR_OFF" '(.*?)'\)""",
-            System.Text.RegularExpressions.RegexOptions.Singleline);
-        Assert.True(query.Success);
-        var start = new System.Diagnostics.ProcessStartInfo("jq", ["-r", "--arg", "off", "", query.Groups[1].Value])
-        {
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-        };
-        using var process = System.Diagnostics.Process.Start(start)!;
-        var output = process.StandardOutput.ReadToEndAsync();
-        var error = process.StandardError.ReadToEndAsync();
-        await process.StandardInput.WriteLineAsync($$$"""
-            {"plan":{"result":"success","outputs":{"whole-ring":"true","app-pack":"{{{selected}}}","app":"false","app-installer":"false","light":"false"}},
-             "app-pack":{"result":"{{{result}}}"},"app":{"result":"skipped"},"app-installer":{"result":"skipped"},"light":{"result":"{{{ordinaryResult}}}"}}
-            """);
-        process.StandardInput.Close();
-        await process.WaitForExitAsync();
-        Assert.True(process.ExitCode == 0, await error);
-        Assert.Equal(expected, (await output).Trim());
-    }
-
     [Fact]
     public void Published_and_installed_checks_share_one_pack_without_waiting_for_each_other()
     {

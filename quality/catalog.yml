@@ -710,6 +710,18 @@ suites:
     where: ci.yml product
     status: exists
 
+  - id: ci-gate
+    validation_plan: native
+    kind: unit
+    ring: 1
+    select: affected
+    platforms: [linux-x64]
+    runner: hosted
+    triggers: [.github/workflows/ci.yml, tools/ci-gate/**]
+    command: node --test tools/ci-gate/gate.test.mjs
+    where: ci.yml light
+    status: exists
+
   - id: rerun-known-flakes
     validation_plan: native
     kind: unit
