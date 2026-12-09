@@ -35,6 +35,8 @@ public interface ILogonTasks
     void Run(string name);
     // Whether an instance of the task is running; false when there is no such task.
     bool IsRunning(string name);
+    // Diagnostic observation: unavailable state must throw rather than look like an ended task.
+    bool ObserveRunning(string name) => Exists(name) && IsRunning(name);
     // Ends the task's running instance, if any.
     void Stop(string name);
 }
@@ -522,10 +524,43 @@ public sealed class HostManager
             if (await IsRunningAsync(ct)) { return; }
             if (Time.GetUtcNow() > deadline)
             {
-                throw new TimeoutException(ran ? "the host did not start; see its log" : $"the host did not start: its logon task's last run had not ended after {StartTimeout.TotalSeconds:0} s");
+                throw new TimeoutException(ran ? "the host did not start; see its log"
+                    : RestartFailure($"the host did not start: its logon task's last run had not ended after {StartTimeout.TotalSeconds:0} s", deadline - StartTimeout));
             }
             await Task.Delay(Poll, ct);
         }
+    }
+
+    string RestartFailure(string message, DateTimeOffset waitingSince, int? hostPid = null)
+    {
+        var elapsed = Time.GetUtcNow() - waitingSince;
+        // Diagnostics must not replace the original failure when a process or Task Scheduler
+        // cannot be inspected. Never open another pipe or stop anything to gather this evidence.
+        static string Read(Func<string> read)
+        {
+            try { return read(); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
+                or System.ComponentModel.Win32Exception or COMException or NotSupportedException
+                or InvalidCastException or MissingMemberException)
+            {
+                return $"unknown ({e.GetType().Name})";
+            }
+        }
+        string ProcessState(int? pid) => pid is { } p ? $"pid {p} alive {processes.IsRunning(p)}" : "pid unknown alive unknown";
+        var hostState = Read(() =>
+        {
+            if (hostPid is not null) { return ProcessState(hostPid); }
+            // A start may have no answering host from which to learn this profile's pid.
+            // Name installation-wide candidates as such rather than guessing their profile.
+            var candidates = PackageHosts().Distinct().Select(p => ProcessState(p)).ToArray();
+            return candidates.Length == 0 ? ProcessState(null) : $"{string.Join("; ", candidates)} (installation candidates)";
+        });
+        var launcherState = Read(() => ProcessState(CurrentLauncher()));
+        var taskState = Read(() => tasks.ObserveRunning(TaskName).ToString());
+        var detail = string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"{message}; host {hostState}; launcher {launcherState}; task running {taskState}; elapsed wait {elapsed.TotalSeconds:0.###} s");
+        Log(detail);
+        return detail;
     }
 
     // An update between the host stopping for it and being applied (Settings' Update and restart,
@@ -833,17 +868,18 @@ public sealed class HostManager
             }
             MarkStopped();
         }
+        var waitingSince = Time.GetUtcNow();
         try { await WaitAsync(running: false, StopTimeout, ct); }
         catch (TimeoutException) when (pid is { } p)
         {
-            throw new HostBusyException($"the host (pid {p}) did not exit after stopping; it was not forcibly ended because a delivery may still be active");
+            throw new HostBusyException(RestartFailure($"the host (pid {p}) did not exit after stopping; it was not forcibly ended because a delivery may still be active", waitingSince, p));
         }
         // Its pipe is gone; wait for the process too, so its files can be replaced (an update).
         var deadline = Time.GetUtcNow() + StopTimeout;
         while (pid is { } p && processes.IsRunning(p) && Time.GetUtcNow() < deadline) { await Task.Delay(Poll, ct); }
         if (pid is { } stillRunning && processes.IsRunning(stillRunning))
         {
-            throw new HostBusyException($"the host (pid {stillRunning}) did not exit after stopping; it was not forcibly ended because a delivery may still be active");
+            throw new HostBusyException(RestartFailure($"the host (pid {stillRunning}) did not exit after stopping; it was not forcibly ended because a delivery may still be active", waitingSince, stillRunning));
         }
         return reached;
     }
@@ -1131,7 +1167,13 @@ public sealed class WindowsLogonTasks : ILogonTasks
 {
     const int CreateOrUpdate = 6;
     const int LogonInteractiveToken = 3;
+    const int TaskStateUnknown = 0;
     const int TaskStateRunning = 4;
+    const int FileNotFoundHResult = unchecked((int)0x80070002);
+    readonly object? providedFolder;
+
+    public WindowsLogonTasks() { }
+    internal WindowsLogonTasks(object folder) => providedFolder = folder;
 
     public bool Exists(string name) => Use(folder =>
     {
@@ -1167,17 +1209,28 @@ public sealed class WindowsLogonTasks : ILogonTasks
     });
 
     // IRegisteredTask.State: TASK_STATE_RUNNING while any instance of it runs.
-    public bool IsRunning(string name) => Use(folder =>
+    public bool IsRunning(string name) => Use(folder => ReadRunning(folder, name, diagnostic: false));
+
+    public bool ObserveRunning(string name) => Use(folder => ReadRunning(folder, name, diagnostic: true));
+
+    static bool ReadRunning(object folder, string name, bool diagnostic)
     {
         object? task;
         try { task = Call(folder, "GetTask", name); }
-        catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
-        try { return Convert.ToInt32(Invoke(task!, "State", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture) == TaskStateRunning; }
+        catch (Exception e) when (e is FileNotFoundException
+            || e is COMException && (!diagnostic || e.HResult == FileNotFoundHResult)) { return false; }
+        try
+        {
+            var state = Convert.ToInt32(Invoke(task!, "State", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture);
+            if (diagnostic && state == TaskStateUnknown) { throw new InvalidOperationException("Task Scheduler could not determine the task's state"); }
+            return state == TaskStateRunning;
+        }
         finally { Release(task); }
-    });
+    }
 
-    static T Use<T>(Func<object, T> act)
+    T Use<T>(Func<object, T> act)
     {
+        if (providedFolder is { } supplied) { return act(supplied); }
         var type = Type.GetTypeFromProgID("Schedule.Service") ?? throw new InvalidOperationException("Task Scheduler is not available");
         var service = Activator.CreateInstance(type)!;
         object? folder = null;
