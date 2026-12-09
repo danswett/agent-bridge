@@ -25,9 +25,18 @@ public sealed class ReplyMarkers(string profileFolder, Func<string?> account, Ti
 
     internal bool NotSent(Guid correlation) => Open().NotSent(correlation);
 
+    // #6430: production settlement goes through this wrapper; the receive path supplies evidence attributed to the exact
+    // delivered request, never a transport ACK or a generic Working event.
+    internal bool Delivered(Guid correlation, ReplyEvidence evidence) => Open().Delivered(correlation, evidence);
+    internal bool Observe(Guid correlation, ReplyEvidence evidence, AgentBridge.Protocol.SessionStatus status) =>
+        Open().Observe(correlation, evidence, status);
+
+    internal TimeSpan? Ttl { get; init; }
+    internal int? MaxBytes { get; init; }
+
     ReplyExpectations Open()
     {
-        lock (gate) { return store ??= new ReplyExpectations(profileFolder, time ?? TimeProvider.System); }
+        lock (gate) { return store ??= new ReplyExpectations(profileFolder, time ?? TimeProvider.System, Ttl, MaxBytes ?? int.MaxValue); }
     }
 
     public void Dispose()
