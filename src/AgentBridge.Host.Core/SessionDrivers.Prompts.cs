@@ -6,8 +6,7 @@ internal sealed record DriverPrompt(string Turn, string Text, UserMessageFrom? F
 
 public sealed partial class SessionDriver
 {
-    // Exact-word attribution outlives the short driver arm, but never becomes indefinite
-    // authority for a future identical owner prompt. It is presentation only, not a driver arm.
+    // Presentation-only exact-word attribution outlives the driver arm, but expires for future identical prompts.
     static readonly TimeSpan PromptRetention = TimeSpan.FromHours(24);
     // Restoring an arm changes its generation, not the identity used to cancel its send.
     long expectedSend;
@@ -16,6 +15,7 @@ public sealed partial class SessionDriver
     readonly HashSet<string> seenPrompts = new(StringComparer.Ordinal);
     readonly Queue<string> seenPromptOrder = new();
     readonly Dictionary<string, (bool IsAgent, string? Label)> promptAttributions = new(StringComparer.Ordinal);
+    DriverPrompt? currentPrompt;
 
     void ExpectPrompt(long send, DateTimeOffset now, string? words, string? label)
     {
@@ -40,32 +40,32 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention);
-            // Discarded evidence may have consumed any pending send; do not guess which one.
             if (discarded) { expectedPrompts.Clear(); openingPrompt = null; }
+            if (prompts.Count > 0) { currentPrompt = prompts[^1]; }
+            if (openingPrompt is not null && prompts.Count == 0 && currentPrompt is not null) { prompts = [currentPrompt]; }
             var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
-            var normalized = fresh.ToDictionary(p => p.Turn, p => Collapse(p.Text), StringComparer.Ordinal);
+            var normalized = new Dictionary<string, string>(StringComparer.Ordinal);
+            string Words(DriverPrompt prompt) => normalized.TryGetValue(prompt.Turn, out var words) ? words : normalized[prompt.Turn] = Collapse(prompt.Text);
             var attributed = new List<(string, string?)>();
             if (discarded || expected is not null)
             {
-                // Complete raw text overrides the legacy budgeted-display match, including a mismatch.
-                // After lost evidence, a seen owner prompt read again too; a known agent's keeps its sender.
-                foreach (var prompt in discarded ? prompts : fresh)
+                // Recheck complete text for late launches too; known agent prompts keep their sender.
+                foreach (var prompt in discarded || openingPrompt is not null ? prompts : fresh)
                 {
-                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, truncated: false, normalized[prompt.Turn])) { continue; }
+                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, truncated: false, Words(prompt))) { continue; }
                     if (!promptAttributions.TryGetValue(prompt.Turn, out var had) || !had.IsAgent) { promptAttributions[prompt.Turn] = (false, null); }
                 }
             }
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
             {
-                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false, normalized[p.Turn])).ToArray();
+                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false, Words(p))).ToArray();
                 if (matches.Length == 0) { continue; }
                 // Consume ambiguous matches too: they cannot claim a later owner's identical words.
-                foreach (var match in matches) { promptAttributions[match.Turn] = (false, null); }
-                if (matches.Length == 1 && group.Count() == 1
-                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false, normalized[matches[0].Turn])) == 1 && (matches[0].From is null or UserMessageFrom.Agent))
+                foreach (var candidate in matches) { promptAttributions[candidate.Turn] = (false, null); }
+                if (matches is [var match] && group.Count() == 1
+                    && groups.Count(g => Matches(g.Key, match.Text, truncated: false, Words(match))) == 1 && (match.From is null or UserMessageFrom.Agent))
                 {
-                    var match = matches[0];
                     var label = group.First().Label;
                     attributed.Add((match.Turn, label));
                     promptAttributions[match.Turn] = (true, label);
@@ -76,9 +76,8 @@ public sealed partial class SessionDriver
             {
                 seenPrompts.Add(prompt.Turn);
                 seenPromptOrder.Enqueue(prompt.Turn);
-                if (seenPromptOrder.Count > HistoryLimits.Kept)
+                if (seenPromptOrder.Count > HistoryLimits.Kept && seenPromptOrder.TryDequeue(out var gone))
                 {
-                    var gone = seenPromptOrder.Dequeue();
                     seenPrompts.Remove(gone);
                     promptAttributions.Remove(gone);
                 }

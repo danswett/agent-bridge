@@ -436,23 +436,26 @@ public class DriverTests
     }
 
     [Theory]
-    [InlineData("", false, false)]
-    [InlineData(" OWNER DIFFERENT", false, false)]
-    [InlineData("", true, false)]
-    [InlineData(" OWNER DIFFERENT", true, false)]
-    [InlineData("", false, true)]
-    [InlineData(" OWNER DIFFERENT", false, true)]
-    public async Task Complete_owner_prompts_do_not_match_a_truncated_agents_reply(string suffix, bool malformed, bool launch)
+    [InlineData("", false, 0)]
+    [InlineData(" OWNER DIFFERENT", false, 0)]
+    [InlineData("", true, 0)]
+    [InlineData(" OWNER DIFFERENT", true, 0)]
+    [InlineData("", false, 1)]
+    [InlineData(" OWNER DIFFERENT", false, 1)]
+    [InlineData("", false, 2)]
+    [InlineData(" OWNER DIFFERENT", false, 2)]
+    public async Task Complete_owner_prompts_do_not_match_a_truncated_agents_reply(string suffix, bool malformed, int launch)
     {
         using var f = new Fixture();
         await using var source = DrivenSource(f, out var drivers, out var events);
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
         await source.RefreshAsync();
         var prefix = new string('a', Limits.UserMessage);
-        if (launch) { drivers.For(Id).ArmLaunch(f.Time.GetUtcNow(), prefix + " AGENT EXPECTED", resumed: true, Principal); }
-        else { drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, prefix + " AGENT EXPECTED", "Wrong"); }
         var boundary = Copilot.TurnStart(11);
         Fixture.Append(events, Copilot.User(prefix + suffix, 10), malformed ? boundary[..^2] : boundary);
+        if (launch == 2) { await source.RefreshAsync(); }
+        if (launch != 0) { drivers.For(Id).ArmLaunch(f.Time.GetUtcNow(), prefix + " AGENT EXPECTED", resumed: launch == 1, Principal); }
+        else { drivers.For(Id).ArmAgent(f.Time.GetUtcNow(), Principal, prefix + " AGENT EXPECTED", "Wrong"); }
         await source.RefreshAsync();
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
         Assert.Null((await source.HistoryAsync(Id, null, 1)).Turns![0].Prompt!.From);
@@ -460,22 +463,17 @@ public class DriverTests
         Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
         Fixture.Append(events, Copilot.User(prefix + " AGENT EXPECTED", 20));
         await source.RefreshAsync();
-        Assert.Equal(malformed || launch ? (UserMessageFrom?)null : UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Equal(malformed || launch != 0 ? (UserMessageFrom?)null : UserMessageFrom.Agent, source.Get(Id)!.Activity.UserMessageFrom);
     }
 
-    // An unreadable agent prompt (torn even in its turn mark), a reread repairing an owner's row, or
-    // prompts past the size budget.
     public static IEnumerable<object[]> PromptLosses =>
-        new[] { "malformed", "torn", "repaired", "budget", "missing", "nonstring", "skim", "launch", "count", "fresh", "seen" }
-            .Select(loss => new object[] { loss, AgentKind.Copilot, false })
-            .Concat(from shape in new[] { (AgentKind.Claude, false), (AgentKind.Claude, true), (AgentKind.Codex, false), (AgentKind.Codex, true) }
-                    from loss in (shape is (AgentKind.Claude, false) or (AgentKind.Codex, true)
-                        ? new[] { "missing", "nonstring", "skim", "skim-nonstring", "partial", "skim-partial", "mixed" }
-                        : new[] { "missing", "nonstring", "skim", "skim-nonstring" })
-                    select new object[] { loss, shape.Item1, shape.Item2 })
-            .Concat(from shape in new[] { (AgentKind.Claude, false), (AgentKind.Codex, true) }
-                    from loss in new[] { "missingtype", "nonstringtype", "skim-missingtype", "skim-nonstringtype" }
-                    select new object[] { loss, shape.Item1, shape.Item2 });
+        from shape in new[] { (AgentKind.Copilot, false), (AgentKind.Claude, false), (AgentKind.Claude, true), (AgentKind.Codex, false), (AgentKind.Codex, true) }
+        from loss in shape.Item1 == AgentKind.Copilot
+            ? new[] { "malformed", "torn", "repaired", "budget", "missing", "nonstring", "skim", "launch", "count", "fresh", "seen" }
+            : shape is (AgentKind.Claude, false) or (AgentKind.Codex, true)
+                ? new[] { "missing", "nonstring", "skim", "skim-nonstring", "partial", "skim-partial", "mixed", "missingtype", "nonstringtype", "skim-missingtype", "skim-nonstringtype" }
+                : new[] { "missing", "nonstring", "skim", "skim-nonstring" }
+        select new object[] { loss, shape.Item1, shape.Item2 };
 
     [Theory]
     [MemberData(nameof(PromptLosses))]
@@ -544,19 +542,23 @@ public class DriverTests
         Assert.All(turns.Take(turns.Count - 1), t => Assert.Null(t.Prompt?.From));
     }
 
-    [Fact]
-    public void Matching_several_pending_sends_normalizes_each_prompt_only_once()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Matching_normalizes_only_when_needed_and_each_prompt_only_once(bool pending)
     {
         var driver = new SessionDrivers().For(Id);
-        foreach (var i in Enumerable.Range(0, 6)) { driver.ArmAgent(Fixture.T0, Principal, "other " + i, "other"); }
+        foreach (var i in Enumerable.Range(0, pending ? 6 : 0)) { driver.ArmAgent(Fixture.T0, Principal, "other " + i, "other"); }
         var text = new string('x', 4096);
-        driver.ArmAgent(Fixture.T0, Principal, text, "sender");
+        if (pending) { driver.ArmAgent(Fixture.T0, Principal, text, "sender"); }
         DriverPrompt[] prompts = [new("turn", text, null)];
         var before = GC.GetAllocatedBytesForCurrentThread();
         var attributed = driver.AttributePrompts(prompts, Fixture.T0);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        Assert.Equal(("turn", "sender"), Assert.Single(attributed));
-        Assert.True(allocated < 64 * 1024, $"One 4 KiB prompt allocated {allocated} bytes");
+        if (pending) { Assert.Equal(("turn", "sender"), Assert.Single(attributed)); } else { Assert.Empty(attributed); }
+        Assert.True(allocated < (pending ? 64 : 8) * 1024, $"One 4 KiB prompt allocated {allocated} bytes");
+        driver.ArmAgent(Fixture.T0, Principal, text, "late");
+        Assert.Empty(driver.AttributePrompts(prompts, Fixture.T0));
     }
 
     [Theory]
