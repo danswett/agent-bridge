@@ -697,6 +697,8 @@ still sends, IME never sends, and phone-size touch Return always makes a new lin
 The session row menu's Rename editor sets the host-held display title (up to 120 characters)
 for every device, without changing the agent's original title. Reset to original clears it.
 Host refusals stay under the field with the text intact; changes appear only from host updates.
+Escape leaves an active input-method composition to the input; ordinary Escape cancels the editor.
+Demo mode checks both raw and trimmed nonblank names like the host; whitespace-only input still clears.
 
 The session row menu (#1580, #1209 rule 3) shows Alt+Up/Down as trailing arrow-key
 hints, described separately from each item's name. Hints hide only with no hover,

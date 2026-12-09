@@ -188,6 +188,25 @@ for (const width of [390, 1280]) {
       await expect(card(page, CODEX).locator('.row-main')).toBeFocused();
     });
 
+    for (const [signal, composing] of [['isComposing', { isComposing: true }], ['legacy keyCode 229', { keyCode: 229 }]]) {
+      test(`Rename keeps its draft on composition Escape with ${signal}, then ordinary Escape cancels`, async ({ page }) => {
+        await openDemo(page);
+        const original = await card(page, CODEX).locator('.row-title').textContent();
+        await rename(page);
+        const form = editor(page), input = form.getByLabel('Session name', { exact: true });
+        await input.fill('Keep this draft');
+        await input.dispatchEvent('keydown', { key: 'Escape', ...composing });
+        await expect(form).toBeVisible();
+        await expect(input).toHaveValue('Keep this draft');
+        await expect(input).toBeFocused();
+        await input.press('Escape');
+        await expect(form).toHaveCount(0);
+        await expect(card(page, CODEX).locator('.row-main')).toBeFocused();
+        await expect(card(page, CODEX).locator('.row-title')).toHaveText(original);
+        expect(await page.evaluate(() => window.agentBridgeDemo.host.calls.filter((op) => op === 'session.title'))).toEqual([]);
+      });
+    }
+
     test('Rename rechecks the route when Save is pressed and sends nothing to a stale machine', async ({ page }) => {
       await openDemo(page);
       await rename(page);

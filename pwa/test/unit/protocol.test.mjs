@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { readSession, readHello, readBackground, readQuestion, readAnswerResult } from '../../js/protocol.js';
 import * as protocol from '../../js/protocol.js';
 import { HostClient } from '../../js/host-client.js';
+import { DemoHost } from '../../js/demo.js';
 import { needsYou } from '../../js/needs-you.js';
 import { sessionName } from '../../js/update.js';
 import { signInBanners } from '../../js/ui/sign-in-view.js';
@@ -50,6 +51,35 @@ test('setTitle sends session.title with the id and text and rejects a reply for 
       { op: 'session.title', data: { id: 's', title: 'Missing title' } },
     ]);
   } finally { client.close(); }
+});
+
+for (const title of ['\nName', 'Name\t', ` ${'x'.repeat(120)} `]) {
+  test(`the demo refuses a raw session title invalid before trimming: ${JSON.stringify(title)}`, () => {
+    const session = { id: 's', title: 'Agent title', displayTitle: 'Kept name', updatedAt: '2026-01-01T00:00:00Z' };
+    const host = new DemoHost({ sessions: [session] }), frames = [];
+    host.receive({ deliver: (frame) => frames.push(frame) }, { id: 'rename', op: 'session.title', data: { id: 's', title } });
+    assert.equal(frames[0].ok, false);
+    assert.match(frames[0].error, /1 to 120 plain-text characters/);
+    assert.equal(host.sessions.get('s'), session);
+    assert.equal(host.revision, 1);
+  });
+}
+
+test('the demo trims valid session names, accepts the limit and clears blank input', () => {
+  const host = new DemoHost({ sessions: [{ id: 's', title: 'Agent title', updatedAt: '2026-01-01T00:00:00Z' }] });
+  for (const [title, displayTitle] of [[' Name ', 'Name'], ['x'.repeat(120), 'x'.repeat(120)], ['', null], [' \n\t '.repeat(40), null]]) {
+    const previous = host.sessions.get('s'), frames = [];
+    const transport = { subscribed: true, deliver: (frame) => frames.push(frame) };
+    host.transports.add(transport);
+    host.receive(transport, { id: 'rename', op: 'session.title', data: { id: 's', title } });
+    host.transports.delete(transport);
+    assert.deepEqual(frames.find((frame) => frame.re === 'rename'), { re: 'rename', ok: true, result: { id: 's', displayTitle } });
+    const updated = host.sessions.get('s');
+    assert.equal(updated.displayTitle, displayTitle);
+    assert.equal(updated.title, 'Agent title');
+    assert.ok(Date.parse(updated.updatedAt) > Date.parse(previous.updatedAt));
+    assert.equal(frames.find((frame) => frame.ev === 'session.upsert').data.displayTitle, displayTitle);
+  }
 });
 
 test('session display titles keep plain multilingual text and discard cleared or invalid overrides', () => {

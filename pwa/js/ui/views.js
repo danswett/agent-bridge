@@ -579,7 +579,13 @@ export class SessionListView {
       }
     };
     form.addEventListener('submit', (e) => { e.preventDefault(); void send(input.value); });
-    form.addEventListener('keydown', (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } });
+    form.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') { return; }
+      // Even a composing Escape can trigger the phone dialog's native cancel.
+      e.preventDefault();
+      if (e.isComposing || e.keyCode === 229) { return; }
+      e.stopPropagation(); close();
+    });
     dialog?.addEventListener('cancel', (e) => { e.preventDefault(); close(); });
     const editor = { key: this.#keyOf(card), form: phone ? null : form, close };
     this.#groupEditor = editor;
