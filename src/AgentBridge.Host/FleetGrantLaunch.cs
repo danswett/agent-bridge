@@ -191,7 +191,13 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     {
         if (context.Ungranted)
         {
-            var started = result is { Outcome: LaunchOutcome.Started, Session: not null };
+            // Registered only on the same process-bound terminal audit row the granted path requires; a started session whose
+            // process discovery has not resolved yet is not proven.
+            var principal = Principal(context.Subject);
+            var sourceRequest = AgentPipeLaunch.LaunchId(principal, context.Input.Request.ToString("D")).ToString("D");
+            var started = result is { Outcome: LaunchOutcome.Started, Session: { } id }
+                && GateLaunchAudit.Started(folder, sourceRequest, principal, GateLaunchAudit.Ungranted, id) is not null;
+            if (!started && result.Outcome == LaunchOutcome.Started) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }
             return new(context.Input.Request, Guid.Empty, 0, result, started ? result.Launched?.Permissions ?? context.Request?.Permissions : null,
                 started, null, null, started ? null : Reason(result));
         }

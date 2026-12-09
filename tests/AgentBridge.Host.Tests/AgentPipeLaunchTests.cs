@@ -416,6 +416,22 @@ public sealed class AgentPipeLaunchTests : IDisposable
             "SG Builder 6382", "App", "claude", Permissions: permissions), ProtocolJson.Options));
         Assert.Equal((reason is null, reason, Guid.Empty), (receipt.Registered, receipt.Reason, receipt.Grant));
         Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
+        Assert.Equal(reason is null ? 1 : 0, launcher.Workers);
+    }
+
+    // #6382: an ungranted receipt reports a registered launch only with the audited process evidence a grant's receipt needs.
+    [Fact]
+    public async Task A_launch_with_no_grant_and_no_process_evidence_is_not_reported_registered()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 6382", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
+        Assert.Equal(1, launcher.Launches);
     }
 
     [Fact]
@@ -1625,6 +1641,13 @@ public sealed class AgentPipeLaunchTests : IDisposable
             BeforeDispatch?.Invoke();
             return dispatch() is { } denied ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied))
                 : LaunchAuditedAsync(request, peer, prepare, cancellationToken);
+        }
+        public int Workers;
+        public Task<LaunchResult> LaunchWorkerAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
+            Func<string?> dispatch, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Workers);
+            return LaunchAuditedAsync(request, peer, prepare, dispatch, cancellationToken);
         }
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException("only the audited path launches");

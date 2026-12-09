@@ -68,6 +68,20 @@ public sealed class LaunchGrantDispatchTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
     }
 
+    // #6382: an ungranted launch (agents.restrictions off) is recorded as a fleet worker, so the by-record end
+    // (FleetStopCommands.ByRecord, IsFleetWorker) covers it; a grant's launch through the same fenced dispatch is not.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_an_ungranted_worker_launch_is_recorded_as_a_fleet_worker(bool ungranted)
+    {
+        ISessionLauncher launcher = Launcher(Config());
+        var result = ungranted ? await launcher.LaunchWorkerAuditedAsync(Request(), "phone", _ => _ => { }, () => null)
+            : await launcher.LaunchAuditedAsync(Request(), "phone", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Started, (string?)null), (result.Outcome, result.Reason));
+        Assert.Equal(ungranted, launcher.IsFleetWorker(result.Session!, source.ProcessOf(result.Session!)));
+    }
+
     // #5612: HA admission read the policy once; a request queued behind another start then started after native fleet launch was
     // enabled, or its policy became unreadable, on the no-audit, audited and audit-failure fallback paths alike.
     [Theory]
