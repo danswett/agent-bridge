@@ -5,5 +5,8 @@
   "      Claims before sending; exit 6 from send means queued, not delivered.",
   "      Refused/uncertain sends exit 2/HOLD without retry, fallback or claim rollback.",
   "      No GitHub reads, watcher activation, owner paging, receipts, arm or merge.",
+  "      Optional snapshot PullRequests names blocker PR counts and ready/unarmed heads.",
+  "      Validates all <=4096-character parts before claim; all parts are required.",
+  "      More than six parts per holder is capacity HOLD before any claim or send.",
   ""
 ]}

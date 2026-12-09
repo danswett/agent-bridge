@@ -1131,6 +1131,210 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.Empty(tasks.Ran);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_task_run_that_never_ends_names_the_launcher_and_task_state(bool recordedProcesses)
+    {
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var m = new HostManager(manager.Layout, tasks, processes, _ => throw new IOException("not listening"),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StartTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => recordedProcesses ? [4242] : [],
+        };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+        tasks.StillRunningLooks = int.MaxValue;
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
+        if (recordedProcesses)
+        {
+            Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+            processes.Others.Add((77, Make.T0.UtcTicks));
+            processes.Alive.UnionWith([4242, 77]);
+        }
+
+        var failed = await Assert.ThrowsAsync<TimeoutException>(() => m.StartAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("its logon task's last run had not ended after 2 s", failed.Message);
+        Assert.Contains(recordedProcesses ? "host pid 4242 alive True" : "host pid unknown alive unknown", failed.Message);
+        Assert.Contains(recordedProcesses ? "launcher pid 77 alive True" : "launcher pid unknown alive unknown", failed.Message);
+        Assert.Contains("task running True", failed.Message);
+        Assert.Matches(@"elapsed wait [1-9]\d*(?:\.\d+)? s", failed.Message);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Empty(tasks.Ran);
+        Assert.Empty(tasks.Ended);
+        Assert.Empty(processes.Started);
+        Assert.Empty(processes.Killed);
+    }
+
+    sealed class UnreadableTaskState(ILogonTasks inner, Exception failure) : ILogonTasks
+    {
+        public bool Exists(string name) => inner.Exists(name);
+        public void Register(string name, string xml) => inner.Register(name, xml);
+        public void Delete(string name) => inner.Delete(name);
+        public void Run(string name) => inner.Run(name);
+        public bool IsRunning(string name) => throw failure;
+        public void Stop(string name) => inner.Stop(name);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true, null)]
+    [InlineData(false, null)]
+    [InlineData(true, nameof(InvalidOperationException))]
+    [InlineData(true, nameof(System.Runtime.InteropServices.COMException))]
+    [InlineData(true, nameof(InvalidCastException))]
+    [InlineData(true, nameof(MissingMethodException))]
+    public async Task A_host_that_will_not_exit_names_the_launcher_and_task_state_in_the_busy_error(bool pipeOpen, string? taskFailure)
+    {
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var stopping = false;
+        Exception? inspectionError = taskFailure switch
+        {
+            nameof(InvalidOperationException) => new InvalidOperationException("private scheduler detail"),
+            nameof(System.Runtime.InteropServices.COMException) => new System.Runtime.InteropServices.COMException("private RPC detail"),
+            nameof(InvalidCastException) => new InvalidCastException("private scheduler cast detail"),
+            nameof(MissingMethodException) => new MissingMethodException("private scheduler member detail"),
+            _ => null,
+        };
+        var m = new HostManager(manager.Layout, inspectionError is null ? tasks : new UnreadableTaskState(tasks, inspectionError), processes, ct =>
+        {
+            if (stopping && !pipeOpen) { throw new IOException("pipe closed"); }
+            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+        tasks.StillRunningLooks = int.MaxValue;
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
+        Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+        processes.Others.Add((77, Make.T0.UtcTicks));
+        processes.Alive.UnionWith([4242, 77]);
+        host.On(HostOps.Stop, _ => { stopping = true; return new { stopping = true }; });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.StartsWith("the host (pid 4242) did not exit after stopping", failed.Message, StringComparison.Ordinal);
+        Assert.Contains("host pid 4242 alive True", failed.Message);
+        Assert.Contains("launcher pid 77 alive True", failed.Message);
+        Assert.Contains(taskFailure is null ? "task running True" : $"task running unknown ({taskFailure})", failed.Message);
+        Assert.DoesNotContain("private", failed.Message, StringComparison.Ordinal);
+        Assert.Matches(@"elapsed wait [1-9]\d*(?:\.\d+)? s", failed.Message);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(tasks.Ended);
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(unchecked((int)0x800706BA), false)]
+    [InlineData(unchecked((int)0x80070005), false)]
+    [InlineData(unchecked((int)0x800706BA), true)]
+    public async Task A_task_scheduler_lookup_failure_is_unknown_in_the_busy_error(int error, bool stateFailure)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var folder = stateFailure ? new ObservedTaskFolder(stateError: error) : new ObservedTaskFolder(lookupError: error);
+        var scheduler = new WindowsLogonTasks(folder);
+        var m = new HostManager(manager.Layout, scheduler, processes,
+            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        processes.Alive.Add(4242);
+        host.On(HostOps.Stop, _ => new { stopping = true });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("task running unknown (COMException)", failed.Message);
+        Assert.DoesNotContain("private", failed.Message, StringComparison.Ordinal);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+        if (!stateFailure)
+        {
+            Assert.False(scheduler.Exists(m.TaskName));
+            Assert.False(scheduler.IsRunning(m.TaskName));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unknown_scheduler_state_is_unknown_in_the_busy_error_without_changing_lifecycle_checks()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var scheduler = new WindowsLogonTasks(new ObservedTaskFolder(state: 0));
+        var m = new HostManager(manager.Layout, scheduler, processes,
+            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        processes.Alive.Add(4242);
+        host.On(HostOps.Stop, _ => new { stopping = true });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("task running unknown (InvalidOperationException)", failed.Message);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+        Assert.False(scheduler.IsRunning(m.TaskName));
+        Assert.True(scheduler.Exists(m.TaskName));
+    }
+
+    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null)
+    {
+        public ObservedTask GetTask(string name) => lookupError is { } error
+            ? throw new System.Runtime.InteropServices.COMException("private scheduler lookup detail", error)
+            : new ObservedTask(state, stateError);
+    }
+
+    public sealed class ObservedTask(int state, int? error)
+    {
+        public int State => error is { } failure
+            ? throw new System.Runtime.InteropServices.COMException("private scheduler state detail", failure)
+            : state;
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x80070002), 4, false)]
+    [InlineData(null, 3, false)]
+    [InlineData(null, 4, true)]
+    public void Task_diagnostics_distinguish_a_missing_or_ready_task_from_a_running_task(int? error, int state, bool running)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        ILogonTasks scheduler = new WindowsLogonTasks(new ObservedTaskFolder(error, state));
+
+        Assert.Equal(running, scheduler.ObserveRunning("test"));
+        Assert.Equal(running, scheduler.IsRunning("test"));
+        Assert.Equal(error is null, scheduler.Exists("test"));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Stopping_does_not_forcibly_end_a_host_that_will_not_exit()
