@@ -413,11 +413,13 @@ export class UpdateControl {
     this.#checking(id); return this.fleet.update(id);
   }
 
-  // queued: waiting its turn; locked: selected in the running Update all machines; outcome: how its
-  // update there ended, kept once a later result (a check's) replaced it on the machine, else null.
-  stateOf(id) {
+  // Pass null for an offline row: retain its batch feedback without live update controls.
+  stateOf(id, live = this.fleet.update(id)) {
     const m = this.#all?.machines.get(id);
-    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: m?.phase === 'queued', locked: !!(this.#all?.running && m), outcome: m?.phase === 'not sent' ? 'Not sent.' : m?.refusal ?? (m?.result && this.fleet.update(id)?.last?.request !== m.request ? lastLine({ last: m.result }, this.now(), { updateNow: true }) : null) };
+    const progress = !live && ['pressing', 'sent'].includes(m?.phase) ? 'Under way.' : null;
+    const outcome = { 'not sent': 'Not sent.', 'no answer': NO_ANSWER }[m?.phase]
+      ?? m?.refusal ?? (m?.result && live?.last?.request !== m.request ? lastLine({ last: m.result }, this.now(), { updateNow: true }) : progress);
+    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: m?.phase === 'queued', locked: !!(this.#all?.running && m), outcome };
   }
 
   // Whether this device can offer Update now at all (it has a key to sign with).

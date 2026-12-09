@@ -703,9 +703,15 @@ test('an unanswered Update all press follows only its own later terminal result'
   fleet.states.set('a', { ...ready, last: { request: 'another-press', outcome: 'updated' } });
   assert.equal(control.allSummary(), 'Update all machines: 1 no answer.');
   assert.match(control.stateOf('a').note, /^No answer from the machine/);
+  fleet.call = async () => ({ outcome: 'accepted' });
+  await control.checkAll(['a']);
+  assert.equal(control.stateOf('a').note, null);
+  assert.equal(control.stateOf('a').outcome, 'No answer from the machine; check it before pressing again.');
+  assert.equal(control.allSummary(), 'Update all machines: 1 no answer.');
   fleet.states.set('a', { ...ready, last: { request, outcome: 'updated' } });
   assert.equal(control.allSummary(), 'Update all machines: 1 updated.');
   assert.deepEqual([control.stateOf('a').note, control.stateOf('a').outcome], [null, null], 'its own result clears no answer and still shows as the machine\'s');
+  assert.equal(control.stateOf('a', null).outcome, 'Updated to the new release.', 'its own result remains available offline');
   assert.ok(control.isUpdateNow(request));
   fleet.states.set('a', { ...ready, last: { request: 'later-check', outcome: 'current' } });
   assert.equal(control.allSummary(), 'Update all machines: 1 updated.');
