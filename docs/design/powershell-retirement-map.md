@@ -130,10 +130,6 @@ cutover also [4952][i4952]. Reuse the existing self-registering
 `post-receipt`, `red-minutes`, `rerun-known-flakes`, `revert-culprit`,
 `merge-rule-backstop` and `pages-gate`.
 Pure evaluators are not whole gather/publish/execute parity.
-
-Pages now calls native `pages-gate`; its legacy source/test entry point are retired.
-`test-pages-workflow.ps1` retains the shared candidate, FULL-lane and rollback fixtures;
-`PagesGateCommandTests` retains pure decision parity.
 The two `ci.yml` mirror callers use the dependency-free Quality bootstrap,
 which compiles the same `NugetMirrorConfigCommand` source as Quality. It can
 generate the strict, byte-identical config before package restore without

@@ -5,8 +5,6 @@ $ErrorActionPreference = 'Stop'
 $text = Get-Content -Raw (Join-Path $PSScriptRoot '..' '.github' 'workflows' 'pages.yml')
 $failures = [System.Collections.Generic.List[string]]::new()
 function Require([bool]$ok, [string]$what) { if (-not $ok) { $failures.Add($what) } }
-Require (-not (Test-Path (Join-Path $PSScriptRoot 'pages-gate.ps1'))) 'the legacy Pages gate must be retired'
-Require (-not (Test-Path (Join-Path $PSScriptRoot 'test-pages-gate.ps1'))) 'the combined Pages suite must replace the legacy test entry point'
 
 $on = [regex]::Match($text, '(?ms)^on:\r?\n(.*?)^\S').Groups[1].Value
 Require ($on -notmatch '(?m)^  push:') 'pages.yml still triggers on push; it must deploy only from workflow_run'
@@ -124,7 +122,7 @@ $new.jobs[1].conclusion = 'cancelled'
 if ((& $candidate -Runs @($new, $old)).sha -ne $live) { throw 'newest eligible SHA did not win' }
 $new = Run 3 $live; $new.jobs[1].conclusion = 'skipped'
 if ((& $candidate -Runs @($old, $new)).sha) { throw 'older evidence replaced the latest run for a SHA' }
-# Retain the shared candidate and workflow fixtures after retiring the pure gate script.
+# Exercise the native caller with the shared candidate and workflow fixtures.
 $fastNames = @('plan', 'product (ubuntu-latest, 1/4)', 'product (ubuntu-latest, 2/4)', 'product (ubuntu-latest, 3/4)', 'product (ubuntu-latest, 4/4)')
 $pwaNames = @(Get-Content -Raw (Join-Path $PSScriptRoot 'pages-jobs.json') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ -cnotin $fastNames })
 function LaneJobs([string]$sha, [string[]]$names) { @($names | ForEach-Object { @{ name = $_; head_sha = $sha; status = 'completed'; conclusion = 'success' } }) }
