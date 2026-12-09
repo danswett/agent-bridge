@@ -32,7 +32,10 @@ account even when no connection exists yet. Only that typed reconnect failure is
 transient, not arbitrary `notConnected` refusals. A later account switch, sign-out,
 kill or credential revocation refuses before another account's records can be read.
 The `unsupported` refusal is preserved. This bounded recovery does not promise to
-cover a 30-second outage. Each ID query writes one text/token-free `host.log` line,
+cover a 30-second outage. The 30-second-blip test required by
+[6308, done-when 4](https://github.com/danswett/agent-bridge/issues/6308) remains
+an open implementation requirement; this docs-only slice neither meets nor relaxes it.
+Each ID query writes one text/token-free `host.log` line,
 `fleet.find outcome=<found|notFound|unavailable|registryIncomplete|ambiguous>`, after
 completion or final failure; unverified matches log `unavailable`.
 
