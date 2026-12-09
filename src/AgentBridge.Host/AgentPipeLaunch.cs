@@ -9,7 +9,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 public sealed record AgentLaunchStatus(string Request, string State, string? Session, string? Code,
-    DateTimeOffset QueuedAt, DateTimeOffset ChangedAt, DateTimeOffset? KeptUntil);
+    DateTimeOffset QueuedAt, DateTimeOffset ChangedAt, DateTimeOffset? KeptUntil, string? Permissions = null);
 
 // #3237 S3: session.launch on the pipe from a live read+reply+launch agent credential, with the
 // caller's request id on the record HA's launch card uses (#2743), and launch.status to read it.
@@ -20,7 +20,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
 {
     readonly AgentLaunchCallerCheck callers = new(audit, time);
     readonly LocalApi.RefusalAudits refusals = new(time ?? TimeProvider.System);
-    readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
+    readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet, bool Unmetered)> unconfirmed = [];
 
     public const string StatusOp = "launch.status";
     const string Prefix = "pipe-";
@@ -80,7 +80,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         try
         {
             input = FleetGrantLaunch.Parse(data);
-            if (FleetGrantLaunch.Ungranted(input)) { remote?.Invoke(); return await UngrantedAsync(caller, session, input); }
+            if (FleetGrantLaunch.Ungranted(input)) { return await UngrantedAsync(caller, session, input, remote); }
             if (fleetGrants is null) { throw new FleetLaunchDenied("unavailable"); }
             context = await prepare(fleetGrants, input);
             if (context.Replay is { } replay) { return replay; }
@@ -100,9 +100,15 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     // Phase 1 (owner Dec 8, #6381; #6384): a fleet launch whose grant is the all-zero id runs the ordinary agent launch pipeline
     // under the launching agent's own principal, local or remote. The own-account boundary (the local credential, or the signed
     // own-account envelope a remote one arrived in), the kill switch and the launch gate stay; no grant store, counters or caps.
-    async Task<FleetLaunchReceipt> UngrantedAsync(LaunchCaller caller, string session, FleetLaunchInput input)
+    async Task<FleetLaunchReceipt> UngrantedAsync(LaunchCaller caller, string session, FleetLaunchInput input, Action? remote)
     {
-        if (UngrantedGate(session, input) is { } why) { throw new FleetLaunchDenied(why); }
+        string? Check()
+        {
+            try { remote?.Invoke(); }
+            catch (FleetLaunchDenied e) { return e.Message; }
+            return UngrantedGate(session, input);
+        }
+        if (Check() is { } why) { throw new FleetLaunchDenied(why); }
         if (input.Target is { } target && (fleetGrants?.Device is not { Length: 32 } device
             || target != device && target != "agent_bridge_" + device[..16])) { throw new FleetLaunchDenied("target-offline"); }
         var request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent, Workspace = input.Workspace,
@@ -112,7 +118,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline };
         LaunchResult result;
         // Every refusal before dispatch says "refused:"; anything else may come after a process started, so it is unconfirmed.
-        try { result = await LaunchAsync(caller, JsonSerializer.SerializeToElement(request, ProtocolJson.Options), null, fleetPath: true, () => UngrantedGate(session, input)); }
+        try { result = await LaunchAsync(caller, JsonSerializer.SerializeToElement(request, ProtocolJson.Options), null, fleetPath: true, Check); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or TimeoutException
             || e is InvalidOperationException && e is not FleetLaunchDenied && !e.Message.StartsWith("refused:", StringComparison.Ordinal))
         { result = new(LaunchOutcome.Unconfirmed); }
@@ -130,6 +136,8 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled) { return "kill-switch"; }
         if (credentials.FleetGrant.Disk.Refusal() is not null) { return "diskLow"; }
         return settings.Agents.Excludes(session) || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)
+            || input.Agent == "agency" && input.LaunchProfile is { } profile
+                && settings.Agents.InboundLocal.Launch?.Profiles.Contains(profile, StringComparer.Ordinal) != true
             || input.Permissions == LaunchProtocol.AllowAll && settings.Agents.InboundLocal.Launch?.AllowAllLaunch != true ? "scope" : null;
     }
 
@@ -182,7 +190,8 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
                 _ => "busy: too many launch requests are kept on this machine; try again in a moment",
             });
         }
-        var verdict = gate.CheckLaunch(principal, request.Request, binding);
+        var unmetered = fleetPath && fleet is null;
+        var verdict = unmetered ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
         if (!verdict.Allowed)
         {
             Save(() => store.Refuse(key, "refused"));
@@ -201,7 +210,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             catch (FleetLaunchDenied) { gate.LaunchFinished(principal, request.Request); Save(() => store.Refuse(key, "refused")); throw; }
         }
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, new(LaunchOutcome.Unconfirmed));
-        Pending(id, principal, request.Request, key, fleet);
+        Pending(id, principal, request.Request, key, fleet, unmetered);
         // Launching on the record first: a restart from here reads it as unconfirmed, never as one to start.
         try { store.Begin(key); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -249,7 +258,9 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             ? $"refused: requestUsed: launch request {request} of this caller has expired; its outcome is no longer kept and it is not launched again"
             : $"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
         return new(request, record.State.ToString().ToLowerInvariant(), record.Session, record.Code, record.QueuedAt, record.ChangedAt,
-            record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null);
+            record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null,
+            record.State == LaunchRequestState.Launched && record.Session is { } session
+                ? sessions.AgentLaunchPermissions(LaunchId(credentials.PrincipalOf(caller), request).ToString("D"), credentials.PrincipalOf(caller), session) : null);
     }
 
     public async Task<AgentLaunchStatus> WatchAsync(AgentCredential caller, JsonElement data, Task closed)
@@ -271,7 +282,8 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     void Registered(Guid id, string session, bool confirmed)
     {
         if (Take(id, unverifiedRegistration: !confirmed) is not { } p) { return; }
-        try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session, fleet: p.Fleet is not null); } catch (InvalidOperationException) { }
+        if (!p.Unmetered)
+        { try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session, fleet: p.Fleet is not null); } catch (InvalidOperationException) { } }
         Save(() => store!.Launched(p.Key, session));
         if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
     }
@@ -291,9 +303,9 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
-    void Pending(Guid id, string principal, string request, string key, FleetLaunchContext? fleet) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key, fleet); } }
+    void Pending(Guid id, string principal, string request, string key, FleetLaunchContext? fleet, bool unmetered) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key, fleet, unmetered); } }
 
-    (string Principal, string Request, string Key, FleetLaunchContext? Fleet)? Take(Guid id, bool unverifiedRegistration = false)
+    (string Principal, string Request, string Key, FleetLaunchContext? Fleet, bool Unmetered)? Take(Guid id, bool unverifiedRegistration = false)
     {
         lock (unconfirmed)
         {

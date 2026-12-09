@@ -198,6 +198,14 @@ public static class FleetLaunchCommands
             if (view.SessionId is not null && view.SessionId != session) { throw new JsonException("session mismatch"); }
         }
         if (status.State == "launched" && session is null) { throw new JsonException("missing session"); }
+        if (status.Permissions is not (null or "ask" or "allowAll")
+            || status.Permissions is not null && input.Permissions is not null && status.Permissions != input.Permissions)
+        { throw new JsonException("invalid permissions"); }
+        if (input.Grant == Guid.Empty && status.State == "launched" && status.Permissions is not null)
+        {
+            return (view with { Outcome = "started", State = status.State, Registered = true, Uncertain = false,
+                SessionId = session, Session = Guid.Parse(session!).ToString("N")[..16], Permissions = status.Permissions, Reason = null }, 0);
+        }
         // The request store cannot prove the grant's process-bound registration and counter commit.
         var pending = status.State is "queued" or "launching" or "starting" or "following" or "launched" || status.Code == "unconfirmed";
         var refused = status.State == "refused";

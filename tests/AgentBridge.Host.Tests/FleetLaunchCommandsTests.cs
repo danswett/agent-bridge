@@ -55,7 +55,7 @@ public sealed class FleetLaunchCommandsTests
                 Assert.InRange(deadline, before.AddSeconds(2), DateTimeOffset.UtcNow.AddSeconds(2));
                 return Task.FromResult(JsonSerializer.SerializeToElement(new AgentLaunchStatus(request, state,
                     state is "launched" or "waiting-on-person" ? Session.ToString("D") : null,
-                    state == "failed" ? "process-exited" : code, before, before, null), ProtocolJson.Options));
+                    state == "failed" ? "process-exited" : code, before, before, null, Permissions: "ask"), ProtocolJson.Options));
             }
             var pending = Receipt(false) with { Result = new(LaunchOutcome.Unconfirmed), Permissions = null, Usage = null };
             return Task.FromResult(JsonSerializer.SerializeToElement(
@@ -85,6 +85,29 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(0, result.Exit);
         Assert.Equal("started", result.Json.GetProperty("outcome").GetString());
         Assert.True(result.Json.GetProperty("registered").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("invalid")]
+    [InlineData("allowAll")]
+    public async Task Phase1_wait_does_not_confirm_missing_invalid_or_mismatched_permissions(string? permissions)
+    {
+        var launch = Input with { Grant = Guid.Empty, Permissions = "ask" };
+        var now = DateTimeOffset.UtcNow;
+        var operations = new List<string>();
+        var result = await Run(["fleet", "launch", "--json", "-", "--wait"], (op, _) =>
+        {
+            operations.Add(op);
+            object response = op == LaunchProtocol.Launch
+                ? new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null)
+                : op == LaunchWatch.Op ? new AgentLaunchStatus(Request.ToString("D"), "launched", Session.ToString("D"), null, now, now, null, permissions) : new { };
+            return Task.FromResult(JsonSerializer.SerializeToElement(response, ProtocolJson.Options));
+        }, input: JsonSerializer.Serialize(launch, ProtocolJson.Options));
+        Assert.Equal(7, result.Exit);
+        Assert.False(result.Json.GetProperty("registered").GetBoolean());
+        Assert.True(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch, LaunchWatch.Op }, operations);
     }
 
     [Theory]
