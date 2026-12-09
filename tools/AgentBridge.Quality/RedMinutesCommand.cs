@@ -174,9 +174,10 @@ static class RedMinutesCommand
             : [];
         var runs = new List<JsonElement>();
         int? expectedTotal = null;
-        for (var page = 1; page <= 6; page++)
+        // Server-side branch/event filters cap history at 1,000; creation order cannot bound completion time.
+        for (var page = 1; ; page++)
         {
-            var path = $"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100&page={page}";
+            var path = $"repos/{repository}/actions/workflows/ci.yml/runs?per_page=100&page={page}";
             cache.TryGetValue(path, out var saved);
             var parts = read(path, saved?.etag).Replace("\r\n", "\n").Split("\n\n", 2);
             var status = Regex.Match(parts[0], @"\AHTTP/\S+\s+(200|304)\b").Groups[1].Value;
@@ -202,6 +203,8 @@ static class RedMinutesCommand
                 throw new FormatException("Run page requires total_count and workflow_runs.");
             expectedTotal ??= total;
             var got = items.EnumerateArray().Select(r => r.Clone()).ToArray();
+            if (got.Any(r => !r.TryGetProperty("head_branch", out _) || Text(r, "event") is null))
+                throw new FormatException("Run source fields are missing.");
             runs.AddRange(got);
             if (total != expectedTotal || got.Length > 100 || runs.Count > total ||
                 (got.Length < 100 && runs.Count < total))
@@ -209,10 +212,9 @@ static class RedMinutesCommand
             if (runs.Count == total)
             {
                 saveCache = () => File.WriteAllText(cacheFile, JsonSerializer.Serialize(cache));
-                return JsonSerializer.Serialize(runs);
+                return JsonSerializer.Serialize(runs.Where(r => Text(r, "head_branch") == "main" && Text(r, "event") == "push"));
             }
         }
-        throw new InvalidOperationException("Run history exceeds the six-page acquisition limit.");
     }
 
     static DateTimeOffset Clock(JsonElement value)
