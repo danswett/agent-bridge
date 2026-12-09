@@ -15,6 +15,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     {
         public readonly FakeTimeProvider Clock = new();
         public readonly List<byte[]> Disk = [];
+        public readonly List<string> Logs = [];
         public readonly List<(string Id, string Reason)> Notices = [];
         public readonly List<(string Id, DeliveryNoticeCause Cause)> Causes = [];
         public readonly List<DeliveryHeader> Sent = [];
@@ -42,7 +43,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
         public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false,
             IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false,
-            Func<string, string?>? targetFailure = null)
+            Func<string, string?>? targetFailure = null, IDictionary<(string, string), DeliveryJournalRecord>? latest = null)
         {
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
@@ -50,7 +51,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                 Writing?.Invoke();
                 if (FailWrite || Disk.Count == FailWriteAt || Disk.Count == FailAtWrite) { throw new IOException("full"); }
                 Disk.Add(b);
-            }, _ => { }, reservations, anchor) { ReceivingAccount = () => Person.Id };
+            }, Logs.Add, reservations, anchor, latest) { ReceivingAccount = () => Person.Id };
             Scheduler = new(Journal, Gate, _ => Screen, async (_, header, _) =>
             {
                 Assert.Equal(DeliveryState.Handoff, Journal.State("target", header.Id) ??
@@ -76,6 +77,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
                         var frame = request.HandoffText!();
+                        // As the replier: KeysGoing runs once before the first key, and a throw stops every key.
+                        try { request.KeysGoing?.Invoke(); } catch (InvalidOperationException) { return new(AnswerOutcome.Unconfirmed); }
                         Frames.Add(frame);
                         Dispatches++; LastFrame = frame; LastSummary = request.HandoffSummary?.Invoke(); StillCurrent = request.StillCurrent;
                         Sent.AddRange(DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
@@ -712,7 +715,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_never_replays_reserved_UUIDs()
+    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_returns_keys_marked_UUIDs_to_pending()
     {
         using var f = new Fake(dispatch: true, batch: true);
         var first = Guid.NewGuid(); var second = Guid.NewGuid();
@@ -721,8 +724,26 @@ public sealed partial class DeliveryLaneSchedulerTests
         f.FailAtWrite = f.Disk.Count + 1;
         await Assert.ThrowsAsync<IOException>(() => f.Next());
         Assert.Equal(0, f.Dispatches); Assert.Empty(f.Sent);
+        // #6414: the first reservation is keys-marked with no Typed after it, so no key went and it returns to pending.
         using var restarted = new Fake(f.Records, dispatch: true, batch: true);
-        Assert.False(restarted.Journal.RecoverPending("target", first, "first", out _));
+        Assert.True(restarted.Journal.RecoverPending("target", first, "first", out _));
+        Assert.True(restarted.Journal.RecoverPending("target", second, "second", out _));
+    }
+
+    [Fact]
+    public async Task A_typed_marker_that_is_not_durable_sends_no_keys_and_the_batch_returns_to_pending_after_restart()
+    {
+        using var f = new Fake(dispatch: true, batch: true);
+        var first = Guid.NewGuid(); var second = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", new("a"), "first", () => true);
+        f.Scheduler.Offer(second, "target", new("b"), "second", () => true);
+        f.FailAtWrite = f.Disk.Count + 2;
+        await f.Next();
+        Assert.Equal(0, f.Dispatches); Assert.Empty(f.Frames);
+        Assert.True(f.Journal.Uncertain);
+        Assert.DoesNotContain(f.Records, r => r.State == "typed");
+        using var restarted = new Fake(f.Records, dispatch: true, batch: true);
+        Assert.True(restarted.Journal.RecoverPending("target", first, "first", out _));
         Assert.True(restarted.Journal.RecoverPending("target", second, "second", out _));
     }
 
@@ -1120,7 +1141,10 @@ public sealed partial class DeliveryLaneSchedulerTests
             var fact = Assert.Single(original.Records, r => r.State == "priority");
             var handoff = Assert.Single(original.Records, r => r.State == "handoff") with { PriorityReason = "damaged" };
             using var restarted = new Fake([enqueue, fact, handoff, enqueue], dispatch: true);
-            restarted.Scheduler.Restore(new DeliveryQueueStore(folder).ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.True(store.Save(saved));
+            var payloads = new DeliveryQueueStore(folder).ReadAll(Assert.Fail);
+            Assert.Equal(saved, Assert.Single(payloads));
+            restarted.Scheduler.Restore(payloads, _ => (() => true, () => false));
             Assert.Empty(restarted.Scheduler.PendingTargets());
             Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
             Assert.Equal(LaneResult.Waiting, await restarted.Next());

@@ -21,6 +21,7 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
 public sealed partial class DeliveryJournal : IDisposable
 {
     static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    internal const string KeysMarked = "keys-marked";
     readonly object gate = new();
     readonly HMACSHA256 hmac;
     readonly Action<byte[]> append;
@@ -61,6 +62,8 @@ public sealed partial class DeliveryJournal : IDisposable
         var stateCounts = new Dictionary<DeliveryState, int>();
         var invalidStates = 0;
         var unavailableBodies = 0;
+        var beforeHandoff = new Dictionary<(string, string), (DeliveryJournalRecord Prior, bool Unverified, long Order,
+            DeliveryJournalRecord? First, List<DeliveryJournalRecord> Handoffs)>();
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
@@ -70,6 +73,16 @@ public sealed partial class DeliveryJournal : IDisposable
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
             else { invalidStates++; }
             var id = (r.Session, r.Header.Id);
+            // #6414: remember the pending record a keys-marked handoff replaced, so a crash before its Typed marker can
+            // return the item to pending (below). Any other prior state stays inert. A handoff can follow a handoff only
+            // after an earlier restart restored the item, so a keys-marked re-reservation extends the same chain.
+            if (validState && state == DeliveryState.Handoff && r.Reason == KeysMarked && latest.TryGetValue(id, out var prior))
+            {
+                if (prior.State is "enqueued" or "demoted")
+                { beforeHandoff[id] = (prior, unverified.Contains(id), laneOrder.GetValueOrDefault(id), firstEnqueue.GetValueOrDefault(id), [r]); }
+                else if (prior.Reason == KeysMarked && beforeHandoff.TryGetValue(id, out var chain) && chain.Handoffs[^1] == prior)
+                { chain.Handoffs.Add(r); }
+            }
             // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
             if (validState && state == DeliveryState.Handoff) { handoffHistory.Add(id); }
             if (validState && state == DeliveryState.Priority) { ReplayPriority(r, facts); continue; }
@@ -95,6 +108,26 @@ public sealed partial class DeliveryJournal : IDisposable
             var lane = (r.Session, seq[0]);
             reserved[lane] = Math.Max(reserved.GetValueOrDefault(lane), long.Parse(seq[1..], System.Globalization.CultureInfo.InvariantCulture));
         }
+        // #6414 (Engineering ruling Dec 9 08:42 PT): the lane writes Typed before any key goes, so a keys-marked handoff
+        // that is still the last record typed nothing and is pending again under its original UUID. Its sequence number
+        // stays reserved. A Typed marker or any later record keeps it unconfirmed and never resent. Recovery must still
+        // authenticate each handoff's MAC (which covers the keys-marked reason) against the body, and the item keeps its
+        // original lane position and first enqueue.
+        var restored = 0;
+        foreach (var (id, (prior, wasUnverified, order, first, chain)) in beforeHandoff)
+        {
+            if (!handoffs.TryGetValue(id, out var handoff) || handoff != chain[0] || !latest.TryGetValue(id, out var last) ||
+                last != chain[^1] || terminals.ContainsKey(id.Item2)) { continue; }
+            handoffs.Remove(id);
+            handoffHistory.Remove(id);
+            if (wasUnverified) { unverified.Add(id); } else { unverified.Remove(id); }
+            SetLatest(prior);
+            if (order != 0 && pendingBySession.TryGetValue(id.Item1, out var pending) && pending.Remove(laneOrder[id]))
+            { pending.Add(laneOrder[id] = order, prior); }
+            if (first is not null) { firstEnqueue[id] = first; }
+            keysMarked[id] = chain;
+            restored++;
+        }
         FinishMailboxReplay();
         VerifyAnchor();
         if (records.Length > 0)
@@ -102,12 +135,16 @@ public sealed partial class DeliveryJournal : IDisposable
             var counts = string.Join(", ", Enum.GetValues<DeliveryState>()
                 .Select(state => $"{state.ToString().ToLowerInvariant()}={stateCounts.GetValueOrDefault(state)}"));
             log($"delivery journal replay: records={records.Length}; states: {counts}, invalid={invalidStates}; " +
-                $"body unavailable={unavailableBodies}; replay is unconfirmed and inert for authority");
+                $"body unavailable={unavailableBodies}; keys-marked restored={restored}; replay is unconfirmed and inert for authority");
         }
     }
 
     static string JournalFile(string diagnosticsFile) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.jsonl");
+
+    internal void PayloadRemovalFailed(Exception error) =>
+        log($"queued payload removal failed ({error.GetType().Name}); retained for a later cleanup");
+
     // #6403: power loss, a full disk or an interrupted write can leave the last append without its newline. Append
     // flushes only after the newline and Write acknowledges only after Append, so that record was never acknowledged
     // or acted on, and dropping it equals crashing just before it. Before, opening threw on it (or replayed an
@@ -178,7 +215,8 @@ public sealed partial class DeliveryJournal : IDisposable
         return window - last - 1;
     }
 
-    internal DeliveryHeader ReserveHandoff(string session, DeliveryHeader header, string body, char lane)
+    // marked: the caller writes Typed before any key goes, so a handoff with no later record provably typed nothing.
+    internal DeliveryHeader ReserveHandoff(string session, DeliveryHeader header, string body, char lane, bool marked = false)
     {
         lock (gate)
         {
@@ -187,7 +225,7 @@ public sealed partial class DeliveryJournal : IDisposable
             if (replayed.Contains((session, header.Id))) { throw new InvalidOperationException("Replayed delivery UUID cannot be handed off again."); }
             var next = checked(reserved.GetValueOrDefault((session, lane)) + 1);
             header = header with { Seq = lane + next.ToString(System.Globalization.CultureInfo.InvariantCulture) };
-            Write(session, header, body, DeliveryState.Handoff);
+            Write(session, header, body, DeliveryState.Handoff, reason: marked ? KeysMarked : null);
             return handoffs[(session, header.Id)].Header;
         }
     }
