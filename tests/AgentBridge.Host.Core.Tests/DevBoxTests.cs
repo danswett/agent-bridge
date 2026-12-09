@@ -418,6 +418,27 @@ public sealed class DevBoxTests : IDisposable
         Assert.DoesNotContain(runner.Runs, r => r.Arguments.Contains("set") || r.Arguments.Contains("other-sub"));
     }
 
+    [Fact]
+    public async Task A_default_account_in_another_tenant_still_delays_a_real_pending_stop_via_the_owning_tenant()
+    {
+        // The 6293 regression: az's default account is in another tenant and no owning subscription is cached.
+        var runner = new FakeRunner(new(true, false, 0, AccountToken("other-tenant", "other-user")))
+        {
+            Accounts = """[{"id":"other-sub","tenantId":"other-tenant","isDefault":true}]""",
+            Answer = args => new(true, false, 0, args.Contains("fake-tenant") ? AccountToken("fake-tenant", "fake-user") : AccountToken("other-tenant", "other-user")),
+        };
+        var dc = new FakeDevCenter
+        {
+            Answer = Serving(Actions(Stop("2026-09-30T23:00:00Z")), uri => uri.Contains(":skip?")
+                ? Refused("OperationNotSupported")
+                : new DevCenterResponse(200, """{"next":{"scheduledTime":"2026-10-01T07:00:00Z"}}""")),
+        };
+        var result = await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync();
+        Assert.Equal(KeepAwakeResult.Delayed, result.Outcome);
+        Assert.Contains(":delay?until=2026-10-01T07:00:00Z", dc.Posts[^1]);
+        Assert.Equal(["--tenant", "fake-tenant"], Assert.Single(runner.Runs).Arguments.Skip(2).Take(2));
+    }
+
     [Theory]
     [InlineData("fake-tenant", "someone-else")]
     [InlineData("other-tenant", "fake-user")]
