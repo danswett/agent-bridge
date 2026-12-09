@@ -321,22 +321,20 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   It refreshes on the existing heartbeat and uses the same signature/age checks. `fleet.list`
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
-  With the additional `rosterAppUpdateV1` capability, signed health may contain `appUpdate`:
-  `{version?, stagedVersion?, state, at, code?, step?}`. Versions use the bounded release syntax above;
-  `version` is the app's reported running version, never inferred from `hostVersion`, and
-  `stagedVersion` requires a confirmed downloaded release, not merely an available offer.
-  `state` is `idle`, `staged`, `installing`, `failed` or `updated`. Installing wins over prior outcomes;
-  checking/downloading ignore historical outcomes; otherwise failed/refused wins over staged, then updated.
-  Failed requires lowercase/hyphen `code` and `step` (at most 32 characters each; unavailable codes are
-  `unknown`). No failure prose, paths or release notes are included. Unknown/duplicate/invalid members reject health.
-  `at` is when the host first observed these facts, unchanged by progress-only reports or heartbeats.
-  Changed app facts wake publication; legacy coarse health keeps its existing heartbeat cadence.
-  Reconnect forces a fresh signed record. No app report means absent facts; app disconnect retains historical facts.
-  `fleet.list` and `fleet list --json` expose these as per-machine `appUpdate`, or `{state:"unknown"}` for
-  old/unverified rows. Unlike live health, historical app facts survive offline with machine `lastSeen`,
-  within the existing 24-hour in-memory reader cache; reconnect/account changes clear that cache.
-  They remain signed-key/machine/membership checked on every read, and timestamps over 60 seconds ahead
-  are omitted. An offline observation is last-known, not a claim that the app is running now.
+  With `rosterAppUpdateV1`, signed health may contain `appUpdate: {version?, stagedVersion?, state, at, code?, step?}`.
+  Versions use the bounded release syntax above. `version` is app-reported, never inferred from `hostVersion`;
+  `stagedVersion` requires a confirmed download, not merely an offer.
+  States are `idle`, `staged`, `installing`, `failed` or `updated`. Installing wins; checking/downloading
+  ignore historical outcomes; otherwise failed/refused wins over staged, then updated.
+  Failed requires lowercase/hyphen `code` and `step`, each at most 32 characters, or `unknown` if unavailable.
+  No prose, paths or release notes; unknown/duplicate/invalid members reject health.
+  `at` is the first observation time, unchanged by progress/heartbeats. Changed facts wake publication;
+  legacy health keeps its cadence. Reconnect forces a signed record; no report means absent facts.
+  `fleet.list` and `fleet list --json` expose per-machine `appUpdate`, or `{state:"unknown"}` for old/unverified rows.
+  App disconnect/offline retains last-known facts with `lastSeen` for the 24-hour in-memory cache;
+  reconnect/account changes clear it. Every read rechecks signing key/machine/membership; timestamps
+  over 60 seconds ahead are omitted. Held pages enforce the monotonic deadline and may downgrade, never
+  expand, facts; CLI keeps the latest summary. Offline observations do not claim the app is running now.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

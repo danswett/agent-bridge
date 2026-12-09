@@ -369,6 +369,7 @@ public static class ProtocolVectors
             .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"));
         f.Record<HealthObservation>(HostToHost)
             .Valid("host-version", new("0.1.200", T0));
+        f.Record<RosterAppUpdate>(HostToHost).Valid("idle", new("0.1.123", null, "idle", T0));
         f.Record<LaneDeliveryStop>(HostToHost)
             .Valid("journal", new("journal", T0.AddMinutes(-5), T0));
         f.Record<MachineHealth>(HostToHost)

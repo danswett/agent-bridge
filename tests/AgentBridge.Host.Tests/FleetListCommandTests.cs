@@ -31,7 +31,9 @@ public sealed class FleetListCommandTests
             var page = body.GetProperty("page");
             if (pages++ == 0) { Assert.False(page.TryGetProperty("cursor", out _)); }
             else { Assert.Equal("next", page.GetProperty("cursor").GetString()); }
-            return Task.FromResult(Page([Session(A, name: null)], [Machine(A), Machine(B)], pages - 1, 2, 2));
+            var facts = pages == 1 ? new RosterAppUpdate("0.1.123", null, "idle", DateTimeOffset.UtcNow) : RosterAppUpdate.Unknown;
+            return Task.FromResult(Page([Session(A, name: null)],
+                [new { machine = A, state = "online", complete = true, appUpdate = JsonSerializer.SerializeToElement(facts, ProtocolJson.Options) }, Machine(B)], pages - 1, 2, 2));
         });
         Assert.Equal(0, code); Assert.Empty(error.ToString());
         Assert.Equal(new[] { "hello", "agent.hello", "fleet.list", "fleet.list" }, calls);
@@ -43,6 +45,7 @@ public sealed class FleetListCommandTests
             using var first = JsonDocument.Parse(lines[0]); using var second = JsonDocument.Parse(lines[1]);
             Assert.Equal(2, first.RootElement.GetProperty("sessions").GetArrayLength());
             Assert.Empty(second.RootElement.GetProperty("sessions").EnumerateArray());
+            Assert.Equal("""{"state":"unknown"}""", first.RootElement.GetProperty("machine").GetProperty("appUpdate").GetRawText());
         }
     }
 

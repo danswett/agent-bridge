@@ -458,6 +458,7 @@ const NOT_REPLAYED = {
   RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
+  RosterAppUpdate: 'signed registry app observations are not projected by the PWA yet (#6219)',
   LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',

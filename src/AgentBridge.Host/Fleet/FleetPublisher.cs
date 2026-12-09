@@ -102,14 +102,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
             if (observedHealth is not null && !relaySupportsDevBoxKeepAwake) { observedHealth = observedHealth with { DevBoxKeepAwake = null }; }
             if (observedHealth is not null && !relaySupportsAppUpdate) { observedHealth = observedHealth with { AppUpdate = null }; }
-            var healthContent = observedHealth is null ? null : new
-            {
-                hostVersion = observedHealth.HostVersion?.Value,
-                updateState = observedHealth.UpdateState?.Value,
+            var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
                 laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null,
-                devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value,
-                appUpdate = observedHealth.AppUpdate,
-            };
+                devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value, appUpdate = observedHealth.AppUpdate };
             var truncated = usable.Length > 64;
             int? total = truncated ? usable.Length : null;
             var content = JsonSerializer.Serialize(new { truncated, total, sessions, launch, health = healthContent }, ProtocolJson.Options);

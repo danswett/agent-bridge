@@ -43,25 +43,17 @@ public sealed class RosterAppUpdateTests
     }, ProtocolJson.Options);
     JsonElement List(RelayFleetRoster reader, JsonElement frame) =>
         JsonSerializer.SerializeToElement(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0], ProtocolJson.Options);
-    void Report(UpdatePhase phase = UpdatePhase.Idle, bool downloaded = false, UpdateOutcome? outcome = null) =>
+    void Report(UpdatePhase phase = UpdatePhase.Idle, bool downloaded = false, UpdateOutcome? outcome = null, string current = "0.1.122") =>
         updates.Report(app, new UpdateReport(new UpdateState
         {
-            Current = "0.1.122",
-            Available = "0.1.124",
-            Downloaded = downloaded,
-            Phase = phase,
+            Current = current, Available = "0.1.124", Downloaded = downloaded, Phase = phase,
             Last = outcome is { } result ? new() { Outcome = result, At = Start, Code = "checksum", Step = "download", Reason = "private path" } : null,
         }));
 
-    [Theory]
-    [InlineData(UpdatePhase.Idle, false, null, "idle")]
-    [InlineData(UpdatePhase.Idle, true, null, "staged")]
-    [InlineData(UpdatePhase.Installing, true, UpdateOutcome.Failed, "installing")]
-    [InlineData(UpdatePhase.Idle, true, UpdateOutcome.Failed, "failed")]
-    [InlineData(UpdatePhase.Downloading, false, UpdateOutcome.Failed, "idle")]
-    [InlineData(UpdatePhase.Checking, false, UpdateOutcome.Updated, "idle")]
-    [InlineData(UpdatePhase.Waiting, true, null, "staged")]
-    [InlineData(UpdatePhase.Idle, false, UpdateOutcome.Refused, "failed")]
+    [Theory, InlineData(UpdatePhase.Idle, false, null, "idle"), InlineData(UpdatePhase.Idle, true, null, "staged")]
+    [InlineData(UpdatePhase.Installing, true, UpdateOutcome.Failed, "installing"), InlineData(UpdatePhase.Idle, true, UpdateOutcome.Failed, "failed")]
+    [InlineData(UpdatePhase.Downloading, false, UpdateOutcome.Failed, "idle"), InlineData(UpdatePhase.Checking, false, UpdateOutcome.Updated, "idle")]
+    [InlineData(UpdatePhase.Waiting, true, null, "staged"), InlineData(UpdatePhase.Idle, false, UpdateOutcome.Refused, "failed")]
     [InlineData(UpdatePhase.Idle, false, UpdateOutcome.Updated, "updated")]
     public void App_facts_come_from_the_report_not_the_host_version_or_available_offer(
         UpdatePhase phase, bool downloaded, UpdateOutcome? outcome, string state)
@@ -90,11 +82,7 @@ public sealed class RosterAppUpdateTests
         Report(UpdatePhase.Installing, downloaded: true);
         Assert.True(await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: true));
         Assert.Equal("installing", sent.GetProperty("health").GetProperty("appUpdate").GetProperty("state").GetString());
-        updates.Report(app, new UpdateReport(new UpdateState
-        {
-            Current = "0.1.123",
-            Last = new() { Outcome = UpdateOutcome.Updated, At = time.GetUtcNow() },
-        }));
+        Report(outcome: UpdateOutcome.Updated, current: "0.1.123");
         Assert.True(await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: true));
         var fresh = List(reader, Frame());
         Assert.Equal("updated", fresh.GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
@@ -114,10 +102,7 @@ public sealed class RosterAppUpdateTests
         Assert.Empty(error.ToString());
     }
 
-    [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
+    [Theory, InlineData(false, true), InlineData(true, false), InlineData(true, true)]
     public async Task App_update_and_keep_awake_negotiate_independently(bool appUpdate, bool keepAwake)
     {
         Report(downloaded: true);
@@ -145,10 +130,7 @@ public sealed class RosterAppUpdateTests
         Assert.Equal("unknown", List(new(() => roster, time), Frame()).GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
     }
 
-    [Theory]
-    [InlineData(false, true, true)]
-    [InlineData(true, false, true)]
-    [InlineData(true, true, false)]
+    [Theory, InlineData(false, true, true), InlineData(true, false, true), InlineData(true, true, false)]
     public async Task App_update_requires_sharing_and_both_relay_capabilities(bool share, bool health, bool facts)
     {
         Report(downloaded: true);
@@ -157,13 +139,9 @@ public sealed class RosterAppUpdateTests
         Assert.False(sent.TryGetProperty("health", out var h) && h.TryGetProperty("appUpdate", out _));
     }
 
-    [Theory]
-    [InlineData("\"reason\":\"private path\"")]
-    [InlineData("\"state\":\"updated\"")]
-    [InlineData("\"code\":\"private path\"")]
-    [InlineData("\"step\":null")]
-    [InlineData("\"version\":\"not a version\"")]
-    [InlineData("\"at\":12")]
+    [Theory, InlineData("\"reason\":\"private path\""), InlineData("\"state\":\"updated\"")]
+    [InlineData("\"code\":\"private path\""), InlineData("\"step\":null")]
+    [InlineData("\"version\":\"not a version\""), InlineData("\"at\":12")]
     public void Malformed_or_diagnostic_app_facts_are_rejected(string extra)
     {
         var health = JsonSerializer.Deserialize<JsonElement>("""{"appUpdate":{"state":"failed","at":"2026-12-08T08:00:00Z","code":"checksum","step":"download",""" + extra + "}}");
@@ -182,17 +160,11 @@ public sealed class RosterAppUpdateTests
         Assert.Null(facts.Known(Start.AddMinutes(-2)));
     }
 
-    [Theory]
-    [InlineData("bad", "0.1.124", "checksum", "download", "failed")]
-    [InlineData("0.1.123", "bad", "checksum", "download", "failed")]
-    [InlineData("0.1.123", "0.1.124", "private path", "download", "failed")]
-    [InlineData("0.1.123", "0.1.124", "checksum", "private path", "failed")]
-    [InlineData("0.1.123", null, null, null, "staged")]
-    [InlineData("0.1.123", null, "checksum", null, "failed")]
-    [InlineData("0.1.123", null, "checksum", "download", "updated")]
-    [InlineData("0.1.123", null, null, null, "other")]
-    public void Invalid_versions_codes_steps_and_state_shapes_do_not_enter_signed_health(
-        string version, string? staged, string? code, string? step, string state)
+    [Theory, InlineData("bad", "0.1.124", "checksum", "download", "failed"), InlineData("0.1.123", "bad", "checksum", "download", "failed")]
+    [InlineData("0.1.123", "0.1.124", "private path", "download", "failed"), InlineData("0.1.123", "0.1.124", "checksum", "private path", "failed")]
+    [InlineData("0.1.123", null, null, null, "staged"), InlineData("0.1.123", null, "checksum", null, "failed")]
+    [InlineData("0.1.123", null, "checksum", "download", "updated"), InlineData("0.1.123", null, null, null, "other")]
+    public void Invalid_versions_codes_steps_and_state_shapes_do_not_enter_signed_health(string version, string? staged, string? code, string? step, string state)
     {
         var health = new MachineHealth(null, null, AppUpdate: new(version, staged, state, Start, code, step));
         Assert.Null(MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options)));
@@ -214,49 +186,57 @@ public sealed class RosterAppUpdateTests
         Assert.Equal(1, changed);
     }
 
-    [Fact]
-    public async Task A_frozen_local_view_drops_app_facts_when_its_offline_cache_lifetime_ends()
+    async Task<(RelayFleetRoster Reader, LocalFleetRegistryTests.Connection Connection)> LocalView(bool staleAtAdmission = false)
     {
         Report(downloaded: true);
         await Publisher().PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: true);
         var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
-        reader.AttachRegistry(new LocalFleetRegistryTests.Connection
-        {
-            RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
-            Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []),
-        });
-        time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1));
-        var snapshot = await reader.ReadScopedAsync(default);
-        Assert.Equal("unknown", FleetList.Pack("expired", snapshot.Machines, false, time.GetUtcNow())[0].Machines[0].AppUpdate.State);
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Uncached_local_views_drop_app_facts_on_stale_admission_and_refresh_after_expiry(bool staleAtAdmission)
-    {
-        Report(downloaded: true);
-        await Publisher().PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: true);
         var connection = new LocalFleetRegistryTests.Connection
         {
             RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
             Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []),
         };
-        var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
         if (staleAtAdmission) { time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1)); }
         reader.AttachRegistry(connection);
+        return (reader, connection);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Cursor_pages_drop_app_facts_at_the_monotonic_cache_deadline()
+    {
+        var (reader, _) = await LocalView();
+        using var fixture = new Fixture();
+        var store = new AgentCredentials(fixture.Root, "fixture");
+        var token = store.Mint("fixture", "launch", 100, Start, AgentProtocol.ScopeRead);
+        store.Accept(app, store.Check(token, new ProcessAncestry([new PeerProcess(100, Start, "agent.exe")], true)).Accepted!);
+        var op = new FleetList(store, reader, time, new AgentAuditLog(fixture.Root));
+        async Task<JsonElement> ReadPage() => JsonSerializer.SerializeToElement(await op.HandleAsync(app,
+            JsonSerializer.SerializeToElement(new { page = new { size = 1 } })), ProtocolJson.Options);
+        time.Advance(RelayFleetRoster.CacheAge - TimeSpan.FromSeconds(5));
+        var first = await ReadPage();
+        Assert.Equal("staged", first.GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
+        time.Advance(TimeSpan.FromSeconds(5));
+        var second = JsonSerializer.SerializeToElement(await op.HandleAsync(app, JsonSerializer.SerializeToElement(new
+        { page = new { cursor = first.GetProperty("page").GetProperty("next").GetString() } })), ProtocolJson.Options);
+        Assert.Equal("unknown", second.GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
+    }
+
+    [Theory, InlineData(true, false), InlineData(false, false), InlineData(false, true)]
+    public async Task Local_views_drop_app_facts_on_stale_admission_or_expiry_with_or_without_refresh(bool staleAtAdmission, bool refresh)
+    {
+        var (reader, connection) = await LocalView(staleAtAdmission);
         if (!staleAtAdmission)
         {
             Assert.Equal("staged", Assert.Single(await reader.ReadAsync(default)).Health?.AppUpdate?.State);
             time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1));
-            connection.Registry();
+            if (refresh) { connection.Registry(); }
         }
         var snapshot = await reader.ReadScopedAsync(default);
         Assert.Null(Assert.Single(snapshot.Machines).Health);
         Assert.Equal("unknown", FleetList.Pack("uncached", snapshot.Machines, false, time.GetUtcNow())[0].Machines[0].AppUpdate.State);
     }
 
-    sealed class Chan : IProtocolChannel
+    internal sealed class Chan : IProtocolChannel
     {
         public string PeerId => "fixture";
         public string PeerName => "fixture";
