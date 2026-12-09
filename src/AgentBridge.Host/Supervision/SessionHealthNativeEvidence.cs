@@ -32,7 +32,8 @@ internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentia
             Complete = true, Working = session.Status == SessionStatus.Working, BackgroundWork = busy,
             Question = question, Error = error,
             Since = session.Attention?.Since is { } since && since > session.StatusSince ? since : session.StatusSince,
-            VerifiedIdle = session.Status == SessionStatus.Idle && !question && !busy && session.Attention is null,
+            VerifiedIdle = session.Status == SessionStatus.Idle && !question && !busy && session.Attention is null
+                && session.StatusSince >= process.StartedAt,
         });
     }
 }

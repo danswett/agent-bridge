@@ -94,6 +94,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     [InlineData("pid")]
     [InlineData("start")]
     [InlineData("transcript")]
+    [InlineData("historical-idle")]
     [InlineData("agent")]
     [InlineData("missing")]
     [InlineData("unbound")]
@@ -118,6 +119,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         };
         var session = missing switch
         {
+            "historical-idle" => Idle with { StatusSince = Process.StartedAt!.Value.AddTicks(-1) },
             "agent" => Idle with { Agent = AgentKind.Unknown },
             "missing" => Idle with { Id = Guid.NewGuid().ToString() },
             _ => Idle,
