@@ -43,6 +43,10 @@ public sealed partial class MailboxActivationTests
         Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(InboxReadOps.HandleRegister(inbox, channel,
             JsonSerializer.SerializeToElement(new { session = S, reader = "inbox-reader v1", verbs = new[] { "read" } }), S, null)));
 
+    void ReadInbox(InboxReadOps inbox, LocalChannel channel) =>
+        Assert.Null(InboxReadOps.Handle(inbox, channel, InboxReadOps.Read,
+            JsonSerializer.SerializeToElement(new { session = S }), logs.Add).Refused);
+
     MessageRoute ReaderRoute(MailboxDelivery mailbox, SessionProcess? process = null) =>
         mailbox.Choose(new(Guid.NewGuid(), S, S, new DeliverySender("peer"), "words", "account",
             process ?? source.Process!, time.GetUtcNow())).Route;
@@ -54,8 +58,10 @@ public sealed partial class MailboxActivationTests
         return closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
-    [Fact]
-    public async Task The_live_mailbox_uses_MCP_registration_and_returns_new_messages_to_typed_when_the_last_pipe_closes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_live_mailbox_uses_MCP_registration_and_scopes_its_reads_to_the_last_open_pipe(bool read)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         await ReaderComposition(async (mailbox, inbox) =>
@@ -66,8 +72,10 @@ public sealed partial class MailboxActivationTests
             RegisterReader(inbox, first);
             RegisterReader(inbox, second);
             Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+            if (read) { ReadInbox(inbox, first); }
             await first.DisposeAsync();
             Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+            if (read) { ReadInbox(inbox, second); }
             var closed = ReaderClosed(inbox);
             await second.DisposeAsync();
             await closed;
@@ -85,15 +93,10 @@ public sealed partial class MailboxActivationTests
         {
             await using var pipe = ReaderPipe();
             await using var cli = ReaderPipe();
-            void Read()
-            {
-                var reply = InboxReadOps.Handle(inbox, cli, InboxReadOps.Read,
-                    JsonSerializer.SerializeToElement(new { session = S }), logs.Add);
-                Assert.Null(reply.Refused);
-            }
-            if (readFirst) { Read(); }
+            if (readFirst) { ReadInbox(inbox, cli); }
             RegisterReader(inbox, pipe);
-            if (!readFirst) { Read(); }
+            if (!readFirst) { ReadInbox(inbox, cli); }
+            ReadInbox(inbox, pipe);
             var closed = ReaderClosed(inbox);
             await pipe.DisposeAsync();
             await closed;

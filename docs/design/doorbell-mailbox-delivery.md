@@ -391,8 +391,9 @@ evidence: typed route.
 
 The live lane combines successful CLI reads with `inbox.register` evidence. Multiple registered
 pipes keep an incarnation proven until the last closes; closing MCP does not revoke a successful
-CLI read. A changed or unknown session incarnation clears both kinds of evidence. A registration
-alone is enough: the session does not have to call `read_inbox` first.
+CLI read. Reads through a registered MCP pipe stay connection-scoped; they never become CLI
+read evidence that survives its close. A changed or unknown session incarnation clears both
+kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
 
 **Route once.** Each UUID's route is chosen at acceptance and journaled, for every sender class.
 The typed route is chosen

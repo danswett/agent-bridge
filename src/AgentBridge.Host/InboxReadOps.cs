@@ -14,7 +14,7 @@ public sealed class InboxReadOps
 
     internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
     internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
-    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful read proves the
+    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful CLI read proves the
     // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
     internal Action<DoorbellTarget>? ReadBy { get; init; }
 
@@ -68,9 +68,11 @@ public sealed class InboxReadOps
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
         if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
+        // Capture provenance before serving: the registered pipe may close and lose its entry during the read.
+        var cliRead = !ops.Readers.IsRegistered(local) && local.IsOpen;
         // #6191: the advert names the binding the read served, never a second lookup that may resolve another incarnation.
         InboxSession? served = null;
-        if (reader.Read(session, caller, through, b => served = b) is var reply && served is { } bound)
+        if (reader.Read(session, caller, through, b => served = b) is var reply && served is { } bound && cliRead)
         { ops.ReadBy?.Invoke(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0)); }
         return reply;
     }
@@ -93,6 +95,8 @@ internal sealed class InboxReaders : IInboxReaderAdverts
 
     public event Action<InboxReaderAdvert>? Advertised;
     public event Action<DoorbellTarget>? Closed;
+
+    internal bool IsRegistered(LocalChannel channel) { lock (gate) { return open.ContainsKey(channel); } }
 
     internal void Add(LocalChannel channel, InboxReaderAdvert advert)
     {
