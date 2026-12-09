@@ -38,6 +38,16 @@ internal sealed partial class DeliveryLaneScheduler
                     Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!));
                 recoverable.Add(id);
             }
+            // #6428: a payload the journal never routed (a crash before its append) or already delivered is collected.
+            // Uncertain or damaged history keeps every blob, and the mailbox's own blobs share this store.
+            // A failed delete is not deferred: a retry may readmit that UUID, so the next restart tries again instead.
+            if (journal.Uncertain || journal.MailboxDamaged) { return; }
+            foreach (var id in items.Keys.Where(id => !recoverable.Contains(id) && !journal.MailboxOwns(id)))
+            {
+                if (journal.Routed(id) && !string.Equals(journal.Find(id)?.State, nameof(DeliveryState.Delivered), StringComparison.OrdinalIgnoreCase)) { continue; }
+                try { QueueStore?.Remove(id); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
         }
     }
 }

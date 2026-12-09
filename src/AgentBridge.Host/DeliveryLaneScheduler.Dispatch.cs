@@ -250,6 +250,12 @@ internal sealed partial class DeliveryLaneScheduler
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unremovedPayloads.Add(id); }
     }
 
+    // #6428: once Delivered is durable the journal answers Query and retries, so the protected body is no longer needed.
+    void Collect(string id)
+    {
+        if (!journal.Uncertain && Guid.TryParse(id, out var uuid)) { recoverable.Remove(uuid); RemovePayload(uuid); }
+    }
+
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
     {
         await ObserveAsync(session);
@@ -422,6 +428,7 @@ internal sealed partial class DeliveryLaneScheduler
                     if (journal.Write(session, member.Header, member.Item.Body, state,
                             reason: !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed) != DeliveryState.Delivered)
                     { unconfirmed.Add(member.Header); }
+                    else { Collect(member.Header.Id); }
                 }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }
