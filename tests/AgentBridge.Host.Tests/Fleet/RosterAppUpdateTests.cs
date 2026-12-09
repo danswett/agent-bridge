@@ -35,13 +35,21 @@ public sealed class RosterAppUpdateTests
         sent = record.Clone(); return Task.CompletedTask;
     }
     JsonElement Frame(bool online = true) => JsonSerializer.SerializeToElement(new
-    { machine = world.Id("H"), online, lastSeen = time.GetUtcNow(), record = online ? sent : (JsonElement?)null }, ProtocolJson.Options);
+    {
+        machine = world.Id("H"),
+        online,
+        lastSeen = time.GetUtcNow(),
+        record = online ? sent : (JsonElement?)null,
+    }, ProtocolJson.Options);
     JsonElement List(RelayFleetRoster reader, JsonElement frame) =>
         JsonSerializer.SerializeToElement(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0], ProtocolJson.Options);
     void Report(UpdatePhase phase = UpdatePhase.Idle, bool downloaded = false, UpdateOutcome? outcome = null, string current = "0.1.122") =>
         updates.Report(app, new UpdateReport(new UpdateState
         {
-            Current = current, Available = "0.1.124", Downloaded = downloaded, Phase = phase,
+            Current = current,
+            Available = "0.1.124",
+            Downloaded = downloaded,
+            Phase = phase,
             Last = outcome is { } result ? new() { Outcome = result, At = Start, Code = "checksum", Step = "download", Reason = "private path" } : null,
         }));
 
@@ -97,19 +105,16 @@ public sealed class RosterAppUpdateTests
         Assert.Empty(error.ToString());
     }
 
-    [Theory, InlineData(false, true), InlineData(true, false), InlineData(true, true)]
-    public async Task App_update_and_keep_awake_negotiate_independently(bool appUpdate, bool keepAwake)
+    [Theory, InlineData(true, true, false, true), InlineData(true, true, true, false), InlineData(true, true, true, true)]
+    [InlineData(false, true, true, false), InlineData(true, false, true, false), InlineData(true, true, false, false)]
+    public async Task App_update_and_keep_awake_require_sharing_and_negotiate_independently_without_losing_legacy_health(bool share, bool health, bool appUpdate, bool keepAwake)
     {
         Report(downloaded: true);
-        var publication = new FleetPublication(new FleetPublisherTests.Source(), world.Id("H"), true, time: time,
-            health: now => updates.RosterHealth(now) with { DevBoxKeepAwake = new("may-hibernate", now) });
-        await publication.PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: appUpdate, relaySupportsDevBoxKeepAwake: keepAwake);
-        var health = sent.GetProperty("health");
-        Assert.Equal(appUpdate, health.TryGetProperty("appUpdate", out _));
-        Assert.Equal(keepAwake, health.TryGetProperty("devBoxKeepAwake", out _));
-        var read = Assert.IsType<MachineHealth>(MachineHealth.Read(health));
-        Assert.Equal(appUpdate, read.AppUpdate is not null);
-        Assert.Equal(keepAwake, read.DevBoxKeepAwake is not null);
+        var local = updates.RosterHealth(Start) with { DevBoxKeepAwake = new("may-hibernate", Start) };
+        var publication = new FleetPublication(new FleetPublisherTests.Source(), world.Id("H"), share, time: time, health: _ => local);
+        await publication.PollAsync(Put, relaySupportsHealth: health, relaySupportsAppUpdate: appUpdate, relaySupportsDevBoxKeepAwake: keepAwake);
+        Assert.Equal(share && health, sent.TryGetProperty("health", out var h));
+        if (share && health) { Assert.Equal(local with { AppUpdate = appUpdate ? local.AppUpdate : null, DevBoxKeepAwake = keepAwake ? local.DevBoxKeepAwake : null }, MachineHealth.Read(h)); }
     }
 
     [Fact]
@@ -123,16 +128,6 @@ public sealed class RosterAppUpdateTests
         Assert.Equal("unknown", List(new(time: time), Frame()).GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
         sent = JsonSerializer.Deserialize<JsonElement>(sent.GetRawText().Replace("0.1.123", "0.1.999", StringComparison.Ordinal));
         Assert.Equal("unknown", List(new(() => roster, time), Frame()).GetProperty("machines")[0].GetProperty("appUpdate").GetProperty("state").GetString());
-    }
-
-    [Theory, InlineData(false, true, true), InlineData(true, false, true), InlineData(true, true, false)]
-    public async Task App_update_requires_sharing_and_both_relay_capabilities_without_losing_legacy_health(bool share, bool health, bool facts)
-    {
-        Report(downloaded: true);
-        var publication = new FleetPublication(new FleetPublisherTests.Source(), world.Id("H"), share, time: time, health: updates.RosterHealth);
-        await publication.PollAsync(Put, relaySupportsHealth: health, relaySupportsAppUpdate: facts);
-        Assert.False(sent.TryGetProperty("health", out var h) && h.TryGetProperty("appUpdate", out _));
-        if (share && health) { Assert.Equal(updates.RosterHealth(Start) with { AppUpdate = null }, MachineHealth.Read(h)); }
     }
 
     [Theory, InlineData("\"reason\":\"private path\""), InlineData("\"state\":\"updated\"")]
@@ -187,8 +182,11 @@ public sealed class RosterAppUpdateTests
         Report(downloaded: true);
         await Publisher().PollAsync(Put, relaySupportsHealth: true, relaySupportsAppUpdate: true);
         var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
-        var connection = new LocalFleetRegistryTests.Connection { RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
-            Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []) };
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame()]),
+            Snapshot = new([new(world.Id("H"), "fixture", "host", Start)], []),
+        };
         if (staleAtAdmission) { time.Advance(RelayFleetRoster.CacheAge + TimeSpan.FromSeconds(1)); }
         reader.AttachRegistry(connection);
         return (reader, connection);
