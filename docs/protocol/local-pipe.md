@@ -268,7 +268,9 @@ host-management op it gains.
 The local app and person-invoked host CLI may send `{ "id", "title" }` to `session.title`;
 blank clears. The result is `{ "id", "displayTitle" }`, with `displayTitle: null` when cleared.
 Fresh caller classification refuses agents, MCP children and credentialed script principals.
-Unlike `session.rename`, a current person-pinned relay device may also call it.
+Unlike `session.rename`, a relay device of the owner's account may also call it:
+with pin enforcement on, it needs a current person pin; with pins off, the relay must
+list it as a person app (`app`, `pwa` or `phone`).
 See [the session-title contract](v1-sessions.md#sessiontitle) for validation, durable storage and
 cross-device snapshots: the fleet name and the display title are separate.
 
@@ -815,7 +817,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `machine` | As in hello: id, name, OS |
 | `account` | `{ login, accountId }` once signed in, else absent |
 | `relay` | `{ state, url?, detail?, since? }`; `state` is `off` (`--local-only`), `signedOut`, `connecting`, `connected` or `refused` (sign in again) |
-| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`), never exception text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
+| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`; `discovery-held` means a partial record was published without the held agents' rows), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`), never exception text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
 | `signIn` | `{ state, userCode?, verificationUri?, expiresAt?, error? }`; `state` is `idle`, `pending` or `failed` |
 | `agentHaBridge` | Why answering, replying and stopping are off: agent-ha-bridge runs for this user (design G5). Absent when not |
 | `homeAssistant` | Why the Home Assistant connector is not reaching Home Assistant: it rejected the token, or has banned this machine's address, with what to do and when it is next tried ([ha-connector.md](../ha-connector.md#troubleshooting)). Absent when nothing is refused |
