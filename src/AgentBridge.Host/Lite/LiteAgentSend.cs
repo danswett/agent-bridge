@@ -107,7 +107,7 @@ public static partial class LiteAgentSend
         // Proven not sent (off, undeliverable, or a refusal this host made before anything left it): withdraw the fresh marker,
         // before the terminal audit so its failure cannot keep one. The reply carries the id exactly while the marker remains.
         // Any receiver refusal may follow typed keys (a delivery fault, a MayHaveBeenSent refusal reported as busy), so it keeps
-        // the marker and reads unconfirmed: never resend. Marker expiry is a follow-up; until then busy refusals leave markers.
+        // the marker and reads unconfirmed: never resend. Marker expiry is #6430's; busy refusals keep markers until then.
         if (correlation is { } marker)
         {
             if (outcome.Kind is LiteKind.Off or LiteKind.Undeliverable || outcome is { Kind: LiteKind.Refused, NothingSent: true })
