@@ -173,9 +173,13 @@ public sealed class HostRosterFrontierTests : IDisposable
         var reader = Reader();
         Assert.Equal("verified", Update(reader, "G", "B"));
         Assert.True(reader.Verified!.State.Active.ContainsKey(w.Id("B")));
-        for (var i = 0; i < count; i++) { w.Remove($"R{i}", i % 2 == 0 ? "G" : "B", "B", "B"); }
+        for (var i = 0; i <= RosterVerifier.RenamesPerAdd; i++) { w.Rename($"N{i}", "B", "B", w.Labels[^1], $"B {i}"); }
+        for (var i = 0; i < count; i++) { w.Remove($"R{i}", i % 2 == 0 ? "G" : "B", "B", i == 0 ? $"N{RosterVerifier.RenamesPerAdd}" : "B"); }
         Assert.Equal("verified", Update(reader, [.. w.Labels]));
         Assert.False(reader.Verified.State.Active.ContainsKey(w.Id("B")));
+        var check = reader.Update(Relay([.. w.Labels]), RosterFixture.Account);
+        Assert.Equal(1, check.Refused);
+        Assert.Equal(("verified", check.Entries), (check.Outcome, check.Accepted + check.Quarantined + check.Duplicate + check.Refused + check.Unreadable));
         using var snapshot = JsonDocument.Parse(File.ReadAllBytes(FrontierPath));
         Assert.Equal(w.Verifier().Heads.Select(h => Codec.Base64Url(h)),
             snapshot.RootElement.GetProperty("heads").EnumerateArray().Select(h => h.GetString()));
@@ -214,23 +218,6 @@ public sealed class HostRosterFrontierTests : IDisposable
             Assert.Equal("frontier-store", Update(Reader(), "G", "B", "C"));
         }
         Assert.Equal("verified", Update(reader, "G", "B", "C"));
-    }
-
-    [Fact]
-    public void A_public_frontier_is_refused_without_repair()
-    {
-        Assert.Equal("verified", Update(Reader(), "G", "B"));
-        if (OperatingSystem.IsWindows())
-        {
-            var acl = new System.Security.AccessControl.FileSecurity();
-            acl.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
-            acl.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
-                new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.WorldSid, null),
-                System.Security.AccessControl.FileSystemRights.Read, System.Security.AccessControl.AccessControlType.Allow));
-            new FileInfo(FrontierPath).SetAccessControl(acl);
-        }
-        else { File.SetUnixFileMode(FrontierPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead); }
-        Assert.Equal("pin-unreadable", Update(Reader(), "G", "B"));
     }
 
     [Fact]

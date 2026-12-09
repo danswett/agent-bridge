@@ -90,9 +90,11 @@ public sealed partial class HostRosterReader
         if (CommitFrontier(relay, out var result) is { } issue) { return Failure(issue); }
         if (Verified is not null)
         {
+            // Fresh refusals already count evidence that the retained replay calls a duplicate.
+            var evidenceDuplicates = result.Verifier!.Graph.Nodes.Count(n => n.Evidence && Verified.Holds(n.Hash));
             var committed = relay with { Entries = [.. result.Verifier!.Graph.Nodes.Select(n => n.Entry.Canonical())] };
             var check = HostRoster.Read(committed, account, clock, Verified).Check;
-            return check with { Entries = result.Check.Entries, Duplicate = check.Duplicate + result.Check.Duplicate,
+            return check with { Entries = result.Check.Entries, Duplicate = check.Duplicate + result.Check.Duplicate - evidenceDuplicates,
                 Refused = result.Check.Refused, Unreadable = result.Check.Unreadable, Reasons = result.Check.Reasons };
         }
         Verified = result.Verifier;
