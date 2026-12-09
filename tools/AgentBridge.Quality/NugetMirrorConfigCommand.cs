@@ -15,7 +15,7 @@ static class NugetMirrorConfigCommand
               Offline XML generation only: source text comes verbatim from stdin or a fixture
               file or the named environment variable, never a URL argument. Requires an owned, new output file; applies no settings.
               Default generic mirrors packages AND audit. ab-ci also requires the pinned HTTPS
-              host and nuget.org signatures, and clears fallback folders. Existing callers stay unchanged.
+              host and nuget.org signatures, and clears fallback folders.
         """;
     const string Host = "packagefeedproxy.microsoft.io";
     static readonly string[] Certificates = [
