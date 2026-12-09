@@ -322,8 +322,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
   With `rosterAppUpdateV1`, signed health may contain `appUpdate: {version?, stagedVersion?, state, at, code?, step?}`.
-  Versions use the bounded release syntax above. `version` is app-reported, never inferred from `hostVersion`;
-  `stagedVersion` requires a confirmed download, not merely an offer.
+  Deploy reader hosts before enabling this relay capability: older readers reject all health, not just app facts.
+  Versions use the bounded syntax above; `version` is app-reported, not `hostVersion`; `stagedVersion` requires a confirmed download, not an offer.
   States are `idle`, `staged`, `installing`, `failed` or `updated`. Installing wins; checking/downloading
   ignore historical outcomes; otherwise failed/refused wins over staged, then updated.
   Failed requires lowercase/hyphen `code` and `step`, each at most 32 characters, or `unknown` if unavailable.

@@ -63,6 +63,7 @@ public sealed partial class RelayFleetRoster
                 previousRegistry = registry;
                 var machines = Read(Reconcile(registry, presence, removed), enforceFreshness: true).ToImmutableArray();
                 var seen = cache.ToImmutableDictionary(p => p.Key, p => p.Value.Seen, StringComparer.Ordinal);
+                machines = machines.Select(m => m with { HealthReader = () => seen.TryGetValue(m.Id, out var at) && clock.GetElapsedTime(at) < CacheAge ? m.Health : null }).ToImmutableArray();
                 publicationError = null;
                 Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines), seen, Volatile.Read(ref invalidationEpoch)));
             }
@@ -166,8 +167,7 @@ public sealed partial class RelayFleetRoster
                 : clock.GetElapsedTime(seen) >= CacheAge
                     ? m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false, HealthReader = null, Health = null }
                     : m.Online && m.HasRegistryRecord && (m.Order is not { } order || (order.At - now).Duration() > FleetRegistryReader.LiveWindow)
-                        ? m with { Online = false, Verified = false, HasRegistryRecord = false } : m)
-            .Select(m => m with { HealthReader = () => view.Seen.TryGetValue(m.Id, out var seen) && clock.GetElapsedTime(seen) < CacheAge ? m.Health : null }).ToImmutableArray();
+                        ? m with { Online = false, Verified = false, HasRegistryRecord = false } : m).ToImmutableArray();
         return Task.FromResult(new FleetRosterSnapshot(current.AccountId, machines)
         {
             Completion = build =>
