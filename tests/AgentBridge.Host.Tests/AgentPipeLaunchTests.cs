@@ -457,9 +457,11 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
-    [InlineData("ask")]
-    [InlineData("allowAll")]
-    public async Task Phase1_wait_confirms_late_registration_with_effective_permissions(string permissions)
+    [InlineData("ask", false)]
+    [InlineData("allowAll", false)]
+    [InlineData("ask", true)]
+    [InlineData("allowAll", true)]
+    public async Task Phase1_wait_confirms_late_registration_with_effective_permissions(string permissions, bool remote)
     {
         using var key = P256KeyPair.Generate();
         launcher.Ledger = new LaunchStatusLedger(null, _ => { });
@@ -467,17 +469,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true"));
         launcher.RegisteredSession = Guid.NewGuid().ToString("D");
         launcher.LateRegistration = true;
-        var pipe = Open(grantKey: key, grantOnly: true);
+        var sender = remote ? OpenSender(key) : ((FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller)?)null;
+        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true,
+            credentials: sender?.Pipe.Credentials, remoteLaunch: sender?.Sender);
+        var input = Ungranted(permissions).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Target = remote ? new('a', 32) : null };
         using var output = new StringWriter();
         using var error = new StringWriter();
         var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-", "--wait"], folder, output, error,
             "fixture", async (op, data) =>
             {
                 if (op is Ops.Hello or AgentProtocol.Hello) { return JsonSerializer.SerializeToElement(new { }); }
-                if (op == LaunchWatch.Op) { launcher.RegisterPending!(); }
-                return JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op,
-                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
-            }, new StringReader(Ungranted(permissions).GetRawText()));
+                var response = pipe.Handle(pipe.Channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
+                if (op is LaunchWatch.Op or FleetLaunchCommands.WatchOp)
+                { Assert.False(response.IsCompleted); launcher.RegisterPending!(); }
+                return JsonSerializer.SerializeToElement(await response, ProtocolJson.Options);
+            }, new StringReader(JsonSerializer.Serialize(input, ProtocolJson.Options)));
         using var json = JsonDocument.Parse(output.ToString());
         Assert.Equal(0, exit);
         Assert.Equal("started", json.RootElement.GetProperty("outcome").GetString());
@@ -486,6 +492,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(permissions, json.RootElement.GetProperty("permissions").GetString());
         Assert.Equal(launcher.RegisteredSession, json.RootElement.GetProperty("sessionId").GetString());
         Assert.Equal(1, launcher.Launches);
+        if (remote)
+        {
+            var unknown = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input with
+                { Request = Guid.NewGuid(), WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options));
+            Assert.Equal((LaunchOutcome.Refused, "scope", 1), (unknown.Result.Outcome, unknown.Reason, launcher.Launches));
+        }
     }
 
     [Theory]

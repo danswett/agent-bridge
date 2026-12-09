@@ -13,7 +13,8 @@ namespace AgentBridge.Host;
 public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, string Name, string Workspace, string Agent,
     string? Target = null, string? Model = null, string? LaunchProfile = null, string? Effort = null, string? Context = null,
     string? Permissions = null, bool Isolated = false, string? Prompt = null, string? DisplayRole = null,
-    string? Claim = null, bool? EndWhenIdle = null, DateTimeOffset? QueueDeadline = null, DateTimeOffset? FollowingDeadline = null);
+    string? Claim = null, bool? EndWhenIdle = null, DateTimeOffset? QueueDeadline = null, DateTimeOffset? FollowingDeadline = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? WatchUntil = null);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -69,7 +70,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > LaunchProtocol.MaxRequest
             || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)) { throw new FleetLaunchDenied("bad-argument"); }
         var input = data.Deserialize<FleetLaunchInput>(Json);
-        if (input is null || input.Version != 1 || input.Request == Guid.Empty
+        if (input is null || input.Version != 1 || input.Request == Guid.Empty || input.WatchUntil is not null && input.Grant != Guid.Empty
             || string.IsNullOrWhiteSpace(input.Name) || string.IsNullOrWhiteSpace(input.Workspace)
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))

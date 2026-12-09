@@ -11,6 +11,7 @@ namespace AgentBridge.Host;
 
 public static class FleetLaunchCommands
 {
+    internal const string WatchOp = "fleet.launch.watch";
     sealed record Remaining(int Hour, int Day, int Live);
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Permissions = null,
@@ -55,7 +56,7 @@ public static class FleetLaunchCommands
                     : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: wait is not null && op == LaunchProtocol.Launch ? Timeout.InfiniteTimeSpan : null);
+                    : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan : null);
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;
@@ -70,9 +71,14 @@ public static class FleetLaunchCommands
                 {
                     view = view with { Outcome = "pending" };
                     stage = LaunchWatch.Op;
-                    var watching = exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
+                    var remote = launch.Grant == Guid.Empty && launch.Target is not null;
+                    var watching = remote ? exchange(WatchOp, launch with { Target = view.Target, WatchUntil = deadline })
+                        : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
                     var status = await LaunchWatch.UntilAsync(watching, deadline + LaunchWatch.ReplyMargin, time);
-                    (view, exit) = Watched(launch, view, status);
+                    (view, exit) = remote ? Received(launch, status) : Watched(launch, view, status);
+                    if (remote && view.Outcome is "refused" or "unconfirmed")
+                    { view = view with { Outcome = "pending", Uncertain = true }; exit = 7; }
+                    else if (remote && view.Outcome == "failed") { exit = 9; }
                 }
                 else if (wait is not null && view.Outcome == "failed") { exit = 9; }
                 stage = "complete";

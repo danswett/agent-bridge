@@ -106,11 +106,28 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         {
             try { remote?.Invoke(); }
             catch (FleetLaunchDenied e) { return e.Message; }
+            if (input.WatchUntil is not null && caller.Credential is { } local
+                && (!credentials.IsLive(local) || local.Scope != AgentProtocol.ScopeReadReplyLaunch)) { return "policy"; }
             return UngrantedGate(session, input);
         }
         if (Check() is { } why) { throw new FleetLaunchDenied(why); }
         if (input.Target is { } target && (fleetGrants?.Device is not { Length: 32 } device
             || target != device && target != "agent_bridge_" + device[..16])) { throw new FleetLaunchDenied("target-offline"); }
+        if (input.WatchUntil is { } deadline)
+        {
+            var sourceRequest = input.Request.ToString("D");
+            var key = Key(caller.Principal, sourceRequest);
+            if (store is null) { throw new FleetLaunchDenied("unavailable"); }
+            if (store.Get(key) is null) { throw new FleetLaunchDenied("scope"); }
+            await store.WatchAsync(key, deadline);
+            if (Check() is { } stopped) { throw new FleetLaunchDenied(stopped); }
+            var watched = Told(store.Get(key) ?? throw new FleetLaunchDenied("scope"));
+            var permissions = watched.Session is { } sessionId
+                ? sessions.AgentLaunchPermissions(LaunchId(caller.Principal, sourceRequest).ToString("D"), caller.Principal, sessionId) : null;
+            var confirmed = watched.Outcome == LaunchOutcome.Started && permissions is not null;
+            return new(input.Request, Guid.Empty, 0, watched.Outcome == LaunchOutcome.Started && !confirmed
+                ? watched with { Outcome = LaunchOutcome.Unconfirmed } : watched, permissions, confirmed, null, null);
+        }
         var request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent, Workspace = input.Workspace,
             FleetName = input.Name, Model = input.Model, Effort = input.Effort, Context = input.Context,
             Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
