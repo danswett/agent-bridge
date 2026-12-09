@@ -7,7 +7,7 @@ using Xunit;
 public sealed partial class DeliveryLaneSchedulerTests
 {
     [Theory]
-    [InlineData("own"), InlineData("foreign"), InlineData("unknown"), InlineData("revoked"), InlineData("hash")]
+    [InlineData("own"), InlineData("foreign"), InlineData("foreign-ended"), InlineData("unknown"), InlineData("revoked"), InlineData("hash")]
     [InlineData("submit"), InlineData("submit-unknown"), InlineData("submit-fence"), InlineData("worker"), InlineData("worker-exited"), InlineData("worker-fence")]
     public async Task Interrupted_own_type_is_cleared_whole_type_gets_one_Enter_and_foreign_type_gets_none(string mode)
     {
@@ -16,14 +16,14 @@ public sealed partial class DeliveryLaneSchedulerTests
         fixture.Processes.Run(AgentKind.Copilot, 100); await using var source = fixture.Source(); await source.RefreshAsync();
         var console = new BatchConsole(events, "", "") { InterruptPaste = !mode.StartsWith("submit", StringComparison.Ordinal),
             InterruptSubmit = mode is "submit" or "submit-unknown", SubmitUnknown = mode is "unknown" or "submit-unknown", FingerprintWrong = mode == "hash" };
-        var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, console.Text.Length == 0)), fixture.Time);
+        var idle = true; var ended = false; var foreign = mode.StartsWith("foreign", StringComparison.Ordinal); var screens = new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((idle, console.Text.Length == 0)), fixture.Time);
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate(); var logs = new List<string>();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
             new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }); ReplyResult? last = null;
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
-            _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct) };
+            _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct), TargetFailure = _ => ended ? "targetEnded" : null };
         source.QueueDeferral = scheduler.ReadDeferral;
         var sender = new DeliverySender("agent"); var current = true; var recovered = mode is "submit" or "submit-fence";
         // submit-fence: the host's final check refuses Enter after the paste, which proves no submit key went.
@@ -33,7 +33,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         fixture.Time.Advance(TimeSpan.FromSeconds(1)); var freshAt = fixture.Time.GetUtcNow();
         var fresh = Guid.NewGuid(); scheduler.Offer(fresh, id, sender, "fresh body", () => true);
         var read = scheduler.ReadDeferral(id)!; Assert.Equal(freshAt, read.OldestPendingAt); fixture.Time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal(read, scheduler.ReadDeferral(id));
-        if (mode == "foreign") console.Text += " other"; if (mode == "revoked") current = false;
+        if (foreign) console.Text += " other"; if (mode == "revoked") current = false;
         await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
         Assert.Equal((NotificationClass.NeedsYou, scheduler.ReadDeferral(id)!.Since), (source.Get(id)!.Class, source.Get(id)!.ClassSince));
         var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -62,21 +62,28 @@ public sealed partial class DeliveryLaneSchedulerTests
         { Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(original, id, sender).State); Fixture.Append(events, Copilot.TurnEnd(6)); console.Text = "";
             await source.RefreshAsync(); await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
             Assert.Equal((2, DeliveryOfferState.Delivered), (console.Submits, scheduler.Query(fresh, id, sender).State)); return; }
-        current &= mode != "foreign";
+        current &= !foreign;
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal(recovered ? 1 : 0, console.Submits);
-        Assert.Equal((mode == "foreign" ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));
-        Assert.Equal(scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.Reason); current |= mode == "foreign";
+        Assert.Equal((foreign ? "foreign-draft" : "composer-unverified", 1), (scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.PendingCount));
+        Assert.Equal(scheduler.ReadDeferral(id)!.LaneError, scheduler.ReadDeferral(id)!.Reason); current |= foreign;
         if (recovered) Fixture.Append(events, Copilot.TurnEnd(6)); console.Text = ""; await screens.RefreshAsync(id);
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, scheduler.ReadDeferral(id)!.PendingCount);
-        if (mode == "foreign") { console.Text = "later draft"; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        if (foreign) { console.Text = "later draft"; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
             Assert.Equal("foreign-draft", scheduler.ReadDeferral(id)!.LaneError); console.Text = ""; await screens.RefreshAsync(id); }
         fixture.Time.Advance(TimeSpan.FromSeconds(11)); await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, NotificationClass.NeedsYou), (source.Get(id)!.Status, source.Get(id)!.Class));
-        var third = Guid.NewGuid(); if (mode == "foreign") scheduler.Offer(third, id, sender, "third body", () => true);
+        var third = Guid.NewGuid(); if (foreign) scheduler.Offer(third, id, sender, "third body", () => true);
         await screens.RefreshAsync(id); Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
         Assert.Equal((DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered), (scheduler.Query(original, id, sender).State, scheduler.Query(fresh, id, sender).State));
-        // A parked error stays through the drain after an empty reading; only the episode's drain clears it (#6335 review).
-        if (mode == "foreign") { Assert.Equal(("foreign-draft", 1), (scheduler.ReadDeferral(id)?.LaneError, scheduler.ReadDeferral(id)?.PendingCount));
+        // A parked error stays through the drain after an empty reading, busy or idle; only the episode's drain clears it (#6335 review).
+        if (foreign) Assert.Equal(("foreign-draft", 1), (scheduler.ReadDeferral(id)?.LaneError, scheduler.ReadDeferral(id)?.PendingCount));
+        if (mode == "foreign") { idle = false; console.Text = ""; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+            Assert.Equal(("foreign-draft", 1), (scheduler.ReadDeferral(id)?.LaneError, scheduler.ReadDeferral(id)?.PendingCount)); idle = true;
             console.Text = ""; await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(third, id, sender).State); }
+        // A target-ended drain of a parked backlog ends the episode too: a later queue's busy empty reading carries no stale error (#6335 review).
+        if (mode == "foreign-ended") { ended = true; Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); ended = false;
+            Assert.Equal(DeliveryOfferState.Dropped, scheduler.Query(third, id, sender).State); var fourth = Guid.NewGuid(); scheduler.Offer(fourth, id, sender, "fourth body", () => true);
+            idle = false; console.Text = ""; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Null(scheduler.ReadDeferral(id)?.LaneError);
+            idle = true; await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(fourth, id, sender).State); }
         await source.RefreshAsync(); Assert.Null(source.Get(id)!.QueueDeferral); Assert.NotEqual(SessionStatus.Errored, source.Get(id)!.Status);
     }
 

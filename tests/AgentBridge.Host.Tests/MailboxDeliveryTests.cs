@@ -273,6 +273,39 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Empty(composer.Typed);
     }
 
+    // #6335 review: the person route only asks whether the store would fit the offer; a retained read blob that admission
+    // would trim to make room stays until an offer is actually admitted. Room only a trim would make is not counted, so an
+    // unproven reader's lookup goes to the lane, whose offer trims under its lock, even when that trim would fail.
+    [Theory, InlineData(true), InlineData(false)]
+    public void A_person_route_lookup_never_trims_a_retained_blob(bool proven)
+    {
+        if (!proven) { doors.Close(target); }
+        var gate = new DeliveryGate(time); var removed = new List<Guid>(); MailboxStore? store = null;
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new DeliverySender("me", Owner: true), "private words", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        var old = item with { Request = Guid.NewGuid() }; var unit = MailboxStore.Charge(item);
+        using var lane = new AgentBridge.Host.Lite.LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, new NoReplies(),
+            new((_, _) => Task.FromResult(box), time), folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time),
+            () => new DeliveryJournal(new byte[32], _ => { }, _ => { }))
+        {
+            OpenMailbox = (journal, _) =>
+            {
+                store = new MailboxStore(Path.Combine(folder, "route"), journal, _ => true, _ => false, id => { if (!proven) { throw new IOException("locked"); } removed.Add(id); }, () => 2L << 30, _ => { }, time,
+                    new MailboxCaps(unit + 8, 0, 0));
+                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate),
+                    journal, _ => ++position, _ => null, _ => new HashSet<Guid>());
+            },
+            MailboxOff = () => MailboxDelivery.IsOff(mode),
+        };
+        lane.Resolve();
+        Assert.Equal(MailboxAdmission.Queued, store!.Accept(old, "owner", "normal")); store.Commit(S, [new(old.Request, "read")]);
+        Assert.Equal(MessageRoute.Mailbox, ((AgentBridge.Host.Lite.IPersonMailbox)lane).PersonRoute(item));
+        Assert.Empty(removed);
+        if (!proven) { return; }
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, "owner", "normal"));
+        Assert.Equal([old.Request], removed);
+    }
+
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
     // look for each; the backoff itself is not pending work, so offers and wakes inside it never refresh the console.
     // #5984: a pump replaced inside either window recovers that look.

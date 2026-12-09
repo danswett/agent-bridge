@@ -322,7 +322,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         if (mail is null || mail.Off) { return MessageRoute.Typed; }
         // Resolve says Ready once the scheduler is built, even after the pump stops, so the pump and journal are asked again.
         if (!Accepting || Uncertain) { return MessageRoute.Refused; }
-        return mail.Choose(item) switch
+        // A lookup probes the store; only an admitted offer may trim retained bodies (#6335 review).
+        return mail.Choose(item, probe: true) switch
         {
             { Route: MessageRoute.Refused, Code: null } => MessageRoute.Refused,
             { Route: MessageRoute.Mailbox or MessageRoute.Refused } => MessageRoute.Mailbox,
