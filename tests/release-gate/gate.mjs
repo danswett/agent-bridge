@@ -1,4 +1,5 @@
 import { mkdir, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -7,7 +8,7 @@ const reasons = new Set(('disposable-azure-vm-required invalid-download-manifest
   'windows-and-lab-account-required azure-metadata existing-product-process existing-agent manifest-unavailable ' +
   'manifest-too-large installed-version relay-not-ready relay-not-empty fake-account host-or-relay-exited ' +
   'agent-failed real-session-hook-not-observed uninstall-incomplete profile-files-remain ' +
-  'product-processes-remain shortcuts-remain host-presence-timeout').split(' '));
+  'product-processes-remain shortcuts-remain host-presence-timeout child-tree-unavailable').split(' '));
 
 export function validateVm(compute, expected) {
   if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(expected ?? '') || compute?.vmId !== expected ||
@@ -27,7 +28,7 @@ export function validateManifest(m, arch) {
       d.url !== `https://github.com/danswett/agent-bridge/releases/download/${m.tag}/${file}`) {
     throw new Error('invalid-download-manifest');
   }
-  return d;
+  return { ...d, fileName: file };
 }
 
 export function childEnvironment(source, agent = false) {
@@ -38,6 +39,7 @@ export function childEnvironment(source, agent = false) {
     }
   }
   // Never clear caller/agent markers: a product refusal is a failed step, not a bypass.
+  if (agent) { env.COPILOT_HOME = path.join(homedir(), '.copilot'); }
   if (agent && source.RELEASE_GATE_COPILOT_TOKEN) { env.COPILOT_GITHUB_TOKEN = source.RELEASE_GATE_COPILOT_TOKEN; }
   return env;
 }

@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { runGate, validateManifest, validateVm, childEnvironment, sessionReachedClient } from './gate.mjs';
-import { assertAbsent, assertRegistryClean, downloadInstaller, startChild, waitForHost } from './windows.mjs';
+import { assertAbsent, assertRegistryClean, downloadInstaller, startChild, waitForHost, windowsSteps } from './windows.mjs';
 
 function fixture(fail, advance = () => {}) {
   const calls = [];
@@ -107,6 +107,62 @@ test('installer pipes cannot be inherited, and startup errors remain tracked unt
   assert.equal(children.size, 0);
 });
 
+test('exited children never reuse stale PIDs and inherited pipes fail cleanup without hanging', async () => {
+  for (const inherited of [false, true]) {
+    const children = new Set(), fake = new EventEmitter(), calls = [];
+    fake.pid = 42; fake.exitCode = 0;
+    fake.stdout = { destroy: () => calls.push('stdout') };
+    fake.stderr = { resume() {}, destroy: () => calls.push('stderr') };
+    fake.unref = () => { calls.push('unref'); fake.emit('close', 0); };
+    const child = startChild('fake', [], { children, spawnProcess: () => fake,
+      killTree: async (pid) => { assert.equal(pid, 42); calls.push('tree'); } });
+    fake.emit('exit', 0);
+    if (!inherited) { queueMicrotask(() => fake.emit('close', 0)); }
+    const stopping = child.stop(new AbortController().signal);
+    if (inherited) { await assert.rejects(stopping, /child-tree-unavailable/); } else { await stopping; }
+    assert.deepEqual(calls, ['stdout', 'stderr', 'unref']);
+    assert.equal(children.size, inherited ? 1 : 0);
+  }
+});
+
+test('cancellation stops owned trees and uninstall waits for the CLI before any product command', async () => {
+  for (const abort of [true, false]) {
+    const children = new Set(), fake = new EventEmitter(), calls = [], controller = new AbortController();
+    fake.pid = 43; fake.exitCode = null; fake.unref = () => fake.emit('close', 1);
+    const child = startChild('fake-copilot', [], { children, signal: controller.signal, spawnProcess: () => fake,
+      killTree: async () => { calls.push('stopping'); await new Promise(setImmediate); calls.push('stopped'); } });
+    assert.equal(typeof child.stop, 'function');
+    if (abort) { controller.abort(); await child.closed; }
+    else {
+      await assert.rejects(windowsSteps({}, { children, spawnProcess: () => {
+        calls.push('product-command');
+        const command = new EventEmitter();
+        queueMicrotask(() => { command.emit('error', new Error('fake-query')); command.emit('close', 1); });
+        return command;
+      } }).uninstall(controller.signal), /fake-query/);
+    }
+    assert.deepEqual(calls, abort ? ['stopping', 'stopped'] : ['stopping', 'stopped', 'product-command']);
+  }
+});
+
+test('failed or stalled tree cleanup releases handles but cannot produce PASS', async () => {
+  for (const hung of [false, true]) {
+    const children = new Set(), fake = new EventEmitter(), f = fixture();
+    let released = false;
+    fake.pid = 44;
+    fake.stdout = { destroy: () => { released = true; } };
+    fake.unref = () => fake.emit('close', 1);
+    const child = startChild('fake', [], { children, spawnProcess: () => fake,
+      killTree: () => hung ? new Promise(() => {}) : Promise.reject(new Error('private cleanup failure')) });
+    f.actions.dispose = (signal) => child.stop(signal);
+    const result = await runGate(f.actions, { cleanupMs: 30 });
+    assert.equal(result.result, 'FAIL');
+    assert.equal(result.steps.at(-1).reason, hung ? 'deadline' : 'dispose-failed');
+    assert.equal(released, true);
+    assert.equal(children.size, 1);
+  }
+});
+
 test('host presence fails promptly on child exit and times out without waiting ten minutes', async () => {
   const signal = new AbortController().signal;
   await assert.rejects(waitForHost(() => [], () => true, signal), /host-or-relay-exited/);
@@ -168,14 +224,21 @@ test('the download-page manifest binds the version, architecture, URL, size and 
   }
 });
 
+test('validated installer names cannot change through the original manifest object', () => {
+  const input = structuredClone(manifest), checked = validateManifest(input, 'x64');
+  input.downloads['win-x64'].fileName = '..\\outside.exe';
+  assert.equal(checked.fileName, 'Slipgates-win-Setup.exe');
+});
+
 test('children never inherit GitHub/CI secrets; only the real CLI receives its explicit lab token', () => {
-  const source = { PATH: 'tools', GH_TOKEN: 'user', GITHUB_TOKEN: 'user', COPILOT_GITHUB_TOKEN: 'user',
+  const source = { PATH: 'tools', COPILOT_HOME: 'unchecked-home', GH_TOKEN: 'user', GITHUB_TOKEN: 'user', COPILOT_GITHUB_TOKEN: 'user',
     RELEASE_GATE_COPILOT_TOKEN: 'lab', ACTIONS_RUNTIME_TOKEN: 'ci', AGENT_BRIDGE_TOKEN: 'caller-guard' };
   const product = childEnvironment(source);
   assert.equal(product.PATH, 'tools');
   assert.equal(product.AGENT_BRIDGE_TOKEN, 'caller-guard');
   assert.ok(!Object.values(product).some((v) => ['user', 'lab', 'ci'].includes(v)));
   assert.equal(childEnvironment(source, true).COPILOT_GITHUB_TOKEN, 'lab');
+  assert.equal(childEnvironment(source, true).COPILOT_HOME, path.join(homedir(), '.copilot'));
   assert.equal(source.GH_TOKEN, 'user');
 });
 

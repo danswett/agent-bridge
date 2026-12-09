@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, lstat, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
@@ -50,8 +50,12 @@ export async function downloadInstaller(download, target, signal, request = fetc
   if (size !== download.sizeBytes || hash.digest('hex') !== download.sha256) { throw new Error('installer-integrity'); }
 }
 
-export function startChild(file, args, { signal, env, cwd, children, capture = true, spawnProcess = spawn }) {
-  const p = spawnProcess(file, args, { env, cwd, windowsHide: true, signal,
+export function startChild(file, args, { signal, env, cwd, children, capture = true, spawnProcess = spawn,
+  killTree = (pid, deadline) => new Promise((resolve, reject) => execFile('taskkill.exe',
+    ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 1000, signal: deadline,
+      env: childEnvironment(env ?? process.env) }, (error) => error ? reject(error) : resolve())) }) {
+  signal?.throwIfAborted();
+  const p = spawnProcess(file, args, { env, cwd, windowsHide: true,
     stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore' });
   children.add(p);
   p.finished = false;
@@ -59,8 +63,28 @@ export function startChild(file, args, { signal, env, cwd, children, capture = t
   p.closed = new Promise((resolve) => p.once('close', resolve));
   p.done = new Promise((resolve, reject) => {
     p.once('error', (e) => { p.finished = true; reject(e); });
-    p.once('close', (code) => { children.delete(p); resolve(code); });
+    p.once('close', (code) => { if (!p.stopping) { children.delete(p); } resolve(code); });
   });
+  p.stop = (deadline) => {
+    const release = () => { p.stdout?.destroy(); p.stderr?.destroy(); p.unref(); };
+    deadline?.addEventListener('abort', release, { once: true });
+    if (deadline?.aborted) { release(); }
+    p.stopping ??= (async () => {
+      try {
+        if (p.finished && !await Promise.race([p.closed.then(() => true), delay(100, false, { signal: deadline })])) {
+          throw new Error('child-tree-unavailable');
+        }
+        if (p.pid && !p.finished) { await killTree(p.pid, deadline); }
+      }
+      finally { release(); }
+      await p.closed;
+      children.delete(p);
+    })();
+    return p.stopping.finally(() => deadline?.removeEventListener('abort', release));
+  };
+  const abort = () => { p.stop(AbortSignal.timeout(1000)).catch((error) => { p.cleanupError = error; }); };
+  signal?.addEventListener('abort', abort, { once: true });
+  p.once('close', () => signal?.removeEventListener('abort', abort));
   p.done.catch(() => {});
   p.stderr?.resume();
   return p;
@@ -115,9 +139,9 @@ export async function assertRegistryClean(query, signal) {
   }
 }
 
-export function windowsSteps(options) {
+export function windowsSteps(options, { children = new Set(), spawnProcess = spawn } = {}) {
   let scratch, env, host, setup, download, cliAttempted = false, client, relay, channels;
-  const children = new Set(), base = childEnvironment(process.env);
+  const base = childEnvironment(process.env);
   const install = path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridgeApp');
   const data = path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridge');
   const homes = ['.copilot', '.claude', '.codex'].map((name) => path.join(homedir(), name));
@@ -129,7 +153,7 @@ export function windowsSteps(options) {
     }
   }
   function start(file, args, signal, childEnv = env ?? base, capture = true) {
-    return startChild(file, args, { signal, env: childEnv, cwd: scratch, children, capture });
+    return startChild(file, args, { signal, env: childEnv, cwd: scratch, children, capture, spawnProcess });
   }
   async function command(file, args, signal, { allowed = [0], childEnv, capture = true } = {}) {
     const p = start(file, args, signal, childEnv, capture);
@@ -283,6 +307,7 @@ export function windowsSteps(options) {
     },
     async uninstall(signal) {
       client?.close(); channels?.failAll(new Error('finished')); relay?.close();
+      await Promise.all([...children].map((p) => p.stop(signal)));
       await stopProduct(signal);
       const update = path.join(install, 'Update.exe');
       let failed = false;
@@ -313,8 +338,7 @@ export function windowsSteps(options) {
     },
     async dispose(signal) {
       client?.close(); channels?.failAll(new Error('finished')); relay?.close();
-      for (const p of children) { if (p.exitCode === null) { p.kill(); } }
-      await Promise.all([...children].map((p) => p.closed));
+      await Promise.all([...children].map((p) => p.stop(signal)));
       signal.throwIfAborted();
       if (scratch) { await rm(scratch, { recursive: true }); }
     },
