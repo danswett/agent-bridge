@@ -838,6 +838,20 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      unfinished or cancelled whole run proves nothing and is passed over before its jobs
      are read, even when it has partial product evidence; cumulative
      planning carries its untested changes and unpublished app changes into a later run.
+     **A completed `startup_failure` or `success` tip run with no jobs uses the newest earlier
+     run with a plan within ten commits, including the tip.** Discovery reads the
+     actual branch head once per evaluation and anchors history there, not at the first
+     eligible jobless run. Newer commits without runs or with queued/cancelled jobless
+     runs still consume the bound. Readable, empty completed job lists need no
+     propagation grace; the 15-minute grace below applies only to unreadable lists. Discovery
+     output names the full first completed, non-cancelled run with a plan; normal judgement
+     may pass over that run if it is not product evidence. Its jobs and reliance record are judged normally: an earlier
+     failure still blocks, and no plan in the window keeps `CI job list has no plan`.
+     A nonempty job list missing `plan` remains malformed and errors; a relied-on parent
+     with no usable evidence is never made green by this discovery fallback. A jobless run
+     whose creation time is missing or invalid still errors, even with readable older CI.
+     Its status must explicitly be the string `completed`; a missing, null, unknown or
+     non-string status keeps `CI job list has no plan` rather than using older evidence.
      **A remaining completed run whose jobs cannot be read is passed over only after 15 minutes, and only if it is not a failure.** The API can answer 404, a 5xx,
      or an empty or cut-short body for a main run's jobs (a zombie run it never serves took every pull request's merge-rule to `error` for as
      long as it sat newest). Such a run is skipped, and the status says `skipped unreadable run <id>` (first among the alerts, and in the
@@ -863,7 +877,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      an older one, like a run still going, but a run that is red by its own jobs holds main red. A run with no record relied on nothing only
      if it is older than `main_green.reliance_record_from` (unset: always); from that time on a missing record holds main red, naming the
      run whose plan job to rerun, since the annotation may not have landed. A record that is not in the shape, a second record on one run, an
-     unreadable one, or a run with no `plan` job is an error, as unreadable jobs are.
+     unreadable one, or a run with no `plan` job outside the jobless-tip discovery above is an error, as unreadable jobs are.
      **The record is read from the attempt that ran plan (#4780).** A failed-jobs-only re-run lists a copy of the plan
      job it didn't run again, with a new id and attempt, the same start, end and runner, and no annotations, so the judge reads the earliest
      attempt's plan job with all three the same. A plan that ran again is read for its own record. A plan job missing any of the three is
@@ -873,7 +887,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      check; the pull request's own running checks still block. **A completed, non-cancelled run that isn't product evidence is passed over
      only when it holds nothing** (#4104): its plan succeeded and every required job succeeded, was skipped by the plan, or failed
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
-     required job, holds main red and names it (a run with no plan job, or a successful plan and no product job, is an `error` instead,
+     required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
      `product`, `ha-integration`, `light` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
@@ -929,8 +943,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      succeeds, even if a later attempt or newer run of that job is only infra-only or a skipped
      retry: older runs are read back to its last real result, and a success there (or earlier in the
      same run) stops the lookup. The arm64 waiver applies to that result as to the latest one.
-     Unreadable history, plan or product data fails closed without fallback, with one exception: a main run whose jobs stay unreadable past
-     the grace and aren't a failure is skipped and named (above). No usable run in
+     Unreadable history, plan or product data fails closed. The exceptions above are bounded
+     discovery past a jobless tip, and a main run whose jobs stay unreadable past
+     the grace and aren't a failure being skipped and named. No usable run in
      the bounded history also holds with an explicit reason. The fix itself gets the `fixes-main`
      label (`main_green.exempt_labels`) from Quality, since labels take triage
      rights: it skips this check and nothing else, the independent review included. CI finishing
@@ -1294,6 +1309,12 @@ Each leg records its status after build-server cleanup and preserves cleanup fai
 The existing latest-job failure checks and exact Arm64 waiver remain required too; records cannot replace them.
 Artifact names include the shard; existing trusted-runner routing is unchanged. The self-hosted return remains separately hygiene-gated;
 no repository variable changes here.
+On Windows Arm64 only, the `ShardVerifyTests` real-listing subprocess deadlock guard is ten minutes
+(three minutes elsewhere); `InstallationScanTimeoutTests` handoffs allow thirty seconds (five elsewhere).
+The enclosing product-test inactivity watchdog is twelve minutes on Windows Arm64 for both the
+coverage attempt and any failed-method retry (five minutes elsewhere), leaving time for listing cleanup.
+These are wall-clock test guards, not changes to the simulated 120/132-second installation scan budgets,
+test selection, result assertions or the product's timeouts.
 **Rollout:** the latest pre-activation main run lacks `product-complete`; once the new `main_green` requirement is read,
 PRs HOLD until the first successful post-merge main run supplies it. Do not waive completeness to bridge this interval.
 
@@ -1497,6 +1518,80 @@ only, never from a cache. `obj/` and `bin/` are never cached (a stale build outp
 that blocks `api.nuget.org`, restore through the internal feed: `dotnet restore --source
 https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, with `-p:NuGetAudit=false` on a local command only (CI keeps
 the audit and `nuget.config`).
+
+#### Cache-key preparation; T2 wiring pending
+
+For [caching slices 1-2](https://github.com/danswett/agent-bridge/issues/6330),
+the native Quality helper (not another PowerShell script) computes keys offline:
+`ci-cache-keys --repo DIR --project src/AgentBridge.Transport/AgentBridge.Transport.csproj --sdk-version 10.0.404`.
+It emits `nugetKey` and `buildKey` JSON, never restores/saves anything or skips work.
+NuGet hashes every `packages.lock.json`, `Directory.Packages.props`,
+`Directory.Build.props`, `global.json` and whole `*.csproj` (conservatively including
+all PackageReference content). Build keys add the selected project's source tree,
+transitive ProjectReference trees, literal/glob linked file items, shared props/targets,
+manifest/icon/signing/ruleset/HintPath inputs and SDK version. NuGet also includes
+shared props/targets, editor configuration, nuget.config and the dotnet-tools manifest.
+Paths are repo-relative, ordinally sorted;
+Every input is hashed byte-exact, including source newlines embedded in raw strings,
+and timestamps are not read. NuGet config filenames are matched case-insensitively;
+semicolon-separated item paths trim whitespace and ignore empty entries.
+Literal paths, restore filenames and inherited build filenames use platform casing;
+MSBuild item/property names are case-insensitive on every platform.
+`.git`, `bin`, `obj`, `node_modules` and `TestResults` are excluded directories.
+Missing literal file inputs, external paths, any link in the non-excluded repository,
+dynamic inspected item/reference paths and explicit imports fail with exit 2 and no
+keys. Only the file item/property types listed in the helper are inspected; this is
+not an evaluated MSBuild dependency manifest.
+
+T2 wires into `ci.yml` only after
+[the main-path slice](https://github.com/danswett/agent-bridge/issues/6325) and
+[Linux routing](https://github.com/danswett/agent-bridge/issues/6147) merge.
+The exact hosted **non-shipping** job snippet below follows checkout, SDK setup,
+per-job NuGet isolation and the existing Release Quality-tool build.
+Keep existing restore/build/test steps between restore and save; never condition
+required checks or tests on a hit. No restore-prefix fallback or PR cache writes:
+
+```yaml
+- name: Content cache keys
+  id: cache-keys
+  shell: pwsh
+  run: |
+    $sdk = dotnet --version
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $json = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll ci-cache-keys --repo . --project src/AgentBridge.Transport/AgentBridge.Transport.csproj --sdk-version $sdk
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $keys = $json | ConvertFrom-Json
+    "sdk=$sdk", "nuget=$($keys.nugetKey)", "build=$($keys.buildKey)" | Add-Content $env:GITHUB_OUTPUT
+- uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+  id: nuget-content
+  if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+  with:
+    path: ${{ runner.temp }}/nuget-packages
+    key: trusted-main-hosted-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.nuget }}
+# Existing restore, build and all selected tests remain here, unconditionally.
+- uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+  if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success() && steps.nuget-content.outputs.cache-hit != 'true'
+  with:
+    path: ${{ runner.temp }}/nuget-packages
+    key: trusted-main-hosted-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.nuget }}
+```
+
+Self-hosted equivalents use SRE-provisioned **pool-local** folders, partitioned by
+repository, pool, OS, architecture, SDK and `trusted-main/<key>`; only successful
+main builds may atomically publish entries. Restore into job-local RUNNER_TEMP,
+never use a shared writable NuGet/obj/bin working directory, and never share across
+forks or read PR-written entries on main/publish. Node/pool loss is a cold miss,
+not loss of required state. Shipping jobs still restore from signed feeds only.
+Build-output keys are preparation only: `CachePolicy` still forbids obj/bin caching.
+T2 must separately review any policy change, complete evaluated MSBuild inputs
+(including custom item/property types), configuration/RID namespace, per-job/matrix
+partition and relocatable outputs before using `buildKey`; a key never proves a test ran.
+
+Measure restore-step `completed_at - started_at` separately for cold/hit, hosted/pool
+and SDK, retaining head, run attempt and hit evidence. A CI-owning builder makes
+one paginated batched Actions read per measurement through `Invoke-FleetGhRead`;
+no polling, per-job read loops or timing reads by other workers. Report sample
+counts and median/p90, not an unmeasured speedup. This prep slice claims no savings.
 
 **Shards (proposed).** *The app self-test first:* it is one process running 46 `Check...` sections in a row (7.5 min), and is the
 critical path. Add `--self-test-sections <names>`, default all, so a shard runs the shared setup and only its sections; a
@@ -1804,13 +1899,6 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Tests still run and report; there is no automatic skip or quarantine.
   This guidance by itself approves no quarantine. The flake record is the `flaky`
   label and its issues, one per test, each with its run links and counts.
-  - **Bounded single-test main-red mitigation**, Chief-assigned under the Fleet register:
-    `DiscoveryTests.Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed`
-    is excluded only from `windows-latest` product until **Dec 6, 2026, 02:25 PT**.
-    Owner: Quality; tracker: [CI follow-ups](https://github.com/danswett/agent-bridge/issues/5218).
-    `ci.yml` reports the exclusion and restores gating automatically at expiry.
-    No `Skip` is added: the original test still runs and reports in the nightly hunt.
-    Product retains an independent closed-file false-positive check, not proof of native open-holder detection.
   - **The nightly flake hunt** (`flake-hunt`, ring 3, [flake-hunt.yml](../.github/workflows/flake-hunt.yml),
     #509) finds them before they turn a pull request or `main` red. At about 02:30 PT it runs
     every .NET test project 10 times on `ubuntu-latest`, `windows-latest` and `windows-11-arm`.
