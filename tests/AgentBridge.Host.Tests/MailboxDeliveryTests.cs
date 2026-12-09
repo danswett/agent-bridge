@@ -238,6 +238,75 @@ public sealed class MailboxDeliveryTests : IDisposable
             DeliveryWatch? watch = null) => throw new InvalidOperationException("typed");
     }
 
+    // #6335: the person paths' submit seam. Off (or a mode this host lacks, even stopped), unwired, failed to open, lane off or
+    // an unproven reader keeps 6191's typed route, even over a full store; a proven reader is mailed, and so is a store refusal
+    // the lane records with its code; a stopped live mailbox refuses. A pump stopped before the lane first resolved never opened
+    // the mailbox, so the setting alone decides: off types, on refuses.
+    [Theory]
+    [InlineData("off", "Typed"), InlineData("unknown-mode", "Typed"), InlineData("unwired", "Typed")]
+    [InlineData("lane-off", "Typed"), InlineData("unproven", "Typed"), InlineData("all", "Mailbox")]
+    [InlineData("full", "Mailbox"), InlineData("failed-open", "Typed"), InlineData("off-stopped", "Typed"), InlineData("stopped", "Refused")]
+    [InlineData("off-unstarted", "Typed"), InlineData("unstarted", "Refused")]
+    public void A_person_reply_is_mailed_only_for_a_covered_proven_reader_and_otherwise_keeps_the_typed_route(string why, string route)
+    {
+        mode = why switch { "off" or "off-stopped" or "off-unstarted" => MessageDeliverySettings.Off, "unknown-mode" => "later", _ => MessageDeliverySettings.All };
+        if (why == "unproven") { doors.Close(target); }
+        var gate = new DeliveryGate(time);
+        using var lane = new AgentBridge.Host.Lite.LaneComposition(() => new() { LaneDelivery = why != "lane-off" }, () => true, gate, new NoReplies(),
+            new((_, _) => Task.FromResult(box), time), folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time),
+            () => new DeliveryJournal(new byte[32], _ => { }, _ => { }))
+        {
+            OpenMailbox = why == "unwired" ? null : (journal, _) =>
+            {
+                if (why == "failed-open") { return null; }
+                var store = new MailboxStore(Path.Combine(folder, "route"), journal, _ => true, _ => false, _ => { }, () => 2L << 30, _ => { }, time,
+                    why is "full" or "unknown-mode" ? new MailboxCaps(64, 0, 0) : null);
+                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate),
+                    journal, _ => ++position, _ => null, _ => new HashSet<Guid>());
+            },
+            MailboxOff = () => MailboxDelivery.IsOff(mode),
+        };
+        if (why.EndsWith("stopped")) { lane.Resolve(); lane.ObservePump(() => false); }
+        if (why.EndsWith("unstarted")) { lane.ObservePump(() => false); }
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new DeliverySender("me", Owner: true), "private words", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(route, ((AgentBridge.Host.Lite.IPersonMailbox)lane).PersonRoute(item).ToString());
+        Assert.Empty(composer.Typed);
+    }
+
+    // #6335 review: the person route only asks whether the store would fit the offer; a retained read blob that admission
+    // would trim to make room stays until an offer is actually admitted. Room only a trim would make is not counted, so an
+    // unproven reader's lookup goes to the lane, whose offer trims under its lock, even when that trim would fail.
+    [Theory, InlineData(true), InlineData(false)]
+    public void A_person_route_lookup_never_trims_a_retained_blob(bool proven)
+    {
+        if (!proven) { doors.Close(target); }
+        var gate = new DeliveryGate(time); var removed = new List<Guid>(); MailboxStore? store = null;
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new DeliverySender("me", Owner: true), "private words", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        var old = item with { Request = Guid.NewGuid() }; var unit = MailboxStore.Charge(item);
+        using var lane = new AgentBridge.Host.Lite.LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, new NoReplies(),
+            new((_, _) => Task.FromResult(box), time), folder, _ => { }, time, () => new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time),
+            () => new DeliveryJournal(new byte[32], _ => { }, _ => { }))
+        {
+            OpenMailbox = (journal, _) =>
+            {
+                store = new MailboxStore(Path.Combine(folder, "route"), journal, _ => true, _ => false, id => { if (!proven) { throw new IOException("locked"); } removed.Add(id); }, () => 2L << 30, _ => { }, time,
+                    new MailboxCaps(unit + 8, 0, 0));
+                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate),
+                    journal, _ => ++position, _ => null, _ => new HashSet<Guid>());
+            },
+            MailboxOff = () => MailboxDelivery.IsOff(mode),
+        };
+        lane.Resolve();
+        Assert.Equal(MailboxAdmission.Queued, store!.Accept(old, "owner", "normal")); store.Commit(S, [new(old.Request, "read")]);
+        Assert.Equal(MessageRoute.Mailbox, ((AgentBridge.Host.Lite.IPersonMailbox)lane).PersonRoute(item));
+        Assert.Empty(removed);
+        if (!proven) { return; }
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, "owner", "normal"));
+        Assert.Equal([old.Request], removed);
+    }
+
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
     // look for each; the backoff itself is not pending work, so offers and wakes inside it never refresh the console.
     // #5984: a pump replaced inside either window recovers that look.
