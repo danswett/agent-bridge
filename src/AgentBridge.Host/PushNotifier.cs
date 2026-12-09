@@ -402,9 +402,14 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
     {
-        if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no prompt episode.
-        var current = source.Held is null ? notices.Where(n => source.Get(n.Session) is { Status: SessionStatus.Waiting } s
-            && s.StatusSince == n.Since && s.Question?.Id == n.Question).ToArray() : [];
+        if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no session episode.
+        var current = source.Held is null ? notices.Where(n => source.Get(n.Session) is { } s
+            && s.StatusSince == n.Since && (n.Rule switch
+            {
+                WatchRule.Prompt => s.Status == SessionStatus.Waiting && s.Question?.Id == n.Question,
+                WatchRule.Finished => s.Status == SessionStatus.Idle,
+                _ => false,
+            })).ToArray() : [];
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
         outgoing.Plain = WatchMessage(sub, digest.Title, digest.Body, outgoing.Created);

@@ -1097,6 +1097,125 @@ public sealed class PushNotifierTests : IDisposable
             _ => { cts.Cancel(); return Task.CompletedTask; })!;
     }
 
+    async Task QueueFinishedWatch(params Session[] sessions)
+    {
+        source.Sessions.Clear();
+        source.Sessions.AddRange(sessions.Select(s => s with { Status = SessionStatus.Working }));
+        using var cts = new CancellationTokenSource();
+        var now = T;
+        var passes = 0;
+        await SessionWatchLoop.StartIfEnabled(true, true, source.Snapshot, () => source.Held is not null,
+            new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
+            notifier.NotifyWatch, logs.Add, cts.Token, () => now, _ =>
+            {
+                source.Sessions.Clear();
+                source.Sessions.AddRange(sessions);
+                now = T.AddMinutes(30);
+                if (++passes == 2) cts.Cancel();
+                return Task.CompletedTask;
+            })!;
+    }
+
+    [Fact]
+    public async Task Finished_offers_reach_the_person_as_one_push_without_ending_or_replying_to_sessions()
+    {
+        Start();
+        Subscribe(Phone);
+        var sessions = Enumerable.Range(0, 150).Select(i =>
+            S($"done-{i:000}", SessionStatus.Idle, response: "Delivered.", title: "private title")).ToArray();
+        await QueueFinishedWatch(sessions);
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal("150 sessions need you", notice.GetProperty("title").GetString());
+        Assert.Equal("150 finished and idle (end them?): " +
+            string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.GetProperty("body").GetString());
+        Assert.Equal($"https://danswett.github.io/agent-bridge/app/?host={Machine}&needsyou=1", notice.GetProperty("navigate").GetString());
+        Assert.DoesNotContain("private", notice.GetRawText());
+        Assert.Equal(sessions, source.Sessions);
+        Assert.DoesNotContain(logs, l => l.StartsWith("session watch:", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_finished_offer_is_revalidated_after_a_transient_push_failure(bool stillIdle)
+    {
+        Start();
+        Subscribe(Phone);
+        var session = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(session);
+        sender.Respond = _ => new PushResult(503, "unavailable");
+        await notifier.PumpAsync();
+        Assert.Equal(1, sender.Attempts);
+        Assert.Equal(1, notifier.Pending);
+
+        if (!stillIdle) source.Sessions[0] = session with { Status = SessionStatus.Working };
+        sender.Respond = null;
+        await After(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(stillIdle ? 2 : 1, sender.Attempts);
+        Assert.Equal(stillIdle ? 1 : 0, Received().Count);
+        Assert.Equal(0, notifier.Pending);
+    }
+
+    [Fact]
+    public async Task A_mixed_watch_digest_keeps_the_current_finished_offer_when_the_prompt_resolves()
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = false;
+        var finished = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(finished);
+        var prompt = S("bbbbbbbb-2222", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        source.Sessions.Add(prompt);
+        WatchNotice[] notices =
+        [
+            new(WatchRule.Finished, finished.Id, null, TimeSpan.FromMinutes(30), false) { Since = finished.StatusSince },
+            new(WatchRule.Prompt, prompt.Id, null, TimeSpan.FromMinutes(6), false) { Since = prompt.StatusSince, Question = "q1" },
+        ];
+        var digest = WatchDigest.Compose(notices, WatchDigest.SessionLabel)!.Value;
+        notifier.NotifyWatch(digest.Title, digest.Body, notices);
+        source.Sessions.Remove(prompt);
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
+        Assert.Equal("1 finished and idle (end them?): aaaaaaaa", notice.GetProperty("body").GetString());
+    }
+
+    [Theory]
+    [InlineData("working")]
+    [InlineData("ending")]
+    [InlineData("removed")]
+    [InlineData("new-episode")]
+    [InlineData("held")]
+    public async Task A_queued_finished_offer_is_dropped_when_the_idle_episode_is_no_longer_current(string change)
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = false;
+        var session = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(session);
+        Assert.Equal(1, notifier.Pending);
+
+        source.Sessions.Clear();
+        if (change != "removed")
+            source.Sessions.Add(change switch
+            {
+                "working" => session with { Status = SessionStatus.Working },
+                "ending" => session with { Status = SessionStatus.Ending },
+                "new-episode" => session with { StatusSince = T.AddMinutes(1) },
+                _ => session,
+            });
+        if (change == "held") source.Held = new DiscoveryHeld("incomplete", [AgentKind.Copilot]);
+        sender.Connected = true;
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+        Assert.Equal(0, notifier.Pending);
+    }
+
     [Theory]
     [InlineData("answered")]
     [InlineData("ending")]
