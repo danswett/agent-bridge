@@ -106,7 +106,7 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       expect(await page.evaluate(() => window.agentBridgeDemo.host.replyLog.length)).toBe(action === 'Enter' ? 0 : 1);
     });
 
-    test('it shows only more than a screen above the end, above the reply box, a 44 px target, in no layout', async ({ page }) => {
+    test('it shows only more than a screen above the end, above the reply box, a 44 px target; scroll and resize swaps retain focus', async ({ page }) => {
       const v = await session(page);
       await expect(pill(v)).toBeHidden();
       const screen = await client(v);
@@ -156,12 +156,15 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await settle(v);
       expect((await top(v)) - waitingAt, 'wheel and touch pass through the waiting indicator').toBe(24);
       await wheel(page, v, -24);
-      for (const dy of [-Math.round(questionScreen * 0.2), Math.round(questionScreen * 0.2)]) {
+      for (const dy of [-Math.round(questionScreen * 0.2), Math.round(questionScreen * 0.2), 0]) {
+        const resizing = dy === 0;
+        if (dy <= 0) { await v.locator('.question-waiting').focus(); }
         const before = await top(v);
-        await wheel(page, v, dy);
-        await expect(pill(v))[dy < 0 ? 'toBeVisible' : 'toBeHidden']();
-        await expect(v.locator('.question-waiting'))[dy < 0 ? 'toBeHidden' : 'toBeVisible']();
-        expect(await client(v), 'swapping the indicators takes no transcript space').toBe(questionScreen);
+        if (resizing) { await page.setViewportSize({ ...viewport, height: viewport.height - Math.round(questionScreen * 0.2) }); } else { await wheel(page, v, dy); }
+        await expect(pill(v))[dy <= 0 ? 'toBeVisible' : 'toBeHidden']();
+        await expect(v.locator('.question-waiting'))[dy <= 0 ? 'toBeHidden' : 'toBeVisible']();
+        if (dy <= 0) { await expect(pane(v)).toBeFocused(); }
+        expect(await client(v), 'swapping indicators takes no space beyond the viewport resize').toBe(questionScreen - (resizing ? Math.round(questionScreen * 0.2) : 0));
         expect((await top(v)) - before).toBe(dy);
       }
     });

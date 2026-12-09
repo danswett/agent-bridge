@@ -2024,7 +2024,6 @@ export class SessionCard {
 
   #questionSeen = true;
 
-  // The pill's words and whether it shows (fading as Arriving and leaving): where the reader is, what arrived, a question.
   #position = { away: false, count: 0 };
 
   #syncLatest(state = this.#position) {
@@ -2059,9 +2058,10 @@ export class SessionCard {
     jump.style.visibility = hidden ? 'hidden' : '';
   }
 
-  // The pill takes the question's place over the reply box while it shows: one pill, not two.
   #syncWaiting() {
-    this.els.waiting.hidden = !this.#s?.question || this.#questionSeen || !this.els.jump.hidden;
+    const e = this.els, hidden = !this.#s?.question || this.#questionSeen || !e.jump.hidden;
+    if (hidden && e.waiting === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    e.waiting.hidden = hidden;
   }
 
   #jump() {
