@@ -171,6 +171,11 @@ enabled lane delivery. Payload flush precedes enqueue-journal flush and the `que
 answer; recovery rechecks current authority and resumes journal FIFO, not file order.
 Unknown evidence holds; positive account/incarnation revocation drops through the journal.
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
+After a durable Delivered record, its protected body is collected; terminal metadata
+still answers queries and retries. Restart also collects proven orphans and
+authenticated Delivered leftovers, never mailbox-owned or recoverable pending bodies.
+Uncertain or damaged history holds collection; unreconciled typed history retains
+unmatched bodies too, since an unauthenticated UUID cannot prove a blob is orphaned.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
 Recovery supplies no receiver capability: recovered agent urgent must pass the existing lapse/demotion path.
 Startup dispatch waits until both app Stop checks pass, reply fences are installed and the host serves.

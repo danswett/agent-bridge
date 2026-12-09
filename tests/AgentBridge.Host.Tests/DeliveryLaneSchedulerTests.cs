@@ -1120,7 +1120,10 @@ public sealed partial class DeliveryLaneSchedulerTests
             var fact = Assert.Single(original.Records, r => r.State == "priority");
             var handoff = Assert.Single(original.Records, r => r.State == "handoff") with { PriorityReason = "damaged" };
             using var restarted = new Fake([enqueue, fact, handoff, enqueue], dispatch: true);
-            restarted.Scheduler.Restore(new DeliveryQueueStore(folder).ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.True(store.Save(saved));
+            var payloads = new DeliveryQueueStore(folder).ReadAll(Assert.Fail);
+            Assert.Equal(saved, Assert.Single(payloads));
+            restarted.Scheduler.Restore(payloads, _ => (() => true, () => false));
             Assert.Empty(restarted.Scheduler.PendingTargets());
             Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
             Assert.Equal(LaneResult.Waiting, await restarted.Next());

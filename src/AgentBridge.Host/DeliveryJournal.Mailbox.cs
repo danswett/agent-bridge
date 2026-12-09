@@ -175,8 +175,13 @@ public sealed partial class DeliveryJournal
     {
         lock (gate)
         {
-            var known = latest.Values.Select(r => r.Header.Id).Concat(terminals.Keys).ToHashSet(StringComparer.Ordinal);
-            return ids.Where(id => mailboxDamaged || Mailed(id.ToString("D"), "", true) || known.Contains(id.ToString("D"))).ToHashSet();
+            var records = latest.Values.ToArray();
+            var known = records.Select(r => r.Header.Id).Concat(terminals.Keys).ToHashSet(StringComparer.Ordinal);
+            // Until a replayed body is authenticated, even its UUID may be damaged: an unmatched blob is not a proven orphan.
+            var unreconciled = records.Any(r => replayed.Contains((r.Session, r.Header.Id)) &&
+                !terminals.ContainsKey(r.Header.Id) && (r.Header.N != 0 || unverified.Contains((r.Session, r.Header.Id))));
+            if (unreconciled) { log("delivery payload collection held: typed history cannot be reconciled"); }
+            return ids.Where(id => unreconciled || mailboxDamaged || Mailed(id.ToString("D"), "", true) || known.Contains(id.ToString("D"))).ToHashSet();
         }
     }
 
