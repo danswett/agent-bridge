@@ -231,6 +231,15 @@ journal fault: an offer is refused before its payload is saved, the lane is not 
 rejected record named is uncounted, so the 1 GiB disk floor bounds it. The person's `inbox` repair
 verb is wired with the person gate.
 
+**Torn tail (#6403).** Power loss, a full disk or an interrupted write can leave the journal's
+last append without its newline. Append flushes only after the newline and nothing is acknowledged
+before that, so on open the host drops just the bytes after the last newline (logged with their
+count), only after every complete line has parsed and replayed, and keeps every complete record; a
+cut terminal after a handoff replays as unconfirmed, never as dropped or delivered. A complete line
+that does not parse or that replay refuses, or an unterminated tail longer than one record (64 KiB),
+still refuses the open and leaves the file as found; MAC and batch damage keep the handling above. A
+tail found while running still refuses further appends for that run.
+
 ## 3. The read path
 
 Two doors, one host operation:
