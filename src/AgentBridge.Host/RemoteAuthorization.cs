@@ -82,6 +82,19 @@ public sealed class RemoteAuthorization : IDisposable
     public bool IsPinnedPerson(SecureChannel channel) =>
         Enabled && Allows(channel) && leases.TryGetValue(channel, out var lease) && lease.Role == TrustedPeerStore.Person;
 
+    // Who may set a display title over the relay. Pins are off unless permissions.trustedPeers
+    // turns them on, and pinning has no app path, so gating on IsPinnedPerson alone refused every
+    // rename from the owner's own phone (#6361). With pins off, the relay's listing of the device
+    // decides, as in HostEnrollment: a person app of this account (the relay's person kinds), never
+    // a host, so another machine or the fleet tools on it cannot rename. That kind is the one the
+    // device signed in with, and the relay holds it to the device's key; it is not a boundary against
+    // a hostile client on the account, which with pins off may already reply, launch and stop.
+    // Pins are that boundary (Phase 2, #6381). Agents here use the local pipe, which refuses them.
+    bool MayRename(SecureChannel channel) => Enabled ? IsPinnedPerson(channel)
+        : channel.Relay.Presence.Any(p => p.Id == channel.PeerId && RelayPersonKinds.Contains(p.Kind));
+
+    static readonly HashSet<string> RelayPersonKinds = ["app", "pwa", "phone"];
+
     public bool PersonKey(string? publicKey) => !Enabled ||
         (publicKey is not null && Store.FindEncoded(publicKey, StoreAccount())?.Role == TrustedPeerStore.Person);
 
@@ -89,8 +102,12 @@ public sealed class RemoteAuthorization : IDisposable
 
     public Func<SecureChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, AgentAuditLog? launchAudit = null) => async (channel, op, data) =>
     {
-        if (op == DisplayTitles.Op && !IsPinnedPerson(channel))
-        { throw new InvalidOperationException("setting a display title requires a current person pin"); }
+        if (op == DisplayTitles.Op && !MayRename(channel))
+        {
+            throw new InvalidOperationException(Enabled
+                ? "This machine takes renames only from a device pinned to it as yours, and this one isn't (or its pin has expired). Rename the session in Slipgates on that machine instead."
+                : "Only your Slipgates app on a phone, browser or computer can rename a session. Rename it there instead.");
+        }
         if (op == SessionWindows.Show && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
         // The person's inbox verbs (#5970): a current person pin only, whatever the role sets say or whether pins are enforced.
