@@ -66,8 +66,8 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
 
     public void Dispose() { lane.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
 
-    SessionService Service(Func<string?>? account = null) => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
-    { PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), new ReadOnlyGate(new G5(() => g5), readOnly), time) };
+    SessionService Service(Func<string?>? account = null, SessionDrivers? drivers = null) => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
+    { Drivers = drivers, PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), new ReadOnlyGate(new G5(() => g5), readOnly), time) };
 
     static Task<object?> Reply(SessionService service, string peer, object data, ReplyIntent intent = ReplyIntent.Steer) =>
         service.HandleAsync(new Channel(peer), Ops.SessionReply, JsonSerializer.SerializeToElement(data), null, null, replyIntent: () => intent);
@@ -170,7 +170,8 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         var service = Service();
         var request = Guid.NewGuid().ToString("D");
         freeDisk = 0;
-        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
+        var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" }));
+        Assert.Equal((AnswerOutcome.Refused, "lowDisk"), (first.Outcome, first.Reason));
         freeDisk = 2L << 30;
 
         var retry = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" }));
@@ -180,6 +181,21 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         Assert.DoesNotContain("lowDisk", Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "different" })).Reason!);
         Assert.Empty(Mail());
         Assert.Empty(replier.Typed);
+    }
+
+    // A retry answered from mail filed before a restart sent nothing new: an agent that drove the session since keeps it.
+    [Fact]
+    public async Task A_mailbox_retry_after_a_restart_does_not_take_the_session_back_from_an_agent()
+    {
+        var data = new { id = S, request = Guid.NewGuid().ToString("D"), text = "please rebase" };
+        var first = Assert.IsType<ReplyResult>(await Reply(Service(), "phone", data));
+        lane.Dispose();
+        lane = Lane();
+        var drivers = new SessionDrivers();
+        drivers.For(S).ArmDriver(SessionDrivers.Agent, time.GetUtcNow(), "agent:other/x");
+
+        Assert.Equal(first, await Reply(Service(drivers: drivers), "phone", data));
+        Assert.Equal(DriverKind.Agent, drivers.Shown(S).Kind);
     }
 
     [Fact]

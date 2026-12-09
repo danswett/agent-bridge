@@ -47,6 +47,7 @@ the first retry after 24 hours is routed again. After a restart a wired lane loa
 UUID, so a retry of mail filed earlier is never typed, even with the mailbox since turned off or no reader proven yet;
 if it cannot load the journal, every reply is refused and nothing is typed.
 With lane delivery off nothing is opened, so that retry keeps the typed path; this is left for #5865 activation.
+The host does not file person replies yet: the mailbox reader still checks owner mail against a Lite grant, so #5865 wires it.
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.

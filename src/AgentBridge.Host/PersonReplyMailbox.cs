@@ -24,20 +24,23 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
     // Outermost, and guards routes: concurrent repeats cannot both file and type a UUID.
     readonly object claim = new();
 
-    internal ReplyResult? Offer(ReplyRequest request, string peer)
+    // repeat: answered from the lane's history (this run's or one before a restart), so nothing new was filed or typed.
+    internal ReplyResult? Offer(ReplyRequest request, string peer, out bool repeat)
     {
+        repeat = false;
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return null; }
         lock (claim)
         {
-            try { return Claim(request, id, peer); }
+            try { return Claim(request, id, peer, out repeat); }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException or
                 System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException)
             { return new(AnswerOutcome.Refused, "the delivery journal or mailbox store is unavailable; nothing was typed"); }
         }
     }
 
-    ReplyResult? Claim(ReplyRequest request, Guid id, string peer)
+    ReplyResult? Claim(ReplyRequest request, Guid id, string peer, out bool repeat)
     {
+        repeat = false;
         var now = time.GetUtcNow();
         foreach (var old in routes.Where(r => !r.Value.Mailed && now - r.Value.At > RouteFor).ToArray()) { routes.Remove(old.Key); }
         // A cold lane (after a restart) has not loaded its journal yet: load it first, so mail filed before the restart is
@@ -50,7 +53,7 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         if (person && lane.Status(id, request.Id, sender) is { } known &&
             lane.SameBody(id, DeliveryEnvelope.NormalizeBody(request.Text ?? "")) &&
             (!lane.Mailed(id) || lane.SameAccount(id, account())))
-        { return Map(known, lane.Mailed(id)); }
+        { repeat = true; return Map(known, lane.Mailed(id)); }
         // A UUID the lane holds, or was offered, is never typed as well, whoever repeats it.
         if (lane.Holds(id) || routes.TryGetValue(id, out var route) && route.Mailed)
         { return new(AnswerOutcome.Refused, "the request belongs to another sender, target or authorization; check the original reply before sending again"); }
@@ -72,7 +75,7 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
             source.GetForDelivery(request.Id) is { ProcessId: { } still } && still == pid;
         Route(id, mailed: true);
         var offered = lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable);
-        return Map(offered, lane.Mailed(id));
+        return Map(offered, lane.Mailed(id), fresh: true);
     }
 
     ReplyResult? Route(Guid id, bool mailed)
@@ -83,11 +86,13 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
 
     // Filed mail answers unconfirmed until the session reads it; a read is its delivery record. Words the lane queued to type
     // instead (the route turned typed under its lock) carry no mailboxed stage.
-    static ReplyResult Map(DeliveryOfferStatus status, bool mailed) => status.State switch
+    static ReplyResult Map(DeliveryOfferStatus status, bool mailed, bool fresh = false) => status.State switch
     {
         DeliveryOfferState.Delivered => new(AnswerOutcome.Delivered, status.Reason),
         DeliveryOfferState.Pending or DeliveryOfferState.Queued => new(AnswerOutcome.Unconfirmed, status.Reason) { Stage = mailed ? ReplyStage.Mailboxed : null },
         DeliveryOfferState.Unconfirmed => new(AnswerOutcome.Unconfirmed, status.Reason) { Stage = ReplyStage.Typed },
-        _ => new(AnswerOutcome.Refused, status.Reason),
+        // As LiteDeliver: a fresh refusal's code (lowDisk, storeFull) is what the person can act on; the journal's answer to a
+        // retry already carries the saved code as its reason.
+        _ => new(AnswerOutcome.Refused, fresh ? status.Code ?? status.Reason : status.Reason),
     };
 }

@@ -1195,7 +1195,7 @@ They never confirm delivery or authorize another typing attempt.
 | `queued` | Copilot's queued screen hint was seen, but the matching transcript record is still missing | `recorded` or `delivered` |
 | `mailboxed` | Nothing was typed: the reply was filed as `owner` mail for the session's proven reader ([doorbell mailbox](../design/doorbell-mailbox-delivery.md), Q1) and is unread | `delivered` once the session reads it; `refused` if it is dropped |
 
-A person's reply (the app, the host CLI or a current person pin) with no attachments or clear is filed
+Once hosts wire it (#5865; none do yet), a person's reply (the app, the host CLI or a current person pin) with no attachments or clear is filed
 this way only where the lane would not type it: the mailbox is chosen, or the shared store refuses (`refused`).
 Its `delivered` is the session's committed read. A repeat from the same device with the same words answers from the
 mailbox; a repeat with other words or from anyone else is `refused`, and none is typed. Where lane delivery is wired but
