@@ -456,6 +456,13 @@ No enforce-flag, kill-switch, repository-setting, variable or credential changes
 
 ## Rollback
 
+Device-roster removal evidence is kept outside the legacy stored `entries` list.
+A previous relay cannot reconstruct that account's dependent removal, so refuses writes
+without losing evidence; in `enforce` it fails closed as unavailable, even after restart.
+Accounts without that evidence remain compatible; observe-mode transport remains observe.
+Automatic and manual rollback preserve data, not affected-account roster availability.
+Recovery is a roll-forward to an evidence-aware image, never deleting evidence or resetting mode.
+
 - **Failed production smoke:** automatically restore the validated pre-rollout latest-ready digest; RelaySmoke checks its restored version
   and enabled `relay.slipgates.com`. The run stays failed. Inspect errors/summary; failed rollback/recovery smoke needs SRE.
   No recursive rollback, timed bake or device-reconnection monitoring ([issue 577](https://github.com/danswett/agent-bridge/issues/577)).

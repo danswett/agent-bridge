@@ -570,11 +570,37 @@ Both messages are text frames from an admitted device of any kind, counted again
 ```
 
 * One append carries 1 to 16 entries, offered in the order given (a parent before its child). Anything else is `{"error":"bad-request"}`; a store that could not be reached is `{"error":"unavailable"}` and nothing was kept.
+  A canonical `roster-append` text frame (starting with `{"t":"roster-append"`) has a separate
+  108 KiB envelope limit, so a maximum-size removal and its four ancestors fit together.
+  Binary frames and other control messages keep their existing limits; exceeding a message's
+  limit closes the connection with `frame-too-large`.
 * The first entry kept for an account must be a genesis whose `account` is the account's id; its `generation` then fixes the log. Any other first entry is refused `genesis`, a genesis for another account `account`.
 * An entry that does not parse is refused with its parse code and an empty `hash`. Accepted and quarantined entries are kept; refused and duplicate ones are not.
 * An entry over a signer's budget or a cap is refused for now. A later removal in the same append that needs it as evidence (§3.3) brings it in: it is kept, ahead of the removal, and its result becomes `accepted` with reason `evidence`. So send such ancestors and the removal in one append, parent first.
 * `roster-get` is `{"error":"unavailable"}` too when the store cannot be reached. A stored log that does not decode or rebuild is never added to: an append says `unavailable`. So does an append that finds more than four others waiting on the account, and a request while the connection already has two roster requests running. Offering only entries already kept answers `duplicate` without replaying the log.
-* The log is bounded at 224 KiB stored; an append that would pass it is refused `cap`.
+* The log stays bounded at 224 KiB (229,376 bytes) stored. Ordinary entries stop at
+  116 KiB stored (`cap`), reserving space for one maximum-size removal and up to four
+  unstored ancestors, each at most 8 KiB fixed content, sent before it in the same append.
+  The fixed-content reserve is 46 KiB + 4 x 8 KiB = 78 KiB; base64url expansion and escaped
+  wrapper JSON raise the stored reserve to 108 KiB, including 4 KiB of encoding overhead.
+  A valid removal requiring more than four unstored ancestors, or any larger ancestor, is
+  refused `removal-ancestry`, never truncated. Only ancestors needed by an accepted removal
+  enter the reserve, under the target/subtree, keep and signer limits of §3.3.
+  Their results become `accepted` with reason `evidence`. On the relay they remain
+  evidence-only across replay and restart, not ordinary grants. Removals can use the full
+  hard cap; once that reserve is spent, a removal exceeding 224 KiB is still refused `cap`.
+  Each entry is judged separately: a refused ordinary entry does not roll back an accepted
+  removal in that append. If a refused entry succeeds on retry, all its refused result slots
+  are updated and later children use its stored copy, not a second copy as unstored evidence.
+* Evidence wrappers are stored separately from the legacy `entries` list, with the index of
+  the removal before which each must replay. `roster-get` restores the complete dependency
+  order; clients still verify signed entries themselves, without relay evidence markers.
+  Old relays can decode the unchanged V1 envelope, but cannot reconstruct a removal whose
+  evidence parents are outside `entries`: they refuse any write rather than strip evidence.
+  For affected accounts in `enforce`, an old relay latches enforce before reconstruction fails
+  and returns `Unavailable`, including after restart; record/message admission also refuses.
+  Observe mode remains observe. Roll forward to an evidence-aware relay to restore affected
+  roster availability; do not delete or rewrite evidence to make an older binary accept it.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
 
 ## Sealed record client operations
