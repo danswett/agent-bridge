@@ -218,6 +218,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   arriving, and an older page never joins it. A page that repeats another with different bytes,
   `at` or `pages`, or a whole record at the revision of a set still arriving, is a `conflict`; a
   retry of a committed revision is `stale`, like any record. `pages` is a memory bound, not a row ceiling.
+  Partial sets expire 60 seconds after their first page is received, without retries extending that
+  deadline. Reads, sweeps and later puts erase expired payloads but retain the revision watermark;
+  that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
   The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
   assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
   rather than show one page; the host publisher and reader assembly are #6129.

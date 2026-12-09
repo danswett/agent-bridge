@@ -1,3 +1,5 @@
+using System.Collections;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
@@ -13,9 +15,15 @@ public sealed class RegistryPageSetTests
     const string At = "2026-12-09T09:00:00Z";
     readonly SessionRegistry registry = new(new FakeTimeProvider(DateTimeOffset.Parse(At)));
 
-    static JsonElement Page(int seq, int page, int pages, int rows = 1, string at = At, string machine = "m", int first = 0, bool paged = true)
+    sealed class Clock : TimeProvider
     {
-        var record = new JsonObject { ["v"] = 1, ["machine"] = machine, ["epoch"] = "0123456789abcdef", ["seq"] = seq, ["at"] = at, ["truncated"] = false,
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.Parse(At);
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    static JsonElement Page(int seq, int page, int pages, int rows = 1, string at = At, string machine = "m", int first = 0, bool paged = true, string epoch = "0123456789abcdef")
+    {
+        var record = new JsonObject { ["v"] = 1, ["machine"] = machine, ["epoch"] = epoch, ["seq"] = seq, ["at"] = at, ["truncated"] = false,
             ["sessions"] = new JsonArray([.. Enumerable.Range(first, rows).Select(i => (JsonNode)new JsonObject
                 { ["id"] = i.ToString("x16"), ["node"] = "agent_bridge_" + i.ToString("x16"), ["state"] = "idle", ["since"] = at })]) };
         if (paged) { record["page"] = page; record["pages"] = pages; }
@@ -66,6 +74,62 @@ public sealed class RegistryPageSetTests
         Assert.Empty(Seqs());
         Assert.Null(registry.Put("a", "m", Page(5, 0, 2)));
         Assert.Null(registry.Put("a", "m", Page(5, 1, 2), out var committed));
+        Assert.Equal(2, committed);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Whole_records_older_than_a_staged_revision_are_stale(bool paged, bool newEpoch)
+    {
+        Assert.Null(registry.Put("a", "m", Page(4, 0, 1)));
+        Assert.Null(registry.Put("a", "m", Page(6, 0, 2, at: "2026-12-09T09:00:02Z")));
+        Assert.Equal("stale", registry.Put("a", "m", Page(5, 0, 1, at: "2026-12-09T09:00:01Z",
+            paged: paged, epoch: newEpoch ? "fedcba9876543210" : "0123456789abcdef"), out var committed));
+        Assert.Equal(0, committed);
+        Assert.Equal([4], Seqs());
+        Assert.Null(registry.Put("a", "m", Page(6, 1, 2, at: "2026-12-09T09:00:02Z")));
+        Assert.Equal([6, 6], Seqs());
+    }
+
+    [Theory]
+    [InlineData("read", false)]
+    [InlineData("read", true)]
+    [InlineData("sweep", false)]
+    [InlineData("sweep", true)]
+    [InlineData("mark", false)]
+    [InlineData("mark", true)]
+    [InlineData("put", false)]
+    [InlineData("put", true)]
+    public void Expired_partial_payloads_are_erased_without_losing_the_staged_watermark(string trigger, bool hasCommitted)
+    {
+        var clock = new Clock();
+        var store = new SessionRegistry(clock);
+        var staged = (IDictionary)typeof(SessionRegistry).GetField("staged", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(store)!;
+        string?[] Retained()
+        {
+            var entry = Assert.Single(staged.Values.Cast<object>());
+            return (string?[])entry.GetType().GetProperty("Pages")!.GetValue(entry)!;
+        }
+        if (hasCommitted) { Assert.Null(store.Put("a", "m", Page(4, 0, 1))); }
+        Assert.Null(store.Put("a", "m", Page(6, 0, 2)));
+        clock.Now += TimeSpan.FromSeconds(60);
+        store.Read("a");
+        Assert.NotNull(Retained()[0]);
+        Assert.Null(store.Put("a", "m", Page(6, 0, 2)));
+        clock.Now += TimeSpan.FromSeconds(1);
+        if (trigger == "read") { store.Read("a"); }
+        else if (trigger == "sweep") { store.Expired(); }
+        else if (trigger == "mark") { Assert.Equal(hasCommitted, store.MarkExpired("a", "m")); }
+        else { Assert.Equal("stale", store.Put("a", "m", Page(6, 1, 2))); }
+        Assert.All(Retained(), payload => Assert.Null(payload));
+        clock.Now = DateTimeOffset.Parse(At);
+        Assert.Equal("stale", store.Put("a", "m", Page(6, 1, 2)));
+        Assert.Equal("stale", store.Put("a", "m", Page(5, 0, 1)));
+        Assert.Null(store.Put("a", "m", Page(7, 0, 2)));
+        Assert.Null(store.Put("a", "m", Page(7, 1, 2), out var committed));
         Assert.Equal(2, committed);
     }
 

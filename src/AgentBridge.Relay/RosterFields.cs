@@ -139,10 +139,26 @@ public sealed class SessionRegistry(TimeProvider time)
 {
     sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string[] Pages, bool Truncated, bool Announced = false, bool Erased = false);
     // A page set still arriving: never read, and abandoned for any newer revision.
-    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, string?[] Pages, bool Truncated);
+    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string?[] Pages, bool Truncated, bool Erased = false);
     static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
     readonly Dictionary<(string Account, string Machine), Staged> staged = new();
+
+    void EraseExpiredStaging((string Account, string Machine) key, DateTimeOffset now)
+    {
+        if (staged.TryGetValue(key, out var s) && !s.Erased && now - s.ReceivedAt > RosterFields.HeartbeatWindow)
+        {
+            staged[key] = s with { Pages = new string?[s.Pages.Length], Erased = true };
+        }
+    }
+
+    void EraseExpiredStaging(DateTimeOffset now, string? account = null)
+    {
+        lock (staged)
+        {
+            foreach (var key in staged.Keys.Where(k => account is null || k.Account == account).ToArray()) { EraseExpiredStaging(key, now); }
+        }
+    }
 
     // Within an epoch a record must rise; a new epoch (a restarted host) must be later.
     static bool Newer(string epoch, long seq, DateTimeOffset at, string oldEpoch, long oldSeq, DateTimeOffset oldAt) =>
@@ -165,15 +181,22 @@ public sealed class SessionRegistry(TimeProvider time)
         // Staging and commit share one short lock, so a page cannot join a set that a newer revision replaced.
         lock (staged)
         {
+            var now = time.GetUtcNow();
+            EraseExpiredStaging(key, now);
             if (held.TryGetValue(key, out var old) && !Newer(epoch, seq, at, old.Epoch, old.Seq, old.At)) { return "stale"; }
             string[] set = [json];
             // A whole record cannot share a revision with a set still arriving.
-            if (pages == 1 && staged.TryGetValue(key, out var arriving) && arriving.Epoch == epoch && arriving.Seq == seq) { return "conflict"; }
+            if (staged.TryGetValue(key, out var arriving))
+            {
+                if (pages == 1 && arriving.Epoch == epoch && arriving.Seq == seq) { return "conflict"; }
+                if (!Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
+                    && (arriving.Erased || arriving.Epoch != epoch || arriving.Seq != seq)) { return "stale"; }
+            }
             if (pages > 1)
             {
-                if (!staged.TryGetValue(key, out var s) || Newer(epoch, seq, at, s.Epoch, s.Seq, s.At)) { s = new(epoch, seq, at, new string?[pages], false); }
-                else if (s.Epoch != epoch || s.Seq != seq) { return "stale"; }
-                else if (s.At != at || s.Pages.Length != pages || s.Pages[page] is { } prior && prior != json) { return "conflict"; }
+                var s = arriving is null || Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
+                    ? new Staged(epoch, seq, at, now, new string?[pages], false) : arriving;
+                if (s.At != at || s.Pages.Length != pages || s.Pages[page] is { } prior && prior != json) { return "conflict"; }
                 s.Pages[page] = json;
                 staged[key] = s = s with { Truncated = s.Truncated || truncated };
                 if (s.Pages.Contains(null)) { return null; }
@@ -196,11 +219,12 @@ public sealed class SessionRegistry(TimeProvider time)
         return held.TryRemove((account, machine), out var old) && !old.Announced;
     }
 
-    // Machines whose record has gone a minute without a new snapshot and was not yet announced. Read
-    // only: the caller marks each under its own account's gate, where a newer put wins.
+    // Machines whose record has gone a minute without a new snapshot and was not yet announced.
+    // The caller marks each under its own account's gate, where a newer put wins.
     public List<(string Account, string Machine)> Expired()
     {
         var now = time.GetUtcNow();
+        EraseExpiredStaging(now);
         return [.. held.Where(h => !h.Value.Announced && (h.Value.Erased || now - h.Value.ReceivedAt > RosterFields.HeartbeatWindow)).Select(h => h.Key)];
     }
 
@@ -208,6 +232,7 @@ public sealed class SessionRegistry(TimeProvider time)
     public bool MarkExpired(string account, string machine)
     {
         var key = (account, machine);
+        lock (staged) { EraseExpiredStaging(key, time.GetUtcNow()); }
         return held.TryGetValue(key, out var h) && !h.Announced && (h.Erased || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow)
             && held.TryUpdate(key, h with { Announced = true, Erased = true, Pages = [ExpiredJson(h)] }, h);
     }
@@ -216,6 +241,7 @@ public sealed class SessionRegistry(TimeProvider time)
     public List<(string Machine, string Json, DateTimeOffset LastSeen, bool Fresh)> Read(string account)
     {
         var now = time.GetUtcNow();
+        EraseExpiredStaging(now, account);
         return [.. held.Where(h => h.Key.Account == account)
             .SelectMany(h =>
             {
