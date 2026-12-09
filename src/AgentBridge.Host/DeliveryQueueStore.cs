@@ -30,7 +30,8 @@ internal sealed class DeliveryQueueStore
     internal long ScratchDebt => TransactionScratch.Debt(folder);
     internal void CollectScratch(DeliveryJournal journal, Action<string> log)
     {
-        if (!journal.ScratchHistoryAvailable || journal.Uncertain) { return; }
+        if (!TransactionScratch.Quarantine(folder, log, !journal.ScratchHistoryAvailable) ||
+            journal.Uncertain || journal.UnauthenticatedHistory) { return; }
         TransactionScratch.Collect(folder, target => target.EndsWith(".bin", StringComparison.Ordinal) &&
             Guid.TryParseExact(target[..^4], "N", out var id) && !journal.Routed(id), log);
     }

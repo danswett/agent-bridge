@@ -226,8 +226,11 @@ Queue and index debt also counts against mailbox admission. An oversized index
 is not staged; its logged failure leaves the journal authoritative.
 Startup collects only recognized legacy UUID-suffixed or new owned scratch, never final
 payloads, unrelated files, links or active transactions. Queue collection additionally needs
-present, replayed, certain journal history proving the UUID is unreferenced; damage keeps it.
-Missing or uncertain history also preserves pending payloads. Metadata caches are disposable;
+present, replayed, certain journal history proving the UUID is unreferenced; damage or any
+legacy body-bound record (whose MAC replay cannot check) keeps scratch and pending payloads.
+Missing history durably holds queue scratch (renamed unrecognized, still-charged `*.held.tmp`;
+a mark keeps collection off and retries until every rename lands) and pending markers (a `*.held`
+beside each exempts the UUID, even when renewed); uncertain history keeps payloads. Metadata caches are disposable;
 marker/provenance collection follows a successful canonical-state read (including absent
 uncommitted metadata on a first write). Failed cleanup remains
 charged and can refuse another transaction, rather than silently growing disk usage.

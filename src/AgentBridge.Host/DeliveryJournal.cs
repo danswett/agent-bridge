@@ -35,6 +35,8 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HashSet<(string, string)> unverified = [];
     internal bool Uncertain { get; private set; }
     internal bool ScratchHistoryAvailable { get; private set; }
+    // Replay cannot check a body-bound MAC, so such a record's UUID may be damaged and cannot prove another unreferenced.
+    internal bool UnauthenticatedHistory { get; private set; }
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
@@ -70,6 +72,7 @@ public sealed partial class DeliveryJournal : IDisposable
         foreach (var r in records)
         {
             if (r.Mailbox is not null) { ReplayMailbox(r); continue; }
+            UnauthenticatedHistory |= r.Header.N != 0;
             RememberTerminal(r);
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }

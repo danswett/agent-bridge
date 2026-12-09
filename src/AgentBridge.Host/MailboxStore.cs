@@ -58,8 +58,17 @@ internal sealed partial class MailboxStore
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
         // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
         // blob; one a rejected record named is uncounted, so the disk floor bounds it). An uncertain journal cannot tell.
-        foreach (var marker in !journal.ScratchHistoryAvailable || journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
-        { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id)) { remove(id); } Forget(marker); }
+        // Missing history writes a permanent hold beside each marker, so a journal recreated by a later append never sweeps
+        // its body, even under a busy or renewed marker; unverifiable legacy records cannot prove a UUID unreferenced (#6461 review).
+        foreach (var marker in journal.ScratchHistoryAvailable ? [] : Directory.EnumerateFiles(indexFolder, "*.pending").ToArray())
+        {
+            try { using (File.Open(Path.ChangeExtension(marker, ".held"), FileMode.OpenOrCreate)) { } }
+            catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log("mailbox pending marker quarantine deferred"); }
+        }
+        foreach (var marker in !journal.ScratchHistoryAvailable || journal.Uncertain || journal.UnauthenticatedHistory ? []
+            : Directory.EnumerateFiles(indexFolder, "*.pending"))
+        { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id) &&
+            !File.Exists(Path.ChangeExtension(marker, ".held"))) { remove(id); } Forget(marker); }
         var entries = journal.Mailbox();
         trimmed.UnionWith(entries.Where(e => e.State != "mailboxed" && !exists(e.Id)).Select(e => e.Id));
         foreach (var session in entries.Select(e => e.Accepted.Session).Distinct().Where(s => SessionId.IsMatch(s)))

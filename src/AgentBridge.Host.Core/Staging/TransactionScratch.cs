@@ -74,6 +74,34 @@ internal static class TransactionScratch
         }
     }
 
+    // Scratch seen without history stays a possible body: a later unrelated append recreates the journal, which then
+    // cannot account for it (#6461 review). The renamed slot is unrecognized, so it stays charged and is never collected;
+    // a mark written first keeps collection off, retrying every start, until every rename has landed. True: collect.
+    internal static bool Quarantine(string folder, Action<string> log, bool historyMissing)
+    {
+        lock (Gate)
+        {
+            try
+            {
+                var mark = Path.Combine(folder, ".transactions", "quarantine");
+                if (!historyMissing && !File.Exists(mark)) { return true; }
+                using var ownership = Own(folder);
+                File.WriteAllBytes(mark, []);
+                var held = true;
+                foreach (var file in Directory.EnumerateFiles(folder, "*.tmp").Where(f => Target(Path.GetFileName(f)) is not null).ToArray())
+                {
+                    try { File.Move(file, file[..^4] + $".{Guid.NewGuid():N}.held.tmp"); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    { held = false; log("transaction scratch quarantine deferred; debt stays charged"); }
+                }
+                if (held) { File.Delete(mark); }
+                return held && !historyMissing;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { log("transaction scratch quarantine unavailable; debt stays charged"); return false; }
+        }
+    }
+
     static FileStream Own(string folder)
     {
         var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };

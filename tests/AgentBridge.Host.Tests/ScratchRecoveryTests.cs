@@ -70,7 +70,57 @@ public sealed class ScratchRecoveryTests : IDisposable
         Crash(Path.Combine(index, $"{item.Request:N}.pending"));
         _ = new MailboxStore(folder, journal, queue, _ => { });
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(body));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(history == "missing" ? Assert.Single(Directory.EnumerateFiles(Path.GetDirectoryName(scratch)!, "*.held.tmp")) : scratch));
+    }
+
+    [Fact]
+    public void Artifacts_seen_without_history_survive_a_later_restart_after_an_unrelated_append_recreates_the_journal()
+    {
+        var item = Item();
+        var queue = new DeliveryQueueStore(folder);
+        var body = Path.Combine(folder, "delivery-queue", $"{item.Request:N}.bin");
+        var scratch = Path.Combine(folder, "delivery-queue", $"{item.Request:N}.bin.stage.tmp");
+        Crash(body); Crash(scratch);
+        var pending = Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, "mailbox")), $"{item.Request:N}.pending"); Crash(pending);
+        List<byte[]> lines = [];
+        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            // A busy scratch or marker during the first start is still held, and every later start retries before collecting.
+            using (new FileStream(scratch, FileMode.Open, FileAccess.Read, FileShare.None))
+            using (new FileStream(pending, FileMode.Open, FileAccess.Read, FileShare.None)) { _ = new MailboxStore(folder, lost, queue, _ => { }); }
+            var unrelated = Item();
+            lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated));
+        }
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        _ = new MailboxStore(folder, recreated, queue, _ => { });
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(body));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(Assert.Single(Directory.EnumerateFiles(Path.GetDirectoryName(body)!, "*.tmp"))));
+        Assert.True(queue.ScratchDebt > 0);
+    }
+
+    [Fact]
+    public void Legacy_body_records_whose_mac_replay_cannot_verify_never_authorize_scratch_or_pending_collection()
+    {
+        var item = Item();
+        List<byte[]> lines = [];
+        using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            original.Write("s1", new("agent:sender", item.Request.ToString("D"), null, DateTimeOffset.UnixEpoch, "normal", 0),
+                "private words", DeliveryState.Enqueued);
+        }
+        var record = JsonSerializer.Deserialize<DeliveryJournalRecord>(lines[0], ProtocolJson.Options)!;
+        Assert.True(record.Header.N > 0);
+        // Replay holds no body to check this record's MAC against, so a damaged UUID replays.
+        var damaged = record with { Header = record.Header with { Id = Guid.NewGuid().ToString("D") } };
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, [damaged]);
+        var queue = new DeliveryQueueStore(folder);
+        var scratch = Path.Combine(folder, "delivery-queue", $"{item.Request:N}.bin.stage.tmp");
+        Crash(scratch); Crash(scratch[..^10]);
+        Crash(Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, "mailbox")), $"{item.Request:N}.pending"));
+        _ = new MailboxStore(folder, journal, queue, _ => { });
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(scratch));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(scratch[..^10]));
     }
 
     [Fact]
