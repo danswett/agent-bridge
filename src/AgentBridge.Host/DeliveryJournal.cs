@@ -36,15 +36,31 @@ public sealed partial class DeliveryJournal : IDisposable
     internal bool Uncertain { get; private set; }
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
-        : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time) =>
+        : this(diagnosticsFile, log, time, null, readOnly: false) { }
+
+    internal DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time, Action<byte[]>? appendRecord, bool readOnly)
+        : this(HostKey(diagnosticsFile), appendRecord ?? (b => Append(JournalFile(diagnosticsFile), b)), log,
+            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile, readOnly), time: time)
+    {
+        if (readOnly && tail.Torn != 0) { Dispose(); throw new InvalidDataException("Retired priority evidence has a torn tail."); }
         // Cut only after replay accepted every complete record: a replay refusal must leave the tail for review too.
         CutTornTail(JournalFile(diagnosticsFile), tail, log);
+    }
 
     // HostKey has already required Windows and made this folder private.
-    static IPriorityAnchor HeadAnchor(string diagnosticsFile) => OperatingSystem.IsWindows()
-        ? new DpapiPriorityAnchor(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.head"))
-        : throw new PlatformNotSupportedException("The priority head requires DPAPI.");
+    static IPriorityAnchor HeadAnchor(string diagnosticsFile, bool readOnly)
+    {
+        IPriorityAnchor anchor = OperatingSystem.IsWindows()
+            ? new DpapiPriorityAnchor(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.head"))
+            : throw new PlatformNotSupportedException("The priority head requires DPAPI.");
+        return readOnly ? new RetiredAnchor(anchor) : anchor;
+    }
+
+    sealed class RetiredAnchor(IPriorityAnchor anchor) : IPriorityAnchor
+    {
+        public byte[]? Load() => anchor.Load();
+        public void Store(byte[] head) => throw new IOException("Retired priority evidence cannot be resealed.");
+    }
 
     internal DeliveryJournal(byte[] key, Action<byte[]> append, Action<string> log,
         IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null,
@@ -58,6 +74,8 @@ public sealed partial class DeliveryJournal : IDisposable
         this.append = append;
         this.log = log;
         var records = (reservations ?? []).ToArray();
+        if (records.Any(r => r is null || r.Header is null || r.Header.Id is null || r.Header.From is null || r.Session is null))
+        { throw new InvalidDataException("Delivery journal record is incomplete."); }
         var stateCounts = new Dictionary<DeliveryState, int>();
         var invalidStates = 0;
         var unavailableBodies = 0;
@@ -316,7 +334,7 @@ public sealed partial class DeliveryJournal : IDisposable
     byte[] Mac(DeliveryJournalRecord record, string body) =>
         hmac.ComputeHash(StrictUtf8.GetBytes(JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
 
-    static void Append(string file, byte[] bytes)
+    internal static void Append(string file, byte[] bytes)
     {
         using var stream = new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
         if (stream.Length > 0)
