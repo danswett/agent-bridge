@@ -766,7 +766,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     [InlineData(false, false)]
     public async Task MCP_setup_requires_host_support_and_displays_its_structured_notice(bool supported, bool restart)
     {
-        if (supported) { host.Capabilities.Add(HostOps.AgentMcpSetupCapability); }
+        if (supported) { await WithMcpSupport(); }
         await ConnectedWith(FakeHost.StatusOf() with { Agents = Readiness("1.2.3") });
         host.On(HostOps.AgentsSetup, data =>
         {
@@ -787,12 +787,34 @@ public sealed partial class SettingsTests : IAsyncLifetime
         }
     }
 
+    async Task WithMcpSupport()
+    {
+        await Connected();
+        host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
+        connection.Reconnect();
+        await Wait.UntilAsync(() => settings.HostRunning && connection.Can(HostOps.AgentMcpSetupCapability), "MCP support");
+    }
+
+    [Theory]
+    [InlineData("copilot", false)]
+    [InlineData("agency", false)]
+    [InlineData("claude", false)]
+    [InlineData("codex", true)]
+    public void Migrated_rows_offer_MCP_setup_only_where_the_backend_supports_it(string agent, bool supported)
+    {
+        var row = new AgentReadinessRow(Agent(agent, agent, ReadinessState.Unknown, setup: HookSetupState.Completed)
+            with { HookMigrated = true }, canManage: true, canSetupMcp: true);
+        Assert.Equal(supported, row.ShowSetUpMcp);
+        Assert.Equal(supported, row.CanSetUpMcp);
+        Assert.Equal("Not tested yet", row.Status);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Completed_hooks_still_offer_explicit_MCP_setup_without_claiming_hook_failure(bool seen)
     {
-        host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
+        await WithMcpSupport();
         await WithAgents([Agent("claude", "Claude", ReadinessState.Unknown, setup: HookSetupState.Completed)
             with { LastHookHandledAt = seen ? Make.T0 : null }]);
         var row = Assert.Single(settings.Agents);

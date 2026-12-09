@@ -222,6 +222,27 @@ public sealed class StandaloneHooksTests : IDisposable
     }
 
     [Theory]
+    [InlineData("enabled_tools", "[]")]
+    [InlineData("disabled_tools", "[\"reply_to_agent_session\"]")]
+    [InlineData("startup_timeout_sec", "30")]
+    [InlineData("tool_timeout_sec", "120")]
+    public async Task Codex_MCP_customizations_are_refused_before_any_mutation(string field, string value)
+    {
+        var host = Path.Combine(root, "agent-bridge-host.exe");
+        File.WriteAllText(host, "native host fixture");
+        codex.McpConfig = Path.Combine(Homes.Codex, "config.toml");
+        Write(codex.McpConfig, $"[mcp_servers.agent-bridge]\n{field} = {value}\n");
+        codex.LegacyMcp(host);
+        codex.Mcp![field] = JsonNode.Parse(value);
+        var before = Listing();
+        var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("codex", "install", true));
+        Assert.False(result.Completed);
+        Assert.Contains("edited", result.Detail);
+        Assert.Equal(before, Listing());
+        Assert.DoesNotContain(codex.Calls, c => c[0] == "mcp" && c[1] is "add" or "remove");
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Codex_MCP_refusal_or_CLI_failure_is_not_completed_and_preserves_prior_config(bool foreign)
@@ -2047,9 +2068,9 @@ public sealed class StandaloneHooksTests : IDisposable
     {
         public string Root = "";
         public string? McpConfig;
-        JsonObject? mcp;
+        public JsonObject? Mcp;
         public bool FailMcpAdd;
-        public void LegacyMcp(string host) => mcp = new JsonObject { ["name"] = "agent-bridge", ["enabled"] = true,
+        public void LegacyMcp(string host) => Mcp = new JsonObject { ["name"] = "agent-bridge", ["enabled"] = true,
             ["transport"] = new JsonObject { ["type"] = "stdio", ["command"] = host, ["args"] = new JsonArray("mcp"),
                 ["env"] = null, ["env_vars"] = new JsonArray(), ["cwd"] = null } };
         public bool Present;
@@ -2066,9 +2087,21 @@ public sealed class StandaloneHooksTests : IDisposable
             Calls.Add(arguments.ToArray());
             if (arguments[0] == "mcp")
             {
+                if (arguments[1] == "get")
+                {
+                    var detail = Mcp!.DeepClone().AsObject();
+                    foreach (var field in new[] { "disabled_reason", "enabled_tools", "disabled_tools", "startup_timeout_sec", "tool_timeout_sec" })
+                        if (!detail.ContainsKey(field)) { detail[field] = null; }
+                    return new(true, false, 0, detail.ToJsonString());
+                }
                 if (arguments[1] == "list")
-                    return new(true, false, 0, (mcp == null ? new JsonArray() : new JsonArray(mcp.DeepClone())).ToJsonString());
-                if (arguments[1] == "remove") { mcp = null; return new(true, false, 0, ""); }
+                {
+                    var entry = Mcp?.DeepClone().AsObject();
+                    entry?.Remove("enabled_tools");
+                    entry?.Remove("disabled_tools");
+                    return new(true, false, 0, (entry == null ? new JsonArray() : new JsonArray(entry)).ToJsonString());
+                }
+                if (arguments[1] == "remove") { Mcp = null; return new(true, false, 0, ""); }
                 if (FailMcpAdd) { return new(true, false, 1, "private fixture output"); }
                 var env = new JsonObject();
                 for (var i = 3; i < arguments.Count && arguments[i] == "--env"; i += 2)
@@ -2077,7 +2110,7 @@ public sealed class StandaloneHooksTests : IDisposable
                     env[pair[0]] = pair[1];
                 }
                 if (File.Exists(McpConfig)) { Assert.Single(Directory.GetFiles(Path.GetDirectoryName(McpConfig!)!, "*.bak")); }
-                mcp = new JsonObject { ["name"] = "slipgates", ["enabled"] = true, ["transport"] = new JsonObject {
+                Mcp = new JsonObject { ["name"] = "slipgates", ["enabled"] = true, ["transport"] = new JsonObject {
                     ["type"] = "stdio", ["command"] = arguments[^2], ["args"] = new JsonArray("mcp"),
                     ["env"] = env, ["env_vars"] = new JsonArray(), ["cwd"] = null } };
                 File.AppendAllText(McpConfig!, "\n[mcp_servers.slipgates]\ncommand = \"fixture host\"\n");

@@ -217,7 +217,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 
    **Settings > Agents > Set up / Repair** registers the packaged .NET MCP server as
    `slipgates` in Copilot CLI (also Agency), Claude Code or Codex after your confirmation.
-   Healthy hook rows also offer **Set up MCP**. Setup backs up prior config privately,
+   Healthy standalone hook rows (also migrated Codex) offer **Set up MCP**. Setup backs up prior config privately,
    migrates an exact or previously owned `agent-bridge` entry, and shows its config/backup notice.
    Repair leaves an already-correct registration unchanged; foreign/edited entries are refused.
    Without an approved registration route for your test build,

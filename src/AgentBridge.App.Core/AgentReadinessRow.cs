@@ -109,7 +109,7 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     public bool CanSetUp => canManage && ShowSetUp;
     public string SetUpName => $"{SetUpVerb ?? "Set up"} {Label}";
     public string SetUpId => $"SetUpAgent_{Id}";
-    public bool ShowSetUpMcp => canSetupMcp && Installed && !Blocked && Setup == HookSetup.Completed && SetUpVerb is null;
+    public bool ShowSetUpMcp => canSetupMcp && (!agent.HookMigrated || Id == "codex") && Installed && !Blocked && Setup == HookSetup.Completed && SetUpVerb is null;
     public bool CanSetUpMcp => canManage && ShowSetUpMcp;
     public string SetUpMcpName => $"Set up MCP for {Label}";
     public string SetUpMcpId => $"SetUpMcpAgent_{Id}";

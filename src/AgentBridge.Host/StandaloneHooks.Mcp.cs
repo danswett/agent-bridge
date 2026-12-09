@@ -50,6 +50,16 @@ public sealed partial class StandaloneHooks
         var entries = Directory.Exists(homes.Codex) ? await Entries(ct) : [];
         if (entries.Length > 1) { throw new InvalidOperationException("Both MCP names exist in Codex; inspect them before setup."); }
         var current = entries.SingleOrDefault();
+        if (current != null)
+        {
+            // Inventory omits tool restrictions; get must prove add will not discard custom settings.
+            var detail = JsonNode.Parse(await RunCodexAsync(executable, ["mcp", "get", (string)current["name"]!, "--json"], ct));
+            var expected = new JsonObject { ["name"] = current["name"]!.DeepClone(), ["enabled"] = true,
+                ["transport"] = current["transport"]?.DeepClone(), ["disabled_reason"] = null, ["enabled_tools"] = null,
+                ["disabled_tools"] = null, ["startup_timeout_sec"] = null, ["tool_timeout_sec"] = null };
+            if (!JsonNode.DeepEquals(detail, expected))
+                throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made.");
+        }
         var manual = transport.DeepClone();
         manual["env"] = null;
         if (current != null && (current["transport"] is not JsonObject || (bool?)current["enabled"] != true
