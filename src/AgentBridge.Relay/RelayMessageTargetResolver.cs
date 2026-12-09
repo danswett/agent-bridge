@@ -50,6 +50,10 @@ public sealed class RelayMessageTargetResolver
         (this.roster, this.log, this.time, this.keys, this.trusted) = (roster, log, time, keys, trusted);
     }
 
+    // A key-bound resolver refuses any put without a positive pinned key version; callers check this before
+    // reading storage, so an omitted pin is bad-request rather than a stored receipt or storage error.
+    public bool RequiresKeyVersion => keys is not null;
+
     public Task<RelayMessageTargetResolution> ResolveAsync(string account, string? requestedAccount,
         string? host, string? session, CancellationToken ct = default) =>
         ResolveAsync(account, requestedAccount, host, session, null, ct);

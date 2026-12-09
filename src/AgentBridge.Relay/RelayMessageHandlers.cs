@@ -56,11 +56,14 @@ public sealed class RelayMessageHandlers(RelayMessageQueue queue, IRelayMessageP
                     // The resolver's session rule runs before the queue read, so a malformed session never reads storage.
                     if (targets is not null && (NotText(message, "account") || !RelayMessageTargetResolver.IsSession(session)))
                     { throw new RelayQueueException("bad-request"); }
-                    // A key-bound resolver needs the sender's exact pinned target key version; a malformed pin never reads storage.
+                    // A key-bound resolver needs the sender's exact pinned target key version; a malformed or
+                    // omitted pin never reads storage, not even the retry-receipt lookup below.
                     long? keyVersion = targets is not null && message.TryGetProperty("keyVersion", out var pin)
                         ? pin.ValueKind == JsonValueKind.Number && pin.TryGetInt64(out var pinned) && pinned > 0
                             ? pinned : throw new RelayQueueException("bad-request")
                         : null;
+                    if (keyVersion is null && targets is { RequiresKeyVersion: true })
+                    { throw new RelayQueueException("bad-request"); }
                     var offer = new RelayMessageQueue.Offer(request, peer.Device, principal,
                         session, Convert.FromBase64String(capsule));
                     var requested = Text(message, "account");

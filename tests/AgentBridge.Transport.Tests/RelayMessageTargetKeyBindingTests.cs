@@ -13,10 +13,11 @@ public class RelayMessageTargetKeyBindingTests
     static readonly string Host = World.Keys("H").Dh.Device, Sender = World.Keys("G").Dh.Device;
     readonly RosterVerifier before = Roster("H");
     readonly MemoryRosterStore keyStore = new(), queueStore = new();
+    readonly CountingStore queueReads;
     readonly Trusted trusted;
     readonly RelayMessageTargetResolverTests.FakeRoster sessions = new(new RelayMessageTargetEntry("7", Host, "s1"));
 
-    public RelayMessageTargetKeyBindingTests() => trusted = new(before);
+    public RelayMessageTargetKeyBindingTests() => (trusted, queueReads) = (new(before), new(queueStore));
 
     // The account's trusted roster listing host H (same DH, so same host id) with `hostSign`'s signing key.
     static RosterVerifier Roster(string hostSign)
@@ -55,7 +56,7 @@ public class RelayMessageTargetKeyBindingTests
             ["principal"] = "principal", ["capsule"] = "AQID"
         };
         if (keyVersion is not null) { put["keyVersion"] = keyVersion; }
-        await new RelayMessageHandlers(new RelayMessageQueue(queueStore, NullLogger<RelayMessageQueue>.Instance), peer,
+        await new RelayMessageHandlers(new RelayMessageQueue(queueReads, NullLogger<RelayMessageQueue>.Instance), peer,
             NullLogger<RelayMessageHandlers>.Instance, targets: Resolver()).HandleAsync(JsonSerializer.SerializeToElement(put));
         return Assert.Single(peer.Replies);
     }
@@ -129,7 +130,8 @@ public class RelayMessageTargetKeyBindingTests
     {
         await Keys().PublishAsync("7", Host, before, Record(1, "H"));
         Assert.Equal((null, "bad-request"), Outcome(await Put(Guid.NewGuid(), keyVersion)));
-        Assert.Equal((0, 0), (sessions.Reads, trusted.Reads));
+        // An omitted pin must refuse before the retry-receipt lookup too, so the queue store is never read.
+        Assert.Equal((0, 0, 0), (sessions.Reads, trusted.Reads, queueReads.Reads));
         Assert.Empty(queueStore.Names);
     }
 
@@ -151,6 +153,16 @@ public class RelayMessageTargetKeyBindingTests
             Reads++;
             return Fail is null ? Task.FromResult(Current) : Task.FromException<RosterVerifier?>(Fail);
         }
+    }
+
+    sealed class CountingStore(IRosterStore inner) : IRosterStore
+    {
+        public int Reads;
+        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
+        { Interlocked.Increment(ref Reads); return inner.ReadAsync(name, ct); }
+        public Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct) =>
+            inner.WriteAsync(name, body, etag, ct);
+        public Task<bool> DeleteAsync(string name, string etag, CancellationToken ct) => inner.DeleteAsync(name, etag, ct);
     }
 
     sealed class Peer(string device) : IRelayMessagePeer
