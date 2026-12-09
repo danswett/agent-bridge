@@ -21,7 +21,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TOKEN = 'abat1_contract';
 
 function matchesTools(actual, spec, shared = Boolean(process.env.SLIPGATES_MCP_COMMAND)) {
-  const expected = [...spec.tools];
+  const expected = spec.tools.filter((name) => !shared || name !== 'reply_to_agent_session');
   const authenticated = !spec.hostless && spec.host && spec.host.token !== false && !spec.host.helloError && Boolean(spec.host.principal ?? 'agent:test/1');
   if (shared && authenticated && actual.includes('send_to_agent_session')) expected.push('send_to_agent_session');
   assert.deepEqual([...actual].sort(), expected.sort());
@@ -45,6 +45,14 @@ test('the default Node listing still requires exactly the eight contract tools',
   matchesTools(spec.tools, spec, false);
   assert.throws(() => matchesTools([...spec.tools, 'send_to_agent_session'], spec, false));
   assert.throws(() => matchesTools(spec.tools.slice(1), spec, false));
+});
+
+test('shared listings exclude the retired reply tool even with sessions.reply', () => {
+  const spec = contract.cases.find((c) => c.tools?.includes('reply_to_agent_session'));
+  const tools = [...spec.tools.filter((name) => name !== 'reply_to_agent_session'), 'send_to_agent_session'];
+  matchesTools(tools, spec, true);
+  assert.throws(() => matchesTools([...tools, 'reply_to_agent_session'], spec, true));
+  assert.throws(() => matchesTools(tools.filter((name) => name !== 'read_agent_session'), spec, true));
 });
 
 // Ids named in the file ("$s", "$r") are replaced before use, in arguments and expectations alike.
@@ -326,6 +334,30 @@ function matchesStep(result, want, ops, where) {
   for (const prefix of want.noOps ?? []) assert.equal(ops.some((o) => o.op.startsWith(prefix)), false, `${where}: sent ${prefix}*`);
 }
 
+function stepExpectation(step, shared = Boolean(process.env.SLIPGATES_MCP_COMMAND)) {
+  return shared && step.tool === 'reply_to_agent_session'
+    ? { error: true, text: 'Unknown tool reply_to_agent_session.', out: '$absent', ops: [] }
+    : step.expect;
+}
+
+test('shared reply calls require an unknown-tool error and no host operations', () => {
+  const steps = contract.cases.flatMap((c) => c.steps ?? []).filter((step) => step.tool === 'reply_to_agent_session');
+  const result = { isError: true, content: [{ text: 'Unknown tool reply_to_agent_session.' }] };
+  for (const step of steps) {
+    const want = stepExpectation(step, true);
+    matchesStep(result, want, [], step.tool);
+    assert.throws(() => matchesStep({ ...result, isError: false }, want, [], step.tool));
+    assert.throws(() => matchesStep({ ...result, content: [{ text: 'not available' }] }, want, [], step.tool));
+    assert.throws(() => matchesStep({ ...result, structuredContent: { outcome: 'delivered' } }, want, [], step.tool));
+    for (const op of ['session.get', 'session.reply', 'agent.send']) {
+      assert.throws(() => matchesStep(result, want, [{ op }], step.tool));
+    }
+    assert.equal(stepExpectation(step, false), step.expect);
+  }
+  const read = { tool: 'read_agent_session', expect: { error: true } };
+  assert.equal(stepExpectation(read, true), read.expect);
+});
+
 for (const tool of ['launch_agent_session', 'end_agent_session']) {
   test(`${tool} contract rejects different returned and sent request ids`, () => {
     const step = contract.cases.flatMap((c) => c.steps ?? []).find((s) => s.tool === tool && s.expect.out?.request?.startsWith('$'));
@@ -357,7 +389,7 @@ for (const spec of contract.cases) {
         const where = `step ${i + 1} (${step.tool})`;
         const before = run.host?.seen.length ?? 0;
         const result = await callTool(run.client, { name: step.tool, arguments: ids(step.args) });
-        const want = ids(step.expect);
+        const want = ids(stepExpectation(step));
         const ops = run.host?.seen.slice(before) ?? [];
         matchesStep(result, want, ops, where);
       }
