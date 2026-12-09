@@ -1269,10 +1269,9 @@ filter language would misread, and every filter under 24,000 characters (Windows
 **Product shards (hosted activation).** `agent-bridge-quality product-test-shards --target FILE --shard I --of N` uses the existing
 `shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
 a next-free-worker queue (four hosted processes, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
-publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Each child
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
-whole process tree; a forced termination of the parent cannot run that cleanup. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
+whole process tree; a forced termination of the parent cannot run that cleanup. Each child publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
 **The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
 `TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
@@ -1470,7 +1469,7 @@ start within about a minute; a queue that grows is the signal to add runners or 
 
 `ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
 for `product-test-retry`, now called directly by `ci.yml`'s hosted ARM leg. Sharded legs
-still use the legacy helper; its script/tests remain for bounded deletion separately.
+use native `product-test-shards`; legacy source/tests remain for bounded deletion separately.
 The reader preserves counters, identities,
 backed xUnit diagnostics and `AllowEmpty` marker; `ProductTrxTests` uses synthetic
 adapter evidence only.
