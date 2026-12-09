@@ -14,6 +14,7 @@ static partial class CiPlan
     public const string Kind = "ci-plan";
     const string Plan = "plan";
     const string Gate = "quality-gate";
+    const string AppGate = "app-gate";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
@@ -50,8 +51,6 @@ static partial class CiPlan
     private static partial Regex ReadsSuites();
     [GeneratedRegex(@"^needs\.quality-gate\.result == 'success'$")]
     private static partial Regex GatePassed();
-    [GeneratedRegex(@"^needs\.quality-gate\.outputs\.app == 'success'$")]
-    private static partial Regex AppBuilt();
     const string AppResult = "${{ needs.app.result }}";
     // The waiver-adjusted form (#2454): the same result, read after the gate's waiver step, so a red Arm64 leg does not read as an unbuilt app.
     const string AppStepResult = "${{ steps.app.outputs.result }}";
@@ -131,6 +130,9 @@ static partial class CiPlan
             Add("ci.yml has no plan job");
             return problems;
         }
+        // A split packaging gate keeps PR checks and releases intact without putting packaging
+        // on main's required quality path. Consolidated workflows use the same checks below.
+        var appGateId = jobs.ContainsKey(AppGate) ? AppGate : Gate;
 
         // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
@@ -261,9 +263,10 @@ static partial class CiPlan
 
         // A delivery job stays out of quality-gate's needs by name, so each is pinned to its place:
         // a check job renamed to one, needing the plan, would otherwise drop out of the gate.
-        foreach (var (id, expected) in DeliveryNeeds)
+        foreach (var (id, deliveryNeeds) in DeliveryNeeds)
             if (jobs.TryGetValue(id, out var delivery))
             {
+                var expected = id == PublishGate && appGateId == AppGate ? [Gate, AppGate] : deliveryNeeds;
                 if (!Needs(delivery).SetEquals(expected))
                     Add($"ci.yml delivery job {id} must need exactly [{string.Join(", ", expected)}]");
                 if (gated.Contains(id))
@@ -287,18 +290,36 @@ static partial class CiPlan
             // on main after the gate, stay out; a check placed
             // downstream of the gate (needs: quality-gate) could fail after it passed, so it's
             // reported too.
-            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan) && !Delivery.Contains(j.Key)))
+            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key)
+                && !(appGateId == AppGate && j.Key is "app" or "app-installer")))
                 if (!gateNeeds.Contains(id))
                     Add($"ci.yml job {id} isn't in {Gate}'s needs, so its result wouldn't count (only {string.Join(", ", Delivery.Order(StringComparer.Ordinal))} may stay out)");
+            var appResultGate = gate;
+            if (appGateId == AppGate)
+            {
+                appResultGate = jobs[AppGate];
+                var expected = new[] { Plan, "app", "app-installer" }.Where(jobs.ContainsKey).ToHashSet(StringComparer.Ordinal);
+                if (!Needs(appResultGate).SetEquals(expected))
+                    Add($"ci.yml {AppGate} must need exactly [{string.Join(", ", expected)}]");
+                if (Expression(Scalar(appResultGate, "if") ?? "") != "always()")
+                    Add($"ci.yml {AppGate}'s if: must be always(), so failed or skipped packaging cannot pass");
+                if (Child(appResultGate, "continue-on-error") is not null)
+                    Add($"ci.yml {AppGate} must not continue on error");
+                if (gateNeeds.Overlaps([AppGate, "app", "app-installer"]))
+                    Add($"ci.yml {Gate} must not wait on packaging; {AppGate} checks it separately");
+                if (Child(gate, "steps") is not YamlSequenceNode gateSteps ||
+                    Child(appResultGate, "steps") is not YamlSequenceNode appSteps || !gateSteps.Equals(appSteps))
+                    Add($"ci.yml {AppGate} must use the same fail-closed check steps as {Gate}");
+            }
             // What publish-gate reads to tell the app was built and checked in this run.
-            var gateOutputs = Child(gate, "outputs") as YamlMappingNode;
+            var gateOutputs = Child(appResultGate, "outputs") as YamlMappingNode;
             var appOutput = Normalize((gateOutputs is null ? null : Scalar(gateOutputs, "app")) ?? "");
             // The step form is accepted only when its step reads the app's own result from the waiver-adjusted needs.
-            var appStep = Steps(gate).FirstOrDefault(s => Scalar(s, "id") == "app");
+            var appStep = Steps(appResultGate).FirstOrDefault(s => Scalar(s, "id") == "app");
             var stepReadsApp = appStep is not null && Child(appStep, "env") is YamlMappingNode appEnv && Normalize(Scalar(appEnv, "NEEDS") ?? "") == AppStepNeeds
                 && Normalize(Scalar(appStep, "run") ?? "") == AppStepRun;
             if (appOutput != AppResult && !(appOutput == AppStepResult && stepReadsApp))
-                Add($"ci.yml {Gate}'s output app isn't exactly {AppResult} (or {AppStepResult} with a step id app), so {PublishGate} can't tell this run built the app");
+                Add($"ci.yml {appGateId}'s output app isn't exactly {AppResult} (or {AppStepResult} with a step id app), so {PublishGate} can't tell this run built the app");
             // The jobs a pull request skips aren't selected there, or the gate would wait on them.
             var offs = Steps(gate).Select(s => Child(s, "env") as YamlMappingNode).OfType<YamlMappingNode>()
                 .Select(e => Scalar(e, "PR_OFF")).OfType<string>().ToList();
@@ -322,8 +343,10 @@ static partial class CiPlan
                 Add($"ci.yml {PublishGate}'s if: doesn't require needs.{Gate}.result == 'success' (as one of its top-level && conditions, with no || and no ${{{{ }}}} inside)");
             // On main the app job runs only when the plan selected it, and a run that skipped it
             // has no packages: the gate passing isn't enough to publish.
-            else if (!TopLevelConjuncts(publishIf).Any(t => AppBuilt().IsMatch(t)))
-                Add($"ci.yml {PublishGate}'s if: doesn't require needs.{Gate}.outputs.app == 'success' (as one of its top-level && conditions), so a run that skipped the app would publish");
+            else if (appGateId == AppGate && !TopLevelConjuncts(publishIf).Contains($"needs.{AppGate}.result == 'success'"))
+                Add($"ci.yml {PublishGate}'s if: must require needs.{AppGate}.result == 'success' as a top-level && condition");
+            else if (!TopLevelConjuncts(publishIf).Contains($"needs.{appGateId}.outputs.app == 'success'"))
+                Add($"ci.yml {PublishGate}'s if: doesn't require needs.{appGateId}.outputs.app == 'success' (as one of its top-level && conditions), so a run that skipped the app would publish");
         }
         // sign, which holds the signing identity, and publish, which writes the release: exactly
         // these, not the implicit success(): that also needs every job further up to have
