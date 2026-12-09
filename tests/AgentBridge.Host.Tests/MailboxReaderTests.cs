@@ -428,6 +428,26 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.DoesNotContain(lines, l => Encoding.UTF8.GetString(l).Contains("words"));
     }
 
+    // #6417: held messages are counted by closed reason on the page, and a page of only held messages never reads as empty;
+    // the count is live state, so a committed page still replays after a restart.
+    [Fact]
+    public void Held_messages_are_counted_by_reason_and_a_page_of_only_held_ones_never_reads_as_empty()
+    {
+        var missing = Offer("agent", "missing words"); blobs.Remove(missing.Request);
+        Offer("agent", "good words");
+        var page = reader.Read("s1", InS1);
+        Assert.Contains("good words", page.Text);
+        Assert.Contains("[ab:held=1|unloadable=1]", page.Text);
+        Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        Offer("agent", "gone words", sender: "gone"); revoked.Add("gone");
+        var held = reader.Read("s1", InS1);
+        Assert.StartsWith("[ab:held=2|unloadable=1|authority=1]", held.Text);
+        Assert.DoesNotContain("No unread messages.", held.Text);
+        Assert.DoesNotContain("words", held.Text);
+        Assert.Equal(false, held.More);
+        Assert.Contains("good words", Restart().Replay("s1", InS1, page.Page!).Text);
+    }
+
     [Fact]
     public void A_changed_binding_drops_its_unread_messages_once_with_a_closed_reason_after_its_pages_grace_and_a_retry_writes_nothing()
     {
