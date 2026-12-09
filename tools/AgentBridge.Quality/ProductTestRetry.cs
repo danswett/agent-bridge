@@ -21,7 +21,8 @@ internal static class ProductTestRetry
         Run(args, output, Environment.GetEnvironmentVariable, start => Execute(start, output));
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, string?> env,
-        Func<ProcessStartInfo, (int Exit, string Output)> execute, Func<int>? physicalCores = null)
+        Func<ProcessStartInfo, (int Exit, string Output)> execute, Func<int>? physicalCores = null,
+        Func<bool>? windowsArm64 = null)
     {
         if (args.Count == 1 && args[0] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -36,9 +37,11 @@ internal static class ProductTestRetry
             var cap = Cap(env, physicalCores ?? PhysicalCores, output);
             var projects = Selection(target, out _);
             Require(!Path.Exists(results), "Retry requires a fresh results directory.");
+            var hangTimeout = (windowsArm64?.Invoke() ??
+                (OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64)) ? "12m" : "5m";
             List<string> Test(string path, string directory) =>
                 ["test", path, "-c", "Release", "--no-build", "--nologo", .. cap == 0 ? Array.Empty<string>() : [$"-m:{cap}"],
-                 "--blame-crash", "--blame-hang", "--blame-hang-timeout", "5m", "--blame-hang-dump-type", "none",
+                 "--blame-crash", "--blame-hang", "--blame-hang-timeout", hangTimeout, "--blame-hang-dump-type", "none",
                  "--results-directory", directory, "--logger", "trx"];
             (int Exit, string Output) Dotnet(IEnumerable<string> arguments)
             {
