@@ -215,7 +215,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
    This is the same host-authorized, same-person send, not `reply_to_agent_session`.
 
-   **Settings > Agents > Set up / Repair** registers the packaged .NET MCP server as
+   **Settings > Agents > Set up / Repair** registers the
+   [packaged .NET MCP server](https://github.com/danswett/agent-bridge/pull/5429) as
    `slipgates` in Copilot CLI (also Agency), Claude Code or Codex after your confirmation.
    Healthy standalone hook rows (also migrated Codex) offer **Set up MCP**. Setup backs up prior config privately,
    migrates an exact or previously owned `agent-bridge` entry, and shows its config/backup notice.
@@ -238,7 +239,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    **See or clear messages:** inspect received text in the target CLI and its app/phone
    conversation. Windows session rows can show a queued-count badge, but there is
    no queue-clear control yet ([queue work](https://github.com/danswett/agent-bridge/issues/4891)).
-   MCP `read_inbox` is not exposed yet; a direct call reports
+   **MCP mailbox access is not shipped here:** MCP `read_inbox` is not exposed yet;
+   a direct call reports
    `read_inbox is not available on this connection.` before reaching the mailbox.
    After [mailbox activation](https://github.com/danswett/agent-bridge/issues/5865), reading will mark messages read.
    Marking read is not deletion; do not delete queue files.
