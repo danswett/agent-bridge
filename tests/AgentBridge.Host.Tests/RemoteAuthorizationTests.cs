@@ -69,25 +69,61 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(true, TrustedPeerStore.Person, true)]
-    [InlineData(true, TrustedPeerStore.Service, false)]
-    [InlineData(true, TrustedPeerStore.Host, false)]
-    [InlineData(false, TrustedPeerStore.Person, false)]
-    public async Task Display_title_changes_require_a_current_person_pin(bool enabled, string role, bool allowed)
+    [InlineData(TrustedPeerStore.Person, true)]
+    [InlineData(TrustedPeerStore.Service, false)]
+    [InlineData(TrustedPeerStore.Host, false)]
+    public async Task With_pins_on_display_title_changes_require_a_current_person_pin_and_say_so_in_plain_words(string role, bool allowed)
+    {
+        using var policy = Renaming(enabled: true);
+        var peer = await PeerAsync("phone");
+        Pin(peer, role);
+        var response = await RenameAsync(peer, "Shared title");
+        Assert.Equal(allowed, response.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? "Shared title" : null, source.Get(SessionId)!.DisplayTitle);
+        if (!allowed)
+        {
+            Assert.Equal("This machine takes renames only from a device pinned to it as yours, and this one isn't (or its pin has expired). Rename the session in Slipgates on that machine instead.",
+                response.GetProperty("error").GetString());
+        }
+    }
+
+    // #6361: pins are off unless configured, and the owner's phone has no way to get one, so its
+    // rename must work with a missing or expired pin. A host on the account (and the fleet tools on
+    // it) is still refused, in words.
+    [Theory]
+    [InlineData("phone", "missing", true)]
+    [InlineData("phone", "expired", true)]
+    [InlineData("pwa", "missing", true)]
+    [InlineData("app", "missing", true)]
+    [InlineData("host", "missing", false)]
+    public async Task With_pins_off_the_owners_own_app_renames_whatever_its_pin_and_another_machine_cannot(string kind, string pin, bool allowed)
+    {
+        using var policy = Renaming(enabled: false);
+        var peer = await PeerAsync(kind);
+        if (pin == "expired") { Pin(peer, TrustedPeerStore.Person); time.Advance(TimeSpan.FromHours(2)); }
+        var response = await RenameAsync(peer, "Dead session");
+        Assert.Equal(allowed, response.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? "Dead session" : null, source.Get(SessionId)!.DisplayTitle);
+        if (!allowed)
+        {
+            Assert.Equal("Only your Slipgates app on a phone, browser or computer can rename a session. Rename it there instead.",
+                response.GetProperty("error").GetString());
+        }
+    }
+
+    RemoteAuthorization Renaming(bool enabled)
     {
         var titles = new AgentBridge.Host.Fleet.SessionTitles(fixture.Root);
         source.DisplayTitle = titles.Get;
         var sessions = new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0")) { SessionTitles = titles };
-        using var policy = new RemoteAuthorization(enabled, store, time);
+        var policy = new RemoteAuthorization(enabled, store, time);
         policy.Attach(host.Hub);
         host.Hub.Handler = policy.Handler(sessions);
-        var peer = await PeerAsync("phone");
-        Pin(peer, role);
-        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
-        var response = await channel.RequestAsync(DisplayTitles.Op, new { id = SessionId, title = "Shared title" }, Patience);
-        Assert.Equal(allowed, response.GetProperty("ok").GetBoolean());
-        Assert.Equal(allowed ? "Shared title" : null, source.Get(SessionId)!.DisplayTitle);
+        return policy;
     }
+
+    async Task<JsonElement> RenameAsync(Device peer, string title) =>
+        await (await peer.Hub.OpenAsync(host.Id, Patience)).RequestAsync(DisplayTitles.Op, new { id = SessionId, title }, Patience);
 
     [Theory]
     [InlineData(true, TrustedPeerStore.Person, true)]

@@ -243,23 +243,24 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Discovery_clear_wakes_without_snapshotting_a_hold_and_unchanged_content_waits_twenty_seconds()
+    public async Task A_hold_keeps_the_heartbeat_a_raced_clear_stays_partial_and_unchanged_content_waits_twenty_seconds()
     {
         source.Held = new DiscoveryHeld("incomplete", [AgentKind.Copilot]);
         var heartbeat = clock.Expect(20000);
         Start();
+        var partial = await Read();
         await heartbeat;
-        Assert.Equal(0, source.Snapshots);
-        Assert.False(sent.Reader.TryPeek(out _));
+        Assert.True(partial.GetProperty("truncated").GetBoolean());
+        Assert.Empty(partial.GetProperty("sessions").EnumerateArray());
         var coalescing = clock.Expect(75);
         source.BeforeSnapshot = () => source.Held = new DiscoveryHeld("raced", [AgentKind.Copilot]);
         source.Held = null;
         source.Notify(Events.DiscoveryChanged);
         await coalescing;
-        heartbeat = clock.Expect(20000);
+        heartbeat = clock.Expect(19925);
         clock.Time.Advance(TimeSpan.FromMilliseconds(75));
         await heartbeat;
-        Assert.Equal(1, source.Snapshots);
+        Assert.Equal(2, source.Snapshots);
         Assert.False(sent.Reader.TryPeek(out _));
         source.BeforeSnapshot = null;
         coalescing = clock.Expect(75);
@@ -281,7 +282,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.False(sent.Reader.TryPeek(out _));
         Assert.Equal(snapshots, source.Snapshots);
         clock.Time.Advance(TimeSpan.FromMilliseconds(1));
-        Assert.Equal(2, (await Read()).GetProperty("seq").GetInt64());
+        Assert.Equal(3, (await Read()).GetProperty("seq").GetInt64());
     }
 
     [Fact]
