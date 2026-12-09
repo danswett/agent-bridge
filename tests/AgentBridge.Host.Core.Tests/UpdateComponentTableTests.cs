@@ -9,6 +9,21 @@ public sealed class UpdateComponentTableTests
     // Shrink only: a slice that removes a restart removes it here in the same PR. Never add one.
     static readonly string[] RestartNowPinned = ["AgentBridge.App", "AgentBridge.Host", "AgentBridge.HostLauncher", "AgentBridge.Injector"];
     static readonly string[] TargetPinned = ["AgentBridge.Host"];
+    static readonly string[] WithPinned =
+    [
+        "AgentBridge.App.Core with AgentBridge.App",
+        "AgentBridge.Host.Core with AgentBridge.Host",
+        "AgentBridge.Host.Delivery with AgentBridge.Host",
+        "AgentBridge.HomeAssistant with AgentBridge.Host",
+        "AgentBridge.HostLauncher with AgentBridge.Host",
+        "AgentBridge.Hooks with AgentBridge.Hook",
+        "AgentBridge.Local with AgentBridge.Host",
+        "AgentBridge.Transport with AgentBridge.Host",
+        "AgentBridge.Protocol with AgentBridge.Host",
+        "AgentBridge.Roster with AgentBridge.Host",
+        "AgentBridge.AgentEnvelope with AgentBridge.Host",
+        "AgentBridge.FeedbackEnvelope with AgentBridge.App"
+    ];
 
     // Components that ship outside src/.
     static readonly string[] OutsideSrc = ["pwa", "release-feed"];
@@ -34,6 +49,20 @@ public sealed class UpdateComponentTableTests
         var root = RepoRoot();
         var doc = File.ReadAllText(Path.Combine(root, Doc)).Replace("| `AgentBridge.Hook` | exe, per call | no | no |", "| `AgentBridge.Hook` | exe, per call | yes | no |", StringComparison.Ordinal);
         Assert.Contains("restart now grew: AgentBridge.Hook", Check(doc, Components(root)));
+    }
+
+    [Theory]
+    [InlineData(2, "restart now")]
+    [InlineData(3, "target")]
+    public void NewRestartDependencyFails(int column, string label)
+    {
+        var root = RepoRoot();
+        var cells = new[] { "`AgentBridge.Hook`", "exe, per call", "no", "no" };
+        cells[column] = "with AgentBridge.Host";
+        var doc = File.ReadAllText(Path.Combine(root, Doc)).Replace(
+            "| `AgentBridge.Hook` | exe, per call | no | no |",
+            "| " + string.Join(" | ", cells) + " |", StringComparison.Ordinal);
+        Assert.Contains($"{label} dependency grew: AgentBridge.Hook", Check(doc, Components(root)));
     }
 
     [Fact]
@@ -82,10 +111,12 @@ public sealed class UpdateComponentTableTests
         foreach (var (name, cells) in rows)
         {
             if (!components.Contains(name)) { errors.Add($"no component: {name}"); }
-            foreach (var value in new[] { cells[2], cells[3] })
+            foreach (var (value, label) in new[] { (cells[2], "restart now"), (cells[3], "target") })
             {
                 var ok = value is "yes" or "no" || (value.StartsWith("with ", StringComparison.Ordinal) && rows.ContainsKey(value[5..]) && value[5..] != name);
                 if (!ok) { errors.Add($"bad value: {name} {value}"); }
+                if (value.StartsWith("with ", StringComparison.Ordinal) && !WithPinned.Contains($"{name} {value}"))
+                    errors.Add($"{label} dependency grew: {name}");
             }
             if (cells[4].Length == 0) { errors.Add($"no reason: {name}"); }
             if (cells[3] == "yes" && cells[2] != "yes") { errors.Add($"target restarts more than today: {name}"); }

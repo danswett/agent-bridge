@@ -39,6 +39,7 @@ public class CatalogTests
     [InlineData("src/AgentBridge.App/App.xaml.cs", "design-gen")]
     [InlineData("build/pack-app.ps1", "design-gen")]
     [InlineData("docs/design/ui.md", "design-gen")]
+    [InlineData("docs/design/no-restart-update-architecture.md", "host-core")]
     [InlineData("tests/AgentBridge.Host.Delivery.Tests/InjectorIntegrationTests.cs", "injector-aot")]
     [InlineData("tests/AgentBridge.Hooks.Tests/HookProcessTests.cs", "hook-aot")]
     [InlineData("docs/parity-checklist.md", "rehearsal-tool")]
