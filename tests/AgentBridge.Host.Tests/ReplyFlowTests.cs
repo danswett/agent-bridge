@@ -1918,6 +1918,39 @@ public sealed class ReplyFlowTests : IAsyncLifetime
         Assert.Empty(injector.Refused);
     }
 
+    // #6307 (owner, VM5): between tool calls the row under the box was a turn's row with neither of its hints, which the reader
+    // cannot place, and a person's reply was refused at once ("Couldn't check Copilot's input box"). A box drawn whole is read
+    // again, bounded, before the turn; nothing is typed until a read places it, and one that never does is still refused.
+    static IReadOnlyList<string> HintlessTurnRow => [.. CopilotIdle.Take(5), " \u25CB Working"];
+
+    [Fact]
+    public async Task A_reply_while_Copilots_footer_is_briefly_a_turn_row_without_hints_waits_for_it_and_is_typed_once()
+    {
+        var reads = 0;
+        injector.Screen = pid => pid != 100 ? null : Interlocked.Increment(ref reads) <= 3 ? HintlessTurnRow : CopilotIdle;
+        var ch = await OpenAsync();
+
+        var (outcome, _) = await ReplyAsync(ch, "go on");
+
+        Assert.Equal("delivered", outcome);
+        Assert.Equal("go on", Assert.Single(injector.Plans).Plan.Sends[0].Text);
+        Assert.Empty(injector.Refused);
+    }
+
+    [Fact]
+    public async Task A_reply_while_Copilots_footer_stays_a_turn_row_without_hints_is_refused_and_nothing_is_typed()
+    {
+        injector.Screen = pid => pid == 100 ? HintlessTurnRow : null;
+        var ch = await OpenAsync();
+
+        var (outcome, reason) = await ReplyAsync(ch, "go on");
+
+        Assert.Equal("refused", outcome);
+        Assert.StartsWith("Couldn't check Copilot's input box", reason);
+        Assert.Empty(injector.Plans);
+        Assert.Empty(injector.Refused);
+    }
+
     [Fact]
     public async Task A_reply_to_Copilot_in_vim_normal_mode_is_refused_and_nothing_is_typed()
     {
