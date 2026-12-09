@@ -28,6 +28,26 @@ public sealed class OrphanPayloadCollisionTests : IDisposable
         await host.OriginalTypesOnce();
     }
 
+    [WindowsTheory]
+    [InlineData("body", true)]
+    [InlineData("body", false)]
+    [InlineData("sender", true)]
+    [InlineData("sender", false)]
+    [InlineData("target", true)]
+    [InlineData("target", false)]
+    public async Task An_offer_that_disagrees_with_its_matching_orphan_payload_is_refused_unrecorded_and_the_original_types_once(string mismatch, bool admitting)
+    {
+        using var host = new Orphan(root);
+        var target = mismatch == "target" ? "another-session" : host.Original.Target;
+        var sender = mismatch == "sender" ? new DeliverySender("agent:impostor") : host.Original.Sender;
+        var body = mismatch == "body" ? "a changed body" : host.Original.Body;
+        var refused = host.Lane.Offer(host.Original.Request, target, sender, body, () => true,
+            durable: host.Original, admitting: () => admitting);
+        Assert.Equal(DeliveryOfferState.Refused, refused.State);
+        Assert.Empty(host.Lines);
+        await host.OriginalTypesOnce();
+    }
+
     // LiteDeliver offers no durable binding when the target's process incarnation is unreadable. Such an offer cannot be
     // matched against the saved payload, so it is refused unrecorded whatever it carries: queued or refused, its record
     // would answer the original's durable reoffer as another offer.

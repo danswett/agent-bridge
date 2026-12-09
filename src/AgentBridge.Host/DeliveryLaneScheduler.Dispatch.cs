@@ -38,6 +38,8 @@ internal sealed partial class DeliveryLaneScheduler
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
         { return new(DeliveryOfferState.Refused, $"Target {target}: invalid offer."); }
         var id = request.ToString("D");
+        bool MatchesDurableOffer() => durable is not null && durable.Request == request && durable.Target == target &&
+            durable.Sender == sender && durable.Body == DeliveryEnvelope.NormalizeBody(body);
         List<LaneNotice> notices = [];
         try { lock (sync)
         {
@@ -64,7 +66,7 @@ internal sealed partial class DeliveryLaneScheduler
             // unreadable for now, cannot be matched, so that offer is refused unrecorded too and the original can still recover.
             if (QueueStore is { } payloads && payloads.Exists(request))
             {
-                if (durable is null || payloads.TryLoad(request) is not { } saved)
+                if (durable is null || !MatchesDurableOffer() || payloads.TryLoad(request) is not { } saved)
                 { return new(DeliveryOfferState.Refused, $"Target {target}: a saved offer with this UUID cannot be matched yet."); }
                 if (saved with { At = durable.At } != durable)
                 { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
@@ -92,8 +94,7 @@ internal sealed partial class DeliveryLaneScheduler
             { return Refuse("no dispatcher or revoked authority", Dispatch is null ? "noDispatcher" : revokedProof ? "revokedAuthority" : "authorityChanged"); }
             if (admitting?.Invoke() == false)
             { return Refuse("not accepting new offers", Lite.LiteCodes.LaneStopped); }
-            if (durable is not null && (durable.Request != request || durable.Target != target ||
-                durable.Sender != sender || durable.Body != DeliveryEnvelope.NormalizeBody(body)))
+            if (durable is not null && !MatchesDurableOffer())
             { return Refuse("invalid durable binding", "invalidDurableBinding"); }
             // composerFit is the caller's fresh read of the composer for this offer, sized as the handoff sizes it; null is unreadable and never refuses.
             // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
