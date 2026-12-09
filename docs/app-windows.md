@@ -1058,8 +1058,6 @@ controls consume that same contract; this extraction does not disable or remove 
     Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
     skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
-    Update recovery waits up to 10 minutes for the identified old process to exit before a
-    replacement's ordinary startup budget; it never kills the old host, and the update retries.
     The delivery/typing stop lease and package/file checks remain. An install going
     ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
@@ -1076,8 +1074,7 @@ controls consume that same contract; this extraction does not disable or remove 
     of one that ended while another was waited for is held in turn (another profile's) or refuses
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
-    probe. Quit attempts recovery within its 25-second bound and logs if the host is not back;
-    that bound is not a guarantee of recovery before the app exits.
+    probe. Quit's bounded recovery attempt can time out before the host returns (see below).
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
@@ -1172,17 +1169,14 @@ controls consume that same contract; this extraction does not disable or remove 
     bounded apply retry (#4093) are unchanged.
   * **Failed-install recovery** (`HostManager.StopAndApplyAsync`, one install at a time: a second
     Restart to update, or a device's Install, while one installs is refused): an install that
-    fails attempts to start the host again before reporting the failure. After a possibly accepted
-    stop, recovery first waits for that original PID and start time to depart, even if its pipe
-    already closed or still answers; only then does the unchanged startup budget begin. This
-    departure wait ends when the old host exits, a later Stop arrives, or 10 minutes pass (the
-    failure is reported and the update retries; the old host is never ended).
-    A later Stop from this app or another process cancels recovery without clearing that Stop's
-    marker. A genuine stop refusal leaves the answering host alone.
-    Quitting gives up probe waits, applies nothing, and attempts recovery within 25 seconds;
-    timeout or failure is logged and can leave the host down. An app killed meanwhile, or one
-    that quits before recovery completes, starts the host at its next start, with the host's
-    logon task at sign-in behind that. Neither bounded Quit nor a failed start promises availability.
+    fails attempts recovery before reporting the failure. After a possibly accepted Stop, recovery
+    waits for the original PID and start time to depart, even if its pipe closed or still answers;
+    only then does the unchanged startup budget begin. After 10 minutes the failure is reported,
+    but recovery stays pending while the app runs: late departure starts the replacement without
+    another install or Start. The old host is never ended. A later Stop cancels recovery, retaining
+    that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
+    Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
+    not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo

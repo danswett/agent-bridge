@@ -222,8 +222,7 @@ public sealed class HostManager
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
-    // How long update recovery waits for a stopped host still draining; it never ends that host.
-    public TimeSpan RecoveryWait { get; init; } = TimeSpan.FromMinutes(10);
+    public TimeSpan RecoveryReportTimeout { get; init; } = TimeSpan.FromMinutes(10);
     // The clock every start and stop timeout is measured on; tests step or hold it. The stop's
     // once read the wall clock, so a test holding a host mid-stop raced it: on a busy Arm64
     // runner the stop gave up after its 1 s before the test let the host go (#425).
@@ -347,13 +346,9 @@ public sealed class HostManager
                 var recoveryMarker = update?.Stopped?.Marker;
                 if (update?.Stopped?.Host is { } h)
                 {
-                    var giveUp = Time.GetUtcNow() + RecoveryWait;
-                    // A host can close its pipe before its shutdown drain ends; the normal start
-                    // budget belongs to its replacement, not to that original process's departure.
                     while (processes.IsRunning(h.Pid) && (h.Started is not { } began || processes.StartedAt(h.Pid) is not { } now || now == began))
                     {
                         if (recoveryMarker is { } marker) { CheckRecoveryStop(marker); }
-                        if (Time.GetUtcNow() >= giveUp) { throw new TimeoutException($"the host (pid {h.Pid}) stopped for the update had not exited after {RecoveryWait.TotalMinutes:0.#} min; it was not ended, and the update tries again later"); }
                         await Task.Delay(Poll, both.Token);
                     }
                     both.Token.ThrowIfCancellationRequested();
@@ -508,6 +503,7 @@ public sealed class HostManager
     // waited for once more, and a marker gone by then is written again under it.
     void MarkStopped()
     {
+        if (marked) { return; } // A retry of this Stop must not overwrite a later Stop's marker.
         marked = true;
         var marker = stoppedMarker = Guid.NewGuid().ToString("N");
         try
@@ -692,6 +688,7 @@ public sealed class HostManager
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
+            using var bound = new CancellationTokenSource(RecoveryReportTimeout, Time);
             Task? restart;
             lock (updating)
             {
@@ -699,15 +696,23 @@ public sealed class HostManager
                 restart = quitting ? null : updateRestart = Task.Run(() => StartAsync(recovery));
             }
             if (restart is null) { throw; }
-            try { await restart; }
+            _ = ObserveUpdateRestartAsync(restart);
+            try { await restart.WaitAsync(bound.Token); }
             catch (Exception again) when (again is not (OutOfMemoryException or StackOverflowException))
             {
-                throw new InvalidOperationException($"{e.Message}; and the host did not start again: {again.Message}", e);
+                var detail = bound.IsCancellationRequested ? "recovery is still waiting and continues while the app runs" : $"the host did not start again: {again.Message}";
+                throw new InvalidOperationException($"{e.Message}; {detail}", e);
             }
-            finally { lock (updating) { updateRestart = null; } }
             throw;
         }
         finally { lock (updating) { installing = false; } }
+    }
+
+    async Task ObserveUpdateRestartAsync(Task restart)
+    {
+        try { await restart; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { Log($"the host stopped for an update did not start again: {e.Message}"); }
+        finally { lock (updating) { if (updateRestart == restart) { updateRestart = null; } } }
     }
 
     public async Task CheckInstallationFilesAsync(Func<CancellationToken, string?>? preflight, InstallationFiles.Budget budget, bool fresh = false)

@@ -447,14 +447,34 @@ public sealed class HostManagerTests : IAsyncLifetime
         public Task StoppingAsync() => release;
     }
 
-    sealed class DrainingProcesses(Func<int, bool> alive, FakeTimeProvider clock, Action start, Func<int, DateTimeOffset?>? started = null) : IProcesses
+    HostManager RecoveryManager(IProcesses old, FakeTimeProvider clock, Func<bool> pipeDown)
+    {
+        var m = new HostManager(manager.Layout, tasks, old, ct =>
+        {
+            if (pipeDown()) { throw new IOException("the old host's pipe is closed"); }
+            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        Hermetic(m);
+        return m;
+    }
+
+    void RestartFakeHost(ref int replacements, ref int pipeDown)
+    {
+        Interlocked.Increment(ref replacements);
+        host.Status = host.Status with { ProcessId = 4343 };
+        host.Start();
+        Volatile.Write(ref pipeDown, 0);
+    }
+
+    sealed class DrainingProcesses(Func<int, bool> alive, FakeTimeProvider clock, Action start, Func<int, DateTimeOffset?>? started = null, Task? pauseClock = null) : IProcesses
     {
         int killed;
         public int Killed => Volatile.Read(ref killed);
         public int Start(string path, IReadOnlyList<string> arguments) { start(); return 99; }
         public bool IsRunning(int pid)
         {
-            clock.Advance(TimeSpan.FromSeconds(1));
+            if (pauseClock?.IsCompleted != true) { clock.Advance(TimeSpan.FromSeconds(1)); }
             return alive(pid);
         }
         public DateTimeOffset? StartedAt(int pid) => started is null ? Make.T0 : started(pid);
@@ -477,30 +497,15 @@ public sealed class HostManagerTests : IAsyncLifetime
         Task? drain = null;
         var pipeDown = 0;
         var replacements = 0;
-        void StartReplacement()
-        {
-            Interlocked.Increment(ref replacements);
-            host.Status = host.Status with { ProcessId = 4343 };
-            host.Start();
-            Volatile.Write(ref pipeDown, 0);
-        }
-        var old = new DrainingProcesses(pid => pid is 4242 or 77 && Volatile.Read(ref drain) is not { IsCompleted: true }, clock, StartReplacement);
-        var m = new HostManager(manager.Layout, tasks, old, async ct =>
-        {
-            if (Volatile.Read(ref pipeDown) == 1) { clock.Advance(TimeSpan.FromSeconds(1)); throw new IOException("the old host's pipe is closed"); }
-            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
-        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        {
-            Time = clock,
-            Poll = TimeSpan.FromMilliseconds(1),
-        };
-        Hermetic(m);
+        var old = new DrainingProcesses(pid => pid is 4242 or 77 && Volatile.Read(ref drain) is not { IsCompleted: true }, clock,
+            () => RestartFakeHost(ref replacements, ref pipeDown));
+        var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
         if (markerDisappears) { m.ReadRecoveryMarker = path => { File.Delete(path); return File.ReadAllText(path); }; }
         using var launcherFiles = new AgentBridge.HostLauncher.LauncherFiles(m.Layout.ProfileFolder, _ => { });
         Assert.True(launcherFiles.HoldRecord(77, Make.T0.UtcDateTime));
         if (logonTask) { m.SetStartAtSignIn(true); }
         tasks.StillRunningWhile = () => old.IsRunning(77);
-        tasks.OnRun = StartReplacement;
+        tasks.OnRun = () => RestartFakeHost(ref replacements, ref pipeDown);
         host.StopsWhenAsked(_ =>
         {
             Volatile.Write(ref drain, monitor.DisposeAsync().AsTask());
@@ -547,30 +552,20 @@ public sealed class HostManagerTests : IAsyncLifetime
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var pipeDown = 0;
         var reused = 0;
+        var departed = 0;
         var replacements = 0;
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var old = new DrainingProcesses(pid =>
         {
-            if (pid != 4242) { return false; }
+            if (pid != 4242 || Volatile.Read(ref departed) == 1) { return false; }
             if (clock.GetUtcNow() - Make.T0 >= TimeSpan.FromSeconds(25)) { waiting.TrySetResult(); }
             return true;
         }, clock, () =>
         {
-            Interlocked.Increment(ref replacements);
-            host.Status = host.Status with { ProcessId = 4343 };
-            host.Start();
-            Volatile.Write(ref pipeDown, 0);
-        }, _ => startKnown ? Make.T0.AddSeconds(Volatile.Read(ref reused)) : null);
-        var m = new HostManager(manager.Layout, tasks, old, async ct =>
-        {
-            if (Volatile.Read(ref pipeDown) == 1) { clock.Advance(TimeSpan.FromSeconds(1)); throw new IOException("the old host's pipe is closed"); }
-            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
-        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        {
-            Time = clock,
-            Poll = TimeSpan.FromMilliseconds(1),
-            RecoveryWait = stuck ? TimeSpan.FromSeconds(60) : TimeSpan.FromMinutes(10),
-        };
-        Hermetic(m);
+            RestartFakeHost(ref replacements, ref pipeDown);
+            recovered.TrySetResult();
+        }, _ => startKnown ? Make.T0.AddSeconds(Volatile.Read(ref reused)) : null, waiting.Task);
+        var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
         host.StopsWhenAsked(_ => Volatile.Write(ref pipeDown, 1));
         host.Start();
         var applied = false;
@@ -581,27 +576,33 @@ public sealed class HostManagerTests : IAsyncLifetime
             Assert.False(update.IsCompleted);
             if (reusePid) { Volatile.Write(ref reused, 1); }
             else if (!stuck) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            else { clock.Advance(m.RecoveryReportTimeout); }
             var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
 
-            if (stuck) { Assert.Contains("(pid 4242) stopped for the update had not exited after 1 min; it was not ended", Assert.IsType<InvalidOperationException>(error).Message); }
-            else if (reusePid)
+            if (stuck)
             {
-                Assert.IsType<HostBusyException>(error);
-                Assert.True(await m.IsRunningAsync());
-                Assert.Equal(4343, host.Status.ProcessId);
+                Assert.IsType<InvalidOperationException>(error);
+                Assert.Equal(0, replacements);
+                Assert.True(File.Exists(StopMarker));
+                Assert.False(m.UpdateUnderWay);
+                Volatile.Write(ref departed, 1);
+                await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             }
-            else
+            if (reusePid) { Assert.IsType<HostBusyException>(error); }
+            if (!stuck && !reusePid)
             {
                 Assert.Contains("a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message);
                 Assert.True(File.Exists(StopMarker));
             }
-            Assert.Equal(reusePid ? 1 : 0, replacements);
+            Assert.Equal(stuck || reusePid, await m.IsRunningAsync());
+            Assert.Equal(stuck || reusePid ? 4343 : 4242, host.Status.ProcessId);
+            Assert.Equal(stuck || reusePid ? 1 : 0, replacements);
             Assert.False(applied);
             Assert.Equal(0, old.Killed);
         }
         finally
         {
-            if (!update.IsCompleted) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
             await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
         }
     }
@@ -615,7 +616,9 @@ public sealed class HostManagerTests : IAsyncLifetime
     [InlineData(false, true, true, false)]
     [InlineData(true, true, true, false)]
     [InlineData(false, true, true, true)]
-    public async Task Update_recovery_preserves_a_later_Stop(bool logonTask, bool oldDeparts, bool beforeRecovery, bool quitting)
+    [InlineData(false, true, true, false, true)]
+    [InlineData(true, false, false, false, false, true)]
+    public async Task Update_recovery_preserves_a_later_Stop(bool logonTask, bool oldDeparts, bool beforeRecovery, bool quitting, bool lostReply = false, bool foregroundExpired = false)
     {
         var clock = new FakeTimeProvider(Make.T0);
         var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -623,36 +626,30 @@ public sealed class HostManagerTests : IAsyncLifetime
         var pipeDown = 0;
         var departed = 0;
         var replacements = 0;
-        void StartReplacement()
-        {
-            Interlocked.Increment(ref replacements);
-            host.Status = host.Status with { ProcessId = 4343 };
-            host.Start();
-            Volatile.Write(ref pipeDown, 0);
-        }
         var old = new DrainingProcesses(pid =>
         {
             if (pid != 4242 || Volatile.Read(ref departed) == 1 || beforeRecovery && Volatile.Read(ref pipeDown) == 1) { return false; }
             if (clock.GetUtcNow() - Make.T0 >= TimeSpan.FromSeconds(25)) { waiting.TrySetResult(); }
             return true;
-        }, clock, StartReplacement);
-        async Task<LocalChannel> Connect(CancellationToken ct)
-        {
-            if (Volatile.Read(ref pipeDown) == 1) { clock.Advance(TimeSpan.FromSeconds(1)); throw new IOException("the old host's pipe is closed"); }
-            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
-        }
-        HostManager Manager() => new(manager.Layout, tasks, old, Connect, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        {
-            Time = clock,
-            Poll = TimeSpan.FromMilliseconds(1),
-        };
-        var m = Manager();
-        var other = beforeRecovery ? m : Manager();
-        Hermetic(m);
-        Hermetic(other);
+        }, clock, () => RestartFakeHost(ref replacements, ref pipeDown), pauseClock: waiting.Task);
+        var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
+        if (beforeRecovery && !lostReply) { m.ReadRecoveryMarker = path => { File.Delete(path); return File.ReadAllText(path); }; }
+        var other = beforeRecovery && !lostReply ? m : RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
         if (logonTask) { m.SetStartAtSignIn(true); }
-        tasks.OnRun = StartReplacement;
+        tasks.OnRun = () => RestartFakeHost(ref replacements, ref pipeDown);
         host.StopsWhenAsked(_ => Volatile.Write(ref pipeDown, 1));
+        string? overlappedMarker = null;
+        if (lostReply)
+        {
+            host.OnAsync(HostOps.Stop, async _ =>
+            {
+                Volatile.Write(ref pipeDown, 1);
+                await other.StopAsync();
+                overlappedMarker = File.ReadAllText(StopMarker);
+                await host.StopAsync();
+                return new { stopping = true };
+            });
+        }
         host.Start();
         var applied = false;
         var checks = 0;
@@ -670,8 +667,13 @@ public sealed class HostManagerTests : IAsyncLifetime
         {
             await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(update.IsCompleted);
-            await other.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            var laterMarker = File.ReadAllText(StopMarker);
+            if (foregroundExpired)
+            {
+                clock.Advance(m.RecoveryReportTimeout);
+                await Assert.ThrowsAsync<InvalidOperationException>(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            if (!lostReply) { await other.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            var laterMarker = lostReply ? Assert.IsType<string>(overlappedMarker) : File.ReadAllText(StopMarker);
             if (oldDeparts) { Volatile.Write(ref departed, 1); }
             var quitLog = new List<string>();
             if (quitting) { await Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add)); }
@@ -682,7 +684,7 @@ public sealed class HostManagerTests : IAsyncLifetime
             Assert.True(File.Exists(StopMarker), "recovery must preserve the later Stop");
             Assert.Equal(laterMarker, File.ReadAllText(StopMarker));
             if (quitting) { Assert.Single(quitLog); }
-            else { Assert.Contains("a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message); }
+            else { Assert.Contains(foregroundExpired ? "recovery is still waiting" : "a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message); }
             Assert.Equal(0, replacements);
             Assert.Empty(tasks.Ran);
             Assert.False(applied);
@@ -692,7 +694,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         {
             release.TrySetResult();
             Volatile.Write(ref departed, 1);
-            if (!update.IsCompleted) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            if (!quitting) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
             await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
         }
     }
