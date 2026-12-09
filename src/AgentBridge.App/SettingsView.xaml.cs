@@ -192,14 +192,14 @@ public sealed partial class SettingsView : UserControl
             Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
             Content = remove
                 ? "Remove only this installation's hook registrations and owned guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
-                : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically.",
+                : "Register hooks, guidance and the packaged slipgates MCP server for this CLI. MCP registration is user-wide: any session of this CLI can read local titles, latest answers, folders and questions without a token. Existing agent-bridge MCP entries migrate to slipgates; prior config is backed up first. Other settings and instructions are preserved. Copilot CLI and Agency share their setup. Restart the host yourself and start new sessions. Codex hook trust still needs your approval; nothing accepts trust automatically.",
             PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) { return; }
         announcements.Begin(id);
-        var pending = v.SetUpAgentAsync(id, remove);
+        var pending = v.SetUpAgentAsync(id, remove, registerMcp: !remove);
         Announce(id, StatusOf(v, id));
         await pending;
         Announce(id, StatusOf(v, id));

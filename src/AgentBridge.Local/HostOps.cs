@@ -11,6 +11,7 @@ public static class HostOps
     public const string AgentReadinessCapability = "host.agents";
     public const string AgentsRefresh = "host.agents.refresh";
     public const string AgentSetupCapability = "host.agents.setup";
+    public const string AgentMcpSetupCapability = "host.agents.setup.mcp";
     public const string AgentsSetup = "host.agents.setup";
     public const string AgentInstallCapability = "host.agents.install";
     public const string AgentsInstall = "host.agents.install";
@@ -250,11 +251,12 @@ public sealed record SettingsRequest(bool? RemoteApproval = null, string? Name =
 
 public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false);
 
-public sealed record AgentSetupRequest(string Agent, string Action);
+public sealed record AgentSetupRequest(string Agent, string Action, bool RegisterMcp = false);
 
 // A failure can leave owned, repairable partial work. Neither completion nor a restart is
 // evidence of authentication, hook trust or a successful fresh session.
-public sealed record AgentSetupResult(bool Completed, string Detail, bool RestartRequired);
+public sealed record McpSetupNotice(string ConfigPath, string? BackupPath, bool Migrated);
+public sealed record AgentSetupResult(bool Completed, string Detail, bool RestartRequired, McpSetupNotice? Mcp = null);
 
 public sealed record AgentInstallRequest(string Agent, bool AcceptAgreements = false);
 public sealed record AgentInstallResult(bool Completed, string Detail, string? Executable = null);

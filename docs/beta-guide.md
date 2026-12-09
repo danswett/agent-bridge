@@ -215,15 +215,18 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
    This is the same host-authorized, same-person send, not `reply_to_agent_session`.
 
-   **Intended setup, not shipped here:** [automatic Copilot MCP registration](https://github.com/danswett/agent-bridge/pull/5429)
-   for [the setup slice](https://github.com/danswett/agent-bridge/issues/5880) makes **Set up / Repair**
-   register the packaged .NET server as `slipgates`, backing up existing config before changing it.
-   Claude registration remains manual. Without an approved registration route for your test build,
+   **Settings > Agents > Set up / Repair** registers the packaged .NET MCP server as
+   `slipgates` in Copilot CLI (also Agency), Claude Code or Codex after your confirmation.
+   Healthy hook rows also offer **Set up MCP**. Setup backs up prior config privately,
+   migrates an exact or previously owned `agent-bridge` entry, and shows its config/backup notice.
+   Repair leaves an already-correct registration unchanged; foreign/edited entries are refused.
+   Without an approved registration route for your test build,
    MCP checks are blocked; hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers
    without a token; content reads can include folders/questions. Register only if you accept
    that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
-   `claude mcp remove --scope user slipgates`. A read does not prove MCP received a credential.
+   `claude mcp remove --scope user slipgates` or `codex mcp remove slipgates`.
+   Removing the hook connection does not remove MCP registration. A read does not prove MCP received a credential.
    Start fresh app-launched sessions. In Copilot use `/mcp list` then `/mcp get slipgates`;
    in Claude use `/mcp`. Confirm a connected server and an actual `list_agent_sessions` /
    `read_agent_session` result, not just a saved entry. Missing command/server: report the

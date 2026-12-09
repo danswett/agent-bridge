@@ -16,6 +16,7 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
         var agent = request.Agent == "agency" ? "copilot" : request.Agent;
         if (agent is not ("copilot" or "claude" or "codex")) { throw new ArgumentException("Choose copilot (also Agency), claude or codex."); }
         if (request.Action is not ("install" or "remove")) { throw new ArgumentException("Choose install (also repair) or remove."); }
+        if (request.RegisterMcp && request.Action != "install") { throw new ArgumentException("MCP registration is available only during setup or repair."); }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         limit.CancelAfter(TimeSpan.FromMinutes(3));
         await mutations.WaitAsync(limit.Token);
@@ -30,14 +31,15 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
             var restartWasRequired = RestartRequired;
             Volatile.Write(ref restartRequired, 1);
             var code = await HookCommands.RunSetupAsync(hooks, [agent], request.Action == "install",
-                dryRun: false, output, error, limit.Token);
+                dryRun: false, output, error, limit.Token, request.RegisterMcp);
             // Only a completed migrated Codex add can avoid a new restart; it cannot clear
             // a restart already needed by an earlier operation, including a partial failure.
             if (code == 0 && !restartWasRequired && agent == "codex" && request.Action == "install" && hooks.UsesMigratedHook)
             {
                 Volatile.Write(ref restartRequired, 0);
             }
-            return new AgentSetupResult(code == 0, output.ToString() + error.ToString(), RestartRequired);
+            return new AgentSetupResult(code == 0, output.ToString() + error.ToString(), RestartRequired,
+                request.RegisterMcp && request.Action == "install" ? hooks.McpNotice : null);
         }
         finally
         {

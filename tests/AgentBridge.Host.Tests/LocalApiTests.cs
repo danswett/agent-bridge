@@ -485,7 +485,9 @@ public sealed class LocalApiTests : IAsyncLifetime
     public async Task The_local_app_can_set_up_hooks_and_host_status_requires_a_restart()
     {
         var ch = await ConnectAsync();
-        Assert.Contains(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
+        var capabilities = (await ch.HelloAsync()).Capabilities;
+        Assert.Contains(HostOps.AgentSetupCapability, capabilities);
+        Assert.Contains(HostOps.AgentMcpSetupCapability, capabilities);
 
         var result = await ch.CallAsync<AgentSetupResult>(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install"));
 
@@ -503,10 +505,12 @@ public sealed class LocalApiTests : IAsyncLifetime
     {
         callers.Current = new FixedCallerGuard(new Caller(kind, "test caller"));
         var ch = await ConnectAsync();
-        Assert.DoesNotContain(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
+        var capabilities = (await ch.HelloAsync()).Capabilities;
+        Assert.DoesNotContain(HostOps.AgentSetupCapability, capabilities);
+        Assert.DoesNotContain(HostOps.AgentMcpSetupCapability, capabilities);
 
         await Assert.ThrowsAsync<HostErrorException>(() =>
-            ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install")));
+            ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install", true)));
 
         Assert.Null(IntakeState.Load(profile).State);
         Assert.False(setup.RestartRequired);

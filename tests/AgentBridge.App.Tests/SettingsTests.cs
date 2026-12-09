@@ -760,6 +760,44 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Restart));
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task MCP_setup_requires_host_support_and_displays_its_structured_notice(bool supported, bool restart)
+    {
+        if (supported) { host.Capabilities.Add(HostOps.AgentMcpSetupCapability); }
+        await ConnectedWith(FakeHost.StatusOf() with { Agents = Readiness("1.2.3") });
+        host.On(HostOps.AgentsSetup, data =>
+        {
+            Assert.True(data.GetProperty("registerMcp").GetBoolean());
+            return new AgentSetupResult(true, "Registered", restart, new("fixture-config", "fixture-backup", true));
+        });
+        await settings.SetUpAgentAsync("claude", registerMcp: true);
+        if (supported)
+        {
+            Assert.Single(host.Sent(HostOps.AgentsSetup));
+            Assert.Contains("fixture-backup", settings.Agents.Single().Status);
+            Assert.Contains("agent-bridge to slipgates", settings.Agents.Single().Status);
+        }
+        else
+        {
+            Assert.Empty(host.Sent(HostOps.AgentsSetup));
+            Assert.Contains("MCP", settings.Error);
+        }
+    }
+
+    [Fact]
+    public async Task Completed_hooks_still_offer_explicit_MCP_setup_without_claiming_hook_failure()
+    {
+        host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
+        await WithAgents([Agent("claude", "Claude", ReadinessState.Working, setup: HookSetupState.Completed)]);
+        var row = Assert.Single(settings.Agents);
+        Assert.Equal("Set up MCP", row.SetUpVerb);
+        Assert.True(row.CanSetUp);
+        Assert.True(row.HooksWorking);
+    }
+
     [Fact]
     public async Task Settings_setup_failures_keep_partial_work_visible_and_do_not_restart()
     {
