@@ -1,0 +1,397 @@
+# No-restart update architecture (#6371)
+
+Status: design for review (Opus writes; gpt-6-astra reviews before any build slice, owner 21:07 PT Dec 8).
+Recut of #6385 from 99bc198c with its review repair re-applied (ENG312 carve 1: design first).
+Epic: [#6362](https://github.com/danswett/agent-bridge/issues/6362). S4 [#6367](https://github.com/danswett/agent-bridge/issues/6367)
+and S5 [#6368](https://github.com/danswett/agent-bridge/issues/6368) stay HELD for approved design and census; S4 also needs timings.
+Doc only. The §6 table check, its pins and test selection, the durable receiver journal, sender
+outbox, launch queue and the red-first fake-host restart test (§5a) land in the tests slice.
+
+The owner's end state (Dec 8 21:04 PT): "Update without restarting at all, unless it is REALLY a critical process; then it should be as quick as just restarting the process. Everything downloads and loads in the background."
+
+The owner's design rule (Dec 9 01:15 PT): updates never wait on sessions or questions; sessions
+are re-attached after the update; every other skip or defer condition is justified or removed (§5b).
+
+It **builds on** [update-coordinator.md](update-coordinator.md) (#2869, slots and
+the activation pointer) and [updates-fast-fleet-update.md](updates-fast-fleet-update.md) (#2225,
+detection, Update all, halt policy). It does not replace either.
+
+Citations: `main` at 9af4ba392. App = `AgentBridge.exe`; Host = `agent-bridge-host`;
+hostw = `agent-bridge-hostw`; slot = immutable release folder (update-coordinator.md C/D).
+
+## 1. Where updates stand
+
+**One update restarts everything under the install root:** app, hostw, host and in-flight injectors.
+`Platform.ApplyAndRestart` runs Velopack `Update.exe`, replaces `...\AgentBridgeApp\current`
+and relaunches app then host (`HostManager.StopAndApplyAsync`, HostManager.cs:600;
+AutoUpdater.cs:1645). `UpdateWhenReady` (Stores.cs:133) chooses only when:
+
+- **Restart to update** waits for the person.
+- **Install between turns** waits for quiet (`SettleFor` 5 s, at most 6 h) inside the 02:00-05:00
+  PT window (#4468). The target removes this quiet wait (owner rule); the window stays a schedule.
+
+Three costs follow: locked files prevent replacing `current` (DiagTrack holding `mscordaccore.dll`,
+#3343; Restart Manager's 10/20/40/60-minute wait is only a fallback); the app must be running
+to install (S5); and host restart is not yet session-safe. Consoles outlive the host and their instance
+ids hash machine, session, pid and process start (agent-principals.md:156, :321).
+`RestoreRecorder` reloads settings (agent-resume.md:74), but VM4 lost its lists about 19:35 PT Dec 8
+and its machine `lastSeen` froze for 85 minutes (#6362, #6308; docs/protocol/roster.md:55-64).
+
+**On main, disabled or unwired (#2869):** `SlotPayloadRules`, `SlotPreparation`, `HostwBundle`,
+`CoordinatorImage`, `CoordinatorHandoff`, `UpdateCoordinator`, `UpdateCoordinatorRequest` and
+`UpdateApplyRetry` (E, pre-commit only), all in src/AgentBridge.App.Core.
+`VersionSkewHeal` is live through `AutoUpdater.HealHostAsync` (AutoUpdater.cs:832-848).
+**Not on main:** `SlotPointer` (D1), stable-entry aliases (D2), `SlotMigration` (D3a), the slot
+locator/atomic migration (D3b/D3c), `SlotActivation`, or a headless updater (open #3810/#3938/#3948).
+
+**Host-only precedent:** `VersionSkewHeal` asks `host.restart`; exit 75 restarts from hostw's folder
+(docs/app-windows.md:832-848; HostLauncher/Program.cs:12, :43). Sessions survive while the roster
+shows `restarting` (docs/protocol/host-gone.md:353).
+
+## 2. Shape
+
+Each immutable release has its own slot; one file chooses the active slot for the next start.
+
+```
+background download/verify -> immutable leased slot -> gates -> atomic active-slot.json
+    -> host-only switch, re-resolve and health gate; other components swap on next start
+```
+
+Nothing live is replaced (#3343); commit needs no app (S5); only the slot hostw/host pair restarts
+(S4), not the app, consoles, hooks or PWA. Rollback changes a pointer, not bytes (#2225 §10.2).
+
+## 3. (a) Staging in the background
+
+Each release is filled whole into `root\slots\<release-identity>-<package-digest>`, validated,
+then immutable (update-coordinator.md C/D). Readers hold leases; in-use slots are never deleted.
+The app or host stages under `UpdateCoordinator`'s single package-writer lock. Host discovery
+already uses the shared `ReleaseDiscovery` cache (src/AgentBridge.Host/HostUpdates.cs:28).
+U7 moves the App.Core slot types into a shared library for headless staging; no Windows service:
+this is a per-user LocalAppData install with an always-on logon-task hostw/host pair.
+
+Trust stays: feed checksum before/after download (`VelopackUpdater.DownloadAsync`,
+src/AgentBridge.App/Platform.cs:171-189), publish Authenticode checks and `HostwBundle` validation.
+Halt policy (#2230/#2234) gates commit, not staging. Staging stops nothing, shows no banner and
+takes no session lock; the card says Ready only after validation (#2279).
+Keep three managed slots (active, previous rollback target until the next successful switch,
+staging), plus older leased slots (for example app N with host N+2). Delete an older slot only
+after its last lease ends. The pre-staging free-space check includes leased slots and refuses
+or defers with `low-disk` (epic item 7), rather than filling the disk.
+
+## 4. (b) Swap with no restart
+
+**Each component starts from the pointer's slot at that moment; a running process keeps its
+pinned slot until it ends for its own reasons (D2).** Injector calls finish on their leased slot.
+The new host refreshes Hook's serve copy at startup (src/AgentBridge.Host/Program.cs:934-938);
+hooks spool while it is away.
+
+The UI app stays on its slot while shown. It self-relaunches only when tray-only and no question,
+approval or Needs-you prompt is shown; otherwise it swaps at next open/sign-in. This is not an
+update wait: the update has already committed and the host serves the old app (below). It only
+avoids destroying a prompt the person is looking at; prompt state lives in the host and
+reattaches. Only the tray icon re-registers. The host must serve
+**every running app generation**, known from leases, with negotiated capabilities rather than
+a hard version match. Defer activation if it would drop any running app's pipe support.
+"Reopen Slipgates to finish updating" remains a counted defect if a too-old app is refused.
+`VersionSkewHeal` still heals host-older-than-app; app-older-than-host is expected.
+
+PWA assets deploy through Pages (.github/workflows/pages.yml); the service worker fills the new
+cache before takeover and offers Reload (pwa/sw.js:1-17). Relay uses Azure Container Apps
+staging/prod revision swaps and smoke rollback (docs/relay-deploy.md), with hosts reconnecting.
+Release feed and feedback inbox are separate workers, not machine processes.
+Delivery and Home Assistant run inside the host; Hook/Injector are per-call. Draining means calls
+finish on old slots while new calls start on new slots. Future long-lived workers must drain and
+restart individually and receive a §6 row.
+
+## 5. (c) Restart only the host, in seconds
+
+The host is the one critical process. It holds the pipe, the relay connection, delivery and the
+roster entry, and its code changes in every release.
+
+**Switch sequence**:
+
+1. **Gates.** All of these must pass before the switch starts; none waits on sessions or questions:
+   - the slot is validated;
+   - the halt policy allows the release;
+   - one of these is true: the person pressed, Update all reached this machine, or the window
+     allows it. An owner press bypasses the window (epic item 1).
+   There is no drain: the old host's usage settle (`SettleFor` 90 s, SettledRestart.cs:16) and
+   the 15 s delivery hold (app-windows.md:842-846) are removed from the update path. In-flight
+   sends and launches keep their IDs across the outage instead (§5a).
+   Start/find the root alias in observe-only mode, including on legacy machines; complete startup
+   reconciliation before taking the commit lock. It starts no host yet. Persist a restore snapshot.
+   **Baseline.** With registry writes quiesced, cut an immutable session baseline into the
+   transaction: each live session's id and instance id with its console pid and process start
+   time. Registrations and discoveries arriving after the cut are queued durably, not refused;
+   the new host replays them before health.
+2. **Commit.** Under the package lock:
+   - refuse to commit while any transaction is still pending health or recovery; a later
+     activation waits for it to clear, so it never replaces the pending baseline or makes an
+     unhealthy candidate the next rollback target;
+   - write a **switch transaction record** `update-txn.json` (generation, new slot, previous
+     target (slot or absent-pointer legacy `current`), release, old pair identities and exit deadline).
+     Write each JSON file to a
+     same-directory temporary file, flush/close it, then atomically rename for first publication
+     or `File.Replace` for an existing destination (D1); never replace an absent destination;
+   - the root alias must acknowledge independent transaction observation **before** publication.
+     Bind acknowledgment to transaction and alias pid/start time; recheck that instance immediately
+     before pointer publication. Observation acknowledgment must not wait on the writer's held lock.
+     Without it, do not commit. Startup reconciliation uses the same package lock: a transaction
+     never published to the pointer is discarded without stopping the still-authoritative old pair;
+   - publish `active-slot.json` using that first-publication/replacement protocol: the single
+     commit point. Before it, the old pointer remains authoritative. No power-loss durability claim.
+   - **Launch pinning.** App launches and any new app start resolve the last-healthy slot recorded
+     in the transaction, not the pointer, until health commits (step 6). Both the candidate and
+     the rollback target must serve every app generation holding a lease; otherwise do not commit.
+3. **Exit.** Release the commit lock; record departure (#2507), checkpoint `RestoreRecorder`,
+   then exit 75 (`host.restart`) for slot hosts; legacy hosts instead follow the stop-marker path.
+4. **Re-resolve.** Today the launcher starts the replacement from its own folder (Program.cs:12),
+   which under slots is the **old** slot. So the slot hostw passes the 75 up as a distinct
+   *switch* exit code.
+   - **The root alias** (`root\agent-bridge-hostw.exe`, D2, never rewritten after bootstrap, D3a)
+     already watches the transaction independently; the code is only a wake hint, not custody.
+     If the old host crashes or hangs after publication without returning 75, the exit deadline
+     triggers recovery. It must confirm the old pair ended before starting either replacement.
+     A normal switch reads the pointer once and starts the new slot's hostw, then its host.
+   - **Ownership.** HostJob ties each host to its own slot hostw (#420), so the old pair has fully
+     ended first.
+   - **The exit code value** is U2's to fix.
+   - **First switch on a legacy machine.** The legacy `HostSupervisor` restarts the host itself
+     on 75, from its own folder (HostSupervisor.cs, `HostLauncherContract.Restart`). So the first
+     switch must not use 75. U3 instead:
+     - the commit side writes `HostLauncherContract.StopMarker` after publication; the observer
+       owns a deadline fallback to write it and stop only the recorded legacy pair if needed;
+     - waits until both the legacy launcher and the host have exited;
+     - then the already-observing root alias may start the slot pair.
+5. **Re-adopt.** The new host loads the restore file. It finds the same consoles by pid and start
+   time, so the instance ids (agent-principals.md:156) and session ids are unchanged. It
+   reconnects to the relay with its machine identity and sends a roster heartbeat that advances
+   `lastSeen` (#6308). Until then the roster shows `restarting` (host-gone.md:353), and the app
+   and PWA hold the window (host-gone.md:184, :546).
+6. **Health gate** (#6221, #2225 §10.2). The new host passes only when all of these hold within
+   the gate time:
+   - its pipe answers;
+   - the relay accepts it;
+   - restore finished and every queued registration/discovery from the baseline cut is replayed;
+   - **every still-live baseline session is listed with unchanged session and instance ids.**
+     A baseline session may be absent only with verified termination: no process matches its
+     pid plus start time. Any failed, partial or unresolved re-adoption or discovery fails health;
+     a reason string is not a pass.
+
+   The new host writes a **health result file** bound to the transaction's generation and slot
+   and to its own instance (pid plus process start time). The root alias ignores any result that
+   does not match all of these.
+7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
+   The **root alias** serializes recovery and commit with the same package-writer lock.
+   Re-read generation under that lock before any stop, rollback or transaction cleanup.
+   In EVERY recovery path, including an already-running observer, an unpublished transaction is
+   discarded without stopping/starting hosts or incrementing failure counts. A newer generation
+   wins: never stop its pair, overwrite its pointer or delete its transaction.
+   Retain the lock through generation validation, rollback publication and recovery completion.
+   **Recovery intent first:** before any rollback pointer publication, persist in the transaction
+   record the recovery phase and the intended rollback generation and target (same atomic write
+   protocol). Each step below records its completion there. An observer that starts, or restarts
+   after a crash at any boundary, resumes from the recorded phase idempotently: stop (no-op if
+   already ended), publish (no-op if the pointer already holds that generation), start (no-op if
+   the recorded pair is serving), accounting, cleanup. The failure is counted exactly once per
+   transaction generation (see Lock-out: one atomic write, keyed by generation):
+   - stop the failed slot pair and wait until both have exited;
+   - publish the previous slot at a strictly newer generation, never reuse the failed generation;
+     for legacy rollback, restore the recorded absent-pointer layout under the lock, retaining
+     a durable generation high-water mark to prevent reuse, and clear the stop marker;
+   - start the previous slot's hostw, or the legacy `current` launcher for that layout;
+   - persist the failure to `UpdateState.last` with `step: host-start` (#2507). The card shows
+     it in plain words (#6222).
+   - **Lock-out.** A durable per-machine, per-release record lives beside the transaction
+     record. It holds the set of counted failed generations; the count is that set's size.
+     Accounting adds the generation in one atomic write (same protocol), so a replay is a no-op
+     and a crash cannot double-count or lose it. After two failed switches, that release is not
+     activated on that machine again until a newer one appears. It survives host and app exits.
+   - `UpdateApplyRetry` (E) is **not** the recovery path: its `BeforeCommitAsync` retries only
+     before the commit (src/AgentBridge.App.Core/UpdateApplyRetry.cs:29). Recovery and
+     reactivation are specified here, separately.
+
+**Custody:** app `UpdateCoordinator` or host stager (U7) commits; the acknowledged root observer
+outlives both hosts and owns post-commit health/recovery, never depending on a clean exit.
+Successful-health cleanup also revalidates generation and transaction identity under the same lock.
+Clear only that transaction after matching health or completed recovery.
+
+**Time budget:** S4 outage from old exit to a healthy host (new, or the rolled-back previous
+slot) must be under 60 s, one absolute deadline. The candidate's exit/health deadlines are 60 s
+minus a rollback reserve (stop, start previous slot, re-adopt) that S1 measures, so recovery
+still fits inside the 60 s.
+S1 ([#6364](https://github.com/danswett/agent-bridge/issues/6364)) must measure these targets:
+
+| Step | Target | Source of the bound |
+|---|---|---|
+| Exit, re-resolve, start new host | ≤ 5 s | process start; no file copy |
+| Restore, relay connect, first heartbeat | ≤ 15 s | S1 to measure |
+| Health gate | ≤ 30 s | caps the outage |
+
+Download and staging precede the outage while the old host serves; there is no drain wait.
+
+**Coordination members (H1), phase-aware.** The owner's later 21:28 PT Dec 8 decision
+([#6381](https://github.com/danswett/agent-bridge/issues/6381), [#6382](https://github.com/danswett/agent-bridge/issues/6382))
+defers messaging/agent restrictions to Phase 2. Phase 1 update recovery must not leave members
+policy-paused awaiting signed Resume; only the own-account boundary and owner kill switch remain
+policy gates. Trust prompts remain person-only and token handling is unchanged.
+H1's restart pause/signed Resume (agent-principals.md:1882-1897) is retained Phase 2 policy,
+to be inventoried under #6382 and re-enabled only on owner go-ahead, not an update prerequisite.
+
+## 5a. Host updating or restarting mid-send or mid-launch (owner scenario, Dec 9)
+
+The outage in §5 (and any plain host restart) can land while a sender is mid-send or a launch is
+mid-flight on the target host. Required behavior, with no new vendor hooks (today's hooks only):
+
+- **Messages.** A message stays in the sender's custody until the target host acknowledges it.
+  The sender retries under the **same message id**; the receiver dedups by id, so after reattach
+  it is delivered exactly once. A re-offer of an id whose typing may already have happened is
+  never blindly repeated: it is resolved from transcript/injector evidence, else stays
+  `unconfirmed` under today's rules. This builds on the unwired relay custody foundation
+  (`RelayMessageQueue`, request-binding dedup, message-delivery.md:225) and the rule that a
+  same-UUID retry must be unchanged (message-delivery.md:651, :703-709).
+- **Launches.** A launch request is keyed by `(scope, callerScopeKey, machine, requestId)` and is
+  discoverable before any session exists (roster-launch-request-index.md:29-48). It queues under
+  the **same request id** and runs once when the host is back. A request whose process may already
+  have started is resolved from roster/process evidence, never relaunched blindly; ambiguous ones
+  HOLD. `unconfirmed`/`busy`/`unknown` keep that identity (:141); a new id or reused expired id is
+  never recovery (:146-149).
+- **Outcome.** The sender sees a truthful `pending: host updating`, never a refusal or a loss.
+  The roster shows `restarting` (host-gone.md:353) for the same window.
+- **Maximum window.** 60 s from old-host exit to a healthy host, including any rollback (§5 time
+  budget). A candidate not healthy by its earlier deadline is rolled back (§5 step 7) within the
+  60 s; held messages and launches then complete against it under the same ids.
+- **Test (tests slice).** A red-first fake-host restart test drops the host mid-send and
+  mid-launch and brings it back: one delivery and one launch, with the same ids, including drops
+  just before and just after the irreversible effect but before it is journaled. It lands with the
+  durable receiver journal, sender outbox and launch queue, not in this doc PR.
+
+## 5b. Skips and defers kept (owner rule)
+
+Updates never wait on sessions or questions. Every remaining skip or defer, with its reason:
+
+- **Low disk.** Staging a slot that cannot fit would corrupt or fail mid-copy; defer with
+  `low-disk` (§3, U9).
+- **Halt policy** (#2230/#2234). An owner/Quality stop on a bad release; it gates commit only.
+- **Pipe-compatibility defer** (§4, U8). Activating N+2 while a shown app on N needs pipe support
+  that N+2 drops would break that app; the defer is bounded to that case.
+- **Transaction serialization** (§5 step 2). A commit waits only for a prior transaction's
+  health or recovery to finish, so the rollback target stays healthy; never for sessions.
+- **Two-failure lockout** (§5 step 7). Prevents a crash loop on a release that failed twice.
+- **Shown-window app relaunch** (§4). Times only the app's own relaunch, never the update.
+- **Trigger: owner press, Update all, or the 02:00-05:00 PT window.** These choose when an update
+  starts; the window is a schedule, not a session wait. Whether it should remain is open (§9).
+
+## 6. (d) Component table
+
+Rows cover the package and external deployments. "Restart now" and "Target" mean:
+
+- **yes:** an update stops a running process of this component.
+- **no:** an update never stops a running process of it. It swaps on its next start or call
+  (including a self-relaunch it chooses when hidden and idle), or it is not on the machine.
+- **with X:** it ends and starts again exactly when X does, and it is never a restart of its own.
+  This covers libraries loaded by X and a launcher whose job ties it to X.
+
+**Rule (shrink only):**
+
+- "Restart now" is the truth on main today. A slice that removes a restart edits its row in the
+  same PR.
+- The check pins the set of **yes** rows in each column. A yes set that differs from its pinned
+  set fails it: a new yes fails, and so does a pinned row that is no longer yes until the pin is
+  removed in the same PR.
+- Permitted **with** relationships are pinned too: a `no` to `with` change or a new dependency
+  fails even without a new literal `yes`. Adding a row does not silently authorize a restart.
+- "Target" is this design. **Only the host is yes.**
+
+<!-- component-table:start -->
+| Component | Kind | Restart now | Target | Why |
+|---|---|---|---|---|
+| `AgentBridge.App` | exe, UI shell | yes | no | Today `Update.exe` stops it and starts it again. Target: it keeps its slot and relaunches only when hidden and idle, or at next open (§4). |
+| `AgentBridge.App.Core` | library | with AgentBridge.App | with AgentBridge.App | App logic and updater. After C1 the hostw bundle carries a copy too; today hostw does not reference it. |
+| `AgentBridge.Host` | exe, critical | yes | yes | It holds the pipe, relay connection, delivery and roster entry, and its code changes every release. It restarts alone in seconds with sessions re-adopted (§5). |
+| `AgentBridge.Host.Core` | library | with AgentBridge.Host | with AgentBridge.Host | Host logic, restore and discovery. |
+| `AgentBridge.Host.Delivery` | library | with AgentBridge.Host | with AgentBridge.Host | Delivery runs in the host process. |
+| `AgentBridge.HomeAssistant` | library | with AgentBridge.Host | with AgentBridge.Host | Runs in the host (Program.cs:792-795). |
+| `AgentBridge.HostLauncher` | exe, launcher | yes | with AgentBridge.Host | Today `Update.exe` stops it. Target: the root alias is never rewritten (D3a), and the slot hostw starts and ends with its host (HostJob), so it adds no restart of its own (§5). |
+| `AgentBridge.Hook` | exe, per call | no | no | Each call is new. The host refreshes its serve copy at start, and calls spool while the host is away. |
+| `AgentBridge.Hooks` | library | with AgentBridge.Hook | with AgentBridge.Hook | Also loaded by the host through Host.Core. |
+| `AgentBridge.Injector` | exe, per call | yes | no | Today a run in flight under the install root is stopped. Target: it ends on its leased old slot, and new runs use the new one. |
+| `AgentBridge.Local` | library | with AgentBridge.Host | with AgentBridge.Host | Pipe contract. The app loads it too, through App.Core. |
+| `AgentBridge.Transport` | library | with AgentBridge.Host | with AgentBridge.Host | Relay transport. The app and relay load it too. |
+| `AgentBridge.Protocol` | library | with AgentBridge.Host | with AgentBridge.Host | Wire types. The host, app and relay load it. |
+| `AgentBridge.Roster` | library | with AgentBridge.Host | with AgentBridge.Host | Roster types. The host, app and relay load it. |
+| `AgentBridge.AgentEnvelope` | library | with AgentBridge.Host | with AgentBridge.Host | Envelope types. The app loads it too. |
+| `AgentBridge.FeedbackEnvelope` | library | with AgentBridge.App | with AgentBridge.App | Feedback bundle encryption, in the app. |
+| `AgentBridge.FeedbackInbox` | cloud worker | no | no | A separate worker outside the machine package (docs/feedback-inbox.md). |
+| `AgentBridge.ScriptRun` | library | no | no | Only tests reference it today. It gets a real row when a shipped exe loads it. |
+| `AgentBridge.Relay` | cloud service | no | no | An Azure Container Apps revision swap with staging, prod and smoke rollback (docs/relay-deploy.md). Hosts reconnect. |
+| `pwa` | web assets | no | no | Pages. The new service worker fills its cache whole, then the app offers Reload (pwa/sw.js). |
+| `release-feed` | cloud worker | no | no | The Cloudflare release relay (infra/cloudflare/release-feed). Not on the machine. |
+<!-- component-table:end -->
+
+**The check** (tests/AgentBridge.Host.Core.Tests/UpdateComponentTableTests.cs, tests slice) rejects missing
+`src/`, `pwa` or `release-feed` rows, unknown/duplicate rows, invalid values/references, empty
+reasons, Target yes without Restart now yes, differing yes pins and unpinned `with` relationships.
+Restart now pins App/Host/HostLauncher/Injector; Target pins Host. The check, its pins and the
+catalog trigger for doc-only edits land in the tests slice, not this doc PR.
+
+## 7. (e) How S4 and S5 get there: ordered slices
+
+Slices U1-U11 follow. Each slice starts with its tests and stays under the size cap.
+
+- **Review.** Slices that touch the update, install or signing path need two families (Quality).
+- **Activation.** Everything stays behind `SlotActivation`, which is off when absent and turned on
+  only by the owner, until U10.
+- **Filing.** The lead files U2-U11 as sub-issues of #6362.
+- **Prerequisites, not U10 paperwork:** S0 census must be posted in #6362 before implementation
+  starts; S4/U4-U6 also wait for S1 timings there and owner-approved, gpt-6-astra-reviewed design.
+  S5/U7 waits for that design and census. Design work may continue; these holds remain.
+
+| # | Slice | Depends on | Reuses | Done when |
+|---|---|---|---|---|
+| U1 | This doc; table check, fake-host restart test, receiver journal, sender outbox and launch queue in the tests slice | — | — | The check passes on main and fails on a `src/` folder with no row (test). The §5a fake-host restart test passes: one delivery, one launch, same ids. |
+| U2 | D1 pointer, plus D2 root alias with the *switch* exit code and re-resolve | U1 | update-coordinator.md D1/D2, `HostwBundle` | Tests: two prepared slots. A switch exit code makes the root alias start the other slot's hostw exactly once. An invalid pointer fails closed. A pointer replace mid-read leaves readers on one generation. |
+| U3 | D3a-c migration and stable entries | U2 | `SlotMigration` design, `SlotPreparation` | Legacy `current` is intact. The first commit routes the logon task and Run entry through the root aliases (tests). The first switch on a legacy machine uses the stop marker, not 75: a test starts from a running legacy launcher and checks that both the launcher and the host exit before the root alias starts, and that the legacy launcher never restarts the old host. |
+| U4 | Host-only switch (S4 core) | U3 | `host.restart`, `VersionSkewHeal`'s ask path, `RestoreRecorder` | On a fleet VM with the setting on: these hold across three switches, from host logs: the same session ids and instance ids before and after; the app not restarted; the host serving within 20 s of exit. |
+| U5 | Health gate and automatic recovery (S4) | U4, S0, S1 | #6221 health check, #2507 `step` | Tests: reject foreign health and missing/stale alias acknowledgment; reconcile on alias startup. Committer death after acknowledgment but before publication leaves the old pair untouched and failure count unchanged. Crash/hang after commit recovers without 75; first-switch failure restores legacy and clears the marker. Recovery generations never repeat. A commit while a transaction is pending health or recovery is refused; race it with recovery/cleanup and any newer generation's pair, pointer and transaction are preserved. Rollback completes inside the same 60 s. Failed start rolls back, serves within 60 s and shows the reason. Two failed switches durably lock out the release. Strict health: a missing live baseline session, a changed session or instance id, or an unreplayed queued registration fails health; absence passes only with verified termination. Crash the observer at each recovery boundary, including just before and just after rollback pointer publication: restart resumes from the recorded intent, publishes once and counts the failure once. App launches resolve the last-healthy slot until health commits. |
+| U6 | Roster freshness across the switch (S4) | U4, #6308 | `restarting` witness, heartbeat | Machine `lastSeen` advances within one heartbeat of the new host connecting. The PWA shows no gap beyond the `restarting` window (test plus a VM log check). |
+| U7 | Headless staging and commit by the host (S5) | U4 | `ReleaseDiscovery`, slot types moved to a shared library, #3810/#3938/#3948 where they fit | With the app closed on a fleet VM, an owner press takes the machine from release N to N+1 through U4's switch. The app opened later relaunches into N+1. |
+| U8 | App swap on next use and N-1 pipe compatibility | U4 | capability negotiation in the pipe hello | An app on N works against a host on N+1 (test). A hidden, idle app relaunches into N+1, and a shown window never does (test). With an app on N kept shown across two successive updates, activation of N+2 is deferred while N+2 would drop pipe support that app needs (test). |
+| U9 | Slot retention and disk budget | U3 | lease rules of D1 | At most three managed slots plus leased slots are kept. Tests: a leased slot survives cleanup; a held lease blocks deletion; the free-space check counts leased slots, and low disk defers or refuses with `low-disk` in `UpdateState.last`. |
+| U10 | Acceptance proof, then activation on | U5-U9 | update-coordinator.md "acceptance proof" | SRE runs the native acceptance proof on a fleet VM. The owner turns `SlotActivation` on. In that PR the table's Restart now values drop to their Target values, and the pins shrink to match. |
+| U11 | Retire the legacy in-place path | U10, soak | C2 legacy path | Once every machine runs on slots, `StopAndApplyAsync`'s file-replace route is removed. The Restart Manager wait is gone. |
+
+**S4** = U4-U6 on U2-U3; **S5** = U7 on U4, not restart-everything. U2/U3/U9 reuse #2869,
+adding the switch code, legacy takeover, acknowledged recovery, bound health and slot budget.
+
+| #2225 work | Role here |
+|---|---|
+| Halt policy (#2230/#2234) | It gates the commit (§5 step 1), not staging. |
+| Update all (#2273/#2274) | It drives the switch per machine. Waves stay as designed. |
+| Progress (#2279, #2507) | Staging reports `downloaded`. The switch reports installing, departure, return and the failure `step` (`host-start`). |
+| Health check (#6221) and failure report (#6222) | These are U5's gate and its reason text. |
+| Roster update state (#6219) | It carries `restarting` and the switch result. |
+| Retry (#2501/#2502) and recovery (#2277) | `UpdateApplyRetry` stays the pre-commit retry for staging and commit. Post-commit recovery and the two-failure lockout are §5 step 7. #2225 §10.2's "keep the old install" is the previous slot. |
+
+## 8. Required S0 and S1 evidence
+
+**S0** ([#6363](https://github.com/danswett/agent-bridge/issues/6363)) posts the ranked 14-day census
+of every VM's host/updater failures in #6362 **before implementation slices start**. Locked files/
+Restart Manager map to slots, app-closed to U7, host-start to U5; every other reason with a hit gets
+its own eliminating slice, not just reporting.
+**S1** ([#6364](https://github.com/danswett/agent-bridge/issues/6364)) posts read-only two-VM check,
+download, install, restart and re-adopt timings before S4/U4-U6. Measure host stop-to-serving,
+restore and relay connect (`VersionSkewHeal` is the closest sample); set U4/U5 budgets from this.
+Investigate VM4's 19:35 PT Dec 8 list loss; cover the cause in restored-session health before U10.
+U10 additionally requires no census failure class left without a fix slice; it does not defer S0/S1.
+
+## 9. Open questions
+
+1. **Product.** Is the app's self-relaunch when hidden and idle (§4) acceptable, given that the
+   tray icon re-registers? The alternative is to swap only at the next open or sign-in.
+2. **Engineering.** Track H1 in #6382's gate inventory for Phase 2; no Phase 1 signed-Resume gate.
+3. **Engineering.** Where do the shared slot types go for U7: a new library, or Host.Core? The
+   table check gives a new library a row automatically.
+4. **SRE.** Who owns the U10 acceptance VM, and which fleet VM is it?
+5. **Product.** Should the 02:00-05:00 PT window remain the default trigger (§5b), or should a
+   release activate as soon as it is staged?
