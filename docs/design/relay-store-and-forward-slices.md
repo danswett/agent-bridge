@@ -161,6 +161,7 @@ throw rather than claim queued acceptance. Records are retained, not retired by
 a socket receipt. This completes the bounded outbox seam in
 [5577](https://github.com/danswett/agent-bridge/issues/5577), not authentication,
 O1 proof packaging, production sender routing, outcome retirement or X2 wiring.
+The DPAPI outbox tests execute on Windows and report skipped elsewhere.
 
 S5's queue entries carry only relay outer evidence (account, socket device and the
 `host-socket+roster-enforce/1` profile), written in the same conditional write as

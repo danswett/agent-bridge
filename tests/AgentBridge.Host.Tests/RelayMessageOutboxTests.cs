@@ -2,10 +2,12 @@ using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Host;
 using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed class RelayMessageOutboxTests : IDisposable
 {
+    const string WindowsOnly = "The relay sender outbox requires Windows DPAPI.";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-relay-outbox-" + Guid.NewGuid().ToString("N"));
     readonly P256KeyPair target = P256KeyPair.Generate();
     static readonly byte[] Body = "private durable relay message"u8.ToArray();
@@ -20,13 +22,12 @@ public sealed class RelayMessageOutboxTests : IDisposable
         if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
     }
 
-    [Theory]
+    [WindowsTheory(WindowsOnly)]
     [InlineData("before-put")]
     [InlineData("after-put")]
     [InlineData("lost-receipt")]
     public void Restart_retains_binding_id_and_ciphertext_across_put_and_lost_receipt(string crash)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var binding = Binding();
         RelayOutboxMessage original;
         var relay = new FakeRelay();
@@ -52,7 +53,7 @@ public sealed class RelayMessageOutboxTests : IDisposable
         Assert.Equal(original.Capsule, Assert.Single(restarted.Pending()).Capsule);
     }
 
-    [Theory]
+    [WindowsTheory(WindowsOnly)]
     [InlineData("account")]
     [InlineData("sender")]
     [InlineData("principal")]
@@ -63,7 +64,6 @@ public sealed class RelayMessageOutboxTests : IDisposable
     [InlineData("body")]
     public void A_conflicting_retry_is_refused_before_any_new_key_lookup_or_seal(string changed)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var binding = Binding();
         using (var outbox = Open()) { outbox.Prepare(binding, Body, Resolve); }
         var other = changed switch
@@ -85,12 +85,11 @@ public sealed class RelayMessageOutboxTests : IDisposable
         Assert.Equal(Body, DurableMessageCapsule.Open(restarted.Prepare(binding, Body, NoResolve).Capsule, binding, target));
     }
 
-    [Theory]
+    [WindowsTheory(WindowsOnly)]
     [InlineData(false)]
     [InlineData(true)]
     public void Local_commit_failure_is_explicit_and_an_uncertain_commit_recovers_without_resealing(bool committed)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var binding = Binding();
         byte[]? persisted = null;
         using (var outbox = Open((path, bytes) =>
@@ -115,10 +114,9 @@ public sealed class RelayMessageOutboxTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsFact(WindowsOnly)]
     public void Protected_storage_damage_is_explicit_and_never_treated_as_an_absent_request()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var binding = Binding();
         using (var outbox = Open()) { outbox.Prepare(binding, Body, Resolve); }
         var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "relay-message-outbox"), "*.bin"));
@@ -129,10 +127,9 @@ public sealed class RelayMessageOutboxTests : IDisposable
         Assert.ThrowsAny<CryptographicException>(() => restarted.Pending());
     }
 
-    [Fact]
+    [WindowsFact(WindowsOnly)]
     public void A_record_moved_to_another_request_cannot_be_retried_under_that_id()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var binding = Binding();
         using (var outbox = Open()) { outbox.Prepare(binding, Body, Resolve); }
         var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "relay-message-outbox"), "*.bin"));
@@ -142,21 +139,19 @@ public sealed class RelayMessageOutboxTests : IDisposable
         Assert.Throws<InvalidDataException>(() => restarted.Prepare(other, Body, NoResolve));
     }
 
-    [Theory]
+    [WindowsTheory(WindowsOnly)]
     [InlineData(0)]
     [InlineData(DurableMessageCapsule.MaxPlaintextBytes + 1)]
     public void Invalid_body_size_is_refused_without_key_lookup_or_storage(int length)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         using var outbox = Open();
         Assert.Equal("size", Assert.Throws<CapsuleException>(() => outbox.Prepare(Binding(), new byte[length], NoResolve)).Code);
         Assert.Empty(outbox.Pending());
     }
 
-    [Fact]
+    [WindowsFact(WindowsOnly)]
     public void The_maximum_capsule_round_trips_and_an_invalid_key_version_never_commits()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         using var outbox = Open();
         var binding = Binding();
         Assert.Equal("key-unavailable", Assert.Throws<CapsuleException>(() =>
@@ -168,10 +163,9 @@ public sealed class RelayMessageOutboxTests : IDisposable
         Assert.Equal(prepared.Capsule, outbox.Prepare(binding, body, NoResolve).Capsule);
     }
 
-    [Fact]
+    [WindowsFact(WindowsOnly)]
     public void A_second_writer_is_refused_and_disposed_instances_cannot_resume_writes()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var outbox = Open();
         using (outbox)
         {
@@ -184,6 +178,11 @@ public sealed class RelayMessageOutboxTests : IDisposable
         var prepared = restarted.Prepare(binding, body, () => { Array.Fill(body, (byte)0); return Resolve(); });
         Assert.Equal(Body, DurableMessageCapsule.Open(prepared.Capsule, binding, target));
         Assert.Equal(prepared.Capsule, restarted.Prepare(binding, Body, NoResolve).Capsule);
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string why) { if (!OperatingSystem.IsWindows()) { Skip = why; } }
     }
 
     sealed class FakeRelay
