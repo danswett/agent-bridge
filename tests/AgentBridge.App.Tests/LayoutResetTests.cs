@@ -51,6 +51,27 @@ public sealed class LayoutResetTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_survived_cycle_keeps_healthy_layout_after_quit_unless_teardown_crashes(bool teardownCrash)
+    {
+        var files = Layout.Select(Saved).ToArray();
+        using var marker = RunMarker.Start(Path.Combine(folder, "runs"), "test");
+        var error = new COMException("private", Cycle);
+        marker.RecordCrash(error);
+        marker.Complete();
+        if (teardownCrash) { marker.RecordCrash(error); }
+        marker.Dispose();
+        var previous = RunMarker.ReadPrevious(Path.Combine(folder, "runs"));
+        Assert.Contains("0x802B0014", previous.Crash);
+
+        var moved = LayoutReset.Apply(previous, folder, "default", log.Add);
+
+        Assert.Equal(teardownCrash ? Layout.Length : 0, moved.Count);
+        Assert.All(files, file => Assert.Equal(!teardownCrash, File.Exists(file)));
+    }
+
+    [Theory]
     [InlineData(false, null, null)]
     [InlineData(true, null, null)]
     [InlineData(true, unchecked((int)0x80131509), "System.InvalidOperationException 0x80131509")]

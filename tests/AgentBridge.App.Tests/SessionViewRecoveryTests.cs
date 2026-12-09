@@ -30,6 +30,27 @@ namespace AgentBridge.App.Tests
 
         [Fact]
         public void A_layout_cycle_in_the_restores_own_layout_drops_the_restore_instead_of_leaving_the_queued_callback() => new SessionView().A_layout_cycle_in_the_restores_own_layout_drops_the_restore_instead_of_leaving_the_queued_callback();
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void A_queued_restore_cycle_follows_the_end_without_another_layout_event(bool storedTurn) => new SessionView().A_queued_restore_cycle_follows_the_end_without_another_layout_event(storedTurn);
+
+        [Theory]
+        [InlineData("prepend", 1)]
+        [InlineData("offset", 1)]
+        [InlineData("row", 1)]
+        [InlineData("row", 2)]
+        public void A_history_layout_cycle_aborts_before_inserting_rows_or_using_unsettled_geometry(string operation, int failOn) => new SessionView().A_history_layout_cycle_aborts_before_inserting_rows_or_using_unsettled_geometry(operation, failOn);
+
+        [Theory]
+        [InlineData(2, "recover")]
+        [InlineData(3, "recover")]
+        [InlineData(2, "repeat")]
+        [InlineData(3, "repeat")]
+        [InlineData(2, "navigation")]
+        [InlineData(3, "navigation")]
+        public void A_cycle_after_a_prepend_retries_the_owed_correction_once_unless_the_reader_takes_over(int failOn, string outcome) => new SessionView().A_cycle_after_a_prepend_retries_the_owed_correction_once_unless_the_reader_takes_over(failOn, outcome);
     }
 }
 
@@ -121,9 +142,76 @@ namespace AgentBridge.App
             Assert.Null(anchor);
             Assert.True(pinEnd);
             Assert.Equal(420, Landed);
+            DispatcherQueue.Drain();
+            Assert.Equal([2000.0], Scroller.Targets);
             ConversationList.Layout = () => throw new InvalidOperationException("not a cycle");
             RecoverReading();
             Assert.Throws<InvalidOperationException>(() => RestoreReading());
+        }
+
+        internal void A_history_layout_cycle_aborts_before_inserting_rows_or_using_unsettled_geometry(string operation, int failOn)
+        {
+            PrepareHistoryForProbe();
+            ReleasePin();
+            (Scroller.VerticalOffset, Scroller.ScrollableHeight) = (40, 500);
+            var layouts = 0;
+            HistoryColumn.Layout = () =>
+            {
+                if (++layouts == failOn) { throw new System.Runtime.InteropServices.COMException("cycle", unchecked((int)0x802B0014)); }
+            };
+            if (operation == "prepend") { DrawEarlier(); }
+            else
+            {
+                HistoryRows.Realize = _ => new Microsoft.UI.Xaml.FrameworkElement { Top = 50 };
+                KeepPlace(false, 90, operation == "row" ? ("newer", 0) : null);
+                DispatcherQueue.Drain();
+            }
+            Assert.Single(historyShown);
+            Assert.Empty(Scroller.Targets);
+        }
+
+        internal void A_queued_restore_cycle_follows_the_end_without_another_layout_event(bool storedTurn)
+        {
+            Recover();
+            if (storedTurn)
+            {
+                historyShown.Add(AgentBridge.App.Core.HistoryDraw.Rows([new() { Id = "saved", At = default, Prompt = new() { Text = "Saved prompt" } }], null, openPrompts)[0]);
+                HistoryRows.Realize = _ => new Microsoft.UI.Xaml.FrameworkElement();
+                Recovery!.Remember(new("local\nsession", new(420, false, Turn: "saved")));
+                HistoryColumn.Layout = () => throw new System.Runtime.InteropServices.COMException("cycle", unchecked((int)0x802B0014));
+            }
+            else
+            {
+                SaveReading();
+                ConversationList.Layout = () => throw new System.Runtime.InteropServices.COMException("cycle", unchecked((int)0x802B0014));
+            }
+            RecoverReading();
+            OnConversationLaidOut(null, null!);
+            Assert.Empty(Scroller.Targets);
+            DispatcherQueue.Drain();
+            Assert.Null(restoreReading);
+            Assert.Equal([2000.0], Scroller.Targets);
+        }
+
+        internal void A_cycle_after_a_prepend_retries_the_owed_correction_once_unless_the_reader_takes_over(int failOn, string outcome)
+        {
+            PrepareHistoryForProbe();
+            ReleasePin();
+            Scroller.VerticalOffset = 40;
+            HistoryRows.Realize = _ => new Microsoft.UI.Xaml.FrameworkElement { Top = historyShown.Count == 1 ? 50 : 150 };
+            var layouts = 0;
+            LayoutDuringMeasure = () =>
+            {
+                if (++layouts == failOn || outcome == "repeat" && layouts > failOn)
+                { throw new System.Runtime.InteropServices.COMException("cycle", unchecked((int)0x802B0014)); }
+            };
+            DrawEarlier();
+            Assert.Equal(["older", "newer"], historyShown.Select(row => row.Id));
+            Assert.Empty(Scroller.Targets);
+            if (outcome == "navigation") { ReleasePin(); }
+            DispatcherQueue.Drain();
+            Assert.Equal(outcome == "recover" ? [140.0] : [], Scroller.Targets);
+            if (outcome == "repeat") { Assert.Equal(failOn + 1, layouts); }
         }
     }
 }

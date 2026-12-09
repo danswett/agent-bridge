@@ -15,7 +15,7 @@ public static class LayoutReset
     }
 
     // The marker keeps every nested exception's HResult in its description, not only the outer one's.
-    static bool EndedByLayoutCycle(PreviousRun previous) => previous.Unclean
+    static bool EndedByLayoutCycle(PreviousRun previous) => previous.Unclean && !previous.ShutdownCompleted
         && (previous.CrashHResult == LayoutCycle || previous.Crash?.Contains($" 0x{LayoutCycle:X8}", StringComparison.Ordinal) == true);
 
     public static IReadOnlyList<string> Apply(PreviousRun previous, string folder, string profile, Action<string> log)

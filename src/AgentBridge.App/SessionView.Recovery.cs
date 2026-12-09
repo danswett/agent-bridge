@@ -9,6 +9,53 @@ public sealed partial class SessionView
     SessionPosition? restoreReading;
     bool applyingReading;
 
+    // After any layout under a still view: a block above the anchor realised, or an estimated height
+    // corrected, put the anchor back where it was, so what is read never moves (ui.md §6.4). Not while
+    // the person pans or a scroll is under way, nor while a correction of ours is on its way.
+    readonly DeferredPass laidOut = new();
+    bool conversationWidthChanged;
+    bool ConversationCorrectionPending => restoreReading is not null || conversationWidthChanged || pinEnd || endLost;
+    internal int ConversationLayoutPeak => layoutStorm.Peak;
+    internal int ConversationLayoutStorms => layoutStorm.Storms;
+
+    void OnConversationLaidOut(object? sender, object e)
+    {
+        // MITIGATION (#3782, #3842): corrections that feed each other end in a LayoutCycleException; in a storm, skip them.
+        if (!layoutStorm.Allowed(out var runs, out var first))
+        {
+            if (first) { AppLog.Write($"layout storm: {runs} layout corrections within {LayoutStormGuard.Window.TotalSeconds:0} s; corrections skipped"); }
+            // The skipped pass may be the last one: finish a restore, resize or pinned end once the window passes.
+            if (ConversationCorrectionPending) { RetryAfterStorm(); }
+            return;
+        }
+        // A scroll correction inside LayoutUpdated starts another layout pass (#3782). Coalesce it after the event.
+        laidOut.Request(work => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => work()), CorrectAfterLayout);
+    }
+
+    readonly CoalescedRetry stormRetry = new();
+
+    void RetryAfterStorm() => stormRetry.Request(LayoutStormGuard.Window + TimeSpan.FromMilliseconds(50),
+        (delay, fire) =>
+        {
+            var timer = DispatcherQueue.CreateTimer();
+            timer.Interval = delay;
+            timer.IsRepeating = false;
+            timer.Tick += (_, _) => fire();
+            timer.Start();
+        },
+        () => { if (attached && ConversationCorrectionPending) { OnConversationLaidOut(null, null!); } });
+
+    void CorrectAfterLayout()
+    {
+        // It runs a turn after the layout that asked for it: the view may have gone, or the window be closing, by then.
+        if (!attached || !ConversationList.IsLoaded) { return; }
+        var widthChanged = conversationWidthChanged;
+        conversationWidthChanged = false;
+        if (RestoreReading()) { return; }
+        if (pinEnd) { FollowPinnedEnd(); return; }
+        if (!KeepAnchoredBlock(widthChanged) && widthChanged) { conversationWidthChanged = true; }
+    }
+
     void RecoverReading()
     {
         restoreReading = Recovery?.Current is { } saved && saved.Key == Card?.Row?.Key ? saved.Position : null;
@@ -76,6 +123,7 @@ public sealed partial class SessionView
         restoreReading = null;
         anchor = null;
         SetEndPin(true);
+        OnConversationLaidOut(null, null!);
         return true;
     }
 }

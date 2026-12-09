@@ -23,7 +23,7 @@ public sealed partial class SessionView
         finally { conversationLayoutDepth--; }
     }
 
-    void UpdateConversationLayout(FrameworkElement content) =>
+    bool UpdateConversationLayout(FrameworkElement content) =>
         DuringConversationLayout(() => LaidOut(content));
 
     // An explicit layout that cycles throws here, inside a DispatcherQueue callback, and WinUI fail-fasts on an
