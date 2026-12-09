@@ -59,9 +59,10 @@ failure, not permission to repair the host or modify the user's environment.
 
 ## Caller-visible contracts to preserve
 
-- **Send:** [SendCommands][send-source] returns 0 for `delivered`, 6 for
-  `pending`/`queued`, and 2 for `unconfirmed`/`discarded`; refused/off/undeliverable
-  outcomes return 1. JSON and stderr remain meaningful on nonzero exits.
+- **Send:** [SendCommands][send-source] returns 0 for `acknowledged`, 6 for
+  `queued`, 2 for `unconfirmed`, and 1 for `refused`, including argument errors
+  and `busyExhausted`. See [native send outcomes](../host-replies.md#native-send-outcomes).
+  JSON and stderr remain meaningful on nonzero exits.
   Queue acceptance is not final delivery; never replay 2, 6 or an unknown result.
   Script exits 3 (saved outbox), 7 (unreadable switch), 8 (busy exhausted) and
   9 (ineligible target) are not native exit translations. In particular, script
