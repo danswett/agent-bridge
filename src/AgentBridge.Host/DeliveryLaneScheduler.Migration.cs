@@ -28,8 +28,13 @@ internal sealed partial class DeliveryLaneScheduler
         finally { lock (sync) { LatchJournalUncertainty(); } }
     }
 
-    internal int MigrateToMailbox(string session, MailboxStore store, Func<Guid, DeliveryQueueItem?> load)
+    internal int MigrateToMailbox(string session, MailboxStore store, Func<Guid, DeliveryQueueItem?> load) =>
+        MigrateToMailbox(session, store, load, out _);
+
+    // deferred: the store refused this pass for a TTL batch (MailboxStore.Migrate).
+    internal int MigrateToMailbox(string session, MailboxStore store, Func<Guid, DeliveryQueueItem?> load, out bool deferred)
     {
+        deferred = false;
         lock (sync)
         {
             LatchJournalUncertainty();
@@ -42,7 +47,7 @@ internal sealed partial class DeliveryLaneScheduler
                 .Select(i => (Item: Guid.TryParseExact(i.Header.Id, "D", out var id) ? load(id) : null, Class: i.Sender))
                 .Where(x => x.Item is not null).Select(x => (x.Item!, x.Class)).ToArray();
             IReadOnlyList<Guid> moved;
-            try { moved = store.Migrate(session, items); }
+            try { moved = store.Migrate(session, items, out deferred); }
             finally { LatchJournalUncertainty(); }
             foreach (var id in moved)
             {

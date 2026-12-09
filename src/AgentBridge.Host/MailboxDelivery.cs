@@ -51,15 +51,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
 
     // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
-    // True defers this pass after a TTL batch; the move must wait for another journal millisecond.
+    // True defers this pass after a TTL batch; the move must wait for another journal millisecond. The store's own
+    // refusal decides it, not a fresh clock read, so a clock tick during expiry persistence cannot let typed expiry run.
     internal bool Migrate(string session, DeliveryLaneScheduler lane, Func<Guid, DeliveryQueueItem?> load)
     {
         var setting = mode(); var kind = agent(session);
         if (Current?.Invoke(session) is not { } target ||
             !MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target)) { return false; }
         lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Id == target.Pid &&
-            item.Process.StartedAt?.UtcTicks == target.StartedAt && Current(session) == target ? item : null);
-        return store.TtlBatchedNow(session);
+            item.Process.StartedAt?.UtcTicks == target.StartedAt && Current(session) == target ? item : null, out var deferred);
+        return deferred;
     }
 
     // A source change can reveal a retired pointer even when the pump owes no delivery. Only that ring's

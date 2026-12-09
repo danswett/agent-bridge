@@ -33,17 +33,23 @@ public sealed partial class MailboxActivationTests
         Assert.Equal(launched ? 2 : 0, console.Sent.Count);
     }
 
-    [Fact]
-    public async Task An_existing_mailbox_TTL_batch_defers_migration_without_typed_expiry_in_the_same_millisecond()
+    // ticks: the clock moves while the expiry persists, so a fresh TTL-batch resample would miss the refusal (thread r4850947621).
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_existing_mailbox_TTL_batch_defers_migration_without_typed_expiry(bool ticks)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         laneBox = (false, false); ttl = 240;
+        onLog = l => { if (ticks && l.StartsWith("mailbox expiry:", StringComparison.Ordinal)) { ticks = false; time.Advance(TimeSpan.FromMilliseconds(1)); } };
         var (lane, pump) = Open(reader: false, held: true); using var owned = lane; await using var pumping = pump;
+        time.Advance(TimeSpan.FromSeconds(30)); // the mail falls due between sweep minutes
         var store = new MailboxStore(folder, journal!, new DeliveryQueueStore(folder), logs.Add, time);
         var mail = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "older mail", "account", source.Process!, time.GetUtcNow());
         Assert.Equal(MailboxAdmission.Queued, store.Accept(mail, "agent", "normal"));
         await Send(lane, pump, "typed backlog");
-        time.Advance(TimeSpan.FromHours(4)); adverts.Read(First); pump.Start(); await pump.WhenIdleAsync();
+        // The fake clock runs the minute sweep at the end of an advance; the last step crosses no sweep, so the migration expires the mail.
+        time.Advance(TimeSpan.FromHours(4) - TimeSpan.FromSeconds(1)); time.Advance(TimeSpan.FromSeconds(2)); adverts.Read(First);
+        Assert.DoesNotContain(logs, l => l.StartsWith("mailbox expiry:", StringComparison.Ordinal));
+        pump.Start(); await pump.WhenIdleAsync();
         Assert.Single(journal!.PendingRecords(S));
         Assert.Equal("ttl", Assert.Single(journal.Mailbox(S)).Reason);
         time.Advance(TimeSpan.FromMilliseconds(1)); source.Change(); await pump.WhenIdleAsync();
