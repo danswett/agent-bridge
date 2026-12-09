@@ -705,7 +705,12 @@ refused `page`. A refusal returns no messages and commits nothing. Its log line 
 reason only, never a body or a sender.
 
 **Page text.** `text` holds the host-headed `owner`, `system` and `agent` sections. An empty mailbox
-reads `No unread messages.`. Expired messages appear only as per-sender counts. The text always ends
+reads `No unread messages.`. Expired messages appear only as per-sender counts. Unread messages the
+host could not verify are never shown; they are counted by closed reason (`unloadable`, `mismatch`,
+`incarnation`, `authority`) in one line, `[ab:held=<n>|<reason>=<k>...] Unread messages the host could
+not verify: not shown, still unread.`, after the sections. A page of only held messages starts with
+that line instead of `No unread messages.` Bodies cannot forge it (the body escape turns any `[` before
+`ab:` into `(`), and a committed page replayed after a restart omits it. The text always ends
 with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pipe message (48 KiB).
 
 #### The `inbox read` command
@@ -724,6 +729,7 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
 | 10 | no unread messages |
 | 11 | no unread messages, only expired counts |
+| 12 | no readable messages: only held ones the host could not verify (the page starts with `[ab:held=`) |
 | 20 | refused `unavailable`, or the host could not be reached or answered something unexpected |
 | 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
 | 29 | refused for a reason this command does not know |

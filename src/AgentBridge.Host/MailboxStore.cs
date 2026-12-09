@@ -71,6 +71,11 @@ internal sealed partial class MailboxStore
     internal string? Shared(DeliveryQueueItem item, string senderClass) { lock (store) { if (freeDisk() < caps.DiskFloor) { return "lowDisk"; }
         var size = Charge(item); Trim(size); return Total() + size > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null; } }
 
+    // Shared's answer without its trim: room a trim would make is not counted, since the trim can fail, so a lookup that needs
+    // one takes the lane, whose offer trims under its lock; nothing is removed until an offer is admitted (#6335 review).
+    internal string? Fits(DeliveryQueueItem item, string senderClass) { lock (store) { if (freeDisk() < caps.DiskFloor) { return "lowDisk"; }
+        return Total() + Charge(item) > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null; } }
+
     // Payload blob flushed, then `mailboxed` flushed, then the index: only then is `queued` answered.
     internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority)
     {
