@@ -60,6 +60,11 @@ types nothing. The doorbell carries no sender, sender class, body, path or token
 id is not a secret (the roster already shows it) and grants nothing alone: the read also checks
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
 
+**Narrow consoles (#6412).** Submit proves only one composer row, so the pointer plus cursor must
+fit that row. When a fresh read shows it cannot (a 120-column console), the host types and
+journals nothing, returns `doorbell-width` and logs `doorbell refused: reason=width` once per
+pointer text; the mail stays readable. A wider console or the next pointer rings as usual.
+
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
 no ring of this session retired without a sighting in the last 24 hours holds; a late sighting of

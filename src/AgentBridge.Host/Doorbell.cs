@@ -49,6 +49,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
     readonly ConcurrentDictionary<string, byte> unowned = new(StringComparer.Ordinal); // #6191: its recovery Enter given up for good
+    readonly ConcurrentDictionary<string, string> narrow = new(StringComparer.Ordinal); // #6412: the last too-wide pointer logged
     internal void Relinquish(string ring) => unowned[ring] = 0;
 
     // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
@@ -82,7 +83,14 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
-            if (!composer.CanType(target.Session, text)) { return "not-current"; }
+            if (!composer.CanType(target.Session, text))
+            {
+                // #6412: a pointer wider than the composer's one row is named and logged (once per pointer), not a silent not-current.
+                if (composer.Fits(target.Session, text) != false) { return "not-current"; }
+                if (!(narrow.TryGetValue(target.Session, out var logged) && logged == text)) { narrow[target.Session] = text; log($"doorbell refused: reason=width length={text.Length}"); }
+                return "doorbell-width";
+            }
+            narrow.TryRemove(target.Session, out _);
             if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
                 position, target.Pid, target.StartedAt, default)).Id;
