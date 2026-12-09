@@ -408,6 +408,46 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Equal(EnqueueStatus.Used, Open().Enqueue("recent", "two").Status);
     }
 
+    [Theory]
+    [InlineData("queued", false)]
+    [InlineData("launched", false)]
+    [InlineData("launched", true)]
+    public void An_older_claim_without_a_display_role_reopens_without_losing_dedupe_evidence(string state, bool expired)
+    {
+        var now = _time.GetUtcNow();
+        var session = state == "launched" ? "\"session\":\"session-a\"," : "";
+        File.WriteAllText(FilePath, $$"""
+            {"version":1,"requests":[
+            {"id":"old","state":"{{state}}","textHash":"{{Hash("one")}}",{{session}}
+             "claim":"assigned-slice","queuedAt":"{{now:o}}","changedAt":"{{now:o}}"}]}
+            """);
+        if (expired) { _time.Advance(LaunchRequestStore.Retention); }
+
+        var store = Open();
+
+        Assert.Equal(expired ? EnqueueStatus.Used : EnqueueStatus.Existing, store.Enqueue("old", "one").Status);
+        Assert.Equal(EnqueueStatus.Conflict, store.Enqueue("old", "different").Status);
+        if (!expired) { Assert.Equal("assigned-slice", store.Get("old")!.Claim); Assert.Null(store.Get("old")!.DisplayRole); }
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("new", "two").Status);
+    }
+
+    [Theory]
+    [InlineData("\"claim\":\"a\\nb\"")]
+    [InlineData("\"claim\":\"assigned-slice\",\"displayRole\":\"unknown\"")]
+    public void Invalid_stored_claim_metadata_still_refuses_without_erasing_evidence(string fields)
+    {
+        var now = _time.GetUtcNow();
+        File.WriteAllText(FilePath, $$"""
+            {"version":1,"requests":[
+            {"id":"old","state":"queued","textHash":"{{Hash("one")}}",{{fields}},
+             "queuedAt":"{{now:o}}","changedAt":"{{now:o}}"}]}
+            """);
+        var before = File.ReadAllBytes(FilePath);
+
+        Assert.Null(LaunchRequestStore.Open(_folder, _time).Store);
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
     [Fact]
     public void At_the_used_id_cap_a_new_id_is_refused_until_the_oldest_are_past_the_age_bound()
     {
@@ -472,6 +512,80 @@ public sealed class LaunchRequestStoreTests : IDisposable
             new LaunchIntent("agent:host-a/session-1") { Prompt = "the secret prompt", Grant = Grant, Generation = 3 });
         Assert.Equal(EnqueueStatus.Added, added.Status);
         return store;
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void An_older_claim_only_intent_survives_restart_and_keeps_its_authority_and_dedupe_evidence(bool launched, bool expired)
+    {
+        var store = QueueWithIntent();
+        if (launched)
+        {
+            Assert.True(store.Begin("req-1"));
+            Assert.True(store.Launched("req-1", "session-a"));
+        }
+        if (expired) { _time.Advance(LaunchRequestStore.Retention); store = Open(); }
+        var expected = store.Intent("req-1")! with { DisplayRole = null };
+        var json = JsonNode.Parse(File.ReadAllText(FilePath))!;
+        foreach (var record in json["requests"]!.AsArray()) { record!.AsObject().Remove("displayRole"); }
+        json["intents"]![0]!.AsObject().Remove("displayRole");
+        File.WriteAllText(FilePath, json.ToJsonString());
+
+        store = Open();
+
+        Assert.Equal(expected, store.Intent("req-1"));
+        Assert.Equal(expired ? EnqueueStatus.Used : EnqueueStatus.Existing, store.Enqueue("req-1", "binding with the secret prompt").Status);
+        Assert.Equal(EnqueueStatus.Conflict, store.Enqueue("req-1", "different").Status);
+        Assert.Equal(EnqueueStatus.Added, store.Enqueue("new", "two").Status);
+        Assert.Equal(expected, Open().Intent("req-1"));
+        if (expired)
+        {
+            _time.Advance(LaunchRequestStore.UsedKept);
+            store = Open();
+            Assert.Equal(expected, store.Intent("req-1"));
+            Assert.Equal(EnqueueStatus.Used, store.Enqueue("req-1", "binding with the secret prompt").Status);
+            Assert.False(store.Begin("req-1"));
+        }
+    }
+
+    [Theory]
+    [InlineData("a\nb", null)]
+    [InlineData("assigned-slice", "unknown")]
+    public void Invalid_retained_intent_metadata_still_refuses_without_erasing_evidence(string claim, string? role)
+    {
+        var store = QueueWithIntent();
+        store.Begin("req-1");
+        store.Launched("req-1", "session-a");
+        _time.Advance(LaunchRequestStore.Retention);
+        Open();
+        var json = JsonNode.Parse(File.ReadAllText(FilePath))!;
+        var intent = json["intents"]![0]!.AsObject();
+        intent["claim"] = claim;
+        if (role is null) { intent.Remove("displayRole"); }
+        else { intent["displayRole"] = role; }
+        File.WriteAllText(FilePath, json.ToJsonString());
+        var before = File.ReadAllBytes(FilePath);
+
+        var (reopened, problem) = LaunchRequestStore.Open(_folder, _time);
+
+        Assert.Null(reopened);
+        Assert.Contains("is damaged", problem);
+        Assert.Equal(before, File.ReadAllBytes(FilePath));
+    }
+
+    [Fact]
+    public void A_new_claim_only_intent_is_still_refused_before_it_is_stored()
+    {
+        var store = Open();
+
+        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding",
+            new LaunchRequest { Request = "req-1", Claim = "assigned-slice" },
+            new LaunchIntent("agent:h/s") { Prompt = "p" }));
+
+        Assert.Empty(store.All());
+        Assert.Null(store.Intent("req-1"));
     }
 
     [Fact]
@@ -597,7 +711,7 @@ public sealed class LaunchRequestStoreTests : IDisposable
         var store = Open();
         Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding \uD800", intent: new LaunchIntent("agent:h/s") { Prompt = "p" }));
         Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", intent: new LaunchIntent("agent:h/s") { Prompt = "p", Grant = Grant, Generation = 0 }));
-        Assert.Throws<ArgumentException>(() => store.Enqueue("req-1", "binding", new AgentBridge.Protocol.LaunchRequest { Request = "req-1", Claim = "claim \uD800" },
+        Assert.Throws<ArgumentException>("intent", () => store.Enqueue("req-1", "binding", new AgentBridge.Protocol.LaunchRequest { Request = "req-1", Claim = "claim \uD800", DisplayRole = "builder" },
             new LaunchIntent("agent:h/s") { Prompt = "p" }));
         Assert.Null(store.Get("req-1"));
     }
