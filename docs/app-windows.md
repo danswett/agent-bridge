@@ -791,6 +791,17 @@ controls consume that same contract; this extraction does not disable or remove 
   The hour pickers are hidden and disabled for Any time and Hold. Loading or refreshing their hours is not an edit:
   saved equal endpoints remain Any time (or Hold), without rewriting preferences or re-entering the setters.
   Unreadable hours display the whole default pair; merely opening Settings does not repair or save them.
+  With an update staged, the updater logs each observed window opening and closing, even under Hold:
+  installing, or its deferral reason; the closing line retains the last in-window decision.
+  Edges crossed during a check or host stop are logged before the handoff, even if it fails.
+  An automatic install's unreadable host status gets three consecutive attempts, with one- then
+  two-minute backoffs on existing ticks, logging each attempt and failure without a status-failure "Needs you".
+  The update stays staged; outside the window or under Hold its waiting line names the pause.
+  Automatic pre-install status probes run only inside the window, even after file waits; the next occurrence grants a fresh
+  bound even if sleep skipped the closed hours. An overnight window keeps the same bound across midnight.
+  Exhaustion permits the normal overdue reminder and defers further attempts until that opening,
+  or for 30 minutes (`CheckEvery`) with **Any time**, whose window never closes.
+  A successful read preserves the existing install checks; manual and device presses are unchanged.
 * **Updates in the background, installed as "When an update is ready" says** (`AutoUpdater`,
   #516; owner decision on #689, 6674007815; Product, 6674016765 and 6674052423; Creative,
   6674096426): Settings has "Include pre-releases in updates" and "Download updates
