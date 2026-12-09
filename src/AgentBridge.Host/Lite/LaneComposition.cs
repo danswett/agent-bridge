@@ -304,19 +304,21 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
 
-    // Typed while the mailbox is unwired or lane delivery or the mailbox setting is off (6191's behavior, unchanged), or the lane
-    // would type it; Mailbox when it is chosen or the shared store refuses (the lane records that refusal, so the cap holds on both
-    // routes); Refused, never offered or typed, when a wired lane is refused, stopped or its journal is in doubt.
+    // Typed while the mailbox is unwired, failed to open, or lane delivery or the mailbox setting is off (6191's behavior, unchanged),
+    // or the lane would type it; Mailbox when it is chosen or the shared store refuses (the lane records that refusal, so the cap
+    // holds on both routes); Refused, never offered or typed, when a wired lane with a live mailbox is refused, stopped or in doubt.
     public MessageRoute PersonRoute(DeliveryQueueItem item)
     {
         if (OpenMailbox is null) { return MessageRoute.Typed; }
         var status = Resolve().Status;
         if (status == LaneStatus.Off) { return MessageRoute.Typed; }
-        MailboxDelivery? mail;
-        lock (sync) { mail = mailbox; }
+        MailboxDelivery? mail; bool gone;
+        lock (sync) { (mail, gone) = (mailbox, disposed); }
+        if (status != LaneStatus.Ready || gone) { return MessageRoute.Refused; }
+        // A mailbox that failed to open leaves the lane typed (LiteReplyGate.Mailbox), as the setting off does.
+        if (mail is null || mail.Off) { return MessageRoute.Typed; }
         // Resolve says Ready once the scheduler is built, even after the pump stops, so the pump and journal are asked again.
-        if (status != LaneStatus.Ready || mail is null || !Accepting || Uncertain) { return MessageRoute.Refused; }
-        if (mail.Off) { return MessageRoute.Typed; }
+        if (!Accepting || Uncertain) { return MessageRoute.Refused; }
         return mail.Choose(item) switch
         {
             { Route: MessageRoute.Refused, Code: null } => MessageRoute.Refused,

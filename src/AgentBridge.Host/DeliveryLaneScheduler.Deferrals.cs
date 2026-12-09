@@ -29,7 +29,8 @@ internal sealed partial class DeliveryLaneScheduler
         if (changed) { state.Reason = reason; state.Since = now; state.Started = time.GetTimestamp(); }
         state.Observed = time.GetTimestamp();
         var blocked = reason == "composerNotEmpty" && time.GetElapsedTime(state.Started) >= TimeSpan.FromMinutes(2);
-        var refresh = state.Updated is not { } last || time.GetElapsedTime(last) >= TimeSpan.FromMinutes(1);
+        var refresh = state.Updated is not { } last || time.GetElapsedTime(last) >= TimeSpan.FromMinutes(1)
+            || box.Empty == true && state.Snapshot?.LaneError is not null; // a box seen empty drops a draft error at once, even mid-turn
         if (changed || refresh || state.Snapshot?.DraftBlocked != blocked)
         {
             state.Updated = time.GetTimestamp();
