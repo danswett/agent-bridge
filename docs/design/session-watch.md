@@ -51,6 +51,12 @@ id replaces its previous agent owner, launch time and grant, clearing any previo
 end time. A resume without an authenticated agent launcher (person, script or
 host-internal restore/recovery) removes the previous owner record instead: the new
 run never inherits old ownership or an old end time.
+`Read` and `Ended` require the actual process-start timestamp from trusted discovery,
+not a timestamp copied from the owner file. They accept only that exact incarnation,
+so a failed clear/replacement cannot make a previous run authoritative, even after
+reopening the store. A caller without that trusted timestamp has no owner to use.
+The writer uses discovery's session-process start when available (including handoffs),
+otherwise the starter's timestamp; reads never relax the equality check.
 This slice does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
 `LaunchOwnerLog`, or enable owner-directed notices.
 An observation without an owner record discards R3 tracking, even while the session is live. Restoring the record alone does not

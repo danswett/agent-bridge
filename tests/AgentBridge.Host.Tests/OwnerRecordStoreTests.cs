@@ -26,7 +26,7 @@ public sealed class OwnerRecordStoreTests : IDisposable
         var grant = Guid.NewGuid();
         Open().Record(Session, Agent, T, grant);
         Open().Prune(T.AddDays(30));
-        Assert.Equal(new OwnerRecord(Session, Device, Launcher, T, grant), Open().Read(Session));
+        Assert.Equal(new OwnerRecord(Session, Device, Launcher, T, grant), Open().Read(Session, T));
     }
 
     [Theory]
@@ -38,7 +38,7 @@ public sealed class OwnerRecordStoreTests : IDisposable
     public void A_person_script_or_invalid_principal_writes_no_owner(string principal)
     {
         Open().Record(Session, principal, T);
-        Assert.Null(Open().Read(Session));
+        Assert.Null(Open().Read(Session, T));
         Assert.Empty(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
     }
 
@@ -53,12 +53,12 @@ public sealed class OwnerRecordStoreTests : IDisposable
     {
         Open().Record(Session, Agent, T);
         Open().Record(Launcher, Agent, T);
-        if (ended) { Open().Ended(Session, T.AddHours(1)); }
+        if (ended) { Open().Ended(Session, T, T.AddHours(1)); }
 
         Open().Record(Session, principal, T.AddHours(2));
 
-        Assert.Null(Open().Read(Session));
-        Assert.NotNull(Open().Read(Launcher));
+        Assert.Null(Open().Read(Session, T.AddHours(2)));
+        Assert.NotNull(Open().Read(Launcher, T));
         Open().Prune(T.AddDays(8));
         Assert.Single(Directory.GetFiles(root, "*.bin", SearchOption.AllDirectories));
     }
@@ -76,37 +76,82 @@ public sealed class OwnerRecordStoreTests : IDisposable
         Assert.Contains("owner record could not be cleared", logs);
     }
 
+    [Theory]
+    [InlineData("phone", "owner record could not be cleared")]
+    [InlineData("agent:fedcba9876543210fedcba9876543210/next", "owner record could not be saved")]
+    public void A_failed_resume_never_inherits_a_previous_runs_owner_even_after_reopening(string principal, string error)
+    {
+        var store = Open();
+        store.Record(Session, Agent, T, Guid.NewGuid());
+        store.Ended(Session, T, T.AddHours(1));
+        var previous = Assert.IsType<OwnerRecord>(store.Read(Session, T));
+        var directory = Path.Combine(root, "owner-records");
+        var preserved = Path.Combine(root, "preserved");
+        using (var blocked = OperatingSystem.IsWindows()
+            ? File.Open(Assert.Single(Directory.GetFiles(directory)), FileMode.Open, FileAccess.Read, FileShare.Read)
+            : null)
+        {
+            if (blocked is null) { Directory.Move(directory, preserved); File.WriteAllText(directory, "temporary storage failure"); }
+            try
+            {
+                store.Record(Session, principal, T.AddHours(2));
+                if (blocked is not null) { Assert.Equal(previous, Open().Read(Session, T)); }
+                Assert.Null(store.Read(Session, T.AddHours(2)));
+                Assert.Null(Open().Read(Session, T.AddHours(2)));
+                Assert.Contains(error, logs);
+            }
+            finally { if (blocked is null) { File.Delete(directory); Directory.Move(preserved, directory); } }
+        }
+
+        Assert.Equal(previous, Open().Read(Session, T));
+        Assert.Null(store.Read(Session, T.AddHours(2)));
+        Assert.Null(Open().Read(Session, T.AddHours(2)));
+        Open().Ended(Session, T.AddHours(2), T.AddHours(3));
+        Assert.Equal(previous, Open().Read(Session, T));
+    }
+
+    [Fact]
+    public void A_read_requires_the_exact_process_start_time_not_just_the_session_id()
+    {
+        Open().Record(Session, Agent, T);
+        Assert.Null(Open().Read(Session, T.AddTicks(1)));
+        Assert.Null(Open().Read(Session, T.AddTicks(-1)));
+        Assert.NotNull(Open().Read(Session, T));
+        Open().Ended(Session, T.AddTicks(1), T.AddHours(1));
+        Assert.Null(Open().Read(Session, T)?.EndedAt);
+    }
+
     [Fact]
     public void Another_agent_resume_replaces_the_owner_start_time_and_grant_without_inheriting_the_end_time()
     {
         Open().Record(Session, Agent, T, Guid.NewGuid());
-        Open().Ended(Session, T.AddHours(1));
+        Open().Ended(Session, T, T.AddHours(1));
         const string nextDevice = "fedcba9876543210fedcba9876543210";
         const string nextLauncher = "agent_bridge_3333333333333333";
 
         Open().Record(Session, $"agent:{nextDevice}/{nextLauncher}", T.AddHours(2));
         Open().Prune(T.AddDays(8));
 
-        Assert.Equal(new OwnerRecord(Session, nextDevice, nextLauncher, T.AddHours(2)), Open().Read(Session));
+        Assert.Equal(new OwnerRecord(Session, nextDevice, nextLauncher, T.AddHours(2)), Open().Read(Session, T.AddHours(2)));
     }
 
     [Fact]
     public void Missing_edited_unreadable_or_wrong_key_records_never_invent_an_owner()
     {
         var store = Open();
-        Assert.Null(store.Read(Session));
+        Assert.Null(store.Read(Session, T));
         store.Record(Session, Agent, T);
-        using (var other = P256KeyPair.Generate()) { Assert.Null(Open(other).Read(Session)); }
+        using (var other = P256KeyPair.Generate()) { Assert.Null(Open(other).Read(Session, T)); }
         var file = Directory.GetFiles(root, "*.bin", SearchOption.AllDirectories).Single();
         var bytes = File.ReadAllBytes(file);
         bytes[^3] ^= 1;
         File.WriteAllBytes(file, bytes);
-        Assert.Null(store.Read(Session));
+        Assert.Null(store.Read(Session, T));
         File.WriteAllBytes(file, bytes[32..]);
-        Assert.Null(store.Read(Session));
+        Assert.Null(store.Read(Session, T));
         store.Record(Session, Agent, T);
         using (File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-        { Assert.Null(store.Read(Session)); }
+        { Assert.Null(store.Read(Session, T)); }
         Assert.Contains(logs, l => l.Contains("owner record could not be verified or read"));
     }
 
@@ -114,12 +159,12 @@ public sealed class OwnerRecordStoreTests : IDisposable
     public void Retention_starts_at_the_first_end_not_the_last_live_observation_or_a_repeated_end()
     {
         Open().Record(Session, Agent, T);
-        Open().Ended(Session, T.AddDays(30));
-        Open().Ended(Session, T.AddDays(36));
+        Open().Ended(Session, T, T.AddDays(30));
+        Open().Ended(Session, T, T.AddDays(36));
         Open().Prune(T.AddDays(37).AddTicks(-1));
-        Assert.Equal(T.AddDays(30), Open().Read(Session)?.EndedAt);
+        Assert.Equal(T.AddDays(30), Open().Read(Session, T)?.EndedAt);
         Open().Prune(T.AddDays(37));
-        Assert.Null(Open().Read(Session));
+        Assert.Null(Open().Read(Session, T));
         Assert.Empty(Directory.GetFiles(root, "*.bin", SearchOption.AllDirectories));
     }
 
@@ -132,7 +177,7 @@ public sealed class OwnerRecordStoreTests : IDisposable
         Open().Record(other, Agent, T);
         var second = Directory.GetFiles(root, "*.bin", SearchOption.AllDirectories).Single(p => p != original);
         File.Copy(original, second, overwrite: true);
-        Assert.Null(Open().Read(other));
+        Assert.Null(Open().Read(other, T));
     }
 
     [Theory]
@@ -143,7 +188,7 @@ public sealed class OwnerRecordStoreTests : IDisposable
     {
         Open().Record(Session, Agent, T);
         File.WriteAllBytes(Directory.GetFiles(root, "*.bin", SearchOption.AllDirectories).Single(), new byte[length]);
-        Assert.Null(Open().Read(Session));
+        Assert.Null(Open().Read(Session, T));
     }
 
     [Fact]
@@ -151,7 +196,7 @@ public sealed class OwnerRecordStoreTests : IDisposable
     {
         File.WriteAllText(Path.Combine(root, "owner-records"), "blocking file");
         Open().Record(Session, Agent, T);
-        Assert.Null(Open().Read(Session));
+        Assert.Null(Open().Read(Session, T));
         Assert.Contains("owner record could not be saved", logs);
     }
 }
@@ -159,6 +204,30 @@ public sealed class OwnerRecordStoreTests : IDisposable
 public sealed class OwnerRecordLaunchTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
+
+    [Fact]
+    public async Task A_handed_on_session_records_its_discovered_process_start_before_listeners_run()
+    {
+        starter.HandsOn = true;
+        DateTimeOffset launcherAt = default;
+        starter.AfterStart = started =>
+        {
+            launcherAt = started.StartedAt;
+            var process = Assert.Single(f.Processes.GetAgentProcesses(AgentKind.Copilot));
+            f.Processes.Run(AgentKind.Copilot, process.Id, process.CommandLine, launcherAt.AddTicks(1));
+        };
+        DateTimeOffset? recordedAt = null, observedAt = null;
+        var launcher = Launcher(Config(), recordOwner: (_, _, at) => recordedAt = at);
+        launcher.SessionStarted += (_, _) => observedAt = recordedAt;
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"),
+            Agent = "copilot", Workspace = "App", Prompt = "go" }, "phone");
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        var discoveredAt = source.ProcessOf(result.Session!)!.StartedAt!.Value;
+        Assert.NotEqual(launcherAt, discoveredAt);
+        Assert.Equal(discoveredAt, recordedAt);
+        Assert.Equal(recordedAt, observedAt);
+        Assert.Empty(screens.Typed);
+    }
 
     [Theory]
     [InlineData("phone")]
@@ -169,19 +238,19 @@ public sealed class OwnerRecordLaunchTests : LaunchFlowFixture
         using var key = P256KeyPair.Generate();
         var store = new OwnerRecordStore(f.Root, key, logged.Enqueue);
         store.Record(id, "agent:0123456789abcdef0123456789abcdef/agent_bridge_1111111111111111", clock.GetUtcNow().AddDays(-8));
-        store.Ended(id, clock.GetUtcNow().AddDays(-7));
+        store.Ended(id, clock.GetUtcNow().AddDays(-8), clock.GetUtcNow().AddDays(-7));
         Resumable(id, app, "Resumed work");
         var launcher = Launcher(Config(), recordOwner: (session, authenticated, at) => store.Record(session, authenticated, at));
         var notified = false;
         OwnerRecord? ownerAtStart = null;
-        launcher.SessionStarted += (session, _) => { ownerAtStart = store.Read(session); notified = true; };
+        launcher.SessionStarted += (session, _) => { ownerAtStart = store.Read(session, source.ProcessOf(session)!.StartedAt!.Value); notified = true; };
 
         var result = await launcher.ResumeAsync(new ResumeAsk(id, AgentKind.Copilot, null, principal));
 
         Assert.Equal((LaunchOutcome.Started, id), (result.Outcome, result.Session));
         Assert.True(notified);
         Assert.Null(ownerAtStart);
-        Assert.Null(new OwnerRecordStore(f.Root, key, logged.Enqueue).Read(id));
+        Assert.Null(new OwnerRecordStore(f.Root, key, logged.Enqueue).Read(id, source.ProcessOf(id)!.StartedAt!.Value));
         Assert.Empty(screens.Typed);
     }
 
@@ -192,8 +261,6 @@ public sealed class OwnerRecordLaunchTests : LaunchFlowFixture
     {
         using var key = P256KeyPair.Generate();
         var store = new OwnerRecordStore(f.Root, key, logged.Enqueue);
-        DateTimeOffset? startedAt = null;
-        starter.AfterStart = started => startedAt = started.StartedAt;
         var calls = new List<(string Session, string Principal, DateTimeOffset At)>();
         var launcher = Launcher(Config(), recordOwner: (id, authenticated, at) =>
         {
@@ -206,8 +273,8 @@ public sealed class OwnerRecordLaunchTests : LaunchFlowFixture
         Assert.Equal(LaunchOutcome.Started, result.Outcome);
         var recorded = Assert.Single(calls);
         Assert.Equal((result.Session, principal), (recorded.Session, recorded.Principal));
-        Assert.Equal(startedAt, recorded.At);
-        Assert.Null(store.Read(result.Session!));
+        Assert.Equal(source.ProcessOf(result.Session!)!.StartedAt, recorded.At);
+        Assert.Null(store.Read(result.Session!, recorded.At));
         await launcher.LaunchAsync(request, principal);
         Assert.Single(calls);
         Assert.Empty(screens.Typed);

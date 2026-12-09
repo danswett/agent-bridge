@@ -2044,7 +2044,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // was started with. Once per session id.
     void Noted(Pending p, string id)
     {
-        if (source.ProcessOf(id) is { StartedAt: not null } process)
+        var process = source.ProcessOf(id);
+        if (process is { StartedAt: not null })
         {
             try { provenance.Bound(p.Key, id, process); }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
@@ -2052,7 +2053,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         if (p.NotedId == id || (SessionStarted is null && SessionOwned is null && options.RecordOwner is null)) { return; }
         p.NotedId = id;
-        try { options.RecordOwner?.Invoke(id, p.Principal, p.Started.StartedAt); }
+        try { options.RecordOwner?.Invoke(id, p.Principal, process?.StartedAt ?? p.Started.StartedAt); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record writer could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         try { SessionStarted?.Invoke(id, p.Launched); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }

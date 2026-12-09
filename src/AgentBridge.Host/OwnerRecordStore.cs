@@ -34,17 +34,18 @@ public sealed class OwnerRecordStore(string folder, P256KeyPair key, Action<stri
         }
     }
 
-    public OwnerRecord? Read(string session)
+    public OwnerRecord? Read(string session, DateTimeOffset launchedAt)
     {
         if (!Id(session)) { return null; }
-        lock (gate) { return ReadFile(FileOf(session), session); }
+        // A failed resume write can leave a valid file from a different process incarnation.
+        lock (gate) { return ReadFile(FileOf(session), session) is { } record && record.LaunchedAt == launchedAt ? record : null; }
     }
 
-    public void Ended(string session, DateTimeOffset at)
+    public void Ended(string session, DateTimeOffset launchedAt, DateTimeOffset at)
     {
         lock (gate)
         {
-            if (Read(session) is { EndedAt: null } record && at >= record.LaunchedAt)
+            if (Read(session, launchedAt) is { EndedAt: null } record && at >= record.LaunchedAt)
             { Save(record with { EndedAt = at }); }
         }
     }
