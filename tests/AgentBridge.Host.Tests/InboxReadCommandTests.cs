@@ -100,6 +100,7 @@ public sealed class InboxReadCommandTests
     [Theory]
     [InlineData("No unread messages.\n\nend page=" + Token + " through=m0 more=false", InboxReadCommand.Exit.Empty)]
     [InlineData("No unread messages.\n\nexpired from=agent-a count=3\nend page=" + Token + " through=m4 more=false", InboxReadCommand.Exit.Expired)]
+    [InlineData("[ab:held=1|authority=1] Unread messages the host could not verify: not shown, still unread.\n\nend page=" + Token + " through=m1 more=false", InboxReadCommand.Exit.Held)]
     public async Task An_empty_or_expired_only_page_has_its_own_exit_code_and_is_still_committed(string text, int expected)
     {
         using var output = new StringWriter(); using var error = new StringWriter();
