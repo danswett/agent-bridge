@@ -216,7 +216,8 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 else
                 {
                     log?.Invoke($"update check: the CDN's release list kept here was not used for this check, as {problem}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
-                    askCdn = false;
+                    // Rejecting the kept copy does not reject a fresh CDN answer. Keep the
+                    // normal source/grace checks below, including GitHub's persisted hold.
                 }
             }
             Answer? rechecked = null;
