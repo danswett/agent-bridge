@@ -19,9 +19,12 @@ public interface IReplyMailboxSubmit
 
 public sealed class ReplyMailboxRouter(Func<Session, bool> enabled, IReplyMailboxSubmit mailbox)
 {
+    internal static bool CanRoute(ReplyRequest request) =>
+        request.Intent == ReplyIntent.Steer && request.HandoffText is null && request.ClaimGeneration is null;
+
     internal ReplyResult? Route(ReplyRequest request, Session session, string peer, ISessionSource source, ITargetGuard guard)
     {
-        if (request.Intent != ReplyIntent.Steer || request.HandoffText is not null || request.ClaimGeneration is not null) { return null; }
+        if (!CanRoute(request)) { return null; }
         // Previously filed mail cannot become typed after a restart or turning the setting off.
         if (mailbox.Find(request, peer) is { } known) { return known; }
         // Composition evaluates messageDelivery.mailbox and the existing proven-reader/coverage rules.

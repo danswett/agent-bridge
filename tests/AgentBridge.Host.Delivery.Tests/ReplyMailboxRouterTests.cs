@@ -119,6 +119,26 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cached_mailbox_reply_refuses_changed_text_without_changing_the_original_outcome(bool turnOff)
+    {
+        var replier = Replier();
+        var request = Request();
+        var original = await replier.ReplyAsync(request, Peer);
+        enabled = !turnOff;
+
+        var collision = await replier.ReplyAsync(request with { Text = "different" }, Peer);
+
+        Assert.Equal(AnswerOutcome.Refused, collision.Outcome);
+        Assert.DoesNotContain("fixture mailbox accepted", collision.Reason);
+        Assert.Equal(original, await replier.ReplyAsync(request, Peer));
+        Assert.Equal(1, mailbox.Lookups);
+        Assert.Equal(1, mailbox.Submissions);
+        Assert.Equal(0, console.Calls);
+    }
+
+    [Theory]
     [InlineData("submit")]
     [InlineData("commit")]
     [InlineData("lookup")]
@@ -139,6 +159,8 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         if (uncertain)
         {
             Assert.Contains("mailbox acceptance could not be confirmed", result.Reason);
+            Assert.Equal(result, await replier.ReplyAsync(request, Peer));
+            Assert.Equal(AnswerOutcome.Refused, (await replier.ReplyAsync(request with { Text = "different" }, Peer)).Outcome);
             Assert.Equal(result, await replier.ReplyAsync(request, Peer));
             Assert.Equal(1, mailbox.Submissions);
         }
