@@ -217,7 +217,7 @@ suites:
     runner: local
     project: tests/AgentBridge.Host.Core.Tests
     # Repository inputs read by host-core tests outside the project graph.
-    triggers: [docs/fleet-load-limits.json, docs/design/no-restart-update-architecture.md]
+    triggers: [docs/fleet-load-limits.json, docs/design/no-restart-update-architecture.md, 'src/**']
     command: dotnet test tests/AgentBridge.Host.Core.Tests -c Release
     where: ci.yml product
     baseline: { tests: 402, seconds: 7 }

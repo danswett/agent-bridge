@@ -81,6 +81,22 @@ public class CatalogTests
         Assert.Contains(suite, Fixture.Ids(selection));
     }
 
+    [Fact]
+    public void An_app_only_new_component_selects_the_component_inventory_check()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var graph = new ProjectGraph([
+            Project.Create("src/AppOnly"),
+            Project.Create("src/AgentBridge.App", ["src/AppOnly"]),
+            Project.Create("tests/AgentBridge.App.Tests", ["src/AgentBridge.App"], isTestProject: true),
+        ]);
+        var selection = new Selector(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), graph)
+            .Select(["src/AppOnly/AppOnly.csproj"], ring: 1);
+        Assert.Equal("affected", selection.Mode);
+        Assert.Empty(selection.Unclaimed);
+        Assert.Contains("host-core", Fixture.Ids(selection));
+    }
+
     // What decides selection must not narrow its own: a change to the selector, its tests or the
     // catalog runs the whole ring (#487). CI's plan job also forces ring 2 for these, apart from it.
     [Theory]
