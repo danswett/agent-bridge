@@ -19,16 +19,20 @@ public interface IReplyMailboxSubmit
 
 public sealed class ReplyMailboxRouter(Func<Session, bool> enabled, IReplyMailboxSubmit mailbox)
 {
-    internal static bool CanRoute(ReplyRequest request) =>
-        request.Intent == ReplyIntent.Steer && request.HandoffText is null && request.ClaimGeneration is null;
+    internal static bool Internal(ReplyRequest request) => request.HandoffText is not null || request.ClaimGeneration is not null;
 
-    internal ReplyResult? Route(ReplyRequest request, Session session, string peer, ISessionSource source, ITargetGuard guard)
+    // person: the caller class captured once at admission, never re-read from the live intent.
+    internal ReplyResult? Route(ReplyRequest request, bool person, Session session, string peer, ISessionSource source, ITargetGuard guard)
     {
-        if (!CanRoute(request)) { return null; }
-        // Previously filed mail cannot become typed after a restart or turning the setting off.
-        if (mailbox.Find(request, peer) is { } known) { return known; }
+        // Previously filed mail cannot become typed after a restart, turning the setting off, losing person intent
+        // or an internal retry. A failed lookup throws and refuses before typing; only a person sees the filed receipt.
+        var internalRequest = Internal(request);
+        if (mailbox.Find(request, peer) is { } known)
+        { return person && !internalRequest ? known : new(AnswerOutcome.Refused, "this request UUID was already filed as a person's mailbox reply; it is not typed again"); }
+        if (!person || internalRequest) { return null; }
         // Composition evaluates messageDelivery.mailbox and the existing proven-reader/coverage rules.
         if (!enabled(session)) { return null; }
+        if (request.Intent != ReplyIntent.Steer) { return new(AnswerOutcome.Stale, "the reply's person authority changed before mailbox acceptance"); }
         if (request.Attachments is { Count: > 0 } || request.Clear is not null || request.ClearConfirmation is not null)
         { return new(AnswerOutcome.Refused, "mailbox replies cannot carry attachments or clear the composer; reply at the machine"); }
         if (request.StillCurrent?.Invoke() == false) { return new(AnswerOutcome.Stale, "the reply authorization changed before mailbox acceptance"); }

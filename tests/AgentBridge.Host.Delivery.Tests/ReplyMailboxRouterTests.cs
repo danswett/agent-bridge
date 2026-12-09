@@ -87,9 +87,57 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     {
         var result = await Replier().ReplyAsync(Request() with { IntentSource = () => intent }, Peer);
         Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(0, mailbox.Lookups);
+        Assert.Equal(1, mailbox.Lookups);
         Assert.Equal(0, mailbox.Submissions);
         Assert.Equal(1, console.Calls);
+    }
+
+    [Theory]
+    [InlineData(ReplyIntent.Unknown, false)]
+    [InlineData(ReplyIntent.Unknown, true)]
+    [InlineData(ReplyIntent.Queueable, false)]
+    [InlineData(ReplyIntent.IdleOnly, true)]
+    public async Task A_filed_person_reply_retried_without_person_intent_is_refused_not_retyped(ReplyIntent intent, bool off)
+    {
+        var request = Request();
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
+        enabled = !off;
+        var result = await Replier().ReplyAsync(request with { IntentSource = () => intent }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.DoesNotContain("fixture mailbox accepted", result.Reason);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Equal(1, mailbox.Submissions);
+        Assert.Equal(0, console.Calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_filed_person_reply_retried_as_an_internal_request_is_refused_not_retyped(bool handoff)
+    {
+        var request = Request();
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
+        var retry = handoff ? request with { HandoffText = () => "handoff" } : request with { ClaimGeneration = Guid.NewGuid() };
+        var result = await Replier().ReplyAsync(retry, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.DoesNotContain("fixture mailbox accepted", result.Reason);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Equal(1, mailbox.Submissions);
+        Assert.Equal(0, console.Calls);
+    }
+
+    [Fact]
+    public async Task Person_intent_lost_after_admission_is_refused_not_typed()
+    {
+        var intent = ReplyIntent.Steer;
+        var replier = Replier();
+        // Runs in DeliverCoreAsync after admission and just before the router, as a closing channel would.
+        replier.LaunchHeld = _ => { intent = ReplyIntent.Unknown; return null; };
+        var result = await replier.ReplyAsync(Request() with { IntentSource = () => intent }, Peer);
+        Assert.Equal(AnswerOutcome.Stale, result.Outcome);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.Equal(0, mailbox.Submissions);
+        Assert.Equal(0, console.Calls);
     }
 
     [Fact]
@@ -217,7 +265,7 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     {
         var session = source.Get(Target)!;
         var process = missing == "missing" ? null : new SessionProcess(missing == "pid" ? 101 : 100, missing == "start" ? null : Fixture.T0);
-        var result = new ReplyMailboxRouter(_ => true, mailbox).Route(Request(), session, Peer, new ProcessSource(session, process), guard);
+        var result = new ReplyMailboxRouter(_ => true, mailbox).Route(Request(), true, session, Peer, new ProcessSource(session, process), guard);
         Assert.Equal(AnswerOutcome.Refused, result?.Outcome);
         Assert.Equal(0, mailbox.Submissions);
     }
@@ -228,8 +276,8 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     public void Internal_handoffs_cannot_reenter_the_person_mailbox(bool claim)
     {
         var request = claim ? Request() with { ClaimGeneration = Guid.NewGuid() } : Request() with { HandoffText = () => "doorbell pointer" };
-        Assert.Null(new ReplyMailboxRouter(_ => true, mailbox).Route(request, source.Get(Target)!, Peer, source, guard));
-        Assert.Equal(0, mailbox.Lookups);
+        Assert.Null(new ReplyMailboxRouter(_ => true, mailbox).Route(request, true, source.Get(Target)!, Peer, source, guard));
+        Assert.Equal(1, mailbox.Lookups);
         Assert.Equal(0, mailbox.Submissions);
     }
 
