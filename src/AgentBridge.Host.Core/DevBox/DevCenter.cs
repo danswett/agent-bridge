@@ -66,8 +66,11 @@ public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : ID
         if (string.IsNullOrWhiteSpace(identity.TenantId) || string.IsNullOrWhiteSpace(identity.UserObjectId))
         { throw new DevBoxException("the Dev Box identity does not name its tenant and owning user; no token was requested"); }
         var found = new List<string>();
-        var token = await Run(["account", "get-access-token", "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
-        if (Matches(token)) { return token; }
+        var mismatch = false;
+        // One call by the owning tenant: the default account's token can come from another directory.
+        var token = await Run(["account", "get-access-token", "--tenant", identity.TenantId,
+            "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
+        if (Matches("tenant token", token)) { return token; }
         var accounts = await Run(["account", "list", "--all", "-o", "json"]);
         if (accounts.Length == 0) { throw Failure("account list failed"); }
         try
@@ -85,34 +88,45 @@ public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : ID
                 // both account and tenant; az refuses --subscription together with --tenant.
                 token = await Run(["account", "get-access-token", "--subscription", subscription,
                     "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
-                if (Matches(token)) { return token; }
+                if (Matches("subscription token", token)) { return token; }
             }
         }
         catch (JsonException) { throw Failure("account list could not be read; no Dev Center call was made"); }
-        throw Failure("no matching default or subscription token");
+        throw Failure("no matching tenant or subscription token");
 
         DevBoxException Failure(string reason) => new($"{reason}; expected tenant={Id(identity.TenantId)} oid={Id(identity.UserObjectId)}; " +
-            $"found {Found()}. A different user's or directory's oid cannot match the owner. Run 'az login' as this user in the owning tenant.");
+            $"found {Found()}. A different user's or directory's oid cannot match the owner" +
+            (mismatch ? "; the signed-in oid can never match the owner, so no token was sent" : "") +
+            ". Run 'az login' as this user in the owning tenant.");
 
-        string Found() => found.Count == 0 ? "tenant=unavailable oid=unavailable" : string.Join("; ", found);
+        // Ids, exit codes and classes only: never token bytes or az's own text.
+        string Found() => found.Count == 0 ? "no Azure CLI answer yet" : string.Join("; ", found);
 
-        bool Matches(string candidate)
+        bool Matches(string stage, string candidate)
         {
+            if (candidate.Length == 0) { return false; }
             var owns = Owns(candidate, identity, out var tenant, out var user);
-            found.Add($"tenant={Id(tenant)} oid={Id(user)}");
-            return owns;
+            if (owns) { return true; }
+            mismatch |= tenant is not null || user is not null;
+            found.Add(tenant is null && user is null ? $"{stage} exit=0 class=parse-error"
+                : $"{stage} exit=0 class=tenant-mismatch tenant={Id(tenant)} oid={Id(user)}");
+            return false;
         }
 
         async Task<string> Run(IReadOnlyList<string> args)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var stage = args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "default token";
+            var stage = args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "tenant token";
             step($"Azure CLI {stage}; expected tenant={Id(identity.TenantId)} oid={Id(identity.UserObjectId)}; found {Found()}");
             var result = await runner.RunAsync(az, args, Timeout, cancellationToken).WaitAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            if (!result.Ran) { throw Failure($"Azure CLI {stage} could not be started"); }
-            if (result.TimedOut) { throw Failure($"Azure CLI {stage} did not answer within {Timeout.TotalSeconds:F0} s"); }
-            return result.ExitCode == 0 ? result.Output.Trim() : "";
+            if (!result.Ran) { found.Add($"{stage} class=not-started"); throw Failure($"Azure CLI {stage} could not be started"); }
+            if (result.TimedOut) { found.Add($"{stage} class=timeout"); throw Failure($"Azure CLI {stage} did not answer within {Timeout.TotalSeconds:F0} s"); }
+            // The runner keeps stdout only, so a failed call is classed by its exit code.
+            if (result.ExitCode != 0) { found.Add($"{stage} exit={result.ExitCode} class=az-error"); return ""; }
+            var output = result.Output.Trim();
+            if (output.Length == 0) { found.Add($"{stage} exit=0 class=no-token"); }
+            return output;
         }
     }
 
