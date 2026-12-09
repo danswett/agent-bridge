@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Reaping;
+using AgentBridge.Host.Supervision;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -15,6 +16,38 @@ public sealed class SessionReaperNativeEvidenceTests
     };
     static Task<SessionReaperEvidence> Read(Source source, FakeTimeProvider? clock = null) =>
         SessionReaperNativeEvidence.ReadAsync("fixture", source, clock ?? new(Now), CancellationToken.None);
+
+    [Fact]
+    public async Task Native_acquisition_supplies_health_for_every_row_without_inventing_launch_provenance()
+    {
+        await using var source = new Source();
+        var clock = new FakeTimeProvider(Now);
+        var health = new SessionHealthNativeEvidence("fixture", null);
+        var result = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health);
+        var fact = Assert.Single(result.Health!);
+        Assert.Equal(Idle.Id, fact.Identity.Session);
+        Assert.Equal(Guid.Empty, fact.Identity.Launch);
+        Assert.Null(fact.Observation);
+        Assert.Null(result.StopIntents);
+    }
+
+    [Fact]
+    public async Task Native_acquisition_publishes_health_from_the_same_guarded_snapshot()
+    {
+        using var fixture = new Fixture();
+        await using var source = new Source();
+        var clock = new FakeTimeProvider(Now);
+        var credentials = new AgentBridge.Host.AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
+        var launch = Guid.NewGuid();
+        _ = credentials.Mint(Idle.Id, launch.ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        var health = new SessionHealthNativeEvidence("fixture", credentials);
+        var result = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health);
+        var fact = Assert.Single(result.Health!);
+        Assert.Equal(launch, fact.Identity.Launch);
+        Assert.Equal(Process, fact.Identity.Process);
+        Assert.Equal(result.Snapshot.At, fact.Observation!.At);
+        Assert.Equal(SessionHealthKind.Idle, SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock).Kind);
+    }
 
     [Fact]
     public async Task Native_quiescence_does_not_infer_completion_custody_or_a_role()
