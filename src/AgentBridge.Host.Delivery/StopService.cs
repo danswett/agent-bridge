@@ -398,7 +398,9 @@ public sealed class StopService : ISessionStopper
                     {
                         // The command menu "/exit" opens can move the box, so it is read again: the Enter holds the whole box
                         // as read, holding only "/exit", and its footer's mode, or it is never pressed (#6202 review).
-                        if ((await ReadBoxAsync()).State is not { Content: "/exit", Lines: 1, Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal } state)
+                        // Content drops the spaces around a row, so a typed leading space is caught on the raw row instead.
+                        if ((await ReadBoxAsync()).State is not { Lines: 1, Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal } state
+                            || !ReplyService.Exact(state, "/exit"))
                         {
                             log($"self-end of {Short(session.Id)} (pid {pid}) stopped: the box no longer read as /exit alone");
                             return Refused("the session's input box changed after /exit was typed, so it was not submitted; nothing was ended");

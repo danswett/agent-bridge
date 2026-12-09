@@ -591,7 +591,8 @@ No live qualification, flag-default change, or native capability advertisement i
 
 Self-end delivery groundwork ([#2908](https://github.com/danswett/agent-bridge/issues/2908)):
 the guarded stop types `/exit` into an empty Copilot box, then re-reads and holds exactly
-that command and its safe footer mode for a separate Enter. Both key plans recheck live G5
+that command and its safe footer mode for a separate Enter. "Exactly" is the raw single row with
+only the renderer's glyph and padding removed, so a typed leading space refuses the Enter. Both key plans recheck live G5
 alongside authority after screen reads and again after worker attach, without repeating audit
 preparation. An interrupted Enter may mean the console closed successfully: the held process must prove exit for `ended`; otherwise
 the outcome is `failed`/uncertain ("may have ended"), never a refusal claiming nothing ended.

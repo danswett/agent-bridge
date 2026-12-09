@@ -155,6 +155,8 @@ public sealed partial class FleetStopTests
 
     [Theory]
     [InlineData("draft")]
+    [InlineData("leading-space")]
+    [InlineData("plain-leading-space")]
     [InlineData("shell")]
     [InlineData("vim")]
     [InlineData("unreadable")]
@@ -163,6 +165,9 @@ public sealed partial class FleetStopTests
         injector.Typed = change switch
         {
             "draft" => ["╻▄▄▄▄▄▄▄▄", "┃ /exit now", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"],
+            // The reader trims spaces from Content, so a typed leading space reads as "/exit" there (#6202 review).
+            "leading-space" => ["╻▄▄▄▄▄▄▄▄", "┃  /exit", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"],
+            "plain-leading-space" => ["────────", "❯  /exit", "────────", " ← open sidebar · Interactive · Allow All · ? help"],
             "shell" => ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " Shell · Allow All · esc exit shell mode"],
             "vim" => ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " -- NORMAL -- · Interactive · Allow All"],
             _ => null,

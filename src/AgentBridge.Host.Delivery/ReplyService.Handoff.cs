@@ -79,7 +79,7 @@ public sealed partial class ReplyService
     // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
     // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
     // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
-    static bool Exact(CopilotInputBoxState box, string words) => box.Lines == 1 && words.Length > 0
+    internal static bool Exact(CopilotInputBoxState box, string words) => box.Lines == 1 && words.Length > 0
         && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
         && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + words || row == "\u276F " + words);
 
