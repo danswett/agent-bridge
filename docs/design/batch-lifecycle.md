@@ -152,14 +152,20 @@ Single-shot status reads inspect the same projection, not host status side APIs.
 
 ## Identity, concurrency and effect fences
 
-Bind `(account, authenticated caller, batch UUID, item key)` to a canonical
-digest of operation, resolved target and effect arguments. Once chosen, `auto`
-placement is recorded; replay never recomputes it. Canonicalization rules,
-UUID byte order and child-ID vectors belong in the implementation protocol slice.
-Use domain-separated child UUIDs from that identity tuple and operation version.
+Reserve `(account, batch UUID)` once, recording the authenticated original caller
+as immutable provenance, not a caller-specific namespace for new effects.
+Bind each item key to a canonical digest of operation, resolved target and effect
+arguments. Once chosen, `auto` placement is recorded; replay never recomputes it.
+Canonicalization, UUID byte order and child-ID vectors belong in the protocol slice.
+Use domain-separated child UUIDs from account, batch UUID, item key and operation
+version. A different principal cannot rekey the same account/batch into new work.
 End v2 additionally binds the exact activation; retain v1's existing ID algorithm
 when replaying old records. Policy snapshot changes do not create a new effect ID.
 Same identity/same binding returns current evidence; changed binding conflicts.
+Any authenticated same-account successor may watch, replay, cancel or resolve the
+saved batch under Phase 1's existing gates. Replay preserves original provenance
+and exact bindings; it neither impersonates that caller nor gains person-only
+prompt/trust authority. Other-account access fails; no grant/role service is needed.
 
 One roster snapshot supplies machine offers/load (including zero-session hosts),
 pending reservations and end candidates. Placement assigns lowest projected
@@ -227,8 +233,10 @@ Commit in order: sealed technical intent/binding; a durable per-item dispatch-in
 marker before invoking the starter/stopper; exact effect proof; outcome revision
 before acknowledgment. Commit the marker with the same CAS that admits execution.
 Only a queued item proved to have no marker may resume dispatch after restart.
-A marker without exact effect proof is `unproved`, even if creation never actually
-ran; reconcile evidence, never redispatch because a reply/process row is missing.
+An execution-correlated, durably committed adapter result proving no effect yields
+terminal `failed`/`refused`, even after the marker; an exception alone is not proof.
+A marker with neither exact effect proof nor that negative proof is `unproved`.
+Reconcile evidence, never redispatch because a reply/process row is missing.
 Same-ID resend reaches this same state machine.
 
 | Existing evidence | v2 interpretation |
@@ -241,7 +249,9 @@ Cancellation CASes a proved unmarked queued item to `refused`, reason `cancelled
 and releases its reservation atomically against dispatch admission. An unreachable
 executor with unknown marker state cannot be cancelled by guessing from stale Q.
 Resolution accepts exact owned process/exit or no-dispatch evidence through the
-same engine and publishes the resulting revision; operator assertion alone cannot
+same engine and publishes the resulting revision. No-dispatch means an owning
+executor's atomic proof of an unmarked item, or its committed correlated no-effect
+result; absence of a process, row or reply never qualifies. Operator assertion cannot
 turn `unproved` into no effect or authorize a replacement. Permanently lost ambiguous
 execution remains explicitly unresolved, not a forever-held global execution lock.
 Do not prune unsettled items to meet a retention bound. Keep settled results and
@@ -354,7 +364,10 @@ This docs slice adds no executable behavior and claims none of these tests ran.
 5. Same-ID replay before/after acknowledgment loss gives one starter/stopper call.
    Exercise crash before admission, queued intent, possible effect before result
    commit, committed effect before lost reply, corrupt store and used-ID expiry.
-   Only proved no-dispatch resumes; ambiguous creation stays `unproved`.
+   Only proved unmarked intent resumes; ambiguous creation stays `unproved`.
+   Committed adapter no-effect proof after admission settles `failed`/`refused`.
+   Same-account successor/app-to-CLI replay preserves child IDs and provenance;
+   changed bindings conflict, foreign-account recovery fails, no effects duplicate.
 6. REQUIRED restart matrix: drop mid-send before admission or after durable inbox
    effect proof; resend the same ID after reattach and prove one inbox delivery.
    For launch, restart before dispatch-intent (one creation after reattach), after
