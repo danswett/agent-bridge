@@ -577,6 +577,7 @@ internal sealed class CodexParser(SessionState state, TimeProvider time) : Trans
         {
             var text = c.ValueKind == JsonValueKind.String ? Json.Text(c) : Json.Str(c, "text");
             if (complete && c.ValueKind != JsonValueKind.String && (c.ValueKind != JsonValueKind.Object
+                || Json.Str(c, "type") is null
                 || Json.Get(c, "text") is { ValueKind: not JsonValueKind.String }
                 || Json.Str(c, "type") is "Text" or "text" or "input_text" && text is null)) { return null; }
             if (string.IsNullOrEmpty(text)) { continue; }

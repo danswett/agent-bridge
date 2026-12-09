@@ -1440,7 +1440,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             lock (_gate)
             {
                 foreach (var (agentTurn, senderLabel) in observed.Attributed) { entry.AgentTurn(agentTurn, senderLabel); }
-                if (full.Activity.Turn is { } currentTurn && entry.AgentTurns.TryGetValue(currentTurn, out var label))
+                if (entry.Tracker.PromptTurn is { } currentTurn && entry.AgentTurns.TryGetValue(currentTurn, out var label))
                 { (agentsPrompt, agentLabel) = (true, label); }
             }
         }
