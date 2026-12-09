@@ -3391,11 +3391,18 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
             : connection.State == LinkState.Connected && connection.Sessions.Complete, "the trusted retry completed");
         await TwoIdleTicksAsync();
 
-        Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal(!denied, updater.Applied);
         Assert.Equal(denied ? 0 : 1, host.Sent(HostOps.Stop).Count());
-        Assert.Equal(Press, auto.State.Last!.Request);
-        if (denied) { Assert.Equal(UpdateOutcome.Refused, auto.State.Last.Outcome); }
+        if (denied)
+        {
+            Assert.Null(prefs.UpdateInstallAsked);
+            Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+        }
+        else
+        {
+            Assert.Equal(Press, prefs.UpdateRequest);
+            Assert.True(prefs.UpdateHandedOver);
+        }
     }
 
     [Theory]

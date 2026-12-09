@@ -230,6 +230,7 @@ public sealed class AutoUpdater
     string? checkRequest;
     string? installRequest;
     string? installVetted;
+    string? installTpmDeferred;
     volatile bool checkNow;
     // From stopping the host for an install until it fails (success ends the app).
     volatile bool installing;
@@ -586,6 +587,7 @@ public sealed class AutoUpdater
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
                 installRequest = request;
                 installVetted = null;
+                installTpmDeferred = null;
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
@@ -621,6 +623,7 @@ public sealed class AutoUpdater
             if (request == installRequest)
             {
                 now = installNow is not null;
+                installTpmDeferred = null;
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
             field = null;
@@ -1269,6 +1272,20 @@ public sealed class AutoUpdater
         throw new StatusReadDeferredException();
     }
 
+    bool DeferInstallForTpm()
+    {
+        lock (asks)
+        {
+            if (installRequest is not { } request
+                || !(host.State == LinkState.Refused && host.StateDetail == DeviceKeyNotReadyException.StatusDetail
+                    || host.State == LinkState.Connecting && installTpmDeferred == request)) { return false; }
+            // Reconnect can replace the TPM refusal with Connecting before the next tick.
+            installTpmDeferred = request;
+            installVetted = null;
+            return true;
+        }
+    }
+
     // Why not now, with it as an Update now's code (UpdateResult.Code): another profile running from
     // this installation other-profile, a machine read-only for other devices now read-only, and
     // anything else (a development copy, the host gone or its status unreadable) unavailable.
@@ -1288,9 +1305,8 @@ public sealed class AutoUpdater
         }
         if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
         {
-            if (asked && why == HostGone && host.State == LinkState.Refused && host.StateDetail == DeviceKeyNotReadyException.StatusDetail)
+            if (asked && why == HostGone && DeferInstallForTpm())
             {
-                installVetted = null;
                 Refused(why);
                 throw new StatusReadDeferredException();
             }
