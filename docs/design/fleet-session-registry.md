@@ -360,6 +360,43 @@ advertising `registryStreamV1` must be deployed before host activation. Without 
 `fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
 refuse with `unsupported`; there is no per-query registry-get fallback.
 
+## Incremental roster reducer (#6440)
+
+Phase 1 of [6308](https://github.com/danswett/agent-bridge/issues/6308), landed by
+[6440](https://github.com/danswett/agent-bridge/issues/6440) (Dec 9 02:10 PT). A
+registry or presence change used to parse every row, reserialize every frame and
+rebuild the machine index. ENG290 measured p99 710 ms at 5,000 rows × 100 columns.
+The publication now touches only the rows that changed:
+
+- **Per-row memo.** Refresh keeps the last `FleetMachine` per registry row with its
+  frame. A row whose frame bytes and presence fields (name, live, lastSeen) are
+  unchanged reuses that machine. Within a changed row, a session whose bytes match
+  the same index of the last parse keeps its `FleetSession`. If every session is
+  reused, the list instance is kept, so its cached `FleetSessionIndex` is too. The
+  memo is held under the cache lock. It is cleared when the relay or registry goes
+  away, and kept (still byte-checked) across a refused publication. Membership is
+  checked before the memo. Health is read lazily, so memoized rows stay current.
+- **No reserialize.** A registry row is read in place with a small header (machine,
+  name, online, lastSeen) instead of `Frame()` re-encoding the record. Presence-only
+  rows still use `Frame()`.
+- **Incremental machine index.** `FleetMachineIndex` takes the previous
+  publication's index. If the machine ids match in order and both old and new
+  session lists are immutable, only machines whose list reference changed are
+  re-indexed. Otherwise the index is rebuilt. Truncated online machines still join
+  every lookup, so the unknown-id refusal is unchanged.
+- **Cached live ids.** `FleetSessionIndex.LiveIds` is computed once per immutable
+  session list.
+
+Tests: `RosterReducerTests` (red-first p99 target, row/session reuse, presence and
+freshness) and an index-equivalence test in `FleetFindTests.Indexed`. The timing
+test runs in its own non-parallel xunit collection, so it does not starve other
+timed tests.
+
+| 5,000 × 100, one-field update | p50 | p95 | p99 | bytes/op |
+|---|---|---|---|---|
+| Before (VM6) | 258 ms | 344 ms | 352 ms | ~101 MB |
+| After (VM6) | 10 ms | 25 ms | 31 ms | 2.3 MB |
+
 ## Native local roster projection
 
 Preparatory slice for [4951](https://github.com/danswett/agent-bridge/issues/4951)
