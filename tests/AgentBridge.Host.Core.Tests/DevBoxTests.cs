@@ -392,10 +392,10 @@ public sealed class DevBoxTests : IDisposable
         var result = await Service(dc, token: new AzCliToken(runner, () => @"C:\fake\az.cmd")).PassAsync();
 
         Assert.Equal(KeepAwakeResult.Skipped, result.Outcome);
-        Assert.Equal(2, runner.Runs.Count);
-        var (program, arguments) = runner.Runs[1];
+        Assert.Single(runner.Runs);
+        var (program, arguments) = runner.Runs[0];
         Assert.Equal(@"C:\fake\az.cmd", program);
-        Assert.Equal(["account", "get-access-token", "--subscription", "fake-sub",
+        Assert.Equal(["account", "get-access-token",
             "--resource", "https://devcenter.azure.com", "--query", "accessToken", "-o", "tsv"], arguments);
         Assert.All(dc.Calls, c => Assert.Equal(token, c.Token));
         Assert.DoesNotContain(log, l => l.Contains(token, StringComparison.Ordinal));
@@ -436,6 +436,142 @@ public sealed class DevBoxTests : IDisposable
         "fake." + Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new { tid = tenant, oid = user })).TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".fake";
 
     [Fact]
+    public async Task The_matching_default_account_needs_only_one_az_call_even_without_cached_subscriptions()
+    {
+        var runner = new FakeRunner(new(true, false, 0, AccountToken(Box.TenantId, Box.UserObjectId))) { Accounts = "[]" };
+        var dc = new FakeDevCenter { Answer = Serving(Actions()) };
+        Assert.Equal(KeepAwakeResult.NoAction, (await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync()).Outcome);
+        Assert.Equal("get-access-token", Assert.Single(runner.Runs).Arguments[1]);
+        Assert.DoesNotContain("--subscription", runner.Runs[0].Arguments);
+    }
+
+    [Fact]
+    public async Task Only_five_distinct_nondefault_subscriptions_are_tried_after_a_mismatched_default()
+    {
+        var accounts = new[] { new { id = "default-sub", tenantId = Box.TenantId, isDefault = true } }
+            .Concat(Enumerable.Range(0, 20).SelectMany(i => Enumerable.Repeat(new { id = $"sub-{i}", tenantId = Box.TenantId, isDefault = false }, 2)));
+        var runner = new FakeRunner(new(true, false, 0, AccountToken(Box.TenantId, "another-user")))
+        { Accounts = JsonSerializer.Serialize(accounts) };
+        var dc = new FakeDevCenter();
+        var result = await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync();
+        Assert.Equal(KeepAwakeResult.Failed, result.Outcome);
+        Assert.Equal(7, runner.Runs.Count);
+        Assert.Equal(5, runner.Runs.Count(r => r.Arguments.Contains("--subscription")));
+        Assert.Equal(Enumerable.Range(0, 5).Select(i => $"sub-{i}"),
+            runner.Runs.Where(r => r.Arguments.Contains("--subscription")).Select(r => r.Arguments[3]));
+        Assert.DoesNotContain(runner.Runs, r => r.Arguments.Contains("default-sub") || r.Arguments.Contains("sub-5"));
+        Assert.Empty(dc.Calls);
+        Assert.Contains("cap", result.Detail);
+    }
+
+    [Fact]
+    public async Task Identity_failure_names_only_expected_and_found_ids_not_untrusted_claim_text_or_tokens()
+    {
+        const string tenant = "11111111-1111-1111-1111-111111111111", owner = "22222222-2222-2222-2222-222222222222";
+        const string foundTenant = "33333333-3333-3333-3333-333333333333", foundUser = "44444444-4444-4444-4444-444444444444";
+        var wrong = AccountToken(foundTenant, foundUser);
+        var runner = new FakeRunner(new(true, false, 0, wrong)) { Accounts = "[]" };
+        var dc = new FakeDevCenter();
+        var result = await Pass(dc, Box with { TenantId = tenant, UserObjectId = owner }, token: new AzCliToken(runner, () => "fake-az"));
+        Assert.Equal(KeepAwakeResult.Failed, result.Outcome);
+        foreach (var id in new[] { tenant, owner, foundTenant, foundUser }) { Assert.Contains(id, result.Detail); }
+        Assert.Contains("cannot match", result.Detail);
+        Assert.DoesNotContain(wrong, result.Detail);
+        var untrusted = AccountToken("claim-text-must-not-be-logged", "nor-this");
+        runner.Answer = _ => new(true, false, 0, untrusted);
+        result = await Pass(dc, Box, token: new AzCliToken(runner, () => "fake-az"));
+        Assert.DoesNotContain("claim-text-must-not-be-logged", result.Detail);
+        Assert.DoesNotContain("nor-this", result.Detail);
+        Assert.Empty(dc.Calls);
+    }
+
+    [Theory]
+    [InlineData("default token", false)]
+    [InlineData("account list", false)]
+    [InlineData("subscription token", false)]
+    [InlineData("Dev Center", false)]
+    [InlineData("Dev Center skip", false)]
+    [InlineData("Dev Center delay", false)]
+    [InlineData("Dev Center immediate", false)]
+    [InlineData("default token", true)]
+    [InlineData("account list", true)]
+    [InlineData("subscription token", true)]
+    [InlineData("Dev Center", true)]
+    [InlineData("Dev Center immediate", true)]
+    public async Task One_deadline_ends_an_unresponsive_pass_or_dry_run_and_releases_the_next_pass(string stage, bool dryRun)
+    {
+        var clock = new FakeTimeProvider(Now);
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var httpPending = new TaskCompletionSource<DevCenterResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var owning = AccountToken(Box.TenantId, Box.UserObjectId);
+        var elapsed = 0;
+        var runner = new FakeRunner(new(true, false, 0, owning))
+        {
+            AsyncAnswer = args =>
+            {
+                var step = args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "default token";
+                if (step == stage) { reached.TrySetResult(); return pending.Task; }
+                clock.Advance(TimeSpan.FromSeconds(20));
+                elapsed += 20;
+                return Task.FromResult(new CommandResult(true, false, 0, step == "account list"
+                    ? """[{"id":"fake-sub","tenantId":"fake-tenant"}]""" : stage.StartsWith("Dev Center", StringComparison.Ordinal) ? owning : AccountToken(Box.TenantId, "other-user")));
+            },
+        };
+        var dc = new FakeDevCenter
+        {
+            Answer = (method, uri) =>
+            {
+                if (stage == "Dev Center immediate")
+                {
+                    reached.TrySetResult();
+                    clock.Advance(TimeSpan.FromSeconds(60 - elapsed));
+                    elapsed = 60;
+                    return Task.FromResult(Actions());
+                }
+                if (stage == "Dev Center" || (method == HttpMethod.Post &&
+                    (stage == "Dev Center skip" || stage == "Dev Center delay" && uri.Contains(":delay?"))))
+                { reached.TrySetResult(); return httpPending.Task; }
+                return Task.FromResult(method == HttpMethod.Get ? Actions(Stop("2026-09-30T23:00:00Z")) : Refused("OperationNotSupported"));
+            },
+        };
+        await using var service = Service(dc, token: new AzCliToken(runner, () => "fake-az"), deadlineTime: clock);
+        var pass = service.PassAsync(dryRun);
+        await reached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(60 - elapsed));
+        var result = await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(KeepAwakeResult.Failed, result.Outcome);
+        Assert.Contains("deadline", result.Detail);
+        Assert.Contains(stage.Replace(" immediate", "", StringComparison.Ordinal), result.Detail);
+        Assert.Contains(log, l => l.Contains("failed:") && l.Contains("deadline"));
+        pending.TrySetResult(new(true, false, 0, owning));
+        httpPending.TrySetResult(Actions());
+        runner.AsyncAnswer = null;
+        dc.Answer = Serving(Actions());
+        Assert.Equal(KeepAwakeResult.NoAction, (await service.PassAsync()).Outcome);
+        Assert.False(service.State.MayHibernate);
+        Assert.Equal(stage == "Dev Center skip" ? 1 : stage == "Dev Center delay" ? 2 : 0, dc.Posts.Count);
+    }
+
+    [Fact]
+    public async Task Caller_cancellation_stays_cancellation_and_a_late_token_cannot_start_HTTP()
+    {
+        var pending = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runner = new FakeRunner(new(true, false, 0, AccountToken(Box.TenantId, Box.UserObjectId))) { AsyncAnswer = _ => pending.Task };
+        var dc = new FakeDevCenter { Answer = Serving(Actions()) };
+        await using var service = Service(dc, token: new AzCliToken(runner, () => "fake-az"));
+        using var cancel = new CancellationTokenSource();
+        var pass = service.PassAsync(cancellationToken: cancel.Token);
+        Assert.Single(runner.Runs);
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pass.WaitAsync(TimeSpan.FromSeconds(5)));
+        pending.SetResult(new(true, false, 0, AccountToken(Box.TenantId, Box.UserObjectId)));
+        runner.AsyncAnswer = null;
+        Assert.Equal(KeepAwakeResult.NoAction, (await service.PassAsync()).Outcome);
+        Assert.Single(dc.Calls);
+    }
+
+    [Fact]
     public async Task Accounts_in_the_same_tenant_are_matched_to_the_boxs_owning_user()
     {
         var runner = new FakeRunner(new(true, false, 0, "unused"))
@@ -452,13 +588,13 @@ public sealed class DevBoxTests : IDisposable
     [InlineData("[]")]
     [InlineData("not-json")]
     [InlineData("""[{"id":"other-sub","tenantId":"other-tenant"}]""")]
-    public async Task An_absent_or_unreadable_owning_account_never_falls_back_to_the_default(string accounts)
+    public async Task An_absent_or_unreadable_owning_account_never_accepts_a_mismatched_default(string accounts)
     {
         var runner = new FakeRunner(new(true, false, 0, "unused")) { Accounts = accounts };
         var dc = new FakeDevCenter();
         Assert.Equal(KeepAwakeResult.Failed, (await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync()).Outcome);
         Assert.Empty(dc.Calls);
-        Assert.Single(runner.Runs);
+        Assert.Equal(2, runner.Runs.Count);
     }
 
     [Fact]
@@ -741,7 +877,7 @@ public sealed class DevBoxTests : IDisposable
         static (bool, int) Of(DevBoxSettings s) => (s.KeepAwake, s.IntervalMinutes);
     }
 
-    KeepAwakeService Service(FakeDevCenter dc, IDevCenterToken? token = null, Func<KeepAwakeOwner?>? agentHaBridge = null, TimeProvider? time = null, DevBoxSettings? settings = null) =>
+    KeepAwakeService Service(FakeDevCenter dc, IDevCenterToken? token = null, Func<KeepAwakeOwner?>? agentHaBridge = null, TimeProvider? time = null, DevBoxSettings? settings = null, TimeProvider? deadlineTime = null) =>
         new(new KeepAwakeOptions
         {
             Settings = settings ?? new DevBoxSettings { KeepAwake = true },
@@ -751,6 +887,7 @@ public sealed class DevBoxTests : IDisposable
             Lock = new FileKeepAwakeLock(Path.Combine(root, "devbox-keepawake.lock")),
             AgentHaBridgeKeepAwake = agentHaBridge ?? (() => null),
             Time = time ?? new FakeTimeProvider(Now),
+            DeadlineTime = deadlineTime ?? TimeProvider.System,
         }, m => { lock (log) { log.Add(m); } });
 
     static async Task Until(Func<bool> condition, string what)
@@ -768,9 +905,11 @@ public sealed class DevBoxTests : IDisposable
         public readonly List<(string Program, IReadOnlyList<string> Arguments)> Runs = [];
         public string Accounts = """[{"id":"fake-sub","tenantId":"fake-tenant"}]""";
         public Func<IReadOnlyList<string>, CommandResult>? Answer;
+        public Func<IReadOnlyList<string>, Task<CommandResult>>? AsyncAnswer;
         public Task<CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
         {
             Runs.Add((program, arguments));
+            if (AsyncAnswer is not null) { return AsyncAnswer(arguments); }
             if (arguments.Contains("--subscription") && arguments.Contains("--tenant"))
             { return Task.FromResult(new CommandResult(true, false, 1, "Please specify only one of subscription and tenant, not both")); }
             return Task.FromResult(arguments[1] == "list" && result.ExitCode == 0 ? new(true, false, 0, Accounts) : Answer?.Invoke(arguments) ?? result);
