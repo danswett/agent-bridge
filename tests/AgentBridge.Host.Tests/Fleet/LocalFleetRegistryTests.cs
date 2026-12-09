@@ -166,8 +166,8 @@ public sealed class LocalFleetRegistryTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
     }
 
-    [Fact]
-    public async Task Captured_nonfresh_view_stays_fenced_after_same_generation_gap_rebaseline()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Captured_nonfresh_view_stays_fenced_after_gap_rebaseline_removes_a_machine(bool newGeneration)
     {
         var connection = new Connection();
         var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
@@ -177,7 +177,7 @@ public sealed class LocalFleetRegistryTests
         connection.RegistrySnapshot = null;
         connection.Registry();
         Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
-        connection.RegistrySnapshot = new("0123456789abcdef", 2, []);
+        connection.RegistrySnapshot = new(newGeneration ? "fedcba9876543210" : "0123456789abcdef", 2, []);
         connection.Registry();
 
         var completed = false;
