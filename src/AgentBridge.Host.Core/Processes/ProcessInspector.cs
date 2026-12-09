@@ -543,30 +543,68 @@ public sealed partial class SystemProcessInspector : IProcessInspector
     [DllImport("ntdll.dll")]
     static extern int NtQueryInformationProcess(SafeProcessHandle process, int informationClass, IntPtr information, int length, out int returned);
 
-    public IReadOnlyList<int> FileHolders(string path) => OperatingSystem.IsWindows() ? RestartManagerHolders(path) : [];
+    public IReadOnlyList<int> FileHolders(string path) => OperatingSystem.IsWindows() ? RestartManagerHolders(path, NativeRestartManager.Instance) : [];
 
     // The Restart Manager's list of processes using a file: a session of its own, the one
     // file registered, the list read. It only reports; nothing is shut down or restarted.
-    [SupportedOSPlatform("windows")]
-    static IReadOnlyList<int> RestartManagerHolders(string path)
+    // The list can grow between the sizing read and the filling read (a scanner or indexer
+    // opening the file), which answers "more data" again; the read is then resized and
+    // retried a bounded number of times rather than reported as no holders.
+    internal static IReadOnlyList<int> RestartManagerHolders(string path, IRestartManager rm)
     {
-        if (RmStartSession(out var session, 0, Guid.NewGuid().ToString("N")) != 0) { return []; }
+        if (rm.Start(out var session) != 0) { return []; }
         try
         {
-            if (RmRegisterResources(session, 1, [path], 0, IntPtr.Zero, 0, null) != 0) { return []; }
-            uint count = 0, reasons = 0;
-            var result = RmGetList(session, out var needed, ref count, null, ref reasons);
-            if (result == 0) { return []; }
-            if (result != ErrorMoreData || needed == 0 || needed > 64) { return []; }
-            var info = new RmProcessInfo[needed];
-            count = needed;
-            if (RmGetList(session, out _, ref count, info, ref reasons) != 0) { return []; }
-            return [.. info.Take((int)count).Select(i => i.Process.ProcessId)];
+            if (rm.Register(session, path) != 0) { return []; }
+            var capacity = 0;
+            for (var attempt = 0; attempt < MaxListReads; attempt++)
+            {
+                var result = rm.GetList(session, capacity, out var needed, out var pids);
+                if (result == 0) { return pids; }
+                if (result != ErrorMoreData || needed == 0 || needed > MaxHolders) { return []; }
+                capacity = (int)needed;
+            }
+            return [];
         }
-        finally { RmEndSession(session); }
+        finally { rm.End(session); }
     }
 
-    const int ErrorMoreData = 234;
+    internal const int ErrorMoreData = 234;
+    const int MaxListReads = 8;
+    const uint MaxHolders = 4096;
+
+    // The Restart Manager calls, injectable so a test can script a holder list that
+    // changes between reads.
+    internal interface IRestartManager
+    {
+        int Start(out uint session);
+        int Register(uint session, string path);
+        // Reads into room for capacity entries (none when 0): the Win32 result, the
+        // entries the full list needs, and the ids that were filled in.
+        int GetList(uint session, int capacity, out uint needed, out IReadOnlyList<int> pids);
+        void End(uint session);
+    }
+
+    [SupportedOSPlatform("windows")]
+    sealed class NativeRestartManager : IRestartManager
+    {
+        public static readonly NativeRestartManager Instance = new();
+
+        public int Start(out uint session) => RmStartSession(out session, 0, Guid.NewGuid().ToString("N"));
+
+        public int Register(uint session, string path) => RmRegisterResources(session, 1, [path], 0, IntPtr.Zero, 0, null);
+
+        public int GetList(uint session, int capacity, out uint needed, out IReadOnlyList<int> pids)
+        {
+            var info = capacity == 0 ? null : new RmProcessInfo[capacity];
+            uint count = (uint)capacity, reasons = 0;
+            var result = RmGetList(session, out needed, ref count, info, ref reasons);
+            pids = info is null ? [] : [.. info.Take((int)Math.Min(count, (uint)capacity)).Select(i => i.Process.ProcessId)];
+            return result;
+        }
+
+        public void End(uint session) => RmEndSession(session);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct RmUniqueProcess
