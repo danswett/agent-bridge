@@ -63,6 +63,30 @@ public sealed class UpdateReporterTests
     }
 
     [Fact]
+    public async Task Disposing_a_reporter_cancels_an_in_flight_report_without_retrying_or_acknowledging_it()
+    {
+        var time = new FakeTimeProvider(Make.T0);
+        await using var channel = new ReportChannel { HoldReports = true };
+        await using var host = await Connect(channel, time);
+        var logs = new ConcurrentQueue<string>();
+        using var reporter = new UpdateReporter(host, null, logs.Enqueue);
+        await channel.ReportStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = reporter.ReportAsync();
+        Assert.False(queued.IsCompleted);
+
+        reporter.Dispose();
+
+        await channel.ReportCancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await queued.WaitAsync(TimeSpan.FromSeconds(5));
+        var before = channel.Attempts;
+        time.Advance(TimeSpan.FromMinutes(1));
+        await reporter.ReportAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(before, channel.Attempts);
+        Assert.Empty(channel.Accepted);
+        Assert.Empty(logs);
+    }
+
+    [Fact]
     public async Task An_explicit_host_refusal_does_not_start_a_transport_retry()
     {
         var time = new FakeTimeProvider(Make.T0);
@@ -162,9 +186,13 @@ public sealed class UpdateReporterTests
     {
         readonly Channel<ChannelEvent> events = Channel.CreateUnbounded<ChannelEvent>();
         readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource<JsonElement> pendingReport = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int attempts;
         public string? Failure;
         public bool ApplyBeforeFailure;
+        public bool HoldReports;
+        public TaskCompletionSource ReportStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReportCancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Attempts => Volatile.Read(ref attempts);
         public ConcurrentQueue<UpdateReport> Accepted { get; } = new();
         public string PeerId => "local-test";
@@ -186,6 +214,7 @@ public sealed class UpdateReporterTests
             else if (op == HostOps.UpdateReport)
             {
                 Interlocked.Increment(ref attempts);
+                if (HoldReports) { return HoldReportAsync(ct); }
                 if (ApplyBeforeFailure) { Accepted.Enqueue((UpdateReport)data!); }
                 if (Failure is { } fault)
                 {
@@ -208,10 +237,17 @@ public sealed class UpdateReporterTests
 
         public async Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
             (await RequestAsync(op, data, timeout, ct, progress), -1);
+        async Task<JsonElement> HoldReportAsync(CancellationToken ct)
+        {
+            using var registration = ct.Register(() => ReportCancelled.TrySetResult());
+            ReportStarted.TrySetResult();
+            return await pendingReport.Task.WaitAsync(ct);
+        }
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask DisposeAsync()
         {
             events.Writer.TryComplete();
+            pendingReport.TrySetCanceled();
             closed.TrySetResult();
             return ValueTask.CompletedTask;
         }
