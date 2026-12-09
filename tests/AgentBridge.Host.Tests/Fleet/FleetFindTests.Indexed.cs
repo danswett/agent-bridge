@@ -75,7 +75,8 @@ public sealed partial class FleetFindTests
         var replacement = System.Collections.Immutable.ImmutableList.Create(successor);
         var changed = new FleetMachineIndex(System.Collections.Immutable.ImmutableArray.Create(
             machine with { Sessions = replacement }));
-        Assert.Empty(changed.Find(Uuid, null));
+        Assert.Equal("notFound", JsonSerializer.SerializeToElement(FleetList.Find(new("account",
+            changed.Find(Uuid, null).ToArray()), Uuid, null), Web).GetProperty("result").GetString());
         Assert.Empty(FleetSessionIndex.Find(replacement, Uuid));
         Assert.Single(changed.Find(successor.Node, null));
         Assert.Equal(2, FleetSessionIndex.Find(rows, Uuid).Count());

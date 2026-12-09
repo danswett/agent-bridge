@@ -1067,6 +1067,19 @@ public sealed class SendCommandsTests
         $"refused: fleet.find sessionId {JsonSerializer.Serialize(id)} is unknown, stale or offline";
 
     [Theory]
+    [InlineData("lookupUnavailable")]
+    [InlineData("registryIncomplete")]
+    public async Task A_host_lookup_failure_keeps_its_distinct_code_without_sending(string code)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-token", (op, _) =>
+            op == FleetList.FindOp ? throw new HostErrorException("refused: " + code) : Task.FromResult(Found()),
+            new StringReader("private-message")));
+        Assert.Equal(code, SingleReply(output).GetProperty("code").GetString());
+    }
+
+    [Theory]
     [InlineData("0123456789abcdef", "delivered", 0, true)]
     [InlineData("0123456789abcdef", "delivered", 0, false)]
     [InlineData("agent_bridge_0123456789abcdef", "queued", 6, true)]
@@ -1162,7 +1175,7 @@ public sealed class SendCommandsTests
         Assert.Equal(1, delays);
         var reply = SingleReply(output);
         Assert.Equal("refused", reply.GetProperty("outcome").GetString());
-        Assert.Equal("notSent", reply.GetProperty("code").GetString());
+        Assert.Equal(failure is "lookup" or "publication" ? reason : "notSent", reply.GetProperty("code").GetString());
         Assert.Equal("", reply.GetProperty("request").GetString());
         Assert.Contains(reason, error.ToString());
         Assert.DoesNotContain("0123456789abcdef", output + error.ToString());

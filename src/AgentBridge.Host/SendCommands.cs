@@ -283,6 +283,9 @@ public static class SendCommands
         {
             var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
             var code = sent && Regex.Match(detail, @"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;
+            if (!sent && e is HostErrorException or McpToolException
+                && detail is "refused: lookupUnavailable" or "refused: registryIncomplete")
+            { code = detail["refused: ".Length..]; }
             // Exception wording is not a structured nothingSent receipt, including terminal audit failures.
             var refused = !sent;
             error.WriteLine($"send: {(refused ? "not sent" : "unconfirmed; do not resend")}; {detail}");
