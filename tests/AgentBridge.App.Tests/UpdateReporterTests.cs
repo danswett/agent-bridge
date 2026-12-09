@@ -239,9 +239,13 @@ public sealed class UpdateReporterTests
             (await RequestAsync(op, data, timeout, ct, progress), -1);
         async Task<JsonElement> HoldReportAsync(CancellationToken ct)
         {
-            using var registration = ct.Register(() => ReportCancelled.TrySetResult());
             ReportStarted.TrySetResult();
-            return await pendingReport.Task.WaitAsync(ct);
+            try { return await pendingReport.Task.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                ReportCancelled.TrySetResult();
+                throw;
+            }
         }
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask DisposeAsync()
