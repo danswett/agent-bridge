@@ -393,7 +393,6 @@ export class UpdateControl {
   // policy-unreadable reopened the warning, and confirming it signed unchecked for a machine
   // already removed (#3324).
   #forgets = new Map();
-  // Update all machines (#6365): the run going or last run, or null. machines: id -> { phase, request }.
   #all = null;
 
   // fleet: a FleetStatus (update(id), call(id, op, data), noteUpdate(id, state), watch(id)).
@@ -410,7 +409,6 @@ export class UpdateControl {
   #emit() { for (const fn of this.#listeners) { try { fn(); } catch (e) { console.error(e); } } }
 
   state(id) {
-    // An unanswered Update now's note goes once that press's own result comes; a newer press keeps its own.
     if (this.#lost.get(id) && this.#notes.get(id) === NO_ANSWER && this.fleet.update(id)?.last?.request === this.#lost.get(id)) { this.#notes.delete(id); }
     this.#checking(id); return this.fleet.update(id);
   }
@@ -591,8 +589,6 @@ export class UpdateControl {
     return Promise.all(ids.filter((id) => canCheck(this.state(id))).map((id) => this.press(id, 'check')));
   }
 
-  // Update all machines (#6365): offered on this device when it can sign and two or more machines
-  // can take an Update now; one machine keeps its own Update now.
   canUpdateAll(ids) { return this.signs && ids.filter((id) => canUpdateNow(this.state(id))).length >= 2; }
 
   get updatingAll() { return !!this.#all?.running; }
@@ -608,8 +604,7 @@ export class UpdateControl {
     return this.#checks.has(id) || s?.phase === 'checking';
   }
 
-  // At most 30 seconds, then the turn goes (owner, Dec 9: an update never waits longer). A machine
-  // still checking then cannot take it (not sent); one refuses a release changed meanwhile.
+  // After 30 seconds the turn proceeds; the machine still validates the release and its availability.
   async #waitForTurn(id, run) {
     if (!this.#busy.has(id) && !this.#asking.has(id) && !this.#checking(id)) { return; }
     return new Promise((resolve) => {
@@ -630,9 +625,7 @@ export class UpdateControl {
     });
   }
 
-  // Update now on every machine that can take it, one at a time, each as its own press goes: the
-  // person's click, so past the update window, with a busy machine's confirmation in its turn.
-  // nameOf(id): the machine's name, for that confirmation.
+  // Each machine gets its own signed person press, past the window, with confirmation in its turn.
   async updateAll(ids, { nameOf = () => null, confirm = null } = {}) {
     if (!this.signs || this.#all?.running) { return; }
     const machines = new Map(ids.filter((id) => canUpdateNow(this.state(id))).map((id) => [id, { phase: 'queued', request: null }]));
@@ -649,14 +642,13 @@ export class UpdateControl {
       const request = await this.pressNow(id, { machine: nameOf(id) ?? 'this machine', confirm });
       if (this.#all !== run) { return; }
       const note = this.#notes.get(id);
-      Object.assign(m, { request, phase: note === NO_ANSWER ? 'no answer' : request ? 'sent' : note ? 'refused' : 'not sent' });
+      if (!m.result) { Object.assign(m, { request, phase: note === NO_ANSWER ? 'no answer' : request ? 'sent' : note ? 'refused' : 'not sent' }); }
       this.#emit();
     }
     run.running = false;
     this.#emit();
   }
 
-  // The run's line, in plain words: "Update all machines: 1 updated, 2 under way." null for none.
   allSummary() {
     if (!this.#all) { return null; }
     const counts = new Map();
@@ -664,7 +656,8 @@ export class UpdateControl {
       const s = this.state(id), mine = !!m.request && s?.last?.request === m.request;
       m.seen ||= !!m.request && s?.request === m.request;
       // Its result, kept once seen (a later check's never takes it back to under way); once its request was seen, a newer Update now replacing it is not updated.
-      if (['sent', 'no answer'].includes(m.phase) && (mine || (m.seen && s?.requestNow && s.request && s.request !== m.request))) { m.result = mine ? s.last : { outcome: 'refused', code: 'superseded' }; m.phase = ['updated', 'current'].includes(m.result.outcome) ? 'updated' : 'refused'; }
+      if (['pressing', 'sent', 'no answer'].includes(m.phase) && (mine || (m.seen && s?.requestNow && s.request && s.request !== m.request))) { m.result = mine ? s.last : { outcome: 'refused', code: 'superseded' }; m.phase = ['updated', 'current'].includes(m.result.outcome) ? 'updated' : 'refused'; }
+      if (m.result && this.#lost.get(id) === m.request && this.#notes.get(id) === NO_ANSWER) { this.#notes.delete(id); }
       const k = { queued: 'waiting to go', pressing: 'under way', sent: 'under way', refused: 'not updated' }[m.phase] ?? m.phase;
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }

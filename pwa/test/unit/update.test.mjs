@@ -604,27 +604,34 @@ test('Update all machines says which were not sent, refused or unanswered, and n
   assert.equal(unsigned.allSummary(), null);
 });
 
-test('checks cannot take a queued machine away from Update all machines', async () => {
-  const fleet = allFleet();
-  fleet.states.set('c', ready);
-  let release;
-  const pending = new Promise((r) => { release = r; });
-  const call = fleet.call;
-  fleet.call = async (id, op, data) => { if (id === 'a') { await pending; } return call(id, op, data); };
-  const control = new UpdateControl({ fleet, sign: fakeSign, newRequest: () => 'r-all' });
-  const run = control.updateAll(['a', 'c']);
-  assert.equal(control.stateOf('c').locked, true);
-  await control.checkAll(['c', 'd']);
-  await control.press('c', 'check');
-  assert.deepEqual(fleet.calls.map((c) => [c.id, c.op]), [['d', 'update.check']]);
-  // a's press, seen waiting before its acknowledgement, is replaced by a newer Update now.
-  fleet.states.set('a', { ...ready, phase: 'waiting', request: 'r-all', requestNow: true }); control.allSummary(); fleet.states.set('a', { ...ready, phase: 'waiting', request: 'newer', requestNow: true });
-  release();
-  await run;
-  assert.deepEqual(fleet.calls.slice(1).map((c) => [c.id, c.op]), [['a', 'update.install'], ['c', 'update.install']]);
-  assert.equal(control.allSummary(), 'Update all machines: 1 under way, 1 not updated.');
-  assert.equal(control.stateOf('c').locked, false);
-});
+for (const outcome of ['superseded', 'updated', 'refused']) for (const lost of [false, true]) {
+  test(`checks cannot take a queued machine away; ${outcome} survives a ${lost ? 'lost' : 'delayed'} acknowledgement`, async (t) => {
+    t.mock.method(console, 'error', () => {});
+    const fleet = allFleet();
+    fleet.states.set('c', ready);
+    let release;
+    const pending = new Promise((r) => { release = r; });
+    const call = fleet.call;
+    fleet.call = async (id, op, data) => { const result = await call(id, op, data); if (id === 'a') { await pending; if (lost) { throw new Error('closed after send'); } } return result; };
+    const control = new UpdateControl({ fleet, sign: fakeSign, newRequest: () => 'r-all' });
+    const run = control.updateAll(['a', 'c']);
+    assert.equal(control.stateOf('c').locked, true);
+    await control.checkAll(['c', 'd']);
+    await control.press('c', 'check');
+    assert.deepEqual(fleet.calls.filter((c) => c.op === 'update.check').map((c) => [c.id, c.op]), [['d', 'update.check']]);
+    // Observe a's request or terminal result, then let another device replace it before the acknowledgement.
+    fleet.states.set('a', outcome === 'superseded' ? { ...ready, phase: 'waiting', request: 'r-all', requestNow: true } : { ...ready, last: { request: 'r-all', outcome, code: 'not-quiet' } });
+    assert.equal(control.allSummary(), `Update all machines: ${outcome === 'updated' ? '1 updated' : outcome === 'refused' ? '1 not updated' : '1 under way'}, 1 waiting to go.`);
+    fleet.states.set('a', outcome === 'superseded' ? { ...ready, phase: 'waiting', request: 'newer', requestNow: true } : { ...ready, last: { request: 'later-check', outcome: 'current' } });
+    release();
+    await run;
+    assert.deepEqual(fleet.calls.filter((c) => c.op === 'update.install').map((c) => [c.id, c.op]), [['a', 'update.install'], ['c', 'update.install']]);
+    assert.equal(control.allSummary(), outcome === 'updated' ? 'Update all machines: 1 updated, 1 under way.' : 'Update all machines: 1 under way, 1 not updated.');
+    assert.equal(control.stateOf('a').note, null);
+    assert.equal(control.stateOf('a').outcome, outcome === 'updated' ? 'Updated to the new release.' : outcome === 'refused' ? 'Not updated: a message was being delivered there the whole time.' : 'Not updated: a newer Update now replaced it.');
+    assert.equal(control.stateOf('c').locked, false);
+  });
+}
 
 for (const [phase, completion, before, fresh] of [['checking', 'state'], ['idle', 'terminal'], ['idle', 'state'], ['idle', 'state', true], ['idle', 'found'], ['idle', 'found', false, true]]) {
   test(`Update all machines waits for an earlier check acknowledged as ${phase}, completed by ${completion}${before ? ' before the run' : ''}${fresh ? ', its ACK newer than this device knew' : ''}`, async (t) => {
