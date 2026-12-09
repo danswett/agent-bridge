@@ -23,6 +23,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     bool invalidOffersReported;
     bool invalidModelContextReported;
     public int SkippedInvalidIds { get; private set; }
+    // Whether the last sent record omitted held agents; status must not reread a hold that cleared mid-publish.
+    internal bool LastSentHeld { get; private set; }
     internal TimeSpan UntilHeartbeat => lastSent is { } at ? TimeSpan.FromSeconds(20) - clock.GetElapsedTime(at) : TimeSpan.FromSeconds(20);
 
     // The connection owner coalesces source events; force the first snapshot on each new connection.
@@ -38,9 +40,15 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             // The relay's negotiated budget, never above our own ceiling nor below the legacy record.
             var recordBudget = Math.Clamp(relayRecordMaxBytes, RegistryStreamProtocol.LegacyMaxRecordBytes, RegistryStreamProtocol.MaxRecordBytes);
             var elapsed = lastSent is { } sent ? clock.GetElapsedTime(sent) : TimeSpan.MaxValue;
-            if (share && source.Held is not null) { return false; }
+            var heldBefore = share ? source.Held : null;
             IReadOnlyList<Session> snapshot = share ? source.Snapshot() : [];
-            if (share && source.Held is not null) { return false; }
+            // A hold on one agent kind must not starve the machine: the heartbeat, health and other kinds keep flowing past the
+            // relay's 60 s expiry. Held rows are omitted, never renewed with stale evidence, and truncated tells readers they are
+            // unknown rather than ended; total stays absent because the held count is unknown. A hold seen before or after the
+            // snapshot counts, so a hold that starts or clears mid-snapshot never publishes a partial discovery as complete.
+            var heldAfter = share ? source.Held : null;
+            var held = heldBefore is null && heldAfter is null ? null : (heldBefore?.Agents ?? []).Union(heldAfter?.Agents ?? []).ToHashSet();
+            if (held is not null) { snapshot = snapshot.Where(s => !held.Contains(s.Agent)).ToArray(); }
             var usable = snapshot.Select(s =>
             {
                 var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
@@ -103,8 +111,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             if (observedHealth is not null && !relaySupportsDevBoxKeepAwake) { observedHealth = observedHealth with { DevBoxKeepAwake = null }; }
             var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
                 laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null, devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value };
-            var truncated = usable.Length > 64;
-            int? total = truncated ? usable.Length : null;
+            var truncated = usable.Length > 64 || held is not null;
+            int? total = usable.Length > 64 && held is null ? usable.Length : null;
             var content = JsonSerializer.Serialize(new { truncated, total, sessions, launch, health = healthContent }, ProtocolJson.Options);
             if (!force && content == lastContent && elapsed < TimeSpan.FromSeconds(20)) { return false; }
             var seq = ++sequence;
@@ -127,7 +135,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 // Drop the least-recent state change first.
                 published.RemoveAt(published.Count - 1);
                 truncated = true;
-                total = usable.Length;
+                total = held is null ? usable.Length : null;
             }
             record = sign?.Invoke(record) ?? record;
             if (Encoding.UTF8.GetByteCount(record.GetRawText()) > recordBudget)
@@ -137,6 +145,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             await put(record, ct);
             lastSent = started;
             lastContent = content;
+            LastSentHeld = held is not null;
             return true;
         }
         finally { publishing.Release(); }
