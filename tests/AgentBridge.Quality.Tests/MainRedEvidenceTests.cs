@@ -41,8 +41,11 @@ public class MainRedEvidenceTests
         Assert.Throws<ArgumentOutOfRangeException>(() => reader.ReadRun(100, 0));
     }
 
-    [Fact]
-    public void Gather_pages_incident_comments_and_jobs_and_feeds_existing_evaluator()
+    [Theory]
+    [InlineData("pwa-e2e", "quality-gate", false)]
+    [InlineData("app-installer (win-x64)", "app-gate", true)]
+    [InlineData("app-installer (win-x64)", "quality-gate", false)]
+    public void Gather_pages_incident_comments_and_jobs_and_feeds_existing_evaluator(string job, string gate, bool postOnly)
     {
         var fake = new Fake();
         fake.Json["issues?labels=main-red&state=all&per_page=100"] =
@@ -54,28 +57,28 @@ public class MainRedEvidenceTests
         fake.Json["actions/runs/100/attempts/1/jobs?per_page=100&page=1"] =
             """{"jobs":[""" + string.Join(",", Enumerable.Range(1, 100).Select(i => JobJson(i, "ok", "success"))) + "]}";
         fake.Json["actions/runs/100/attempts/1/jobs?per_page=100&page=2"] =
-            $$"""{"jobs":[{{JobJson(101, "pwa-e2e")}},{{JobJson(102, "quality-gate", "timed_out")}}]}""";
+            $$"""{"jobs":[{{JobJson(101, job)}},{{JobJson(102, gate, "timed_out")}}]}""";
         fake.Logs["actions/jobs/101/logs"] = "\x1b[31m2026-11-20T12:00:00Z  Failed A.B.C.Method(args) [1 ms]\x1b[0m\n" +
             "  1) [webkit] \u203a path/login.spec.mjs:43:1 \u203a title\n  Failed A.B.C.Method [2 ms]";
         fake.Logs["actions/jobs/102/logs"] = "Build FAILED.";
         var path = Path.Combine(Path.GetTempPath(), $"main-red-{Guid.NewGuid():N}.yml");
         try
         {
-            File.WriteAllText(path, "suites:\n  - id: pwa\n    tier_jobs: [pwa-e2e, 'probe, light']\n    tier: post-merge\n" +
+            File.WriteAllText(path, "suites:\n  - id: pwa\n    tier_jobs: [pwa-e2e, 'probe, light', 'app-installer (win-x64)']\n    tier: post-merge\n" +
                 "  - id: blocking\n    tier_jobs: [product]\n    tier: blocking\nother:\n    tier_jobs: [wrong]");
             var evidence = new MainRedEvidence(fake, "o/r", TextWriter.Null).Gather(new(100, 100, 1, "failure", Sha), null, path);
             Assert.Equal(3, evidence.Issues!.Count);
             Assert.Equal(101, evidence.Comments!.Count);
             Assert.Equal(DateTimeOffset.Parse("2026-11-20T12:00:01Z"), evidence.Comments[^1].CreatedAt);
             Assert.Equal(new[] { "A.B.C.Method", "path/login.spec.mjs:43" }, evidence.Jobs![0].Tests);
-            Assert.Equal(new[] { "pwa-e2e", "probe, light" }, Assert.Single(evidence.Tiers!).TierJobs);
+            Assert.Equal(new[] { "pwa-e2e", "probe, light", "app-installer (win-x64)" }, Assert.Single(evidence.Tiers!).TierJobs);
             Assert.Equal(2, evidence.Jobs.Count);
             var plan = Evaluate(new(100, 100, 1, "failure", Sha), "o/r", null, evidence);
             Assert.Equal(Step.Comment, plan.Step);
             Assert.Equal(10, plan.Issue!.Number);
-            Assert.Contains("post-merge tier only", plan.Title);
-            Assert.Contains("Job (post-merge-tier): pwa-e2e\n  A.B.C.Method\n  path/login.spec.mjs:43", plan.Body);
-            Assert.Contains("Job: quality-gate\n  no test name was found", plan.Body);
+            Assert.Contains(postOnly ? "post-merge tier only" : "CI failing", plan.Title);
+            Assert.Contains($"Job (post-merge-tier): {job}\n  A.B.C.Method\n  path/login.spec.mjs:43", plan.Body);
+            Assert.Contains($"Job: {gate}\n  no test name was found", plan.Body);
         }
         finally { File.Delete(path); }
     }
