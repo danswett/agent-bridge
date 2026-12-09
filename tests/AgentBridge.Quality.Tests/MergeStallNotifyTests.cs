@@ -180,6 +180,7 @@ public sealed class MergeStallNotifyTests
     [InlineData(79, 43, 1)]
     [InlineData(79, 44, 2)]
     [InlineData(80, 0, 2)]
+    [InlineData(450, 0, 6)]
     public void Transport_boundary_preserves_every_exact_head_in_order_for_both_holders(int count, int padding, int parts)
     {
         using var files = new Files(); var calls = new List<string[]>();
@@ -209,6 +210,32 @@ public sealed class MergeStallNotifyTests
         }
         Assert.Equal(calls.Take(parts).Select(c => c[4]), calls.Skip(parts).Select(c => c[4]));
         if (padding == 43) Assert.Equal(4096, calls[0][4].Length);
+    }
+
+    [Fact]
+    public void A_seven_part_batch_is_capacity_HOLD_without_claiming_or_attempting_a_send()
+    {
+        using var files = new Files(); var store = new Store(); var attempts = new Dictionary<string, int>();
+        var previous = new AlarmWindow(Start.AddHours(-3), Start.AddHours(-2), Start.AddHours(-2));
+        store.Window = previous;
+        WritePrs(files, true, Enumerable.Range(1000, 500).Select(n => Pr(n, ready: true)).ToArray());
+        int RateLimitedSend(IReadOnlyList<string> args)
+        {
+            attempts[args[2]] = attempts.GetValueOrDefault(args[2]) + 1;
+            return attempts[args[2]] <= 6 ? 6 : 1;
+        }
+        using var output = new StringWriter();
+        Assert.Equal(2, MergeStallNotifyCommand.Run(files.Args, output, RateLimitedSend, new Clock(), store));
+        Assert.Same(previous, store.Window);
+        Assert.Empty(attempts);
+        using var result = JsonDocument.Parse(output.ToString());
+        Assert.True(result.RootElement.GetProperty("Hold").GetBoolean());
+        Assert.Contains("capacity", result.RootElement.GetProperty("Reason").GetString()!, StringComparison.Ordinal);
+        Assert.Equal(0, result.RootElement.GetProperty("Notifications").GetArrayLength());
+        WritePrs(files, true, Pr(1, ready: true));
+        Assert.Equal(0, MergeStallNotifyCommand.Run(files.Args, new StringWriter(), RateLimitedSend, new Clock(), store));
+        Assert.Equal(Start, store.Window!.LastWarningAt);
+        Assert.Equal(2, attempts.Count);
     }
 
     [Fact]

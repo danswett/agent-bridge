@@ -15,9 +15,11 @@ static class MergeStallNotifyCommand
               No GitHub reads, watcher activation, owner paging, receipts, arm or merge.
               Optional snapshot PullRequests names blocker PR counts and ready/unarmed heads.
               Validates all <=4096-character parts before claim; all parts are required.
+              More than six parts per holder is capacity HOLD before any claim or send.
 
         """;
     const int MaxText = 4096; // agent-bridge-host send's UTF-16 character limit.
+    const int MaxParts = 6; // LiteSendLimits permits six attempts per caller/session pair per minute.
     sealed record Notification(string Role, int Part, int Parts, string Outcome);
 
     static string[] Messages(MergeStallCommand.Snapshot snapshot)
@@ -72,6 +74,16 @@ static class MergeStallNotifyCommand
                 throw new ArgumentException();
             var snapshot = MergeStallCommand.ReadSnapshot(options["--snapshot"]);
             var messages = Messages(snapshot);
+            if (messages.Length > MaxParts)
+            {
+                output.WriteLine(JsonSerializer.Serialize(new
+                {
+                    Hold = true,
+                    Reason = "HOLD: alarm exceeds six-part sender capacity per holder; no warning claimed or send attempted.",
+                    Notifications = notifications
+                }));
+                return 2;
+            }
             var decision = new MergeStallAlarm(store ?? new FileAlarmStateStore(options["--state"]), clock ?? TimeProvider.System)
                 .Evaluate(snapshot.Repository, snapshot.MergeReady, snapshot.LastMergeAt);
             if (decision.Warn)

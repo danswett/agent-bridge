@@ -72,6 +72,13 @@ All parts are required: a partial batch is not complete evidence. If fixed conte
 entry cannot fit, HOLD precedes any claim or send. Each holder receives the same parts,
 Quality first, with per-role `Part`, `Parts` and `Outcome` in the output.
 
+The host allows six attempts per caller/session pair per minute. A batch needing more
+than six parts per holder is a **capacity HOLD/2 before any state claim or send**,
+not delivered or queued evidence; identities are never truncated to fit. This does not
+reserve remaining host budget: earlier/concurrent sends may still cause refusal.
+No state is updated during capacity HOLD, even when no warning would be due.
+No pacing, limiter bypass or retry of possibly delivered parts is introduced.
+
 Send exit 0 means delivered; exit 6 means queued, not delivered. A refused, uncertain or
 failed send stops with HOLD/2 and preserves the claim, without retry, alternate routing
 or rollback, even after earlier parts reached either holder; later parts/holders are not
