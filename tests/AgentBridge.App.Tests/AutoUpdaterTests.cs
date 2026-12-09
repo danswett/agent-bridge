@@ -3286,6 +3286,106 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [Trait("Category", "Network")]
+    public async Task A_TPM_not_ready_link_keeps_the_accepted_install_until_the_trusted_link_recovers(bool denied, bool deniedAfterTpm)
+    {
+        string? refusal = null;
+        linkConnect = ct => refusal is { } why
+            ? Task.FromException<LocalChannel>(new LocalRefusedException(why))
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        await StartAsync();
+        await auto.TickAsync();
+        refusal = denied ? "the host refused this account" : DeviceKeyNotReadyException.StatusDetail;
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the refused trusted link");
+
+        await PressAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        if (denied)
+        {
+            Assert.Null(prefs.UpdateInstallAsked);
+            Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+        }
+        else
+        {
+            Assert.Equal(Press, prefs.UpdateInstallAsked);
+            Assert.Equal(Press, auto.State.Request);
+            Assert.Null(auto.State.Last);
+        }
+        if (deniedAfterTpm)
+        {
+            refusal = "the host refused this account";
+            await Wait.UntilAsync(() => connection.StateDetail == refusal, "a permanent refusal replaced the TPM fault");
+            await auto.TickAsync();
+            Assert.Null(prefs.UpdateInstallAsked);
+            Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+        }
+        refusal = null;
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the same trusted link recovered");
+        await TwoIdleTicksAsync();
+
+        Assert.Equal(!denied && !deniedAfterTpm, updater.Applied);
+        Assert.Equal(denied || deniedAfterTpm ? 0 : 1, host.Sent(HostOps.Stop).Count());
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_TPM_deferred_install_does_not_strand_a_Check_or_background_download()
+    {
+        var refused = false;
+        linkConnect = ct => refused
+            ? Task.FromException<LocalChannel>(new LocalRefusedException(DeviceKeyNotReadyException.StatusDetail))
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        await StartAsync();
+        refused = true;
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the TPM is unavailable");
+        await PressAsync();
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.Equal(1, updater.Downloads);
+
+        await AskedAsync(UpdateAskKind.Check, Again);
+
+        Assert.Null(prefs.UpdateCheckAsked);
+        Assert.Equal("0.2.0", auto.Pending);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_Update_now_waiting_for_the_TPM_keeps_its_original_expiry()
+    {
+        var refused = false;
+        linkConnect = ct => refused
+            ? Task.FromException<LocalChannel>(new LocalRefusedException(DeviceKeyNotReadyException.StatusDetail))
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        await StartAsync();
+        await auto.TickAsync();
+        refused = true;
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the TPM is unavailable");
+
+        await NowAsync(life: TimeSpan.FromMinutes(1));
+
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Null(auto.State.Last);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press),
+            (auto.State.Last!.Outcome, auto.State.Last.Code, auto.State.Last.Request));
+        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_refusal_that_lasts_is_logged_every_hour_and_re_attaching_no_more_often()

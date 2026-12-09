@@ -206,6 +206,14 @@ answered `accepted` by then. A press the app has not taken within ten minutes la
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
 `last` saying so, rather than carrying it out late.
 
+The specific temporary local-link refusal `TPM not ready (0x80090030)` does not
+discard an Install the app already accepted. Its existing preference record stays
+pending while the ordinary trusted connection retries; nothing is stopped or
+installed until that connection succeeds and all normal checks pass again. Other
+refusals still end the press. An Update now keeps its original expiry. If the app
+itself exits first, its next start reports the interrupted press as refused, as
+before, rather than silently carrying out an old press or claiming success.
+
 ## Update now (#1159)
 
 **Where it stands.** Slice 1, the host and the protocol, is built: the press, its signed-command

@@ -1,6 +1,7 @@
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.App.Core;
 
@@ -940,7 +941,12 @@ public sealed class AutoUpdater
             if (Asked(UpdateAskKind.Install) is { } install && installVetted != install)
             {
                 installVetted = install;
-                if (await VetAsync(asked: true) is ({ } refused, var code)) { Finish(ref installRequest, install, UpdateOutcome.Refused, refused, code: code); }
+                try
+                {
+                    if (await VetAsync(asked: true) is ({ } refused, var code)) { Finish(ref installRequest, install, UpdateOutcome.Refused, refused, code: code); }
+                }
+                // Only the install waits: a pending Check and background download still progress.
+                catch (StatusReadDeferredException) { Changed(); }
                 // Another press came while this one was looked at: it is looked at first, by the
                 // tick queued for it, before anything is downloaded for it.
                 if (Asked(UpdateAskKind.Install) is { } replaced && replaced != install) { return; }
@@ -1282,6 +1288,12 @@ public sealed class AutoUpdater
         }
         if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
         {
+            if (asked && why == HostGone && host.State == LinkState.Refused && host.StateDetail == DeviceKeyNotReadyException.StatusDetail)
+            {
+                installVetted = null;
+                Refused(why);
+                throw new StatusReadDeferredException();
+            }
             if (retry && statusReadRetryAt is not null) { return StatusReadFailed(why); }
             return (why, ManageReason.Unavailable);
         }
