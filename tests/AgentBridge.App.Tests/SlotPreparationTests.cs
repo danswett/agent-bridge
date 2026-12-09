@@ -29,17 +29,23 @@ public sealed partial class SlotPreparationTests
         Assert.False(Directory.Exists(Root));
     }
 
-    [Fact]
-    public void Staging_claims_and_failed_permissions_preserve_other_attempts()
+    [Theory, InlineData(false), InlineData(true)]
+    public void Staging_claims_and_failed_permissions_preserve_other_attempts(bool blockCleanup)
     {
         MakePackage();
         SlotPreparation.ClaimStaging(Path.Combine(Directory.CreateDirectory(Path.Combine(temp, new string('p', 230))).FullName, "staging"));
         var existing = Directory.CreateDirectory(Path.Combine(Root, "slots", ".preparing-existing")).FullName;
         File.WriteAllText(Path.Combine(existing, "keep"), "existing");
         Assert.Throws<IOException>(() => SlotPreparation.ClaimStaging(existing));
-        Assert.Throws<IOException>(() => SlotPreparation.Prepare(Root, Version, Package, Digest, static v => v,
-            path => { Directory.CreateDirectory(path); throw new IOException("Permission setup failed."); }));
-        Assert.Equal(new[] { existing }, Directory.GetDirectories(Path.Combine(Root, "slots")));
+        FileStream? locked = null;
+        var failure = new IOException("Permission setup failed.");
+        try
+        {
+            Assert.Same(failure, Assert.Throws<IOException>(() => SlotPreparation.Prepare(Root, Version, Package, Digest, static v => v,
+                path => { if (blockCleanup) locked = new FileStream(Path.Combine(path, "locked"), FileMode.Create, FileAccess.Write, FileShare.None); throw failure; })));
+        }
+        finally { locked?.Dispose(); }
+        Assert.Equal(blockCleanup ? 2 : 1, Directory.GetDirectories(Path.Combine(Root, "slots")).Length);
         Assert.Equal("existing", File.ReadAllText(Path.Combine(existing, "keep")));
     }
 
@@ -176,6 +182,7 @@ public sealed partial class SlotPreparationTests
     [InlineData("agent-bridge-host", Framework + ",\"tfm\":10")]
     [InlineData("agent-bridge-hostw", Framework + ",\"rollForward\":\"Minor\",\"applyPatches\":false")]
     [InlineData("AgentBridge", Framework + ",\"rollForward\":\"Minor\",\"rollForwardOnNoCandidateFx\":1")]
+    [InlineData("AgentBridge", Framework + ",\"applyPatches\":1"), InlineData("agent-bridge-hostw", Framework + ",\"rollForwardOnNoCandidateFx\":2147483648")]
     public void Unbundled_runtime_configuration_must_be_valid_and_self_contained(string executable, string options)
     {
         MakePackage();
@@ -250,17 +257,19 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(Prepare(), Prepare());
     }
 
-    [Fact]
-    public void Reuse_requires_the_canonical_paths_to_resolve_without_repair()
+    [Theory]
+    [InlineData("agent-bridge-host.exe", "Agent-Bridge-Host.exe")]
+    [InlineData("Assets/nested/resource.dat", "Assets/nested/Resource.dat")]
+    public void Reuse_requires_the_canonical_paths_to_resolve_without_repair(string name, string renamed)
     {
         MakePackage();
         Prepare();
-        var canonical = Path.Combine(Slot, "agent-bridge-host.exe");
-        var alias = Path.Combine(Slot, "Agent-Bridge-Host.exe");
+        var canonical = Path.Combine(Slot, name);
+        var alias = Path.Combine(Slot, renamed);
         File.Move(canonical, canonical + ".moving");
         File.Move(canonical + ".moving", alias);
         if (File.Exists(canonical)) Prepare();
         else Assert.Throws<InvalidDataException>(() => Prepare());
-        Assert.Contains("Agent-Bridge-Host.exe", Directory.GetFiles(Slot).Select(Path.GetFileName));
+        Assert.True(File.Exists(alias));
     }
 }
