@@ -1461,6 +1461,76 @@ that blocks `api.nuget.org`, restore through the internal feed: `dotnet restore 
 https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, with `-p:NuGetAudit=false` on a local command only (CI keeps
 the audit and `nuget.config`).
 
+#### Cache-key preparation; T2 wiring pending
+
+For [caching slices 1-2](https://github.com/danswett/agent-bridge/issues/6330),
+the native Quality helper (not another PowerShell script) computes keys offline:
+`ci-cache-keys --repo DIR --project src/AgentBridge.Transport/AgentBridge.Transport.csproj --sdk-version 10.0.404`.
+It emits `nugetKey` and `buildKey` JSON, never restores/saves anything or skips work.
+NuGet hashes every `packages.lock.json`, `Directory.Packages.props`,
+`Directory.Build.props`, `global.json` and whole `*.csproj` (conservatively including
+all PackageReference content). Build keys add the selected project's source tree,
+transitive ProjectReference trees, literal/glob linked file items, shared props/targets,
+manifest/icon/signing/ruleset/HintPath inputs and SDK version. NuGet also includes
+shared props/targets, editor configuration, nuget.config and the dotnet-tools manifest.
+Paths are repo-relative, ordinally sorted;
+UTF-8 CRLF becomes LF, binary bytes stay exact, and timestamps are not read.
+`.git`, `bin`, `obj`, `node_modules` and `TestResults` are excluded directories.
+Missing literal file inputs, external paths, any link in the non-excluded repository,
+dynamic inspected item/reference paths and explicit imports fail with exit 2 and no
+keys. Only the file item/property types listed in the helper are inspected; this is
+not an evaluated MSBuild dependency manifest.
+
+T2 wires into `ci.yml` only after
+[the main-path slice](https://github.com/danswett/agent-bridge/issues/6325) and
+[Linux routing](https://github.com/danswett/agent-bridge/issues/6147) merge.
+The exact hosted **non-shipping** job snippet below follows checkout, SDK setup,
+per-job NuGet isolation and the existing Release Quality-tool build.
+Keep existing restore/build/test steps between restore and save; never condition
+required checks or tests on a hit. No restore-prefix fallback or PR cache writes:
+
+```yaml
+- name: Content cache keys
+  id: cache-keys
+  shell: pwsh
+  run: |
+    $sdk = dotnet --version
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $json = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll ci-cache-keys --repo . --project src/AgentBridge.Transport/AgentBridge.Transport.csproj --sdk-version $sdk
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    $keys = $json | ConvertFrom-Json
+    "sdk=$sdk", "nuget=$($keys.nugetKey)", "build=$($keys.buildKey)" | Add-Content $env:GITHUB_OUTPUT
+- uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+  id: nuget-content
+  if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+  with:
+    path: ${{ runner.temp }}/nuget-packages
+    key: trusted-main-hosted-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.nuget }}
+# Existing restore, build and all selected tests remain here, unconditionally.
+- uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+  if: github.event_name == 'push' && github.ref == 'refs/heads/main' && success() && steps.nuget-content.outputs.cache-hit != 'true'
+  with:
+    path: ${{ runner.temp }}/nuget-packages
+    key: trusted-main-hosted-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-keys.outputs.sdk }}-${{ steps.cache-keys.outputs.nuget }}
+```
+
+Self-hosted equivalents use SRE-provisioned **pool-local** folders, partitioned by
+repository, pool, OS, architecture, SDK and `trusted-main/<key>`; only successful
+main builds may atomically publish entries. Restore into job-local RUNNER_TEMP,
+never use a shared writable NuGet/obj/bin working directory, and never share across
+forks or read PR-written entries on main/publish. Node/pool loss is a cold miss,
+not loss of required state. Shipping jobs still restore from signed feeds only.
+Build-output keys are preparation only: `CachePolicy` still forbids obj/bin caching.
+T2 must separately review any policy change, complete evaluated MSBuild inputs
+(including custom item/property types), configuration/RID namespace, per-job/matrix
+partition and relocatable outputs before using `buildKey`; a key never proves a test ran.
+
+Measure restore-step `completed_at - started_at` separately for cold/hit, hosted/pool
+and SDK, retaining head, run attempt and hit evidence. A CI-owning builder makes
+one paginated batched Actions read per measurement through `Invoke-FleetGhRead`;
+no polling, per-job read loops or timing reads by other workers. Report sample
+counts and median/p90, not an unmeasured speedup. This prep slice claims no savings.
+
 **Shards (proposed).** *The app self-test first:* it is one process running 46 `Check...` sections in a row (7.5 min), and is the
 critical path. Add `--self-test-sections <names>`, default all, so a shard runs the shared setup and only its sections; a
 matrix of three covers a fixed partition by section (balanced by their timings in `result.json`), each writing its own
