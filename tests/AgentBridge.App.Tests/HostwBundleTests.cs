@@ -163,8 +163,7 @@ public sealed class HostwBundleTests
     [InlineData("target")]
     [InlineData("graph")]
     [InlineData("duplicate-name")]
-    [InlineData("roll-forward")]
-    [InlineData("roll-forward-shape")]
+    [InlineData("roll-forward"), InlineData("roll-forward-shape")]
     public void Embedded_configuration_must_describe_the_complete_matching_self_contained_closure(string damage)
     {
         var bytes = damage switch
@@ -179,13 +178,9 @@ public sealed class HostwBundleTests
         Assert.Throws<InvalidDataException>(() => Verify(bytes));
     }
 
-    [Theory]
-    [InlineData("\"applyPatches\":true", true), InlineData("\"applyPatches\":false", true)]
-    [InlineData("\"rollForwardOnNoCandidateFx\":-2147483648", true), InlineData("\"rollForwardOnNoCandidateFx\":2147483647", true)]
-    [InlineData("\"applyPatches\":1", false), InlineData("\"applyPatches\":null", false), InlineData("\"applyPatches\":\"true\"", false)]
-    [InlineData("\"rollForwardOnNoCandidateFx\":true", false), InlineData("\"rollForwardOnNoCandidateFx\":\"1\"", false)]
-    [InlineData("\"rollForwardOnNoCandidateFx\":null", false), InlineData("\"rollForwardOnNoCandidateFx\":1.5", false)]
-    [InlineData("\"rollForwardOnNoCandidateFx\":2147483648", false), InlineData("\"rollForwardOnNoCandidateFx\":-2147483649", false)]
+    [Theory, InlineData("\"applyPatches\":true", true), InlineData("\"applyPatches\":false", true), InlineData("\"rollForwardOnNoCandidateFx\":-2147483648", true), InlineData("\"rollForwardOnNoCandidateFx\":2147483647", true)]
+    [InlineData("\"applyPatches\":1", false), InlineData("\"applyPatches\":null", false), InlineData("\"applyPatches\":\"true\"", false), InlineData("\"rollForwardOnNoCandidateFx\":true", false), InlineData("\"rollForwardOnNoCandidateFx\":\"1\"", false)]
+    [InlineData("\"rollForwardOnNoCandidateFx\":null", false), InlineData("\"rollForwardOnNoCandidateFx\":1.5", false), InlineData("\"rollForwardOnNoCandidateFx\":2147483648", false), InlineData("\"rollForwardOnNoCandidateFx\":-2147483649", false)]
     public void Legacy_runtime_options_have_the_types_the_host_accepts(string options, bool valid)
     {
         var bytes = Bundle(config: Config.Replace("\"rollForward\":\"lAtEsTpAtCh\"", options));

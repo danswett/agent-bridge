@@ -45,7 +45,7 @@ public sealed partial class SlotPreparationTests
                 path => { if (blockCleanup) locked = new FileStream(Path.Combine(path, "locked"), FileMode.Create, FileAccess.Write, FileShare.None); throw failure; })));
         }
         finally { locked?.Dispose(); }
-        Assert.Equal(blockCleanup ? 2 : 1, Directory.GetDirectories(Path.Combine(Root, "slots")).Length);
+        Assert.Equal(blockCleanup && OperatingSystem.IsWindows() ? 2 : 1, Directory.GetDirectories(Path.Combine(Root, "slots")).Length);
         Assert.Equal("existing", File.ReadAllText(Path.Combine(existing, "keep")));
     }
 
@@ -97,10 +97,7 @@ public sealed partial class SlotPreparationTests
         Assert.Throws<InvalidDataException>(() => Prepare());
     }
 
-    [Theory]
-    [InlineData("release.nuspec")]
-    [InlineData("lib/app/AgentBridge.deps.json")]
-    [InlineData("lib/app/agent-bridge-hostw.runtimeconfig.json")]
+    [Theory, InlineData("release.nuspec"), InlineData("lib/app/AgentBridge.deps.json"), InlineData("lib/app/agent-bridge-hostw.runtimeconfig.json")]
     public void Oversized_metadata_is_rejected_before_parsing(string name)
     {
         MakePackage();
@@ -158,31 +155,15 @@ public sealed partial class SlotPreparationTests
     }
 
     const string Framework = "\"includedFrameworks\":[{\"name\":\"Microsoft.NETCore.App\",\"version\":\"10.0.0\"}]";
-    [Theory]
-    [InlineData("AgentBridge", "not JSON"), InlineData("agent-bridge-host", "not JSON"), InlineData("agent-bridge-hostw", "not JSON")]
-    [InlineData("AgentBridge", Framework + ",\"framework\":{}")]
-    [InlineData("agent-bridge-host", Framework + ",\"framework\":{}")]
-    [InlineData("agent-bridge-hostw", Framework + ",\"framework\":{}")]
-    [InlineData("AgentBridge", Framework + ",\"frameworks\":[]")]
-    [InlineData("AgentBridge", "")]
-    [InlineData("AgentBridge", "\"includedFrameworks\":null")]
-    [InlineData("AgentBridge", """{"runtimeOptions":null}""")]
+    [Theory, InlineData("AgentBridge", "not JSON"), InlineData("agent-bridge-host", "not JSON"), InlineData("agent-bridge-hostw", "not JSON")]
+    [InlineData("AgentBridge", Framework + ",\"framework\":{}"), InlineData("agent-bridge-host", Framework + ",\"framework\":{}"), InlineData("agent-bridge-hostw", Framework + ",\"framework\":{}")]
+    [InlineData("AgentBridge", Framework + ",\"frameworks\":[]"), InlineData("AgentBridge", ""), InlineData("AgentBridge", "\"includedFrameworks\":null"), InlineData("AgentBridge", """{"runtimeOptions":null}""")]
     [InlineData("AgentBridge", """{"runtimeOptions":{},"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""")]
-    [InlineData("AgentBridge", Framework + "," + Framework)]
-    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App"}] """)]
-    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":false}] """)]
-    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"not-a-version"}] """)]
-    [InlineData("agent-bridge-host", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"version":"10.0.0"}] """)]
-    [InlineData("agent-bridge-hostw", Framework + ",\"additionalProbingPaths\":false")]
-    [InlineData("AgentBridge", Framework + ",\"additionalProbingPaths\":[\"ok\",false]")]
-    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"name":"Microsoft.NETCore.App","version":"10.0.1"}] """)]
-    [InlineData("agent-bridge-host", Framework + ",\"rollForward\":\"unknown\"")]
-    [InlineData("agent-bridge-hostw", Framework + ",\"rollForward\":false")]
-    [InlineData("AgentBridge", Framework + ",\"configProperties\":[]")]
-    [InlineData("agent-bridge-host", Framework + ",\"tfm\":10")]
-    [InlineData("agent-bridge-hostw", Framework + ",\"rollForward\":\"Minor\",\"applyPatches\":false")]
-    [InlineData("AgentBridge", Framework + ",\"rollForward\":\"Minor\",\"rollForwardOnNoCandidateFx\":1")]
-    [InlineData("AgentBridge", Framework + ",\"applyPatches\":1"), InlineData("agent-bridge-hostw", Framework + ",\"rollForwardOnNoCandidateFx\":2147483648")]
+    [InlineData("AgentBridge", Framework + "," + Framework), InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App"}] """), InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":false}] """)]
+    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"not-a-version"}] """), InlineData("agent-bridge-host", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"version":"10.0.0"}] """)]
+    [InlineData("agent-bridge-hostw", Framework + ",\"additionalProbingPaths\":false"), InlineData("AgentBridge", Framework + ",\"additionalProbingPaths\":[\"ok\",false]"), InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"name":"Microsoft.NETCore.App","version":"10.0.1"}] """)]
+    [InlineData("agent-bridge-host", Framework + ",\"rollForward\":\"unknown\""), InlineData("agent-bridge-hostw", Framework + ",\"rollForward\":false"), InlineData("AgentBridge", Framework + ",\"configProperties\":[]"), InlineData("agent-bridge-host", Framework + ",\"tfm\":10")]
+    [InlineData("agent-bridge-hostw", Framework + ",\"rollForward\":\"Minor\",\"applyPatches\":false"), InlineData("AgentBridge", Framework + ",\"rollForward\":\"Minor\",\"rollForwardOnNoCandidateFx\":1"), InlineData("AgentBridge", Framework + ",\"applyPatches\":1"), InlineData("agent-bridge-hostw", Framework + ",\"rollForwardOnNoCandidateFx\":2147483648")]
     public void Unbundled_runtime_configuration_must_be_valid_and_self_contained(string executable, string options)
     {
         MakePackage();
@@ -257,9 +238,7 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(Prepare(), Prepare());
     }
 
-    [Theory]
-    [InlineData("agent-bridge-host.exe", "Agent-Bridge-Host.exe")]
-    [InlineData("Assets/nested/resource.dat", "Assets/nested/Resource.dat")]
+    [Theory, InlineData("agent-bridge-host.exe", "Agent-Bridge-Host.exe"), InlineData("Assets/nested/resource.dat", "Assets/nested/Resource.dat")]
     public void Reuse_requires_the_canonical_paths_to_resolve_without_repair(string name, string renamed)
     {
         MakePackage();

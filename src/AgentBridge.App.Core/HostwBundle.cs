@@ -50,6 +50,8 @@ internal static class HostwBundle
             || options.TryGetProperty("rollForward", out var roll) && (roll.ValueKind != JsonValueKind.String
                 || !new[] { "Disable", "LatestPatch", "Minor", "LatestMinor", "Major", "LatestMajor" }.Contains(roll.GetString(), StringComparer.OrdinalIgnoreCase)
                 || options.TryGetProperty("applyPatches", out _) || options.TryGetProperty("rollForwardOnNoCandidateFx", out _))
+            || options.TryGetProperty("applyPatches", out var patches) && patches.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || options.TryGetProperty("rollForwardOnNoCandidateFx", out var legacy) && (legacy.ValueKind != JsonValueKind.Number || !legacy.TryGetInt32(out _))
             || options.TryGetProperty("configProperties", out var properties) && properties.ValueKind != JsonValueKind.Object
             || options.TryGetProperty("tfm", out var tfm) && tfm.ValueKind != JsonValueKind.String
             || !names.Contains("Microsoft.NETCore.App"))

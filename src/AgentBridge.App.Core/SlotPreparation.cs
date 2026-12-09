@@ -74,7 +74,8 @@ public static class SlotPreparation
         }
         finally
         {
-            if (Directory.Exists(staging)) { Directory.Delete(staging, recursive: true); }
+            try { if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { System.Diagnostics.Trace.TraceWarning("Slot staging cleanup failed: {0}", e.Message); }
         }
     }
 
@@ -249,7 +250,7 @@ public static class SlotPreparation
             }
         }
         if (matched.Count != expected.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
-        foreach (var name in requiredPaths)
+        foreach (var name in paths.Concat(requiredPaths))
             if (!File.Exists(Path.Combine(directory, name))) { throw new InvalidDataException($"Slot canonical path is missing: {name}"); }
     }
 
