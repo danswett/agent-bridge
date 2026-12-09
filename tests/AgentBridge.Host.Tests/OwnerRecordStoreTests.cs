@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core.Restore;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
@@ -39,6 +40,54 @@ public sealed class OwnerRecordStoreTests : IDisposable
         Open().Record(Session, principal, T);
         Assert.Null(Open().Read(Session));
         Assert.Empty(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+    }
+
+    [Theory]
+    [InlineData("phone", false)]
+    [InlineData("phone", true)]
+    [InlineData("script:0123456789abcdef0123456789abcdef/dispatcher", false)]
+    [InlineData("script:0123456789abcdef0123456789abcdef/dispatcher", true)]
+    [InlineData(RestoreRecorder.RestorePrincipal, true)]
+    [InlineData("host-deaf-session", true)]
+    public void A_non_agent_resume_clears_the_previous_agent_owner_and_end_time(string principal, bool ended)
+    {
+        Open().Record(Session, Agent, T);
+        Open().Record(Launcher, Agent, T);
+        if (ended) { Open().Ended(Session, T.AddHours(1)); }
+
+        Open().Record(Session, principal, T.AddHours(2));
+
+        Assert.Null(Open().Read(Session));
+        Assert.NotNull(Open().Read(Launcher));
+        Open().Prune(T.AddDays(8));
+        Assert.Single(Directory.GetFiles(root, "*.bin", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void An_owner_record_that_cannot_be_cleared_is_logged()
+    {
+        Open().Record(Session, Agent, T);
+        var path = Assert.Single(Directory.GetFiles(root, "*.bin", SearchOption.AllDirectories));
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+
+        Open().Record(Session, "phone", T.AddHours(2));
+
+        Assert.Contains("owner record could not be cleared", logs);
+    }
+
+    [Fact]
+    public void Another_agent_resume_replaces_the_owner_start_time_and_grant_without_inheriting_the_end_time()
+    {
+        Open().Record(Session, Agent, T, Guid.NewGuid());
+        Open().Ended(Session, T.AddHours(1));
+        const string nextDevice = "fedcba9876543210fedcba9876543210";
+        const string nextLauncher = "agent_bridge_3333333333333333";
+
+        Open().Record(Session, $"agent:{nextDevice}/{nextLauncher}", T.AddHours(2));
+        Open().Prune(T.AddDays(8));
+
+        Assert.Equal(new OwnerRecord(Session, nextDevice, nextLauncher, T.AddHours(2)), Open().Read(Session));
     }
 
     [Fact]
@@ -110,6 +159,31 @@ public sealed class OwnerRecordStoreTests : IDisposable
 public sealed class OwnerRecordLaunchTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
+
+    [Theory]
+    [InlineData("phone")]
+    [InlineData("script:0123456789abcdef0123456789abcdef/dispatcher")]
+    public async Task Resuming_the_same_session_clears_its_agent_owner_before_start_listeners_run(string principal)
+    {
+        const string id = "22222222-2222-4222-8222-222222222222";
+        using var key = P256KeyPair.Generate();
+        var store = new OwnerRecordStore(f.Root, key, logged.Enqueue);
+        store.Record(id, "agent:0123456789abcdef0123456789abcdef/agent_bridge_1111111111111111", clock.GetUtcNow().AddDays(-8));
+        store.Ended(id, clock.GetUtcNow().AddDays(-7));
+        Resumable(id, app, "Resumed work");
+        var launcher = Launcher(Config(), recordOwner: (session, authenticated, at) => store.Record(session, authenticated, at));
+        var notified = false;
+        OwnerRecord? ownerAtStart = null;
+        launcher.SessionStarted += (session, _) => { ownerAtStart = store.Read(session); notified = true; };
+
+        var result = await launcher.ResumeAsync(new ResumeAsk(id, AgentKind.Copilot, null, principal));
+
+        Assert.Equal((LaunchOutcome.Started, id), (result.Outcome, result.Session));
+        Assert.True(notified);
+        Assert.Null(ownerAtStart);
+        Assert.Null(new OwnerRecordStore(f.Root, key, logged.Enqueue).Read(id));
+        Assert.Empty(screens.Typed);
+    }
 
     [Theory]
     [InlineData("phone")]

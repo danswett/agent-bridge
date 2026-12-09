@@ -46,8 +46,12 @@ and R1, R4 and R5 go to the person only. The watch never guesses an owner.
 `Ended`/`Prune` retention operations. `LaunchServiceOptions.RecordOwner` receives the
 authenticated principal and process-start time once registration identifies the session,
 before `SessionStarted` listeners run. Phase 1 has no grant admission: the stored grant
-id is nullable and is never inferred from request content. This slice does not wire
-the new store, end observations or pruning in `Program.cs`, replace the legacy
+id is nullable and is never inferred from request content. Resuming the same session
+id replaces its previous agent owner, launch time and grant, clearing any previous
+end time. A resume without an authenticated agent launcher (person, script or
+host-internal restore/recovery) removes the previous owner record instead: the new
+run never inherits old ownership or an old end time.
+This slice does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
 `LaunchOwnerLog`, or enable owner-directed notices.
 An observation without an owner record discards R3 tracking, even while the session is live. Restoring the record alone does not
 re-arm R3: the watch must see the session live with an owner again. Any live observation ends its previous missing episode.

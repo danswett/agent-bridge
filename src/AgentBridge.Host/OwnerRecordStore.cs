@@ -18,10 +18,20 @@ public sealed class OwnerRecordStore(string folder, P256KeyPair key, Action<stri
 
     public void Record(string session, string principal, DateTimeOffset launchedAt, Guid? grantId = null)
     {
-        if (!Id(session) || principal.Length is < 40 or > 167 ||
-            !principal.StartsWith("agent:", StringComparison.Ordinal) || principal[38] != '/' ||
-            !Wire.IsDeviceId(principal[6..38]) || !Id(principal[39..])) { return; }
-        lock (gate) { Save(new(session, principal[6..38], principal[39..], launchedAt, grantId)); }
+        if (!Id(session)) { return; }
+        lock (gate)
+        {
+            if (principal.Length is < 40 or > 167 ||
+                !principal.StartsWith("agent:", StringComparison.Ordinal) || principal[38] != '/' ||
+                !Wire.IsDeviceId(principal[6..38]) || !Id(principal[39..]))
+            {
+                try { File.Delete(FileOf(session)); }
+                catch (DirectoryNotFoundException) { }
+                catch (Exception e) when (Unavailable(e)) { log("owner record could not be cleared"); }
+                return;
+            }
+            Save(new(session, principal[6..38], principal[39..], launchedAt, grantId));
+        }
     }
 
     public OwnerRecord? Read(string session)
