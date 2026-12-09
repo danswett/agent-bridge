@@ -243,7 +243,6 @@ public static class SendCommands
                         }
                     }
                 }
-                sent = true;
                 // #5412: a busy refusal is retried, and only it, at most three times, like the retired reply-session.ps1;
                 // retries carry the first send time. Any other outcome or code is final.
                 // #6036 (exactly-once): LiteDeliver also reports busy after MayHaveBeenSent keys; without a supplied request id,
@@ -254,6 +253,7 @@ public static class SendCommands
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
                     object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId };
+                    sent = true;
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();
                     if ((response.Outcome != "off" || response.Request != "") &&
@@ -272,6 +272,7 @@ public static class SendCommands
                         return response with { Outcome = "unconfirmed" };
                     }
                     if (response is not { Outcome: "refused", Code: LiteCodes.Busy } || !retryBusy) { return response; }
+                    sent = false; // Only the validated nothingSent receipt clears dispatch uncertainty before a retry.
                     if (attempt == BusyRetryDelays.Length)
                     {
                         error.WriteLine($"send: refused; busyExhausted: the receiver was busy {attempt + 1} times");
@@ -292,6 +293,9 @@ public static class SendCommands
         {
             var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
             var code = sent && Regex.Match(detail, @"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;
+            if (!sent && e is HostErrorException or McpToolException
+                && detail is "refused: lookupUnavailable" or "refused: registryIncomplete")
+            { code = detail["refused: ".Length..]; }
             // Exception wording is not a structured nothingSent receipt, including terminal audit failures.
             var refused = !sent;
             error.WriteLine($"send: {(refused ? "not sent" : "unconfirmed; do not resend")}; {detail}");
