@@ -9,7 +9,7 @@ public sealed class TrxSanitizeCommandTests : IDisposable
     readonly string directory = Path.Combine(Path.GetTempPath(), "trx-sanitize-" + Guid.NewGuid().ToString("N"));
     static readonly XNamespace Ns = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010";
     const string Secret = "Cinder-private-secret";
-    static string Fixture => $$"""
+    internal static string Fixture => $$"""
         <TestRun xmlns="{{Ns}}" name="{{Secret}}" id="{{Secret}}">
           <Times start="2026-01-02T03:04:05+01:00" finish="2026-01-02T03:05:05Z" creation="{{Secret}}" />
           <TestDefinitions><UnitTest id="{{Secret}}" name="{{Secret}}" storage="{{Secret}}">
