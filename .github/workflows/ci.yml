@@ -513,20 +513,6 @@ jobs:
             Write-Host "selected.slnf: $($projects -join ', ')"
           }
           "DOTNET_TARGET=$target" | Add-Content $env:GITHUB_ENV
-      - name: Report the bounded Restart Manager test quarantine
-        if: matrix.os == 'windows-latest'
-        shell: pwsh
-        # Single-test main-red mitigation; Quality owns expiry Dec 6 02:25 PT. No Skip: flake-hunt still executes it.
-        run: |
-          if ([DateTimeOffset]::UtcNow -lt [DateTimeOffset]::Parse('2026-12-06T10:25:00Z')) {
-            $test = 'DiscoveryTests.Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed'
-            $exclude = "FullyQualifiedName!=$test"
-            $filter = if ($env:TEST_FILTER) { "($env:TEST_FILTER)&($exclude)" } else { $exclude }
-            "TEST_FILTER=$filter" | Add-Content $env:GITHUB_ENV
-            $notice = "Quarantined only $test in Windows x64 product until Dec 6 02:25 PT; owner Quality; https://github.com/danswett/agent-bridge/issues/5218. The unchanged native test still runs and reports in flake-hunt; closed-file false-positive coverage remains in product."
-            Write-Host "::warning title=Restart Manager quarantine::$notice"
-            $notice >> $env:GITHUB_STEP_SUMMARY
-          }
       # NuGet's packages, and the local dotnet tools that restore into the same folder, come from a
       # cache only main writes (#459): a pull request restores main's, never saves, and GitHub keeps
       # a pull request's caches out of main's reach anyway. On a pull request whose project files
@@ -621,7 +607,7 @@ jobs:
         if: (success() || failure()) && env.DOTNET_TARGET != '' && (runner.environment == 'github-hosted' || runner.environment == 'self-hosted')
         continue-on-error: true
         shell: pwsh
-        run: ./quality/stage-ci-diagnostics.ps1 -Kind coverage -Results TestResults -Out "$env:RUNNER_TEMP/public-product-results"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind coverage --results TestResults --out "$env:RUNNER_TEMP/public-product-results"
       - name: Keep the public coverage counts and test results
         id: keep-results
         # Both known runner pools publish rebuilt evidence only; never raw coverage, logs or paths (§5).
@@ -1029,7 +1015,7 @@ jobs:
         id: selftest-text
         continue-on-error: true
         shell: pwsh
-        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest" -RetryResults "$env:RUNNER_TEMP/selftest-retry" -Out "$env:RUNNER_TEMP/public-selftest"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind selftest --results "$env:RUNNER_TEMP/selftest" --retry-results "$env:RUNNER_TEMP/selftest-retry" --out "$env:RUNNER_TEMP/public-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
         with:
@@ -1141,7 +1127,7 @@ jobs:
         id: installed-selftest-text
         continue-on-error: true
         shell: pwsh
-        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind selftest --results "$env:RUNNER_TEMP/selftest/installed" --out "$env:RUNNER_TEMP/public-installed-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:

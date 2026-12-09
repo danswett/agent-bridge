@@ -141,6 +141,12 @@ unavailability stay distinct. This is an inert result-only cut of
 delivery wiring, a new proof schema, or resolution of OPEN O1/O3. Command/control
 contracts remain for the later typed-client cut X0.
 
+F1's refusal-parity proof for [5651](https://github.com/danswett/agent-bridge/issues/5651)
+uses signed requests through `LiteReceiver` and the real `LiteDeliver` with fake screens.
+Occupied drafts, discovered questions and trust dialogs preserve the direct path's
+refusal codes without typing; an empty-screen control still delivers. This proves
+the existing Lite path only, not the pending durable drain/recovery eligibility handoff.
+
 S3's per-socket key controls are implemented in `RelayMessageKeys`: an approved
 host publishes its own signed key record, and a sender resolves a same-account
 target's record only through the trusted current roster. Account and publishing
@@ -150,6 +156,18 @@ changed key, unapproved device and roster or storage outage each return a distin
 refusal, and nothing rotates silently. This is an inert cut of
 [5576](https://github.com/danswett/agent-bridge/issues/5576): the production roster
 binding, socket registration and advertisement wait for X1.
+
+S4's inert host `RelayMessageOutbox` persists the full binding, request ID, body
+digest, target key version and independently sealed capsule before returning it.
+It reuses the private-folder/write-through file primitives with CurrentUser
+DPAPI protection and one exclusive writer. Restart before or after a put, or a
+lost acceptance receipt, retains those exact bytes; a conflicting retry fails
+before key lookup or resealing. Damaged storage and failed/uncertain local writes
+throw rather than claim queued acceptance. Records are retained, not retired by
+a socket receipt. This completes the bounded outbox seam in
+[5577](https://github.com/danswett/agent-bridge/issues/5577), not authentication,
+O1 proof packaging, production sender routing, outcome retirement or X2 wiring.
+The DPAPI outbox tests execute on Windows and report skipped elsewhere.
 
 S5's queue entries carry only relay outer evidence (account, socket device and the
 `host-socket+roster-enforce/1` profile), written in the same conditional write as

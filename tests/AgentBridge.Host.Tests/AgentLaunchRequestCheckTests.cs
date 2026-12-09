@@ -30,15 +30,36 @@ public sealed class AgentLaunchRequestCheckTests
         Assert.Null(AgentLaunchRequestCheck.Check(Request("\"sessionRole\":\"one-shot\""), []));
 
     [Theory]
+    [InlineData("lead")]
+    [InlineData("builder")]
+    [InlineData("reviewer")]
+    [InlineData("helper")]
+    public void A_claim_with_a_known_display_role_is_allowed(string role) =>
+        Assert.Null(AgentLaunchRequestCheck.Check(
+            Request($"\"claim\":\"assigned-slice\",\"displayRole\":\"{role}\""), []));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"displayRole\":null")]
+    public void A_claim_without_a_display_role_has_a_named_refusal(string role) =>
+        Assert.Equal("claim requires displayRole", AgentLaunchRequestCheck.Check(
+            Request("\"claim\":\"assigned-slice\"" + role), []));
+
+    [Theory]
     [InlineData("\"claim\":42")]
-    [InlineData("\"claim\":\"\"")]
-    [InlineData("\"claim\":\"a\\nb\"")]
     [InlineData("\"endWhenIdle\":\"true\"")]
     [InlineData("\"queueDeadline\":\"tomorrow\"")]
     [InlineData("\"followingDeadline\":42")]
     [InlineData("\"surprise\":true")]
     public void Invalid_or_unknown_launch_metadata_refuses(string fields) =>
         Assert.NotNull(AgentLaunchRequestCheck.Check(Request(fields), []));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a\\nb")]
+    public void A_malformed_claim_with_a_known_role_has_a_format_specific_refusal(string claim) =>
+        Assert.Equal("claim must be 1 to 200 characters without control characters",
+            AgentLaunchRequestCheck.Check(Request($"\"claim\":\"{claim}\",\"displayRole\":\"builder\""), []));
 
     [Theory]
     [InlineData("\"endWhenIdle\":true")]

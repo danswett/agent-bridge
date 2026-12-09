@@ -205,7 +205,9 @@ All members are required unless noted.
   starts at 1 in each epoch and rises by one per snapshot. Neither needs to be stored across a
   restart (see "Freshness and replay").
 * **truncated and total.** `truncated: true` when the host has more usable live session IDs than it may
-  publish; `total` is then the usable count. Invalid IDs are skipped and counted in host status.
+  publish, or discovery is held for an agent kind. Held rows are omitted; `total` is absent during
+  a hold because the usable count is unknown. Otherwise `total` is the usable count for count/byte
+  truncation. Invalid IDs are skipped and counted in host status.
   See "Size and paging".
 * **sig.** Optional in `v: 1`. Absent until #1776 implements registry signing; see "Signing".
 * **machine online.** Not in the host's record: the relay adds it from its own socket knowledge
@@ -243,7 +245,7 @@ socket (`RelayHub.cs:261-264`). So no frame may ever be built from "all machines
   open and the old record stays in place. (A frame above 65,561 bytes still closes the socket,
   as today, but a conforming host never builds one.)
 * **More than 64 usable sessions.** The host publishes the 64 with the most recent state change, sets
-  `truncated: true` and `total` to the usable count; planned byte fitting may publish fewer
+  `truncated: true` and, unless discovery is held, `total` to the usable count; planned byte fitting may publish fewer
   (59 in the estimate above), also marked truncated. Both fields are signed once signing exists. Nothing is
   silently dropped: see "Names and lookup" for how `fleet.find` reports an incomplete list.
   Hitting the cap is logged on the host as a count, never a name.
@@ -293,7 +295,7 @@ wired to `fleet.list`. Signature checks are still to come (#1776).
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
   fixed 75 ms window that never slides. Observers drain during put I/O; in-flight changes recheck the newest
-  view with both discovery-held guards. Unchanged content heartbeats every 20 s; backoff survives reconnects
+  view; agents held before or after the snapshot are omitted and the record is marked truncated. Unchanged content heartbeats every 20 s; backoff survives reconnects
   and retries quiet sources. State is host-process memory; observers dispose on disconnect/cancel, with existing
   node-offline semantics. Timing starts at source observation, not filesystem discovery or live network latency.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
@@ -972,3 +974,14 @@ The messaging cut-over (#728), the audit log (#1401), script credentials (#1402,
 pairing of non-person clients (S6), roster v2 and `hostSign` (#1776) and the client protocol as a
 whole (#1406, `docs/design/client-protocol.md`). This note must fit that frame: the registry is a
 few ordinary frames and two ordinary ops, with the same auth for every caller.
+
+## Native roster projection lifecycle
+
+The [native local roster projection](#native-local-roster-projection) shares one
+scheduled loop across concurrent starts. Shutdown closes cycle admission, cancels
+the loop and waits for admitted cycle cleanup before releasing cancellation state;
+repeated shutdown calls share that completion. Starts and cycles after shutdown
+are logged as refused without creating another wake source or read.
+An uncooperative roster reader is still abandoned at the cancellable wait, not
+joined during shutdown or retried while pending. This does not activate the job
+or retire any installed task.

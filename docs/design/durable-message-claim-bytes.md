@@ -4,7 +4,7 @@ Part of [canonical claim bytes](https://github.com/danswett/agent-bridge/issues/
 under [relay custody](https://github.com/danswett/agent-bridge/issues/5062) and
 [agent messaging](https://github.com/danswett/agent-bridge/issues/728).
 
-**Status, Dec 8, 2026 PT: unwired .NET v2 codec, signing, proof and strict logical reader, and the PWA codec, signing and proof implemented.**
+**Status, Dec 8, 2026 PT: unwired .NET and PWA v2 codecs, signing, proof and strict logical readers, and the unwired Swift codec, implemented.**
 This note specifies the language-independent replacement for serializer-dependent
 signing. It enables no capability, key discovery or authority.
 The issue remains incomplete until shared vectors and all three implementations
@@ -16,8 +16,14 @@ device proof in `DurableMessageAdmission`), 3 (the unwired JavaScript codec,
 signing and device proof, `pwa/js/durable-message-claim-proof.js`, whose
 WebCrypto-produced artifact both runtimes verify) are built; the table below
 records the pre-slice source. Slice 7's unwired .NET logical reader is also built;
-it depends only on slice 2, not Swift parity. Swift parity and the JavaScript/Swift
-strict wrappers remain incomplete.
+it depends only on slice 2, not Swift parity. Slice 8's unwired JavaScript logical
+reader, `pwa/js/durable-message-claim-reader.js`, now replays the same wrapper
+corpus and golden frames in `pwa/test/unit/durable-message-claim-reader.test.mjs`.
+`pwa/test/durable-message-claim-reader.spec.mjs` replays the golden frames and the
+shared `invalidValues` corpus in the browser. Slice 5's unwired Swift codec,
+`apple/Sources/AgentBridgeAppleCore/DurableMessageClaimBytes.swift`, replays the
+same fixture in `apple/Tests/AgentBridgeAppleCoreTests/DurableMessageClaimBytesTests.swift`.
+Swift crypto parity (slice 6) and its strict wrapper remain incomplete.
 
 ## Existing implementation and boundaries
 
@@ -180,8 +186,8 @@ conversion to a platform UUID. Identity is explicit null; only credential and
 launcher additionally allow null, distinct from their permitted empty strings.
 All remaining strings and relationships retain the byte codec's existing bounds.
 
-`DurableMessageClaimReader.Parse` implements this import without registering a
-wire caller. Before JSON parsing it limits the entire input, including whitespace,
+`DurableMessageClaimReader.Parse` and JavaScript `parseClaim` implement this import
+without registering a wire caller. Before JSON parsing each limits the entire input, including whitespace,
 to 16,384 bytes; this accommodates maximum claims with all ASCII characters and
 member names written as six-byte Unicode escapes, without widening logical bounds.
 It reuses the strict envelope JSON parser: valid UTF-8, no BOM, lone surrogates,
@@ -191,11 +197,14 @@ only the decoded logical claim enters the unchanged v2 byte codec.
 
 JSON/schema refusals use `EnvelopeException` codes `too-large`, `json`,
 `duplicate-member`, `unknown-member`, `missing-member` and `wrong-type`.
+JavaScript maps roster parser `type` refusals to `wrong-type` in `ClaimReaderError`;
+other JSON/schema refusals keep their codes. Its existing `ClaimBytesError`
+propagates semantic codec refusals, including `signing-version`.
 Missing or unsupported selectors refuse `signing-version`; semantic codec refusals
 retain their fixed `CapsuleException` categories. No refusal retries v1.
 The shared [wrapper corpus](../protocol/vectors/durable-message-claim-reader.json)
 defines required-member deletion cases and replacement-value rejection cases
-against C0, for later client implementations to replay alongside the byte vectors.
+against C0, replayed by .NET and JavaScript alongside the byte vectors.
 Each `invalidValues` entry replaces its dotted `path` with `value`, or instead
 with the complete JSON token in the `rawValue` string. Insert `rawValue` verbatim,
 without numeric parsing or reserialization, so ordinary fixture parsing preserves
