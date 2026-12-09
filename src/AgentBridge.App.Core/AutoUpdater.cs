@@ -1687,6 +1687,7 @@ public sealed class AutoUpdater
 
     // The person, warned what a restart would interrupt, chose not to: nothing to report.
     public const string NotNow = "not now";
+    public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
 
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
@@ -1813,6 +1814,17 @@ public sealed class AutoUpdater
             if (request is null) { Refused(e.Message); }
             else { End(UpdateOutcome.Refused, e.Message, e.Code); }
             HoldOver(); Changed(); return e.Message;
+        }
+        // #6493: the host would not stop while a delivery or typing outlasted its fence, and is still
+        // running. Nothing failed and nothing typing is cut: an install going ahead by itself keeps
+        // its press, starts no backoff and goes at a later tick, so no device has to press again.
+        catch (HostRefusedException e) when (!local && departed is null && e.Message == HostStopRequest.DeliveryBusy)
+        {
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            installing = false;
+            lastProbe = DeliveryHold;
+            log($"auto-update: waiting to install {to}: {DeliveryHold}");
+            HoldOver(); Changed(); return NotNow;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {

@@ -4414,6 +4414,38 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(prefs.UpdateInstallAsked);
     }
 
+    // #6493 (8 seen): the host refused to stop while a delivery or typing outlasted its fence, and the
+    // device's Install was failed, ended and backed off, so the device had to press again.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_devices_Install_the_host_would_not_stop_for_while_a_delivery_typed_is_kept_and_goes_at_the_next_tick()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+
+        await AskedAsync(UpdateAskKind.Install);
+        await TwoIdleTicksAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(Press, auto.State.Request);
+        Assert.Null(prefs.LastUpdate);
+        Assert.Equal((null, null, (string?)null), (prefs.UpdateRetryAt, prefs.UpdatedFrom, prefs.UpdateRequest));
+        Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
+        Assert.Contains(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
+
+        // The delivery done: the next minute's tick installs it, with no press from the device.
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+
+        Assert.True(updater.Applied);
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(("0.1.0", Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Install_asked_for_while_another_profile_runs_from_the_installation_is_refused_at_once_and_nothing_is_downloaded()
