@@ -58,10 +58,13 @@ public sealed partial class MainViewModel : Observable
         if (settings is not null)
         {
             settings.SendHistory.Roster = () => machines.SelectMany(m =>
-                new[] { new SendHistoryIdentity(m.Host.Hello?.Machine.Id ?? m.Key, "", "", m.Name) }
-                    .Concat(m.Host.Sessions.All.Select(s => new SendHistoryIdentity(m.Host.Hello?.Machine.Id ?? m.Key,
+            {
+                var id = Reader(m)?.Id ?? m.Key;
+                return new[] { new SendHistoryIdentity(id, "", "", m.Name) }
+                    .Concat(m.Host.Sessions.All.Select(s => new SendHistoryIdentity(id,
                         s.Id, !string.IsNullOrWhiteSpace(s.DisplayTitle) ? s.DisplayTitle
-                            : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, m.Name))));
+                            : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, m.Name)));
+            }).Concat(OfflineMachines.Select(m => new SendHistoryIdentity(m.Id, "", "", m.Name)));
         }
         Order = order ?? new SessionOrder(null);
         toldSort = Order.Sort;

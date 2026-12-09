@@ -118,6 +118,37 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Send_history_keeps_local_session_and_script_names_when_the_host_disconnects()
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("history-local") with { Title = "Local builder" });
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "history-local"), "the local history session");
+        Assert.Equal("Local builder on Test PC", settings.SendHistory.NameFor("host-id/history-local"));
+        await host.StopAsync();
+        await Wait.UntilAsync(() => !settings.HostRunning, "the disconnected host");
+        Assert.Null(connection.Hello);
+        Assert.Equal("host-id", main.LocalMachineId);
+        Assert.Contains("Local builder on ", settings.SendHistory.NameFor("agent:host-id/history-local"));
+        Assert.DoesNotContain("unknown machine", settings.SendHistory.NameFor("script:host-id/dispatcher"));
+    }
+
+    [Fact]
+    public async Task Send_history_names_machines_retained_only_in_the_offline_roster()
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        main.OfflineMachines.Add(new(new("offline-id", "Offline build PC", "host", Make.T0), (_, _) => Task.FromResult<string?>(null), TimeProvider.System));
+        main.OfflineMachines.Add(new(new("host-id", "Stale name", "host", Make.T0), (_, _) => Task.FromResult<string?>(null), TimeProvider.System));
+        Assert.DoesNotContain(main.AllMachines, m => m.Key == "offline-id");
+        Assert.Equal("Session no longer in roster on Offline build PC", settings.SendHistory.NameFor("offline-id/ended-session"));
+        Assert.Equal("Script dispatcher on Offline build PC", settings.SendHistory.NameFor("script:offline-id/dispatcher"));
+        Assert.Equal("Script dispatcher on Test PC", settings.SendHistory.NameFor("script:host-id/dispatcher"));
+        main.OfflineMachines.Clear();
+        Assert.Equal("Script dispatcher on an unknown machine", settings.SendHistory.NameFor("script:offline-id/dispatcher"));
+    }
+
+    [Fact]
     public async Task The_reply_Return_choice_is_local_persisted_and_updates_existing_cards_at_once()
     {
         await Connected();

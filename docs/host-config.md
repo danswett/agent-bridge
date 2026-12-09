@@ -807,6 +807,7 @@ chain-integrity verdict or proof of delivery beyond the recorded outcomes.
 Settings > Agent send history starts collapsed with 24h pair/send-attempt/refusal totals.
 Expand for 25 pairs/page, newest first, at most 360px high; sender/receiver/refused-only filters stay local.
 Roster names cover sessions, unambiguous routing aliases and script machines; absent entries are labelled unknown.
+Retained local sessions keep their machine identity while disconnected; known offline PCs keep their names even after their session cards expire.
 Blank titles use the session cards' fallback. Each filter draw shares one indexed roster snapshot with its row labels.
 Raw identities stay in tooltips; refusals are bold. For this PC's profile the bundled host runs
 `sends list --json --since <24h ago>` on Settings open/Refresh; a failed read shows a

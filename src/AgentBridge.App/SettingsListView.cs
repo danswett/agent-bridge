@@ -33,6 +33,7 @@ public sealed class SettingsListView : UserControl
     public TextBlock HeaderText { get; } = new() { TextWrapping = TextWrapping.Wrap, MaxLines = 3 };
     public StackPanel BeforeList { get; } = new() { Spacing = 8 };
     public Func<object, UIElement>? RowFactory { get; set; }
+    public Action<UIElement, object>? UpdateRow { get; set; }
     public Action? BeforeDraw { get; set; }
     public void ResetPage() { page = 0; resetScroll = true; }
 
@@ -74,6 +75,11 @@ public sealed class SettingsListView : UserControl
         // Avoid an empty/reset notification on same-page refreshes: it discards the viewport and row focus.
         for (var i = 0; i < slice.Length; i++)
         {
+            if (RowFactory is not null && UpdateRow is { } update && i < rows.Items.Count)
+            {
+                update((UIElement)rows.Items[i], slice[i]);
+                continue;
+            }
             var value = RowFactory is { } build ? build(slice[i]) : slice[i];
             if (i == rows.Items.Count) { rows.Items.Add(value); }
             else if (!Equals(rows.Items[i], value)) { rows.Items[i] = value; }

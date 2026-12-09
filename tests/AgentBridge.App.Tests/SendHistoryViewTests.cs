@@ -115,6 +115,45 @@ public sealed class SendHistoryViewTests
     }
 
     [Fact]
+    public async Task Refresh_updates_history_text_in_place_and_keeps_the_page_and_viewport()
+    {
+        var commands = new HoldingCommands();
+        var title = "Before rename";
+        var model = new SendHistoryModel(commands, Layout)
+        {
+            Roster = () => [new("m", "session", title, "Build PC")],
+        };
+        var view = CreateView(model);
+        var pending = Open(view);
+        object Pair(int i, int refusals) => new
+        {
+            principal = $"script:m/dispatcher-{i}", target = "m/session", counts = new { attempted = 1, refused = refusals },
+            first = DateTimeOffset.UnixEpoch, last = DateTimeOffset.UnixEpoch.AddMinutes(i),
+        };
+        CompletePairs(commands, 26, i => Pair(i, 0));
+        await pending;
+        var list = Property<object>(view, "Content");
+        var section = Field(list, "section");
+        section.GetType().GetProperty("IsExpanded")!.SetValue(section, true);
+        Click(Field(list, "next"));
+        var scroll = Field(list, "scroll");
+        scroll.GetType().GetMethod("ChangeView")!.Invoke(scroll, [null, 120d, null, true]);
+        var rows = Property<System.Collections.IEnumerable>(Field(list, "rows"), "Items");
+        var row = Assert.Single(rows.Cast<object>());
+        commands.Reset();
+        title = "After rename";
+        pending = Open(view);
+        Assert.Same(row, Assert.Single(rows.Cast<object>()));
+        CompletePairs(commands, 26, i => Pair(i, 1));
+        await pending;
+        Assert.Same(row, Assert.Single(rows.Cast<object>()));
+        Assert.Contains("REFUSED - Script dispatcher-0 on Build PC to After rename on Build PC", Property<string>(row, "Text"));
+        Assert.Equal(700, Property<int>(row, "FontWeight"));
+        Assert.Equal("script:m/dispatcher-0 to m/session", Property<string>(row, "ToolTip"));
+        Assert.Equal(120d, Property<double>(scroll, "VerticalOffset"));
+    }
+
+    [Fact]
     public void Other_settings_lists_page_the_original_objects_without_creating_off_page_controls()
     {
         var list = Activator.CreateInstance(Probe.Value.GetType("AgentBridge.App.SettingsListView")!)!;

@@ -26,6 +26,7 @@ public sealed class SendHistoryView : UserControl
     {
         AutomationProperties.SetName(refresh, "Refresh agent send history");
         list = new SettingsListView { Title = "Agent send history", RowFactory = value => Row((SendHistoryPair)value) };
+        list.UpdateRow = (element, value) => UpdateRow((TextBlock)element, (SendHistoryPair)value);
         list.BeforeDraw = () =>
         {
             if (!namesPrepared) { nameFor = viewModel?.SendHistory.SnapshotNames(); }
@@ -82,11 +83,16 @@ public sealed class SendHistoryView : UserControl
         var text = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
-            FontWeight = pair.Count("refused") > 0 ? FontWeights.Bold : FontWeights.Normal,
-            Text = $"{(pair.Count("refused") > 0 ? "REFUSED - " : "")}{nameFor!(pair.Principal)} to {nameFor(pair.Target)}: "
-                + $"{string.Join(", ", pair.Counts.Select(c => $"{c.Key} {c.Value}"))}. First {pair.First.LocalDateTime:g}, last {pair.Last.LocalDateTime:g}",
         };
-        ToolTipService.SetToolTip(text, $"{pair.Principal} to {pair.Target ?? "(target not recorded)"}");
+        UpdateRow(text, pair);
         return text;
+    }
+
+    void UpdateRow(TextBlock text, SendHistoryPair pair)
+    {
+        text.FontWeight = pair.Count("refused") > 0 ? FontWeights.Bold : FontWeights.Normal;
+        text.Text = $"{(pair.Count("refused") > 0 ? "REFUSED - " : "")}{nameFor!(pair.Principal)} to {nameFor(pair.Target)}: "
+            + $"{string.Join(", ", pair.Counts.Select(c => $"{c.Key} {c.Value}"))}. First {pair.First.LocalDateTime:g}, last {pair.Last.LocalDateTime:g}";
+        ToolTipService.SetToolTip(text, $"{pair.Principal} to {pair.Target ?? "(target not recorded)"}");
     }
 }
