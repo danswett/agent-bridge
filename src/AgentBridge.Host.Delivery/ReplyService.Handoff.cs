@@ -139,6 +139,8 @@ public sealed partial class ReplyService
         return async () => recorded() is var seen && (seen == true || released) ? Observed(seen) : await Look(seen);
         async Task<string?> Look(bool? seen)
         {
+            using var admission = gate.TryEnterDelivery();
+            if (admission is null) { return Refuse("lifecycle", keep: true); }
             // Latched before any busy or claim return: an advance later truncated away still relinquishes.
             if (unrecorded is not null && (seen == false || !unrecorded())) { owned = null; }
             var key = Guid.Parse(request.Request);
@@ -238,6 +240,8 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
+            using var admission = gate.TryEnterDelivery();
+            if (admission is null) { return reason; }
             if (!unrecorded()) { owned = null; }
             var key = Guid.Parse(requestId);
             if (!gate.TryClaim(session.Id, key)) { return reason; }

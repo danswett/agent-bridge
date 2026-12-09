@@ -307,7 +307,7 @@ public sealed class LiteDeliver(
             Text = framed,
             LimitHandoff = request.LimitHandoff ?? (tooLarge is null ? null : fits =>
             {
-                var fit = fits?.Invoke(framed) != false;
+                var fit = fits?.Invoke(InjectableText.Collapse(framed)) != false;
                 if (!fit) { tooLarge(); }
                 return fit;
             }),
