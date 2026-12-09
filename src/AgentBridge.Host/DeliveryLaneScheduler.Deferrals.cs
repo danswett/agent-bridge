@@ -35,8 +35,9 @@ internal sealed partial class DeliveryLaneScheduler
             state.Updated = time.GetTimestamp();
             var lanes = sessions[session];
             var oldest = lanes.Urgent.Concat(lanes.Queueable).Min(i => i.Header.At);
+            // Only a box seen holding text is a draft to clear; a hidden box (a busy turn's footer) or an empty one is not (#6335).
             state.Snapshot = new(reason, state.Since, oldest, Math.Max(0, (long)(now - oldest).TotalSeconds), blocked)
-            { LaneError = state.Snapshot?.LaneError ?? (box.Empty != true ? "composer-unverified" : null) };
+            { LaneError = box.Empty == true ? null : state.Snapshot?.LaneError ?? (box.Empty == false ? "composer-unverified" : null) };
         }
     }
 

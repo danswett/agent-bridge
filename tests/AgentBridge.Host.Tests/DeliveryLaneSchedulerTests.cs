@@ -265,6 +265,22 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.False(f.Scheduler.ReadDeferral("target")!.DraftBlocked);
     }
 
+    // Owner P0 (#6335): a busy turn whose box reads empty, or that hides the box ("Waiting for background agents"), is not a
+    // draft. The lane says busy, never "lane-parked; clear the input box", and delivers once the box reads idle and empty.
+    [Theory]
+    [InlineData(false, true), InlineData(false, null), InlineData(null, null)]
+    public async Task A_busy_or_unread_empty_box_is_never_reported_as_a_draft(bool? idle, bool? empty)
+    {
+        using var f = new Fake(dispatch: true) { Screen = (idle, empty) };
+        f.Scheduler.Offer(Guid.NewGuid(), "target", new("sender"), "body", () => true);
+        Assert.Equal(LaneResult.Waiting, await f.Next()); await f.ObservingFor(TimeSpan.FromMinutes(3));
+        var state = f.Scheduler.ReadDeferral("target")!;
+        Assert.Equal((idle == false ? "busy" : "other", (string?)null, false), (state.Reason, state.LaneError, state.DraftBlocked));
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Single(f.Sent);
+    }
+
     [Fact]
     public async Task A_gap_in_observation_expires_the_snapshot_and_restarts_the_continuous_draft_clock()
     {
