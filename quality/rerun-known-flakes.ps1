@@ -98,6 +98,18 @@ function Get-Pacific([datetime]$Utc) {
     catch { $Utc.ToString('yyyy-MM-dd HH:mm') + ' UTC' }
 }
 
+function Get-CiGateEchoes([string[]]$Names, [StringComparer]$Comparer = [StringComparer]::Ordinal) {
+    $gates = [Collections.Generic.HashSet[string]]::new($Comparer)
+    $qualityInputs = [Collections.Generic.HashSet[string]]::new([string[]]@('plan', 'runner-pool', 'product', 'product-complete', 'ha-integration', 'light'), $Comparer)
+    $appInputs = [Collections.Generic.HashSet[string]]::new([string[]]@('plan', 'app', 'app-installer'), $Comparer)
+    foreach ($name in $Names) {
+        $family = ($name -split ' \(', 2)[0]
+        if ($qualityInputs.Contains($family)) { [void]$gates.Add('quality-gate') }
+        if ($appInputs.Contains($family)) { [void]$gates.Add('app-gate') }
+    }
+    return ,$gates
+}
+
 function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$DryRun) {
     $run = Invoke-Gh api "repos/$Repository/actions/runs/$RunId" | ConvertFrom-Json
     if ($run.path -ne '.github/workflows/ci.yml' -or $run.event -ne 'push' -or $run.head_branch -ne 'main' -or $run.head_repository.full_name -ne $Repository) {
@@ -118,10 +130,11 @@ function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$Dry
     if (@($timeouts | Where-Object { 'windows-latest' -notin $_.labels -and 'windows-11-arm' -notin $_.labels }).Count -gt 0) {
         return [pscustomobject]@{ Rerun = $false; Reason = 'a non-Windows job timed out'; Matched = @() }
     }
-    $gateJobs = @('quality-gate')
+    $gateJobs = Get-CiGateEchoes @($jobs | Where-Object { $_.conclusion -in @('failure', 'timed_out') } |
+        ForEach-Object { $_.name }) ([StringComparer]::OrdinalIgnoreCase)
     # Completeness can fail independently: ignore it only beside a red product leg, still checked below.
     if (@($jobs | Where-Object { $_.name -match '^product(?: \(|$)' -and $_.conclusion -in @('failure', 'timed_out') }).Count) {
-        $gateJobs += 'product-complete'
+        [void]$gateJobs.Add('product-complete')
     }
     $failedByJob = [ordered]@{}
     foreach ($job in @($jobs | Where-Object { $_.conclusion -eq 'failure' -and $_.name -notin $gateJobs })) {
