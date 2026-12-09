@@ -674,7 +674,7 @@ No scheduler wiring, issuing UI, registered adapter, second scheduler or activat
 Canonical Fleet flags remain [#651](https://github.com/danswett/slipgates-fleet/issues/651), owned by Fleet Quality.
 - **Hygiene (#6158, shipped):** `send --topic <word>` (pipe and wire field `topic`, 1-64 of `A-Za-z0-9._:-`) replaces an
   unsent queued item from the same sender, principal and topic, in its queue place; the old one is journaled `dropped`
-  `superseded`. An item trimmed from a dispatch batch, or admitted but never typed, is replaced the same way when that pass ends, and a newer offer drops every older unsent one.   Queued fyi agent items expire on the next dispatch pass, even at a busy target, after 30 min
+  `superseded`. An item trimmed from a dispatch batch, or admitted but never typed, is replaced the same way when that pass ends, and a newer offer   drops every older unsent one. Queued fyi agent items expire on the next dispatch pass, even at a busy target, after 30 min
     (`dropped` `ttl`); normal (reliable) items never expire (#6415), and urgent, owner and system words never expire or merge. Each is told as a drop notice. The next typed
   principal handoff after any drop carries one host-written summary in its provenance line (`q=1 Quality 0 expired 126,
   SRE 1 expired 64`: items still waiting, then per sender label waiting/expired/replaced, with `-<4 hex>` added when two senders share a label; at most 96 characters), only if
