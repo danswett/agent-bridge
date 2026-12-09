@@ -144,7 +144,7 @@ public sealed record SignInStatus(SignInState State, string? UserCode = null, st
 
 // What the host's config.json says now. A change takes effect when the host restarts, which
 // RestartRequired on the status says.
-// RemoteFolderTrust: launch.remoteFolderTrust, folder-trust questions answered from a person's devices.
+// RemoteFolderTrust: effective folder-trust policy; DefaultPersonTrust uses independently pinned people, not the legacy list.
 // RemoteFolderTrustDevices: launch.remoteFolderTrustDevices, the devices (by id) approved to answer
 // them; null when none is.
 // DevBoxKeepAwake: devBox.keepAwake, keeping this Dev Box from hibernating on disconnect.
@@ -161,6 +161,7 @@ public sealed record HostSettingsView(bool RemoteApproval, string? Name = null, 
     bool DevBoxKeepAwake = false, string? EscapedApproval = null, IReadOnlyList<string>? EscapedApprovalDevices = null, bool PhoneSignIn = false, bool FleetShare = true, string? FleetLaunchRule = null,
     string? AgentMessagingScope = null, string? AgentMessagingOffBy = null)
 {
+    public bool DefaultPersonTrust { get; init; }
     // By the devices in it, not the list object, so a restart is not asked for because two reads
     // of the same file made two lists.
     public bool Equals(HostSettingsView? other) =>
@@ -170,7 +171,7 @@ public sealed record HostSettingsView(bool RemoteApproval, string? Name = null, 
         && (EscapedApprovalDevices is null) == (other.EscapedApprovalDevices is null)
         && (EscapedApprovalDevices ?? []).SequenceEqual(other.EscapedApprovalDevices ?? [], StringComparer.Ordinal)
         && PhoneSignIn == other.PhoneSignIn && FleetShare == other.FleetShare && (FleetLaunchRule ?? "on") == (other.FleetLaunchRule ?? "on") && (AgentMessagingScope ?? "same-person") == (other.AgentMessagingScope ?? "same-person")
-        && AgentMessagingOffBy == other.AgentMessagingOffBy;
+        && AgentMessagingOffBy == other.AgentMessagingOffBy && DefaultPersonTrust == other.DefaultPersonTrust;
 
     public override int GetHashCode() => HashCode.Combine(RemoteApproval, Name, RemoteFolderTrust, RemoteFolderTrustDevices?.Count ?? 0, DevBoxKeepAwake);
 }

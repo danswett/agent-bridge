@@ -39,6 +39,23 @@ public sealed class HostRosterGateTests
     }
 
     [Fact]
+    public void Default_folder_trust_requires_a_pinned_person_past_probation_and_ends_on_removal()
+    {
+        w.Add("H", "G", "H", "B", kind: "host");
+        var verifier = w.Verifier();
+        var gate = new HostRosterGate(() => verifier);
+        Assert.True(gate.IsPerson(w.Id("G")));
+        Assert.False(gate.IsPerson(w.Id("B")));
+        w.Now += RosterVerifier.Probation + TimeSpan.FromHours(1);
+        Assert.True(gate.IsPerson(w.Id("B")));
+        Assert.False(gate.IsPerson(w.Id("H")));
+        Assert.False(new HostRosterGate(() => null).IsPerson(w.Id("G")));
+        w.Remove("R", "G", "B", "H");
+        w.Feed(verifier, "R");
+        Assert.False(gate.IsPerson(w.Id("B")));
+    }
+
+    [Fact]
     public async Task An_authorization_waits_for_a_roster_refresh_and_observes_its_removal()
     {
         var verifier = w.Verifier();
@@ -59,6 +76,24 @@ public sealed class HostRosterGateTests
         var allowed = await check.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.False(completedDuringRefresh, "authorization read the verifier while a roster refresh held its lock");
         Assert.False(allowed);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Default_folder_trust_refuses_accepted_sibling_adds_with_colliding_keys(bool personFirst)
+    {
+        w.AddV3("P", "G", "P", "B", World.Keys("Q").Sign);
+        w.Add("Q", "G", "Q", "B");
+        var verifier = new RosterVerifier(RosterFixture.Account, RosterFixture.Generation, () => w.Now) { AcceptHostSign = true };
+        Assert.All(w.Feed(verifier, personFirst ? ["G", "B", "P", "Q"] : ["G", "B", "Q", "P"]),
+            offered => Assert.Equal(Verdict.Accepted, offered.Verdict));
+        w.Now += RosterVerifier.Probation + TimeSpan.FromHours(1);
+        var gate = new HostRosterGate(() => verifier);
+        Assert.True(gate.IsPerson(w.Id("G")));
+        Assert.True(gate.IsPerson(w.Id("B")));
+        Assert.False(gate.IsPerson(w.Id("P")));
+        Assert.False(gate.IsPerson(w.Id("Q")));
     }
 
     [Fact]
