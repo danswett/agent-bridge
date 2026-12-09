@@ -1150,7 +1150,7 @@ const drawnAs = new WeakMap();
 function updateRow(updates, id, name, now, together = false) {
   const s = updates?.state(id);
   if (!s) { return { key: null, el: null }; }
-  const { busy, asking, note, queued, locked } = updates.stateOf(id);
+  const { busy, asking, note, queued, locked, outcome } = updates.stateOf(id);
   // Seen leaving for an Update now while online: its row reads so once it has gone (renderMachines).
   updates.restarting?.(id, true);
   const updateNow = updates.isUpdateNow?.(s.last?.request) ?? false;
@@ -1170,7 +1170,7 @@ function updateRow(updates, id, name, now, together = false) {
   const pressNow = offerNow && !busy && !asking && !locked;
   const why = updates.signs === true ? updateNowReason(s) : null;
   const details = updateDetails(s, now);
-  const key = [said, last, note, busy, asking, check, install, offerNow, pressNow, why, together, queued, ...details];
+  const key = [said, last, note, busy, asking, check, install, offerNow, pressNow, why, together, queued, outcome, ...details];
   const checkLabel = checking ? 'Checking\u2026' : busy ? 'Asking\u2026' : 'Check now';
   // Not disabled when it cannot be pressed: a disabled button loses focus, and the next draw
   // could not give it back. A press then does nothing (UpdateControl, and the host's own rules).
@@ -1193,6 +1193,7 @@ function updateRow(updates, id, name, now, together = false) {
         glyph(['checking', 'downloading', 'installing', 'waiting'].includes(s.phase) ? 'working'
           : s.available ? 'needs' : idle && s.checkedAt ? 'done' : 'idle'), h('span', null, said)),
       last ? h('p', { class: 'machine-update-last' }, last) : null,
+      outcome ? h('p', { class: 'machine-update-last machine-update-all-outcome' }, `In Update all machines: ${outcome}`) : null,
       why ? h('p', { class: 'machine-update-why' }, why) : null,
       ...details.map((text) => h('p', { class: 'machine-update-detail', id: checkFailed ? `update-check-${id}` : null }, text)),
       note ? h('p', { class: 'machine-error', role: 'alert' }, note) : null,

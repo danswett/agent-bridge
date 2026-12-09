@@ -248,6 +248,7 @@ export function notUpdated(why, { at = null, retryAt = null, failed = false } = 
     halted: 'this release has been halted',
     unavailable: "the app there can't install it now",
     'old-app': "the app there can't install it now",
+    superseded: 'a newer Update now replaced it',
   };
   return `Not updated: ${Object.hasOwn(reasons, why) ? reasons[why] : 'the machine refused it'}.`;
 }
@@ -371,6 +372,7 @@ export class UpdateControl {
   #busy = new Set();
   #checks = new Map();
   #notes = new Map();
+  #lost = new Map(); // an unanswered Update now's request, by machine (state)
   #listeners = new Set();
   // Machines whose Update now confirmation is open.
   #asking = new Set();
@@ -407,11 +409,17 @@ export class UpdateControl {
 
   #emit() { for (const fn of this.#listeners) { try { fn(); } catch (e) { console.error(e); } } }
 
-  state(id) { this.#checking(id); return this.fleet.update(id); }
+  state(id) {
+    // An unanswered Update now's note goes once that press's own result comes; a newer press keeps its own.
+    if (this.#lost.get(id) && this.#notes.get(id) === NO_ANSWER && this.fleet.update(id)?.last?.request === this.#lost.get(id)) { this.#notes.delete(id); }
+    this.#checking(id); return this.fleet.update(id);
+  }
 
-  // queued: waiting its turn; locked: selected in the running Update all machines.
+  // queued: waiting its turn; locked: selected in the running Update all machines; outcome: how its
+  // update there ended, kept once a later result (a check's) replaced it on the machine, else null.
   stateOf(id) {
-    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: this.#all?.machines.get(id)?.phase === 'queued', locked: !!(this.#all?.running && this.#all.machines.has(id)) };
+    const m = this.#all?.machines.get(id);
+    return { busy: this.#busy.has(id), asking: this.#asking.has(id), note: this.#notes.get(id) ?? null, queued: m?.phase === 'queued', locked: !!(this.#all?.running && m), outcome: m?.result && this.fleet.update(id)?.last?.request !== m.request ? lastLine({ last: m.result }, this.now(), { updateNow: true }) : null };
   }
 
   // Whether this device can offer Update now at all (it has a key to sign with).
@@ -511,7 +519,7 @@ export class UpdateControl {
     this.#emit();
     try {
       const before = this.fleet.update(id);
-      request = this.newRequest();
+      request = this.newRequest(); const m = this.#all?.machines.get(id); if (m?.phase === 'pressing') { m.request = request; } // Update all follows it from the start
       // Signed once the channel to the machine is open, with the key its handshake proved; never
       // for a press withdrawn meanwhile, which then goes nowhere.
       const make = async (machineKey) => {
@@ -534,7 +542,7 @@ export class UpdateControl {
     } catch (e) {
       console.error(e);
       if (current()) {
-        this.#notes.set(id, NO_ANSWER);
+        this.#notes.set(id, NO_ANSWER); this.#lost.set(id, request);
         this.#nowRequests = [...this.#nowRequests.slice(-31), request];
       }
       return { outcome: 'unanswered', request };
@@ -653,9 +661,10 @@ export class UpdateControl {
     if (!this.#all) { return null; }
     const counts = new Map();
     for (const [id, m] of this.#all.machines) {
-      const last = this.state(id)?.last;
-      // Its outcome, kept once seen: a later check's result never takes it back to under way.
-      if (['sent', 'no answer'].includes(m.phase) && m.request && last?.request === m.request) { m.phase = ['updated', 'current'].includes(last.outcome) ? 'updated' : 'refused'; }
+      const s = this.state(id), mine = !!m.request && s?.last?.request === m.request;
+      m.seen ||= !!m.request && s?.request === m.request;
+      // Its result, kept once seen (a later check's never takes it back to under way); once its request was seen, a newer Update now replacing it is not updated.
+      if (['sent', 'no answer'].includes(m.phase) && (mine || (m.seen && s?.requestNow && s.request && s.request !== m.request))) { m.result = mine ? s.last : { outcome: 'refused', code: 'superseded' }; m.phase = ['updated', 'current'].includes(m.result.outcome) ? 'updated' : 'refused'; }
       const k = { queued: 'waiting to go', pressing: 'under way', sent: 'under way', refused: 'not updated' }[m.phase] ?? m.phase;
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }
