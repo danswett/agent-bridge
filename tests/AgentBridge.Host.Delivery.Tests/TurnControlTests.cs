@@ -16,16 +16,17 @@ public sealed class TurnControlTests : IDisposable
 
     TurnFence RunningA(FakeRuntime runtime) { runtime.Start("A"); return new("epoch-1", "A", ledger.Snapshot().OwnerRevision); }
 
+    // Holds the runtime call at its barrier; a control that fails or is refused before it fails the test instead of hanging.
+    static async Task<Task<ControlOutcome>> Held(FakeRuntime runtime, Func<Task<ControlOutcome>> start) { runtime.Barrier = new(TaskCreationOptions.RunContinuationsAsynchronously); var control = start(); await Task.WhenAny(runtime.Reached.Task, control).WaitAsync(TimeSpan.FromMinutes(1)); if (!runtime.Reached.Task.IsCompleted) { await control; Assert.Fail("the control finished before reaching the runtime"); } return control; }
+
     // A finishes and the person submits B while the cancel for A is in flight.
     async Task<ControlOutcome> RaceCancelAgainstOwnerTurn(TurnControl control, FakeRuntime runtime, TurnFence fence)
     {
-        runtime.Barrier = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        var cancel = control.CancelTurnAsync(this.control, fence);
-        await runtime.Reached.Task;
+        var cancel = await Held(runtime, () => control.CancelTurnAsync(this.control, fence));
         runtime.Complete();
         ledger.OwnerSubmitted();
         runtime.Start("B");
-        runtime.Barrier.SetResult();
+        runtime.Barrier!.SetResult();
         return await cancel;
     }
 
@@ -85,12 +86,10 @@ public sealed class TurnControlTests : IDisposable
     // The person's input (and turn B) is admitted after our idle observation, before the send takes effect.
     async Task<ControlOutcome> RaceSendAgainstOwnerTurn(TurnControl control, FakeRuntime runtime, bool successorRuns = true)
     {
-        runtime.Barrier = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        var send = control.SendNextTurnAsync(this.control, "epoch-1", 0, "next");
-        await runtime.Reached.Task;
+        var send = await Held(runtime, () => control.SendNextTurnAsync(this.control, "epoch-1", 0, "next"));
         ledger.OwnerSubmitted();
         if (successorRuns) { runtime.Start("B"); }
-        runtime.Barrier.SetResult();
+        runtime.Barrier!.SetResult();
         return await send;
     }
 
@@ -122,12 +121,10 @@ public sealed class TurnControlTests : IDisposable
     {
         var (first, runtime) = Open(fences: false);
         var (second, other) = Open(fences: false);
-        runtime.Barrier = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        var send = first.SendNextTurnAsync(control, "epoch-1", 0, "next");
-        await runtime.Reached.Task;
+        var send = await Held(runtime, () => first.SendNextTurnAsync(control, "epoch-1", 0, "next"));
         Assert.Equal(ControlOutcomeKind.Uncertain, (await second.SendNextTurnAsync(control, "epoch-1", 0, "next")).Kind);
         Assert.Equal(ControlOutcomeKind.IdentityConflict, (await second.SendNextTurnAsync(control, "epoch-1", 0, "other")).Kind);
-        runtime.Barrier.SetResult();
+        runtime.Barrier!.SetResult();
         Assert.Equal(ControlOutcomeKind.StartedUnfenced, (await send).Kind);
         Assert.Equal(0, other.Calls);
     }
@@ -147,6 +144,16 @@ public sealed class TurnControlTests : IDisposable
         var nested = Path.Combine(folder, "a", "b");
         Assert.True(new ControlJournal(nested, synced.Add).TryClaim(new(control, ControlVerb.CancelTurn, "epoch-1", "A", 0, null)));
         Assert.Equal([Path.Combine(folder, "a"), folder, .. Above(folder), nested], synced); // every new link; Unix also every existing one
+    }
+
+    [Fact] public async Task Claims_racing_to_publish_one_id_leave_exactly_one_owner_whose_record_is_never_overwritten()
+    {
+        foreach (var id in Enumerable.Range(0, 16).Select(_ => Guid.NewGuid()))
+        {
+            using var start = new Barrier(4);
+            var claims = await Task.WhenAll(Enumerable.Range(0, 4).Select(i => Task.Factory.StartNew(() => { var journal = new ControlJournal(folder, _ => { }); var request = new ControlRequest(id, ControlVerb.CancelTurn, "epoch-1", "T" + i, 0, null); start.SignalAndWait(); return journal.TryClaim(request) ? request : null; }, TaskCreationOptions.LongRunning)));
+            Assert.Equal(claims.Single(claim => claim is not null), new ControlJournal(folder).Find(id)?.Request);
+        }
     }
 
     [Fact] public void A_failed_write_leaves_no_temp_file_and_a_directory_sync_fails_closed_on_every_platform()

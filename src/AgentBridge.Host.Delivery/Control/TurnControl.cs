@@ -21,7 +21,6 @@ public enum ControlOutcomeKind
 // ExactFence false: no effect-time fence, so this is a best-effort check (re-check before, verify from events after), not a guarantee.
 // Scope is what a cancel covers (the turn's model work); RemainingWork was already running and is reported, not undone.
 public sealed record ControlOutcome(ControlOutcomeKind Kind, bool ExactFence, string? Scope = null, string? RemainingWork = null, string? AffectedTurnId = null);
-
 public sealed record TurnSnapshot(string RuntimeEpoch, string? ActiveTurnId, long OwnerRevision, IReadOnlySet<string> EndedTurns);
 
 // Our own view of one runtime incarnation, fed by its turn events and by owner submits. A new
@@ -52,7 +51,6 @@ public sealed class TurnLedger(string runtimeEpoch)
 }
 
 public enum EffectResult { Applied, FenceMismatch, NothingToDo, Unknown }
-
 // A runtime's report of one effect: the turn interrupted, or the turn an input landed in (JoinedExistingTurn: it steered one).
 public sealed record RuntimeEffect(EffectResult Result, string? TurnId = null, string? RemainingWork = null, bool JoinedExistingTurn = false);
 
@@ -103,7 +101,6 @@ public sealed class TurnControl(ITurnRuntime runtime, TurnLedger ledger, IContro
     }
 
     ControlOutcome Labelled(ControlOutcomeKind kind) => new(kind, runtime.FencesAtEffect);
-
     static ControlOutcomeKind? CancelBlocked(TurnFence expected, TurnSnapshot snapshot) =>
         snapshot.RuntimeEpoch != expected.RuntimeEpoch ? ControlOutcomeKind.Stale
         : snapshot.EndedTurns.Contains(expected.TurnId) ? ControlOutcomeKind.AlreadyCompleted

@@ -6,12 +6,10 @@ using Microsoft.Win32.SafeHandles;
 namespace AgentBridge.Host.Delivery.Control;
 
 public enum ControlVerb { CancelTurn, NextTurnSend }
-
 // Everything that identifies one control. A reused control id must carry the same request, or it
 // is an identity conflict, never a second effect. TurnId is null for a next-turn send (it expects
 // idle); PayloadDigest is null for a cancel.
 public sealed record ControlRequest(Guid ControlId, ControlVerb Verb, string RuntimeEpoch, string? TurnId, long OwnerRevision, string? PayloadDigest);
-
 // Outcome null means the request was recorded and the effect may have been attempted: a replay
 // reports Uncertain and never issues it again.
 public sealed record ControlRecord(ControlRequest Request, ControlOutcome? Outcome);
@@ -32,9 +30,7 @@ public sealed class ControlJournal(string folder, Action<string>? sync = null) :
     readonly Action<string> sync = sync ?? SyncDirectory;
     bool linked; // another process may have created the folder without syncing its link yet
     static readonly JsonSerializerOptions Json = new() { RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, Converters = { new JsonStringEnumConverter() } };
-
     string PathOf(Guid controlId) => Path.Combine(folder, controlId.ToString("N") + ".json");
-
     public ControlRecord? Find(Guid controlId)
     {
         var path = PathOf(controlId);
@@ -50,7 +46,6 @@ public sealed class ControlJournal(string folder, Action<string>? sync = null) :
         try { Write(new(request, null), overwrite: false); return true; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException && File.Exists(PathOf(request.ControlId))) { return false; }
     }
-
     public void Save(ControlRecord record) => Write(record, overwrite: true);
 
     void Write(ControlRecord record, bool overwrite)
@@ -61,9 +56,8 @@ public sealed class ControlJournal(string folder, Action<string>? sync = null) :
         try
         {
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough)) { JsonSerializer.Serialize(stream, record, Json); stream.Flush(flushToDisk: true); }
-            // Windows: write-through returns only once the rename is on disk, before any effect.
-            if (!OperatingSystem.IsWindows()) { File.Move(temp, path, overwrite); }
-            else if (!MoveWindows(temp, path, 0x8 | (overwrite ? 0x1 : 0))) { throw new IOException($"control record publish failed ({Marshal.GetLastPInvokeError()})"); }
+            // Windows: the write-through rename is on disk on return. Unix: link() fails atomically on an existing id; File.Move checks, then renames.
+            if (!(OperatingSystem.IsWindows() ? MoveWindows(temp, path, 0x8 | (overwrite ? 0x1 : 0)) : (overwrite ? RenameUnix(temp, path) : LinkUnix(temp, path)) == 0)) { throw new IOException($"control record publish failed ({Marshal.GetLastPInvokeError()})"); }
         }
         finally { File.Delete(temp); }
         sync(folder);
@@ -90,6 +84,8 @@ public sealed class ControlJournal(string folder, Action<string>? sync = null) :
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(SafeFileHandle handle);
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)] static extern int LinkUnix(string from, string to);
+    [DllImport("libc", EntryPoint = "rename", SetLastError = true)] static extern int RenameUnix(string from, string to);
     [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)] static extern SafeFileHandle OpenWindows(string path, uint access, uint share, nint security, uint disposition, uint flags, nint template);
     [DllImport("kernel32", EntryPoint = "FlushFileBuffers", SetLastError = true)] static extern bool FlushWindows(SafeFileHandle handle);
     [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveWindows(string from, string to, int flags);
