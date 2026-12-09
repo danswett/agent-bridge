@@ -63,7 +63,11 @@ public sealed partial class SessionView : UserControl
         ConversationList.SizeChanged += (_, e) =>
         {
             HookConversation();
-            if (e.PreviousSize.Width != e.NewSize.Width) { KeepAnchor(); }
+            if (e.PreviousSize.Width != e.NewSize.Width)
+            {
+                conversationWidthChanged = true;
+                OnConversationLaidOut(ConversationList, e);
+            }
         };
         AddHandler(LosingFocusEvent, new Windows.Foundation.TypedEventHandler<UIElement, LosingFocusEventArgs>(OnLeavingBlock), true);
         AddHandler(GettingFocusEvent, new Windows.Foundation.TypedEventHandler<UIElement, GettingFocusEventArgs>(OnReachingBlock), true);
