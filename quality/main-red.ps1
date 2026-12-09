@@ -136,10 +136,10 @@ function Get-EntryBodies($Issue, $Comments) {
     foreach ($o in @($Issue) + @($Comments)) { if ($o -and $o.PSObject.Properties['body'] -and $o.body) { [string]$o.body } }
 }
 function Get-RedClassification($Jobs, $Issues, [Collections.Generic.HashSet[string]]$Previous, [hashtable]$Earlier = @{}) {
-    $gateJobs = @('quality-gate')
-    if (@($Jobs | Where-Object { $_.Name -match '^product(?: \(|$)' }).Count) { $gateJobs += 'product-complete' }
+    $gateJobs = Get-CiGateEchoes @($Jobs | ForEach-Object { $_.Name })
+    if (@($Jobs | Where-Object { $_.Name -match '^product(?: \(|$)' }).Count) { [void]$gateJobs.Add('product-complete') }
     foreach ($job in @($Jobs)) {
-        if ($job.Name -cin $gateJobs) { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'AGGREGATE'; Evidence = 'sums the other jobs' }; continue }
+        if ($gateJobs.Contains($job.Name)) { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'AGGREGATE'; Evidence = 'sums the other jobs' }; continue }
         if (-not $job.LogReadable) { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'INFRA'; Evidence = 'log unreadable' }; continue }
         if (@($job.Tests).Count -eq 0) { [pscustomobject]@{ Job = $job.Name; Test = ''; Verdict = 'INFRA'; Evidence = 'no test failed in its log (build, timeout or runner)' }; continue }
         foreach ($test in @($job.Tests)) {
@@ -240,14 +240,16 @@ function Write-MainRedEntry($Issue, $Comments, [string]$Repository, [string]$Tit
         }
     }
 }
-# B3b (#3210): the one test an entry names when every failed job but quality-gate is post-merge tier and
+# B3b (#3210): the one test an entry names when every failed job but aggregate echoes is post-merge tier and
 # names only that test; otherwise $null. Entries are parsed, not jobs, so the previous run reads the same way.
 function Get-QuarantineTest([string]$Entry) {
     if ($Entry.Contains('[evidence truncated]')) { return $null }
+    $gateJobs = Get-CiGateEchoes @([regex]::Matches($Entry, '(?m)^Job(?: \(post-merge-tier\))?: (.*)$') |
+        ForEach-Object { $_.Groups[1].Value.TrimEnd("`r") })
     $perJob = @(); $kind = $null
     foreach ($line in $Entry -split '\r?\n') {
         if ($line -cmatch '^Job( \(post-merge-tier\))?: (.*)$') {
-            $kind = if ($Matches[2] -ceq 'quality-gate') { 'gate' } elseif ($Matches[1]) { 'post' } else { return $null }
+            $kind = if ($gateJobs.Contains($Matches[2])) { 'gate' } elseif ($Matches[1]) { 'post' } else { return $null }
             if ($kind -eq 'post') { $perJob += , [Collections.Generic.List[string]]::new() }
         } elseif ($kind -eq 'post' -and $line -cmatch '^  (\S.*)$') { $perJob[-1].Add($Matches[1]) }
     }
@@ -431,8 +433,9 @@ function Publish-MainRed($run, [string]$Repository, $Recovery, $SuspectBaseline)
     if ($issue -and $issue.state -eq 'CLOSED') { $issue = $null; $comments = @() }
     $jobs = @(Get-FailedJobs $RunId $Repository (Get-PostMergeJobs $script:CatalogPath) $run.run_attempt)
     # The PR verdict's main-green skips post-merge tier jobs (#3219); say so, so this isn't read as a hold.
-    # quality-gate only sums the other ci.yml jobs and main-green never lists it, so it echoes them.
-    $own = @($jobs | Where-Object { $_.Name -cne 'quality-gate' })
+    # Ignore app-gate only beside one of its failed packaging inputs; alone it is a blocking failure.
+    $gateJobs = Get-CiGateEchoes @($jobs | ForEach-Object { $_.Name })
+    $own = @($jobs | Where-Object { -not $gateJobs.Contains($_.Name) })
     $postMergeOnly = $own.Count -gt 0 -and @($own | Where-Object { -not $_.PostMerge }).Count -eq 0
     $body = Format-MainRedBody $run $Repository $jobs $postMergeOnly
     # B3b: the same single post-merge test failing in two entries in a row proposes one quarantine, once
