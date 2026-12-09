@@ -421,7 +421,7 @@ export class UpdateControl {
 
   // kind: 'check' or 'install'.
   async press(id, kind) {
-    if (this.#busy.has(id) || this.#asking.has(id)) { return; }
+    if (this.#busy.has(id) || this.#asking.has(id) || (this.#all?.running && this.#all.machines.has(id))) { return; }
     this.#busy.add(id);
     this.#notes.delete(id);
     this.#emit();
@@ -486,7 +486,7 @@ export class UpdateControl {
       if (!current()) { return; }
       if (result?.outcome === 'refused' && result.code === 'policy-unreadable' && !unchecked) {
         unchecked = true;
-      } else if (result?.outcome !== 'confirm') { return result?.outcome === 'accepted' ? result.request : null; }
+      } else if (result?.outcome !== 'confirm') { return ['accepted', 'unanswered'].includes(result?.outcome) ? result.request : null; }
       busy = result.state?.busy ?? this.fleet.update(id)?.busy ?? CANT_TELL;
       ask = true;
     }
@@ -501,11 +501,12 @@ export class UpdateControl {
   }
 
   async #sendNow(id, release, accept, current, unchecked = false) {
+    let request = null;
     this.#busy.add(id);
     this.#emit();
     try {
       const before = this.fleet.update(id);
-      const request = this.newRequest();
+      request = this.newRequest();
       // Signed once the channel to the machine is open, with the key its handshake proved; never
       // for a press withdrawn meanwhile, which then goes nowhere.
       const make = async (machineKey) => {
@@ -527,8 +528,11 @@ export class UpdateControl {
       return result;
     } catch (e) {
       console.error(e);
-      if (current()) { this.#notes.set(id, NO_ANSWER); }
-      return null;
+      if (current()) {
+        this.#notes.set(id, NO_ANSWER);
+        this.#nowRequests = [...this.#nowRequests.slice(-31), request];
+      }
+      return { outcome: 'unanswered', request };
     } finally {
       this.#busy.delete(id);
       this.#emit();
@@ -580,6 +584,26 @@ export class UpdateControl {
 
   get updatingAll() { return !!this.#all?.running; }
 
+  async #waitForTurn(id, run) {
+    if (!this.#busy.has(id) && !this.#asking.has(id) && this.state(id)?.phase !== 'checking') { return true; }
+    return new Promise((resolve) => {
+      let timedOut = false;
+      const changed = () => {
+        if (!timedOut && this.#all === run && run.machines.has(id)
+          && (this.#busy.has(id) || this.#asking.has(id) || this.state(id)?.phase === 'checking')) { return; }
+        clearTimeout(timer);
+        off();
+        offFleet?.();
+        resolve(!timedOut);
+      };
+      const timer = setTimeout(() => { timedOut = true; changed(); }, 120000);
+      const off = this.onChange(changed);
+      const offFleet = this.fleet.onChange?.(changed);
+      this.fleet.watch?.(id);
+      changed();
+    });
+  }
+
   // Update now on every machine that can take it, one at a time, each as its own press goes: the
   // person's click, so past the update window, with a busy machine's confirmation in its turn.
   // nameOf(id): the machine's name, for that confirmation.
@@ -591,13 +615,21 @@ export class UpdateControl {
     this.#all = run;
     this.#emit();
     for (const [id, m] of machines) {
+      const ready = await this.#waitForTurn(id, run);
       if (this.#all !== run) { return; }
+      if (!machines.has(id)) { continue; }
+      if (!ready) {
+        m.phase = 'not sent';
+        this.#notes.set(id, 'Not sent: the earlier check did not finish. Check this machine before pressing again.');
+        this.#emit();
+        continue;
+      }
       m.phase = 'pressing';
       this.#notes.delete(id);
       const request = await this.pressNow(id, { machine: nameOf(id) ?? 'this machine', confirm });
       if (this.#all !== run) { return; }
       const note = this.#notes.get(id);
-      Object.assign(m, request ? { phase: 'sent', request } : { phase: note === NO_ANSWER ? 'no answer' : note ? 'refused' : 'not sent' });
+      Object.assign(m, { request, phase: note === NO_ANSWER ? 'no answer' : request ? 'sent' : note ? 'refused' : 'not sent' });
       this.#emit();
     }
     run.running = false;
@@ -611,7 +643,7 @@ export class UpdateControl {
     for (const [id, m] of this.#all.machines) {
       const last = this.state(id)?.last;
       // Its outcome, kept once seen: a later check's result never takes it back to under way.
-      if (m.phase === 'sent' && last?.request === m.request) { m.phase = ['updated', 'current'].includes(last.outcome) ? 'updated' : 'refused'; }
+      if (['sent', 'no answer'].includes(m.phase) && m.request && last?.request === m.request) { m.phase = ['updated', 'current'].includes(last.outcome) ? 'updated' : 'refused'; }
       const k = { queued: 'waiting to go', pressing: 'under way', sent: 'under way', refused: 'not updated' }[m.phase] ?? m.phase;
       counts.set(k, (counts.get(k) ?? 0) + 1);
     }

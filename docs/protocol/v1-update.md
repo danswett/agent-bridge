@@ -486,6 +486,11 @@ host's own text (#826). "Bridge", never "host".
   machine list has one primary **Update all machines** instead of each row's Update now: it
   presses Update now on each of them in turn, as the person's own press (so past the update
   window), with a busy machine's confirmation in its turn; Cancel there skips that machine.
+  Checks cannot interrupt the selected machines' turns: Check all is unavailable during the
+  run, and an earlier check finishes before its machine's turn. If that check has not finished
+  after two minutes, that machine is not sent an update and the others continue.
+  A lost acknowledgement stays "no answer" unless a later terminal result names that same
+  press's request.
   Each row says how its own update goes, a machine waiting for its turn says "Waiting its turn
   in Update all machines", and one line under the button counts the outcomes: "Update all
   machines: *N* updated, *N* under way, *N* not updated, *N* not sent, *N* no answer, *N*

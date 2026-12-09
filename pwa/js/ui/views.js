@@ -1519,7 +1519,8 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     allSaid ? h('p', { class: 'machine-update-all-summary' }, allSaid) : null,
     !updating.length ? null : h('button', {
       type: 'button', class: 'button secondary small machine-check-all',
-      onclick: () => updates.checkAll(updating.map((d) => d.id)),
+      'aria-disabled': updates.updatingAll ? 'true' : null,
+      onclick: () => { if (!updates.updatingAll) { updates.checkAll(updating.map((d) => d.id)); } },
     }, updating.length > 1 ? 'Check all machines for updates' : 'Check for updates'))] : []));
   if (had?.id && had.cls) {
     const row = [...list.children].find((li) => li.dataset.deviceId === had.id);

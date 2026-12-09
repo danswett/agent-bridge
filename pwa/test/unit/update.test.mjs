@@ -613,6 +613,99 @@ test('Update all machines says which were not sent, refused or unanswered, and n
   assert.equal(unsigned.allSummary(), null);
 });
 
+test('checks cannot take a queued machine away from Update all machines', async () => {
+  const fleet = allFleet();
+  fleet.states.set('c', ready);
+  let release;
+  const pending = new Promise((r) => { release = r; });
+  const call = fleet.call;
+  fleet.call = async (id, op, data) => {
+    if (id === 'a') { await pending; }
+    return call(id, op, data);
+  };
+  const control = new UpdateControl({ fleet, sign: fakeSign });
+  const run = control.updateAll(['a', 'c']);
+  await control.checkAll(['c', 'd']);
+  await control.press('c', 'check');
+  assert.deepEqual(fleet.calls.map((c) => [c.id, c.op]), [['d', 'update.check']]);
+  release();
+  await run;
+  assert.deepEqual(fleet.calls.slice(1).map((c) => [c.id, c.op]), [['a', 'update.install'], ['c', 'update.install']]);
+  assert.equal(control.allSummary(), 'Update all machines: 2 under way.');
+});
+
+test('Update all machines waits for an earlier check and its checking state to finish', async () => {
+  const fleet = allFleet();
+  const listeners = new Set();
+  fleet.onChange = (fn) => { listeners.add(fn); return () => listeners.delete(fn); };
+  let answer;
+  const call = fleet.call;
+  fleet.call = (id, op, data) => op === 'update.check' ? new Promise((r) => { answer = r; }) : call(id, op, data);
+  const control = new UpdateControl({ fleet, sign: fakeSign });
+  const check = control.press('a', 'check');
+  const run = control.updateAll(['a', 'c']);
+  assert.ok(control.stateOf('a').queued);
+  answer({ outcome: 'accepted', state: { ...ready, phase: 'checking' } });
+  await check;
+  assert.deepEqual(fleet.calls, [], 'the accepted check is still running on the machine');
+  fleet.states.set('a', ready);
+  for (const fn of listeners) { fn(); }
+  await run;
+  assert.deepEqual(fleet.calls.map((c) => c.id), ['a', 'c']);
+  assert.equal(listeners.size, 0);
+});
+
+test('a check that never finishes does not strand later Update all machines', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let answer;
+  const fleet = allFleet([new Promise((r) => { answer = r; })]);
+  const control = new UpdateControl({ fleet, sign: fakeSign });
+  t.after(() => control.clear());
+  const check = control.press('a', 'check');
+  const run = control.updateAll(['a', 'c']);
+  answer({ outcome: 'accepted', state: { ...ready, phase: 'checking' } });
+  await check;
+  t.mock.timers.tick(120000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(control.updatingAll, false);
+  await run;
+  assert.equal(control.allSummary(), 'Update all machines: 1 under way, 1 not sent.');
+  assert.match(control.stateOf('a').note, /check did not finish/);
+});
+
+for (const action of ['clear', 'forget']) {
+  test(`${action} releases an Update all turn waiting on an earlier check`, async () => {
+    let answer;
+    const fleet = allFleet([new Promise((r) => { answer = r; })]);
+    const control = new UpdateControl({ fleet, sign: fakeSign });
+    const check = control.press('a', 'check');
+    const run = control.updateAll(['a', 'c']);
+    control[action]('a');
+    await run;
+    assert.deepEqual(fleet.calls.filter((c) => c.op === 'update.install').map((c) => c.id), action === 'clear' ? [] : ['c']);
+    answer({ outcome: 'accepted' });
+    await check;
+    assert.equal(control.updatingAll, false);
+  });
+}
+
+test('an unanswered Update all press follows only its own later terminal result', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const fleet = allFleet();
+  let request;
+  const control = new UpdateControl({ fleet, newRequest: () => 'lost-ack', sign: async (s) => { request = s.request; return {}; } });
+  fleet.call = async (id, op, make) => { await make(new Uint8Array([4])); throw new Error('closed after send'); };
+  await control.updateAll(['a']);
+  assert.equal(control.allSummary(), 'Update all machines: 1 no answer.');
+  fleet.states.set('a', { ...ready, last: { request: 'another-press', outcome: 'updated' } });
+  assert.equal(control.allSummary(), 'Update all machines: 1 no answer.');
+  fleet.states.set('a', { ...ready, last: { request, outcome: 'updated' } });
+  assert.equal(control.allSummary(), 'Update all machines: 1 updated.');
+  assert.ok(control.isUpdateNow(request));
+  fleet.states.set('a', { ...ready, last: { request: 'later-check', outcome: 'current' } });
+  assert.equal(control.allSummary(), 'Update all machines: 1 updated.');
+});
+
 test('clearing the account ends an Update all machines run; forgetting a machine drops it', async () => {
   const fleet = allFleet();
   const control = new UpdateControl({ fleet, sign: fakeSign });
