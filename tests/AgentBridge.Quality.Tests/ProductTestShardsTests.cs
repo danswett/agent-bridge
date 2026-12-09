@@ -15,7 +15,7 @@ public sealed class ProductTestShardsTests : IDisposable
     string Summary => Path.Combine(root, "summary.md");
     public void Dispose() => Fixture.Delete(root);
 
-    int Run(bool windows = false, int shard = 1, string scenario = "", string filter = "Category!=Process")
+    int Run(bool windows = false, int shard = 1, string scenario = "", string filter = "Category!=Process", bool windowsArm64 = false)
     {
         var names = new[] { "Example.Tests", "Whole.Tests", "Empty.Tests", "New.Tests" };
         foreach (var name in names.Append("Unselected.Tests"))
@@ -56,7 +56,7 @@ public sealed class ProductTestShardsTests : IDisposable
             Assert.Contains("--blame-hang-timeout", args[^1]);
             var command = Regex.Matches(args[^1], "\"([^\"]*)\"").Select(m => m.Groups[1].Value).ToArray();
             Assert.Contains("Release", command);
-            Assert.Contains("5m", command);
+            Assert.Contains(windows && windowsArm64 ? "12m" : "5m", command);
             var directory = command[Array.IndexOf(command, "--results-directory") + 1];
             var selection = JsonDocument.Parse(File.ReadAllText(command[1]));
             using (selection)
@@ -79,7 +79,7 @@ public sealed class ProductTestShardsTests : IDisposable
             }
             if (scenario == "start") throw new System.ComponentModel.Win32Exception("fake start refusal");
             return (scenario == "exit" ? 2 : 0, "");
-        }, windows, () => 32);
+        }, windows, () => 32, () => windowsArm64);
     }
 
     static void Trx(string directory, string assembly, string scenario)
@@ -101,13 +101,13 @@ public sealed class ProductTestShardsTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, 1, "Category!=Process")]
-    [InlineData(true, 1, "Category!=Process")]
-    [InlineData(false, 4, "")]
-    [InlineData(true, 4, "")]
-    public void Native_shards_select_the_same_projects_and_intersect_filters_on_both_platforms(bool windows, int shard, string filter)
+    [InlineData(false, 1, "Category!=Process", false)]
+    [InlineData(true, 1, "Category!=Process", false)]
+    [InlineData(false, 4, "", true)]
+    [InlineData(true, 4, "", true)]
+    public void Native_shards_select_the_same_projects_and_intersect_filters_on_both_platforms(bool windows, int shard, string filter, bool windowsArm64)
     {
-        Assert.Equal(0, Run(windows, shard, filter: filter));
+        Assert.Equal(0, Run(windows, shard, filter: filter, windowsArm64: windowsArm64));
         Assert.Equal(3, calls.Count);
         var merge = Assert.Single(calls, c => c.ArgumentList.Contains("merge"));
         Assert.Equal(2, merge.ArgumentList.Count(a => a.EndsWith("coverage.cobertura.xml", StringComparison.Ordinal)) - 1);

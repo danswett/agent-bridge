@@ -21,7 +21,7 @@ internal static class ProductTestShards
     }
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<string, string?> env,
-        Func<ProcessStartInfo, (int Exit, string Output)> execute, bool windows, Func<int>? physicalCores = null)
+        Func<ProcessStartInfo, (int Exit, string Output)> execute, bool windows, Func<int>? physicalCores = null, Func<bool>? windowsArm64 = null)
     {
         if (args.Count == 1 && args[0] is ("--help" or "-h")) { output.WriteLine(Usage); return 0; }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -81,7 +81,7 @@ internal static class ProductTestShards
                         try
                         {
                             var code = windows ? ProductTestRetry.Run(["--target", job.Target, "--filter", job.Filter, "--results", job.Results],
-                                output, ChildEnv, Execute, physicalCores) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
+                                output, ChildEnv, Execute, physicalCores, windowsArm64) : Execute(Coverage(job.Target, job.Filter, job.Results)).Exit;
                             if (code != 0) Interlocked.Increment(ref failed);
                             var rows = ProductTrx.Read(job.Results, allowEmpty: true).ToArray();
                             Require(rows.Length > 0 && rows.All(r => r.Empty || r.Assembly.Equals(job.Assembly, StringComparison.OrdinalIgnoreCase)),
