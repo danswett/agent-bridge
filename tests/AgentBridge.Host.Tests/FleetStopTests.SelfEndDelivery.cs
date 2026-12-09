@@ -129,6 +129,21 @@ public sealed partial class FleetStopTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Self_end_whose_box_read_outlasts_the_deadline_is_refused_before_enter(int read)
+    {
+        injector.StallRead = read;
+        var result = await SelfEndDelivery();
+        Assert.Equal(StopOutcome.Refused, result.Outcome);
+        Assert.Equal((read, 0), (injector.Calls, control.Terminations));
+        Assert.DoesNotContain(injector.Plans, p => p.Sends.Any(s => s.Submit != SubmitKey.None));
+        var rows = GateAuditProjection.Load(Folder).Rows.Where(r => r.Action == Ops.SessionStop).ToArray();
+        Assert.Equal(["intent", "terminal"], rows.Select(r => r.Gate!.Phase));
+        Assert.Equal("refused", rows[1].Outcome);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Self_end_that_cannot_type_exit_never_forces_a_stop(bool slotTimeout)

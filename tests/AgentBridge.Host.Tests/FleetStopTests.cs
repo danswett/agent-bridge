@@ -1462,10 +1462,14 @@ public sealed partial class FleetStopTests : IDisposable
         public IReadOnlyList<string>? Screen = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
         // What the screen shows once keys are typed without a submit.
         public IReadOnlyList<string>? Typed = ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"];
-        public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default)
+        public int Reads;
+        // The read (by index) that waits for the injector's slot until the stop's deadline cancels it.
+        public int? StallRead;
+        public async Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default)
         {
             BeforeRead?.Invoke();
-            return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "fixture" : null));
+            if (Reads++ == StallRead) { await Task.Delay(Timeout.Infinite, cancellationToken); }
+            return new ConsoleScreen(Screen, Screen is null ? "fixture" : null);
         }
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)
         {

@@ -365,8 +365,9 @@ public sealed class StopService : ISessionStopper
                     async Task<(CopilotInputBox? Box, CopilotInputBoxState? State)> ReadBoxAsync()
                     {
                         ConsoleScreen? screen = null;
+                        // Only the deadline cancels this keyless read, before any Enter: an unreadable box, so refused (#6202 review).
                         try { screen = session.Agent == AgentKind.Copilot ? await injector.ReadScreenAsync(pid, deadline.Token) : null; }
-                        catch (Exception e) when (e is not OperationCanceledException) { }
+                        catch (Exception e) when (e is not OperationCanceledException || deadline.IsCancellationRequested) { }
                         return screen?.Rows is { } rows && CopilotInputBoxReader.Read(rows) is var read ? (read.Box, read.State) : default;
                     }
                     // The footer under a box must still show a mode a typed key or Enter is safe in, and still be the bottom.
@@ -403,7 +404,7 @@ public sealed class StopService : ISessionStopper
                             || !ReplyService.Exact(state, "/exit"))
                         {
                             log($"self-end of {Short(session.Id)} (pid {pid}) stopped: the box no longer read as /exit alone");
-                            return Refused("the session's input box changed after /exit was typed, so it was not submitted; nothing was ended");
+                            return Refused("the session's input box changed or could not be read after /exit was typed, so it was not submitted; nothing was ended");
                         }
                         var exit = new CopilotInputBox(state.Rows, state.Content);
                         typing = await InjectAsync(new KeyPlan(
