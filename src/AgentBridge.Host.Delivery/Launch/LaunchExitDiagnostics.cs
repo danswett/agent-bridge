@@ -26,6 +26,7 @@ internal static partial class LaunchExitDiagnostics
         output = OrphanPrivateKeyEnd.Replace(output, m => new string('\0', m.Length));
         output = UrlCredentials().Replace(output, m => m.Groups[1].Value + new string('\0', m.Length - m.Groups[1].Length - 1) + "@");
         foreach (Match m in SensitiveRows.Matches(output).Concat(Sensitive.Matches(Glued.Replace(output, "\u2028")))) { Array.Fill(hidden, true, m.Index, m.Length); } // A one-word row after a hard break continues a token.
+        foreach (Match m in JwtCandidate.Matches(Glued.Replace(output, "\u2028")).Where(m => JwtHeader(m.Groups["h"].Value))) { Array.Fill(hidden, true, m.Index, m.Length); } // JSON whitespace changes a JWT header's prefix (eyA, ewo, IHs), so decode it.
         foreach (var m in privateOutput.Words.Where(word => word.Length >= 3).Distinct(StringComparer.OrdinalIgnoreCase)
             .SelectMany(word => Regex.Matches(output, Wrapped(word), Ignore)).Concat(Words.Matches(output).Where(m =>
                 privateOutput.Words.Concat(privateOutput.Values).Any(word => word.Contains(m.Value, StringComparison.OrdinalIgnoreCase)))))
@@ -52,6 +53,14 @@ internal static partial class LaunchExitDiagnostics
     // Captured padding is ambiguous: sensitive rows own continuations until a blank row.
     static readonly Regex SensitiveRows = new(@"(?:^|(?<=\u2029))[^\n\u2029]*(?:" + Sensitive + @")[^\n\u2029]*(?:\u2029[^\n\u2029]+)*(?:\n[ \t]*\S+[ \t]*(?=\n|$))*",
         RegexOptions.Multiline | Ignore);
+    const string Segment = @"[A-Za-z0-9_-](?:" + Row + @"[A-Za-z0-9_-])*", Dot = @"[\n\u2028\u2029]*\.[\n\u2028\u2029]*";
+    static readonly Regex JwtCandidate = new(@"(?<![A-Za-z0-9_-])(?<h>" + Segment + ")(?:" + Dot + "(?:" + Segment + ")?){2,4}", RegexOptions.CultureInvariant);
+    // A wrapped row can glue preceding text onto the header, so also try each start after a row marker.
+    static bool JwtHeader(string header) => Enumerable.Range(0, header.Length).Where(i => i == 0 || header[i - 1] is '\n' or '\u2028' or '\u2029').Any(i =>
+    {
+        try { using var json = System.Text.Json.JsonDocument.Parse(System.Buffers.Text.Base64Url.DecodeFromChars(Regex.Replace(header[i..], @"[\n\u2028\u2029]", ""))); return json.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object; }
+        catch (Exception e) when (e is FormatException or System.Text.Json.JsonException or ArgumentException) { return false; }
+    });
     [GeneratedRegex(@"(?<![\w+.-])([a-z](?:[\r\n\u2028\u2029]*[a-z0-9+.-]){0,31}[\r\n\u2028\u2029]*:[\r\n\u2028\u2029]*/[\r\n\u2028\u2029]*/)(?:[^\s/?#]|[\r\n\u2028\u2029])*@", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UrlCredentials();
     [GeneratedRegex(@"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")]
