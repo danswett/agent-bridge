@@ -599,7 +599,9 @@ Both messages are text frames from an admitted device of any kind, counted again
   evidence parents are outside `entries`: they refuse any write rather than strip evidence.
   For affected accounts in `enforce`, an old relay latches enforce before reconstruction fails
   and returns `Unavailable`, including after restart; record/message admission also refuses.
-  Observe mode remains observe. Roll forward to an evidence-aware relay to restore affected
+  Observe mode remains observe. An old relay's `roster-get` omits evidence parents, so hosts
+  may refuse the removal with `parent` and retain the removed device until roll-forward.
+  Roll forward to an evidence-aware relay to restore affected
   roster availability; do not delete or rewrite evidence to make an older binary accept it.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
 
