@@ -4,30 +4,23 @@ using System.Text.Json;
 
 namespace AgentBridge.Host.Core.Updates;
 
-// What a probe of the relay found (#6366): Changed when its list differs from the one the last check here read
-// (until a check adopts it), else CurrentAsOf, as of when the relay's copy says that list was still current.
+// A changed relay list requests a full check; otherwise CurrentAsOf may confirm the last checked list's freshness.
 public readonly record struct ReleaseProbe(bool Changed, DateTimeOffset? CurrentAsOf);
 
 public sealed partial class ReleaseDiscovery
 {
-    // The relay's ETag and its list as last read, and the list the last check adopted (memory's).
-    string? probeTag, probeList, served;
-    State? probed;
+    string? probeTag, probeList;
     bool refreshRelay;
 
-    // Between checks, the relay alone is asked (conditionally, with its ETag) whether the release list has moved,
-    // so a new release is known within about a minute of the relay's copy, not at the next half-hourly check.
-    // Never GitHub, and the relay's list is never adopted here: a change asks the next check to read the relay
-    // (and validate it as ever), without expiring GitHub's shared answer or changing its backoff.
-    // Null when nothing can be said (no relay, no list read yet, the relay out of reach or its answer unusable).
+    // Probe only the relay: a changed list asks the next full check to read and validate it.
+    // Never adopt data here, expire GitHub's shared answer or alter its backoff.
     public async Task<ReleaseProbe?> ProbeAsync(CancellationToken cancellationToken)
     {
         if (!cdn) { return null; }
         await turn.WaitAsync(cancellationToken);
         try
         {
-            if (!ReferenceEquals(memory, probed)) { served = memory.Url == GitHubList ? Listed(memory.Body) : null; }
-            probed = memory;
+            var served = memory.Url == GitHubList ? Listed(memory.Body) : null;
             if (served is null) { return null; }
             using var request = new HttpRequestMessage(HttpMethod.Get, CdnList);
             request.Headers.Accept.ParseAdd("application/vnd.github+json");
@@ -56,10 +49,11 @@ public sealed partial class ReleaseDiscovery
             }
             else { return null; }
             var now = time.GetUtcNow();
+            var state = Sane(memory, now);
             var changed = relay != served;
             refreshRelay |= changed;
             var age = response.Headers.Age + time.GetElapsedTime(received);
-            return new(changed, !changed && relay == served && age is { } old && old <= CdnFreshFor ? now - old : null);
+            return new(changed, !changed && RelayAllowed(state, now, state.NotBefore is { } retry && now < retry, persist: false) && age is { } old && old <= CdnFreshFor ? now - old : null);
         }
         catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {

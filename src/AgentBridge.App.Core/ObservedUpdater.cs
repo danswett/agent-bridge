@@ -63,6 +63,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     string? found;
     public string? Found { get => Offered(found); private set => found = value; }
     public DateTimeOffset? CheckedAt { get; private set; }
+    internal DateTimeOffset? CheckedAsOf { get; private set; }
     // As of when Found is known: the feed's own answer may be older than the check that read it,
     // from the machine's shared copy (#530), and the devices are told how old it really is.
     public DateTimeOffset? FoundAsOf { get; private set; }
@@ -111,7 +112,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             if (Found != found) { (Bytes, Total) = (null, null); }
             Found = found;
             CheckedAt = time.GetUtcNow();
-            var asOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
+            var asOf = CheckedAsOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
             // A check answered from the kept copy a probe has confirmed since keeps that confirmation.
             FoundAsOf = confirmed is { } seen && seen.Kept == inner.DiscoveredAt && seen.AsOf > asOf && seen.AsOf <= CheckedAt ? seen.AsOf : asOf;
             CheckSource = inner.CheckSource;
@@ -128,13 +129,10 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
 
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, retryRelease: null);
 
-    // Whether the last check here succeeded, on this source, so a probe confirming the list it read may say so;
-    // and the last confirmation, with the kept copy (its DiscoveredAt) it confirmed.
     bool confirmable;
     (DateTimeOffset? Kept, DateTimeOffset AsOf)? confirmed;
 
-    // Between checks (#6366): the feed's list confirmed unchanged moves FoundAsOf (the card's last-checked time) on,
-    // as of the relay's copy, never CheckedAt (when a check last ran, which ends holds). Not while one is under way.
+    // A matching probe advances display freshness, never successful-check freshness or holds (#6366).
     public async Task<ReleaseProbe?> ProbeAsync()
     {
         if (Busy || !checking.Wait(0)) { return null; }
@@ -270,7 +268,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public void SourceChanged()
     {
         changes++;
-        (confirmable, confirmed) = (false, null);
+        (confirmable, confirmed, CheckedAsOf) = (false, null, null);
         Found = null;
         CheckedAt = null;
         FoundAsOf = null;
@@ -290,7 +288,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     string Bound()
     {
         var now = inner.Source;
-        if (bound is not null && bound != now) { (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total, confirmable, confirmed) = (null, null, null, null, null, null, null, false, null); }
+        if (bound is not null && bound != now) { (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total, confirmable, confirmed, CheckedAsOf) = (null, null, null, null, null, null, null, false, null, null); }
         bound = now;
         return now;
     }

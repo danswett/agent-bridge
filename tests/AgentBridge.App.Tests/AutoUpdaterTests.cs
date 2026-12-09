@@ -2035,8 +2035,6 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(checks + 1, updater.Checks);
     }
 
-    // #6366: between checks the relay is probed, at most every PollEvery: a new list there is checked for on that tick, and one
-    // confirming the list the last check read moves the card's last-checked time on (FoundAsOf), never the check's (CheckedAt).
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_probe_checks_at_once_for_a_new_relay_list_and_one_confirming_the_last_moves_the_last_checked_time_on()
@@ -2066,10 +2064,26 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         updater.Probe = () => new(true, null);
         await auto.TickAsync();
         Assert.Equal((3, 2), (updater.Checks, updater.Probes));
-        // Another change under a minute after that check is checked too, not answered from it.
-        time.Advance(AutoUpdater.PollEvery);
+        time.Advance(AutoUpdater.CheckEvery - (time.GetUtcNow() - Make.T0));
+        updater.Probe = () => new(false, null);
         await auto.TickAsync();
-        Assert.Equal((4, 3), (updater.Checks, updater.Probes));
+        Assert.Equal((4, 2), (updater.Checks, updater.Probes));
+
+        time.Advance(AutoUpdater.PollEvery);
+        updater.Probe = () => new(true, null);
+        updater.DiscoveredAt = time.GetUtcNow();
+        updater.CheckFails = new IOException("channel feed unavailable after list adoption");
+        await auto.TickAsync();
+        Assert.Equal((5, 3), (updater.Checks, updater.Probes));
+        updater.CheckFails = null;
+        updater.Found = "0.3.0";
+        updater.Probe = () => new(false, null);
+        time.Advance(AutoUpdater.PollEvery / 2);
+        await auto.TickAsync();
+        Assert.Equal(5, updater.Checks);
+        time.Advance(AutoUpdater.PollEvery / 2);
+        await auto.TickAsync();
+        Assert.Equal((6, 3, "0.3.0"), (updater.Checks, updater.Probes, auto.Pending));
     }
 
     [Fact]
@@ -2120,6 +2134,10 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         updater.Probe = () => new(true, null);
         await auto.TickAsync();
         Assert.Equal((4, "0.3.0"), (updater.Checks, auto.Pending));
+        time.Advance(AutoUpdater.PollEvery);
+        updater.Probe = () => new(false, time.GetUtcNow());
+        await auto.TickAsync();
+        Assert.Equal(time.GetUtcNow(), auto.State.CheckedAt);
         updater.Probe = () => new(false, null);
         time.Advance(AutoUpdater.CheckEvery);
         await auto.TickAsync();
@@ -2168,25 +2186,6 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Equal((3, "0.3.0", false), (updater.Checks, auto.Pending, shared.CheckDeferred));
         time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
-        Assert.Equal(3, updater.Checks);
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task A_probe_answered_from_the_old_copy_does_not_postpone_the_backstop()
-    {
-        shared = new ObservedUpdater(updater, time);
-        updater.Found = null;
-        updater.DiscoveredAt = time.GetUtcNow();
-        await StartAsync();
-        await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(5));
-        updater.Probe = () => new(true, null);
-        await auto.TickAsync();
-        Assert.Equal(2, updater.Checks);
-        updater.Probe = () => new(false, null);
-        time.Advance(AutoUpdater.CheckEvery - TimeSpan.FromMinutes(5));
         await auto.TickAsync();
         Assert.Equal(3, updater.Checks);
     }

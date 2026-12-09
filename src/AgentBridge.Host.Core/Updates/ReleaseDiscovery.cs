@@ -331,13 +331,13 @@ public sealed partial class ReleaseDiscovery : IDisposable
     static bool GitHubRevalidationDue(State state, DateTimeOffset now) =>
         state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
 
-    bool RelayAllowed(State state, DateTimeOffset now, bool holding) =>
-        !state.RelayExpired && (!GitHubRevalidationDue(state, now) || holding && state.Problem == Problems.Limited && RelayWindow(state, now));
+    bool RelayAllowed(State state, DateTimeOffset now, bool holding, bool persist = true) =>
+        !state.RelayExpired && (!GitHubRevalidationDue(state, now) || holding && state.Problem == Problems.Limited && RelayWindow(state, now, persist));
 
-    bool RelayWindow(State state, DateTimeOffset now)
+    bool RelayWindow(State state, DateTimeOffset now, bool persist = true)
     {
         var sane = Sane(state, now);
-        if (sane != state) { Write(sane); }
+        if (persist && sane != state) { Write(sane); }
         return !unsaved && !sane.RelayExpired && RelayAnchor(sane) is { } start && start <= now && RelayGraceEnd(sane) is { } end && now < end;
     }
 

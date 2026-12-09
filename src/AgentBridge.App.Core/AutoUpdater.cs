@@ -71,8 +71,6 @@ namespace AgentBridge.App.Core;
 public sealed class AutoUpdater
 {
     public static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(30);
-    // Between checks the feed's relay is probed this often (#6366), at the app's minute ticks: a new release is
-    // checked for on the tick that sees it, within about two minutes of its publishing. CheckEvery stays the backstop.
     public static readonly TimeSpan PollEvery = TimeSpan.FromSeconds(50);
     // While the host the last update installed has failed (HostWatch), a fix is looked for this
     // often instead: roll forward only, nothing is downgraded (#568).
@@ -948,14 +946,12 @@ public sealed class AutoUpdater
             if (!checkDue) { checkDue = await PolledAsync(now); }
             if (checkNow || checkDue)
             {
-                var probeTriggered = relayChanged && !checkNow;
+                var previous = (At: checkedAt, Copy: updater.DiscoveredAt, Probed: relayChanged && !checkNow);
                 checkNow = false;
-                var previous = checkedAt;
-                var copied = updater.DiscoveredAt;
                 checkedAt = now;
                 await CheckAsync(now);
                 // A rejected relay refresh answered by the old shared copy must not postpone the backstop.
-                if (probeTriggered && copied is not null && updater.DiscoveredAt == copied) { checkedAt = previous; }
+                if (previous.Probed && previous.Copy is not null && updater.DiscoveredAt == previous.Copy) { checkedAt = previous.At; }
             }
             // A download that failed is tried again as soon as its hold ends (ObservedUpdater),
             // rather than at the next check, without asking the feed again (#530).
@@ -1081,13 +1077,12 @@ public sealed class AutoUpdater
         }
     }
 
-    // The relay probed at most every PollEvery between checks, never before the first: true when its list moved,
-    // until a check asks the feed (an Install retrying the known download does not); unadopted lists recur next poll.
+    // Keep a relay change pending until a full check succeeds, retrying at most every PollEvery.
     async Task<bool> PolledAsync(DateTimeOffset now)
     {
-        if (relayChanged) { return true; }
         if (checkedAt is null || polledAt is { } at && now >= at && now - at < PollEvery) { return false; }
         polledAt = now;
+        if (relayChanged) { return true; }
         try { return relayChanged = (await updater.ProbeAsync())?.Changed == true; }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
     }
@@ -1118,11 +1113,9 @@ public sealed class AutoUpdater
                 if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
                 var changed = relayChanged;
-                relayChanged = false;
                 try
                 {
                     found = await updater.CheckAsync();
-                    // A Settings download can defer this check without consuming the relay's change.
                     relayChanged = changed && updater.CheckDeferred;
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -1136,7 +1129,7 @@ public sealed class AutoUpdater
                     (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, e.Message, from);
                     throw;
                 }
-                if (checksHeldUntil is null || updater.FoundAsOf > heldAt) { (rateLimited, checksHeldUntil, checksHeld) = (0, null, null); }
+                if (checksHeldUntil is null || updater.CheckedAsOf > heldAt) { (rateLimited, checksHeldUntil, checksHeld) = (0, null, null); }
                 // As of when it was asked: a press after that, a minute on, asks again.
                 (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, null, from);
             }
@@ -1373,7 +1366,7 @@ public sealed class AutoUpdater
     void HoldOverIfCheckedSince()
     {
         if (checksHeldUntil is null || heldAt is not { } failed || updater.CheckedAt is not { } ok || ok <= failed
-            || updater.FoundAsOf is not { } fresh || fresh <= failed) { return; }
+            || updater.CheckedAsOf is not { } fresh || fresh <= failed) { return; }
         (checksHeldUntil, checksHeld, heldAt, rateLimited, lastCheckFailed) = (null, null, null, 0, null);
         (lastCheckAt, checkedAt) = (ok, ok);
     }

@@ -950,20 +950,33 @@ public sealed class ReleaseDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(30)]
-    [InlineData(600)]
-    public async Task A_probe_counts_body_read_time_in_its_confirmation_age(int seconds)
+    [InlineData(30, 0, false)]
+    [InlineData(600, 0, false)]
+    [InlineData(30, 6, false)]
+    [InlineData(30, 6, true)]
+    [InlineData(30, 24, true)]
+    public async Task A_probe_confirmation_respects_body_read_age_revalidation_and_grace(int seconds, int hours, bool holding)
     {
         await GitHubAnswered();
         using var discovery = Discovery();
         await discovery.ReleasesAsync(Url, CancellationToken.None);
+        time.Advance(TimeSpan.FromHours(hours) - (holding ? TimeSpan.FromMinutes(30) : TimeSpan.Zero));
+        if (holding)
+        {
+            github.Answer = _ => new(HttpStatusCode.Forbidden) { Headers = { RetryAfter = new(TimeSpan.FromHours(1)) } };
+            await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => discovery.ReleasesAsync(Url, CancellationToken.None));
+        }
+        time.Advance(holding ? TimeSpan.FromMinutes(30) : TimeSpan.Zero);
+        var saved = File.ReadAllText(Path.Combine(folder, ReleaseDiscovery.FileName));
+        var received = time.GetUtcNow();
         github.Answer = _ => new(HttpStatusCode.OK)
         {
             Content = new SlowContent(ListOf("0.1.2"), () => time.Advance(TimeSpan.FromSeconds(2))),
             Headers = { Age = TimeSpan.FromSeconds(seconds) },
         };
-        Assert.Equal(new ReleaseProbe(false, seconds == 30 ? Now - TimeSpan.FromSeconds(seconds) : null),
+        Assert.Equal(new ReleaseProbe(false, seconds == 30 && (hours < 6 || holding && hours < 24) ? received - TimeSpan.FromSeconds(seconds) : null),
             await discovery.ProbeAsync(CancellationToken.None));
+        Assert.Equal(saved, File.ReadAllText(Path.Combine(folder, ReleaseDiscovery.FileName)));
     }
 
     [Fact]
