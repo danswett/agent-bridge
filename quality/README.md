@@ -1514,8 +1514,8 @@ Paths are repo-relative, ordinally sorted;
 CRLF becomes LF in recognized UTF-8 text formats; unknown/binary bytes stay exact,
 and timestamps are not read. NuGet config filenames are matched case-insensitively;
 semicolon-separated item paths trim whitespace and ignore empty entries.
-Inherited Directory.Build.props/targets and Directory.Packages.props filenames
-match case-insensitively on Windows and case-sensitively elsewhere.
+Literal paths, restore filenames and inherited build filenames use platform casing;
+MSBuild item/property names are case-insensitive on every platform.
 `.git`, `bin`, `obj`, `node_modules` and `TestResults` are excluded directories.
 Missing literal file inputs, external paths, any link in the non-excluded repository,
 dynamic inspected item/reference paths and explicit imports fail with exit 2 and no

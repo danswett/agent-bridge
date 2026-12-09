@@ -48,14 +48,18 @@ public sealed class CiCacheKeysTests : IDisposable
     [InlineData("NUGET.CONFIG", "<configuration />")]
     [InlineData(".config/dotnet-tools.json", "{}")]
     [InlineData("global.json", "{}")]
+    [InlineData("Packages.Lock.json", "{}", false)]
+    [InlineData("Global.json", "{}", false)]
+    [InlineData(".CONFIG/DOTNET-TOOLS.JSON", "{}", false)]
     [InlineData("src/C/C.csproj", "<Project><ItemGroup><PackageReference Include=\"X\" Version=\"2\" /></ItemGroup></Project>")]
-    public void Every_restore_input_invalidates_both_keys(string path, string content)
+    public void Every_restore_input_invalidates_both_keys(string path, string content, bool canonicalCase = true)
     {
+        if (!canonicalCase) { File.Delete(Path.Combine(root, "global.json")); Write(path, content); }
         var before = Keys();
-        Write(path, content);
+        Write(path, content + "\n");
         var after = Keys();
-        Assert.NotEqual(before.NuGet, after.NuGet);
-        Assert.NotEqual(before.Build, after.Build);
+        Assert.Equal(canonicalCase || OperatingSystem.IsWindows(), before.NuGet != after.NuGet);
+        Assert.Equal(canonicalCase || OperatingSystem.IsWindows(), before.Build != after.Build);
     }
 
     [Theory]
@@ -81,7 +85,7 @@ public sealed class CiCacheKeysTests : IDisposable
         before = Keys();
         File.Move(Path.Combine(root, "src", "B", "B.cs"), Path.Combine(root, "src", "B", "Renamed.cs"));
         Assert.NotEqual(before.Build, Keys().Build);
-        Write(Project, "<Project><ItemGroup><Compile Include=\"../../shared/Linked.cs\" /></ItemGroup></Project>");
+        Write(Project, "<Project><ItemGroup><Compile Include=\"" + (OperatingSystem.IsWindows() ? "../../SHARED/linked.CS" : "../../shared/Linked.cs") + "\" /></ItemGroup></Project>");
         Write("shared/Linked.cs", "class Linked {}");
         before = Keys();
         Write("shared/Linked.cs", "class Changed {}");
@@ -101,6 +105,17 @@ public sealed class CiCacheKeysTests : IDisposable
         var before = Keys();
         Write("src/Other/Other.cs", "class Unrelated {}");
         Assert.Equal(before, Keys());
+    }
+
+    [Fact]
+    public void Literal_paths_resolve_to_inventory_spelling_using_platform_casing()
+    {
+        var project = OperatingSystem.IsWindows() ? "SRC/a/a.CSPROJ" : Project;
+        Assert.Equal(Keys(), Keys(project: project));
+        Write(Project, $"<Project><ItemGroup><ProjectReference Include=\"{(OperatingSystem.IsWindows() ? "../b/b.CSPROJ" : "../B/B.csproj")}\" /></ItemGroup></Project>");
+        var before = Keys();
+        Write("src/B/B.cs", "class Changed {}");
+        Assert.NotEqual(before.Build, Keys().Build);
     }
 
     [Theory]
@@ -126,8 +141,8 @@ public sealed class CiCacheKeysTests : IDisposable
 
     [Theory]
     [InlineData("Compile", "../../shared/*.cs; ../../common/*.cs", "common/Two.cs")]
-    [InlineData("Compile", "; ../../shared/*.cs; ; ../../common/*.cs; ", "common/Two.cs")]
-    [InlineData("ProjectReference", "; ../B/B.csproj; ; ../C/C.csproj; ", "src/C/C.cs")]
+    [InlineData("compile", "; ../../shared/*.cs; ; ../../common/*.cs; ", "common/Two.cs")]
+    [InlineData("projectreference", "; ../B/B.csproj; ; ../C/C.csproj; ", "src/C/C.cs")]
     public void Item_path_lists_trim_whitespace_and_ignore_empty_entries(string item, string paths, string changed)
     {
         Write(Project, $"<Project><ItemGroup><{item} Include=\"{paths}\" /></ItemGroup></Project>");
@@ -152,8 +167,8 @@ public sealed class CiCacheKeysTests : IDisposable
     }
 
     [Theory]
-    [InlineData("<PropertyGroup><ApplicationManifest>\n  ../../shared/app.manifest\n</ApplicationManifest><ApplicationIcon /></PropertyGroup>")]
-    [InlineData("<ItemGroup><Reference Include=\"Shared\" HintPath=\"../../shared/app.manifest\" /></ItemGroup>")]
+    [InlineData("<PropertyGroup><applicationmanifest>\n  ../../shared/app.manifest\n</applicationmanifest><ApplicationIcon /></PropertyGroup>")]
+    [InlineData("<ItemGroup><Reference Include=\"Shared\" hintpath=\"../../shared/app.manifest\" /></ItemGroup>")]
     public void External_file_properties_and_attribute_metadata_are_inputs_too(string input)
     {
         Write(Project, "<Project>" + input + "</Project>");
@@ -178,10 +193,10 @@ public sealed class CiCacheKeysTests : IDisposable
         Assert.DoesNotContain("nuget-v1-", output.ToString());
     }
 
-    (string NuGet, string Build) Keys(string sdk = "10.0.404")
+    (string NuGet, string Build) Keys(string sdk = "10.0.404", string project = Project)
     {
         using var output = new StringWriter();
-        var code = Program.Run(["ci-cache-keys", "--repo", root, "--project", Project, "--sdk-version", sdk], output);
+        var code = Program.Run(["ci-cache-keys", "--repo", root, "--project", project, "--sdk-version", sdk], output);
         Assert.True(code == 0, output.ToString());
         using var json = JsonDocument.Parse(output.ToString());
         return (json.RootElement.GetProperty("nugetKey").GetString()!, json.RootElement.GetProperty("buildKey").GetString()!);

@@ -15,14 +15,15 @@ static class CiCacheKeysCommand
         """;
     static readonly HashSet<string> Excluded = new(StringComparer.OrdinalIgnoreCase)
         { ".git", "bin", "obj", "node_modules", "TestResults" };
-    static readonly HashSet<string> FileItems = new(StringComparer.Ordinal)
+    static readonly HashSet<string> FileItems = new(StringComparer.OrdinalIgnoreCase)
         { "Compile", "EmbeddedResource", "Content", "None", "AdditionalFiles", "Analyzer", "Resource", "Page", "ApplicationDefinition", "GlobalAnalyzerConfigFiles", "EditorConfigFiles" };
-    static readonly HashSet<string> FileProperties = new(StringComparer.Ordinal)
+    static readonly HashSet<string> FileProperties = new(StringComparer.OrdinalIgnoreCase)
         { "ApplicationManifest", "AssemblyOriginatorKeyFile", "ApplicationIcon", "CodeAnalysisRuleSet", "HintPath" };
     static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
         { ".cs", ".csproj", ".props", ".targets", ".json", ".config", ".xml", ".resx", ".xaml",
             ".razor", ".cshtml", ".txt", ".md", ".yml", ".yaml", ".rsp", ".manifest", ".ruleset" };
-    static readonly HashSet<string> InheritedNames = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+    static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    static readonly HashSet<string> InheritedNames = new(Paths)
         { "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props" };
     static readonly UTF8Encoding Utf8 = new(false, true);
 
@@ -56,7 +57,7 @@ static class CiCacheKeysCommand
     static object Compute(string directory, string project, string sdk)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
-        var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var files = new SortedDictionary<string, string>(Paths);
         void Walk(string folder)
         {
             if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0)
@@ -78,26 +79,26 @@ static class CiCacheKeysCommand
             var full = Path.GetFullPath(value.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar), folder);
             var relative = Relative(full);
             if (relative == ".." || relative.StartsWith("../", StringComparison.Ordinal)) throw new ArgumentException("external input");
-            return relative;
+            return files.TryGetValue(relative, out var existing) ? Relative(existing) : relative;
         }
         Walk(root);
         var selected = Resolve(root, project);
-        if (!selected.EndsWith(".csproj", StringComparison.Ordinal) || !files.ContainsKey(selected))
+        if (!selected.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || !files.ContainsKey(selected))
             throw new ArgumentException("missing project");
         var shared = files.Keys.Where(p => p.EndsWith(".props", StringComparison.OrdinalIgnoreCase)
             || p.EndsWith(".targets", StringComparison.OrdinalIgnoreCase)
             || Path.GetFileName(p).Equals("nuget.config", StringComparison.OrdinalIgnoreCase)
-            || Path.GetFileName(p) is "global.json" or "Directory.Build.rsp" or ".editorconfig").ToArray();
+            || new[] { "global.json", "Directory.Build.rsp", ".editorconfig" }.Contains(Path.GetFileName(p), Paths)).ToArray();
         var restore = files.Keys.Where(p => p.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)
-            || shared.Contains(p, StringComparer.Ordinal) || p == ".config/dotnet-tools.json"
-            || Path.GetFileName(p) == "packages.lock.json").ToArray();
+            || shared.Contains(p, StringComparer.Ordinal) || Paths.Equals(p, ".config/dotnet-tools.json")
+            || Paths.Equals(Path.GetFileName(p), "packages.lock.json")).ToArray();
         var digests = new Dictionary<string, string>(StringComparer.Ordinal);
         string Digest(string path)
         {
             if (digests.TryGetValue(path, out var cached)) return cached;
             var bytes = File.ReadAllBytes(files[path]);
             // Only declared text formats get checkout line-ending normalization.
-            if ((TextExtensions.Contains(Path.GetExtension(path)) || Path.GetFileName(path) == ".editorconfig")
+            if ((TextExtensions.Contains(Path.GetExtension(path)) || Paths.Equals(Path.GetFileName(path), ".editorconfig"))
                 && !bytes.Contains((byte)0))
             {
                 try { bytes = Utf8.GetBytes(Utf8.GetString(bytes).Replace("\r\n", "\n", StringComparison.Ordinal)); }
@@ -133,14 +134,14 @@ static class CiCacheKeysCommand
                     var name = element.Name.LocalName;
                     var includes = element.Attributes().Where(a => FileProperties.Contains(a.Name.LocalName)).Select(a => a.Value).ToList();
                     if (FileProperties.Contains(name)) includes.Add(element.Value.Trim());
-                    else if ((name == "ProjectReference" || FileItems.Contains(name)) && element.Attribute("Include") is { } include)
+                    else if ((name.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase) || FileItems.Contains(name)) && element.Attribute("Include") is { } include)
                         includes.Add(include.Value);
                     foreach (var value in includes.SelectMany(v => v.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)))
                     {
                         var input = Resolve(Path.GetDirectoryName(files[path])!, value);
-                        if (element.Name.LocalName == "ProjectReference")
+                        if (name.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (input.IndexOfAny(['*', '?']) >= 0 || !input.EndsWith(".csproj", StringComparison.Ordinal))
+                            if (input.IndexOfAny(['*', '?']) >= 0 || !input.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
                                 throw new ArgumentException("nonliteral project reference");
                             Visit(input);
                         }
