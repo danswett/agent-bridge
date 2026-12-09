@@ -641,7 +641,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             var parts = 0;
             foreach (var b in blocks.Where(b => Json.Str(b, "type") == "text" && (!raw || Json.Str(b, "text") is not null)))
             {
-                if (raw ? parts++ > 0 : sb.Length > 0) { sb.Append(raw ? ' ' : '\n'); }
+                if (raw ? parts++ > 0 : sb.Length > 0) { sb.Append(raw ? ' ' : '\n'); } // Raw joins match ClaudePrompts; display keeps line breaks.
                 sb.Append(Json.Str(b, "text"));
             }
             text = sb.ToString();

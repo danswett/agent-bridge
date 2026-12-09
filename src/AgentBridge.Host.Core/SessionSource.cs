@@ -527,7 +527,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // first, a reader saw it neither listed nor held, and a resume started a second CLI on its transcript.
                 replaced.UnionWith(gone.Where(live.Contains));
                 gone.RemoveAll(replaced.Contains);
-                // Admissions before row changes: readers and launch skip _pass, so an omitted live session already holds.
+                // Admissions before row changes: roster readers and launch skip _pass, so an omitted live session already holds.
                 var listed = _entries.Keys.Except(gone).ToHashSet(StringComparer.Ordinal);
                 var slots = MaxSessions - listed.Count;
                 var admitted = new List<DiscoveredSession>();
