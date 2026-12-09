@@ -68,7 +68,7 @@ static class RedMinutesCommand
                 throw new ArgumentException("--hours must be positive and within the clock range.");
             Action? saveCache = null;
             using var snapshot = JsonDocument.Parse(online
-                ? ReadRuns(repository!, hours, now, options.GetValueOrDefault("--cache-file") ??
+                ? ReadRuns(repository!, options.GetValueOrDefault("--cache-file") ??
                     Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read ?? ((path, etag) => GhCli.Instance.RestHeaders(path, etag, TimeSpan.FromSeconds(30))), out saveCache)
                 : File.ReadAllText(Need("--runs-file")));
             var root = snapshot.RootElement;
@@ -166,7 +166,7 @@ static class RedMinutesCommand
 
     sealed record Cached(string? etag, string body);
 
-    static string ReadRuns(string repository, int hours, DateTimeOffset now, string cacheFile, Func<string, string?, string> read, out Action saveCache)
+    static string ReadRuns(string repository, string cacheFile, Func<string, string?, string> read, out Action saveCache)
     {
         var cache = File.Exists(cacheFile)
             ? JsonSerializer.Deserialize<Dictionary<string, Cached>>(File.ReadAllText(cacheFile)) ??
@@ -206,8 +206,7 @@ static class RedMinutesCommand
             if (total != expectedTotal || got.Length > 100 || runs.Count > total ||
                 (got.Length < 100 && runs.Count < total))
                 throw new InvalidOperationException("Run pagination is incomplete or inconsistent.");
-            if (runs.Count == total || got.Any(r => Text(r, "conclusion") == "success" &&
-                r.TryGetProperty("updated_at", out var at) && Clock(at) < now.AddHours(-hours)))
+            if (runs.Count == total)
             {
                 saveCache = () => File.WriteAllText(cacheFile, JsonSerializer.Serialize(cache));
                 return JsonSerializer.Serialize(runs);

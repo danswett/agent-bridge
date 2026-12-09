@@ -47,7 +47,7 @@ public class RedMinutesCommandTests
         JsonSerializer.Serialize(new { total_count = total ?? runs.Length, workflow_runs = runs });
 
     [Fact]
-    public void Repository_pages_are_cached_conditionally_until_a_pre_window_success()
+    public void Repository_pages_are_cached_conditionally_despite_a_pre_window_success()
     {
         var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
         try
@@ -64,9 +64,9 @@ public class RedMinutesCommandTests
                     return "HTTP/2 304 Not Modified\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n";
                 }
                 Assert.Contains("ci.yml/runs?branch=main&event=push&per_page=100&page=", path);
-                return second ? Page([Run("success", "2026-11-08T07:00:00Z")], "\"p2\"", 101) :
+                return second ? Page([Run("failure", "2026-11-09T07:00:00Z")], "\"p2\"", 101) :
                     Page(Enumerable.Repeat(Run("cancelled", "2026-11-09T07:30:00Z"), 99)
-                        .Prepend(Run("failure", "2026-11-09T07:00:00Z")).ToArray(), total: 101);
+                        .Prepend(Run("success", "2026-11-08T07:00:00Z")).ToArray(), total: 101);
             }
             using var first = new StringWriter();
             Assert.Equal(0, RedMinutesCommand.Run(args, first, Read));
@@ -140,20 +140,22 @@ public class RedMinutesCommandTests
     }
 
     [Theory]
-    [InlineData(100, 1)]
-    [InlineData(600, 6)]
-    [InlineData(1000, 1)]
-    public void Complete_history_or_a_pre_window_success_stops_without_an_extra_read(int total, int expectedCalls)
+    [InlineData(100, 1, 0)]
+    [InlineData(600, 6, 0)]
+    [InlineData(1000, 6, 2)]
+    public void Pre_window_success_only_stops_when_history_is_complete(int total, int expectedCalls, int expectedExit)
     {
         var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
         try
         {
             using var output = new StringWriter();
             var calls = 0;
-            Assert.Equal(0, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--cache-file", cache],
+            Assert.Equal(expectedExit, RedMinutesCommand.Run(["--repository", "owner/repo", "--now", Now, "--cache-file", cache],
                 output, (_, _) => { calls++; return Page(Enumerable.Repeat(Run("failure", Now), 99)
-                    .Prepend(Run("success", total == 1000 ? "2026-11-08T07:00:00Z" : Now)).ToArray(), total: total); }));
+                    .Prepend(Run("success", "2026-11-08T07:00:00Z")).ToArray(), total: total); }));
             Assert.Equal(expectedCalls, calls);
+            Assert.Equal(expectedExit == 0, File.Exists(cache));
+            if (expectedExit != 0) Assert.DoesNotContain("red_minutes", output.ToString());
         }
         finally { File.Delete(cache); }
     }
@@ -209,7 +211,7 @@ public class RedMinutesCommandTests
     }
 
     [Fact]
-    public void Full_pages_without_a_window_boundary_fail_at_the_acquisition_limit()
+    public void Full_pages_without_complete_history_fail_at_the_acquisition_limit()
     {
         var cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
         var calls = 0;
