@@ -972,3 +972,14 @@ The messaging cut-over (#728), the audit log (#1401), script credentials (#1402,
 pairing of non-person clients (S6), roster v2 and `hostSign` (#1776) and the client protocol as a
 whole (#1406, `docs/design/client-protocol.md`). This note must fit that frame: the registry is a
 few ordinary frames and two ordinary ops, with the same auth for every caller.
+
+## Native roster projection lifecycle
+
+The [native local roster projection](#native-local-roster-projection) shares one
+scheduled loop across concurrent starts. Shutdown closes cycle admission, cancels
+the loop and waits for admitted cycle cleanup before releasing cancellation state;
+repeated shutdown calls share that completion. Starts and cycles after shutdown
+are logged as refused without creating another wake source or read.
+An uncooperative roster reader is still abandoned at the cancellable wait, not
+joined during shutdown or retried while pending. This does not activate the job
+or retire any installed task.
