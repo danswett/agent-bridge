@@ -20,7 +20,7 @@ says how to regenerate them.
 | Rule | Why |
 |---|---|
 | Through the relay only (a Noise channel); never on the machine's own pipe | The pipe is where agents, the MCP server and the Home Assistant connector are. The app beside the host updates its machine from Settings |
-| Only a device the relay lists as `pwa` or `app` (a person's phone, browser or Windows app) | Another machine's host is where agents act. As for folder-trust answers, the kind is what a device says it is: something holding the account's token could claim `pwa`, and all it could then do is install the machine's own release once no session there has been busy for two minutes. Update now (#1159, design below) adds a signed press and #801's restart cap, since it does not wait |
+| Only a device the relay lists as `pwa` or `app` (a person's phone, browser or Windows app) | Another machine's host is where agents act. As for folder-trust answers, the kind is what a device says it is: something holding the account's token could claim `pwa`, and all it could then do is install the machine's own release, at once, and only one newer than the one installed (owner, Dec 9, #6362: updates never wait for sessions or questions, which are re-attached after). Update now (#1159, design below) adds a signed press and #801's restart cap, as it was built when Install still waited |
 | Nothing on a read-only machine (`delivery.readOnly`, or agent-ha-bridge running for this user, G5) | hello offers no `update`, and every `update.*` is refused, reads included, as #112 withdrew Home Assistant's Install there. A machine that becomes read-only after a press was accepted lets go of presses still waiting, and its app, which reads the host's `readOnly` again just before stopping it, refuses an install it took before |
 | Not while another profile's app or host runs from the same installation | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before it stops the host |
 | Not when the app is not running, or cannot update (a build folder rather than an installed copy) | Nothing would carry it out |
@@ -35,8 +35,8 @@ a question to be answered". Both go only inside the update window, 02:00-05:00 P
 outside it `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A press (Restart to update,
 Install, Update now) is never held by the window.
 Being asked stands in for that switch, for that release: an asked install goes ahead with the
-switch off. However long ago the release was found, it waits until no session there has been busy
-for two minutes; nobody at the machine was warned, so a busy session always holds it.
+switch off. It goes at once, over turns running and questions waiting, which are re-attached after
+the update (owner, Dec 9, #6362; #6504, #6496); only a snapshot of its sessions still being read holds it.
 
 An app from before #516 still installs by itself, and goes ahead six hours after it found the
 release whatever the sessions are doing. Its update state can't be told from a newer app's (it
@@ -114,7 +114,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `checkSource` | string? | `cdn` or `github` for that successful check, including a shared cached list; unknown/older hosts omit it. A failed check does not replace it |
 | `gitHubRemaining` | int? | Last directly observed GitHub API remaining quota, including 0 on a refusal; absent when unknown, never inferred from a relay |
 | `gitHubQuotaAt` | time? | When that quota header was observed directly. Relay/shared-cache reads and replies without a usable quota header never renew it. Quota is historical, not a promise of current network allowance; old readers ignore these optional fields |
-| `phase` | `idle` `checking` `downloading` `waiting` `installing` | `waiting`: a release is downloaded and will install, because a device asked, once the host is idle; for an Update now (`requestNow`), at the next quiet moment within its 15 minutes, after any usage-check hold (`waitingCode` `usage-check`, which ends `refused` with code `usage-check` after 11 minutes), else `last` says `refused` with code `expired` ([The confirmation](#the-confirmation)). One downloaded and waiting for the person at the machine is `idle`, with `available` set |
+| `phase` | `idle` `checking` `downloading` `waiting` `installing` | `waiting`: a release is downloaded and will install, because a device asked, at once (#6496); for an Update now (`requestNow`), at the next quiet moment within its 15 minutes, after any usage-check hold (`waitingCode` `usage-check`, which ends `refused` with code `usage-check` after 11 minutes), else `last` says `refused` with code `expired` ([The confirmation](#the-confirmation)). One downloaded and waiting for the person at the machine is `idle`, with `available` set |
 | `progress` | int? | 0–100 while downloading |
 | `waiting` | string? | While waiting: for what (a session busy, another profile running). Also, in any phase, once a release has waited more than six hours (held by the machine, or downloaded and not restarted into): "Needs you: the update to X has waited since T because Y" (#800, a reminder; nothing installs because of it) |
 | `request` | string? | The press being carried out now, if one is |
@@ -232,8 +232,8 @@ action reads a body past 2048, so the same body signed for another action is ref
 
 **Why.** The owner, 2026-11-07 10:33 PT: *"I need a way to force updates to happen from my
 phone. When machines are really active they can't find a gap in turns to update, and I want to
-be able to accept the temporary downtime of an update."* An Install from a device waits until no
-session has been busy for two minutes; on a machine agents keep busy (the coordinator VMs) that
+be able to accept the temporary downtime of an update."* An Install from a device then waited until no
+session had been busy for two minutes; on a machine agents keep busy (the coordinator VMs) that
 never comes, and the machine stays behind (#819). The owner's decisions on #1159: ask for
 confirmation **only** when a session there is mid-turn or has a question waiting (a quiet
 machine updates on one press, as Install does today); it is next in priority; and it stays one
@@ -241,7 +241,7 @@ update path with #819 (fleet convergence) and #801 (remote host management).
 
 **What it is.** Install, without the app's wait for a quiet machine. It skips:
 
-* the two-minute idle wait (`AutoUpdater.IdleFor`) a device's Install waits for, however long;
+* the two-minute idle wait a device's Install then waited for, however long (removed Dec 9, #6496);
 * Install between turns' six-hour backstop, which skips while a question waits;
 * the "Restart to update now?" dialog at the machine: nobody is there, and the phone's
   confirmation stands in for it.
@@ -725,9 +725,9 @@ to the device that sent it, not to an approved person (as for `manage.*`).
 | | Install today | Update now |
 |---|---|---|
 | Needs | The account's token, claiming `pwa` | The same, plus signing each press with a key it connected (it can make one); `permissions.remoteManage` on |
-| What it can make happen | The machine installs the newest release from **its own feed**, once no session has been busy for two minutes: what the app offers anyway | The same release, **now**: the bridge restarts over running turns and waiting questions, for about a minute |
+| What it can make happen | The machine installs the newest release from **its own feed**, at once, over running turns and waiting questions (#6504): what the app offers anyway | The same release, **now**: the bridge restarts over running turns and waiting questions, for about a minute |
 | What it can't | Pick the release or the feed, downgrade, type anything, read anything new | The same; and it can't skip the lease, so it can't cut a delivery or have an answer typed twice; it can't approve a tool call (the hook never does); it can't replay a press, even across the host's restart (the host's durable record); and a press can't go off later than 15 minutes after it was signed |
-| How often | 3 presses a device in 10 minutes; no restart cap (it waits for quiet) | 3 a device in 10 minutes; at most **1 committed restart a machine in 6 hours of its own**, then slots of the **2 in 6 hours** shared with `manage.restart`, all spent only at the commit |
+| How often | 3 presses a device in 10 minutes; no restart cap (it restarts only into a newer release) | 3 a device in 10 minutes; at most **1 committed restart a machine in 6 hours of its own**, then slots of the **2 in 6 hours** shared with `manage.restart`, all spent only at the commit |
 | Who sees it | `last` on every device | `last`, the owner's other devices' quiet notice naming the device, and the app's log |
 
 So the new exposure is availability: at most three bridge restarts a machine every six hours
@@ -905,7 +905,7 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    cancelling no sign-in"; "a committed update departure
    refuses new deliveries until the host exits".
 2. **App.** `AutoUpdater` takes a `now` ask: refuses another profile or a build folder at once,
-   downloads and checks, holds the probes, skips `IdleFor` and the backstop (using the settled
+   downloads and checks, holds the probes, skips the backstop (using the settled
    gap only while waiting for a quiet moment), leaves through the departure op, and reports
    `last` with its code, and `waitingCode` while it waits, through `host.update.report`. It reports that it
    can carry Update now. Tests: "an Update now ask installs without waiting for the machine to be

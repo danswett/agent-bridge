@@ -1,6 +1,6 @@
 // A machine's updates, seen and asked for from this device (#51, docs/protocol/v1-update.md).
 // The Windows app on that machine does the work, as it does its automatic updates: it finds the
-// release, downloads it, waits until no session there is busy (or six hours), then stops the
+// release, downloads it, then stops the
 // host and restarts both on the new release. Its host carries what the app reports here, and a
 // press of Check or Install there. A machine that is read-only offers none of this. Mirrors
 // src/AgentBridge.Protocol/Update.cs. The words and state are pure, and tested in Node.

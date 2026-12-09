@@ -13,7 +13,7 @@ namespace AgentBridge.App.Core;
 //   word.
 // * Install between turns (for a machine agents use): by itself, at the first moment no session
 //   here has a turn running or a question waiting, over a snapshot settled for SettleFor (not
-//   IdleFor's two minutes, which a machine of busy agents never reaches). A machine that never
+//   two minutes idle, which a machine of busy agents never reaches). A machine that never
 //   goes quiet installs anyway after WaitAtMost (and ReturnGrace after the machine last stopped
 //   refusing), over a turn running, but never while a question waits or whether one does cannot
 //   be told: the update stops the host, and the question must not be stranded (Product's rule).
@@ -37,9 +37,9 @@ namespace AgentBridge.App.Core;
 //   doing, since the app has warned the person first when a session here has a turn running or a
 //   question waiting (WaitingOnYou): a question the host was carrying may then have to be answered
 //   at the machine.
-// * Install, pressed on another of the person's devices (Ask, below): once this machine's host has
-//   been idle for IdleFor, however long that takes. Nobody at the machine was warned, so a busy
-//   session always holds it.
+// * Install, pressed on another of the person's devices (Ask, below): at once, whatever the
+//   sessions are doing (owner, Dec 9, #6362): sessions and questions are re-attached after the
+//   update, so neither a turn running, a question waiting nor a wait for idle holds it (#6504, #6496).
 //
 // A read-only host (delivery.readOnly) and one beside a running agent-ha-bridge (G5) update too:
 // those rules guard what other devices may do to this machine (the Home Assistant connector's
@@ -54,15 +54,15 @@ namespace AgentBridge.App.Core;
 // Asked (#51, docs/protocol/v1-update.md): another of the person's devices pressed Check or
 // Install for this machine, and the host carried it here (UpdateReporter). A check is made at
 // once. An install is checked first against the same refusals (another profile running from this
-// installation, the host gone), then the latest release is found, downloaded and installed once
-// the host has been idle for IdleFor. Being asked stands in for "Download updates automatically"
+// installation, the host gone), then the latest release is found, downloaded and installed at
+// once. Being asked stands in for "Download updates automatically"
 // being on, for that release. How it ended (State.Last) is kept in the preferences, so an update
 // that restarts the app is still reported, by the new version, with the press it answers.
 //
 // Update now (#1159, docs/protocol/v1-update.md, Going): an Install whose press the host verified
 // as signed by the person, carrying what they confirmed it may go over. It is refused at once as an
 // Install is, then found, downloaded and checked; it waits for a Codex usage check to end
-// (usage-check, at most UsageCheckAtMost), but never for IdleFor or the backstop; then the host is
+// (usage-check, at most UsageCheckAtMost), but never for the backstop; then the host is
 // asked to leave (host.update.depart), which takes #805's quiet lease and compares what is busy with
 // the confirmation. Sent back by it, the download is kept and the press waits for the next quiet
 // moment (SettleFor). It lives 15 minutes from its signature, then is dropped expired, the release
@@ -91,11 +91,6 @@ public sealed class AutoUpdater
         var back = Returned;
         Remember(UpdateOutcome.Failed, result.Reason, back?.To, back?.Request, step: "host-start", from: back?.From);
     }
-    // How long the host must have been idle, seen at every tick and every session change, before
-    // an Install pressed on another device goes ahead: long past the moment a snapshot is replaced
-    // (sessions.subscribe again after a gap), whose upserts arrive within seconds even if an
-    // earlier sessions.synced closed it early.
-    public static readonly TimeSpan IdleFor = TimeSpan.FromMinutes(2);
     // Set to Install between turns: how long no session here may have a turn running or a
     // question waiting, over a whole snapshot, before the update installs. Only for the snapshot
     // to settle (a reconnect's upserts arrive within seconds of its sessions.synced).
@@ -364,7 +359,7 @@ public sealed class AutoUpdater
                 nowCode = requestNow ? nowWaiting : null;
             }
             var now = fileWait is not null ? UpdatePhase.Waiting : installing ? UpdatePhase.Installing : updater.Phase;
-            // A release downloaded that will install because a device asked, once the host is idle,
+            // A release downloaded that will install because a device asked, at once,
             // or because this machine installs between turns. One downloaded and waiting for
             // Restart to update is plain Idle with it Available: a device's Install is then what
             // installs it.
@@ -438,11 +433,8 @@ public sealed class AutoUpdater
 
     string Busyness()
     {
-        if (installRequest is not null || !BetweenTurns)
-        {
-            return Idle ? $"no session has been busy for {IdleFor.TotalMinutes:0} minutes yet"
-                : "a session on this machine has a turn running or a question waiting";
-        }
+        // A device's Install waits on nothing its sessions do (#6504, #6496): only its download and check.
+        if (installRequest is not null || !BetweenTurns) { return "another device asked for it; it installs as soon as it is ready here"; }
         // Install between turns: the update window, the gap settling, or the backstop's time.
         var now = time.GetUtcNow();
         if (!InUpdateWindow(now)) { return Window.Held ? "updates are held on this machine; it waits for your press" : $"it waits for the update window {Window.Label}"; }
@@ -515,8 +507,8 @@ public sealed class AutoUpdater
         if (Ready is not null)
         {
             // A device's Install held past it by a usage probe on the host (#238) says so, not the
-            // sessions it no longer waits for.
-            if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
+            // sessions, which never hold it (#6504).
+            if (Asked(UpdateAskKind.Install) is not null) { return lastProbe; }
             // Install between turns: only the backstop held by a question (or not knowing) keeps
             // it; until then it installs at the first gap, or at ForcedAt.
             if (BetweenTurns) { return now >= ForcedAt(now) && InUpdateWindow(now) ? BackstopHeld() : null; }
@@ -682,10 +674,6 @@ public sealed class AutoUpdater
     // an update here restarts only this one.
     public bool Idle => host.Sessions.Complete && !host.Sessions.Unsure && !host.Sessions.All.Any(Busy);
 
-    // Idle now and for IdleFor without a break, over a whole snapshot. However long a session stays
-    // busy, a device's Install waits for it: before #516 it went ahead after six hours anyway.
-    bool Due(DateTimeOffset now) => IdleSince(now, IdleFor);
-
     bool IdleSince(DateTimeOffset now, TimeSpan span)
     {
         if (!Idle) { idleSince = null; }
@@ -694,16 +682,15 @@ public sealed class AutoUpdater
     }
 
     // Why the update goes ahead now, or null while it waits: an Update now at once, or at the next
-    // quiet moment once the host sent it back; an Install a device pressed, once the
-    // host has been idle for IdleFor; or, unasked and set to Install between turns, a gap settled
+    // quiet moment once the host sent it back; an Install a device pressed, at once; or, unasked and set to Install between turns, a gap settled
     // for SettleFor, else the backstop at ForcedAt with no question waiting (BackstopHeld).
     string? GoAhead(bool asked, DateTimeOffset now)
     {
         if (Pending is null) { return null; }
-        // An Update now goes at once, skipping IdleFor and the backstop: the person confirmed what
+        // An Update now goes at once, skipping the backstop: the person confirmed what
         // it goes over, and the host compares that with what is busy when it acts. Sent back to
         // wait by the host, it goes at the next quiet moment: no turn running and no question
-        // waiting over a whole snapshot, settled for SettleFor, never IdleFor or a backstop.
+        // waiting over a whole snapshot, settled for SettleFor, never a backstop.
         if (NowPress)
         {
             if (!nowWaitsForQuiet) { return "Update now was pressed on another device"; }
@@ -711,10 +698,11 @@ public sealed class AutoUpdater
             if (idleSince is not null) { Arm(now); }
             return null;
         }
-        // A device's Install keeps its own rule whatever the mode: nobody at the machine was warned,
-        // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
+        // A device's Install goes at once whatever the mode (owner, Dec 9, #6362): it never waits for
+        // sessions or questions, which are re-attached after the update (#6504, #6496). Only a
+        // snapshot still being read holds it, as SessionsUnread says, in the last look too.
         // Install between turns governs only what installs unasked.
-        if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
+        if (asked) { return host.Sessions.Complete ? "another device asked for it" : null; }
         if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
         if (now >= ForcedAt(now) && BackstopHeld() is null) { return $"it installs between turns and has waited {WaitAtMost.TotalHours:0} hours with a turn always running"; }
@@ -925,7 +913,8 @@ public sealed class AutoUpdater
             // is downloaded and offered, rather than held silently (#800).
             if (why is not null && Chosen(why) && Asked(UpdateAskKind.Check) is null) { Refused(why); idleSince = null; Changed(); return; }
             var now = time.GetUtcNow();
-            Due(now);
+            // Seen at every tick: a busy moment between them restarts a gap.
+            IdleSince(now, SettleFor);
             // Held off by the feed's rate limit: due at the hold's end, however recently a press was
             // answered with it, and the hold over then (rateLimited still doubles the next one);
             // otherwise every CheckEvery.
@@ -955,7 +944,7 @@ public sealed class AutoUpdater
                 Changed();
             }
             // A connected host whose sessions are still not read in full holds a device's Install
-            // (Due) as the machine's refusal, told as one, though the press stays queued (#800).
+            // as the machine's refusal, told as one, though the press stays queued (#800).
             // Not an Update now: the host compares what is busy with the confirmation when it acts,
             // and a machine it can't read sends the press back to wait (unknown).
             if (why is null && asked && !NowPress && Pending is not null && !host.Sessions.Complete) { why = SessionsUnread; }
