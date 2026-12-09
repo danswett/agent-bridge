@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
-import { runGate, validateManifest, validateVm, childEnvironment, sessionReachedClient } from './gate.mjs';
+import { bounded, runGate, validateManifest, validateVm, childEnvironment, sessionReachedClient } from './gate.mjs';
 import { assertAbsent, assertRegistryClean, assertShortcutsClean, downloadInstaller, observeSession,
   runUninstallers, startChild, startSession, waitForHost, windowsSteps } from './windows.mjs';
 
@@ -107,12 +107,18 @@ test('redirected Desktop and Start Menu root shortcuts both fail cleanup', async
   await assert.rejects(assertShortcutsClean(menu, query, async () => [], {}), /shortcut-folder-unreadable/);
 });
 
-test('session observation keeps the interactive CLI alive until the relay sees its marker', async () => {
+test('session observation keeps the CLI alive until both its relay marker and hook spool arrive', async () => {
   const calls = [], agent = { finished: false, done: Promise.resolve(0), stop: async () => calls.push('stop') };
   await observeSession(agent, { listAll: async () => {
-    calls.push('observed'); return { sessions: [{ agent: 'copilot', activity: { response: 'nonce' } }] };
-  } }, 'nonce', new AbortController().signal);
-  assert.deepEqual(calls, ['observed', 'stop']);
+    calls.push('observed'); return { sessions: [{ agent: 'copilot', activity: { userMessage: 'nonce' } }] };
+  } }, 'nonce', new AbortController().signal, async () => {
+    calls.push('hook'); return calls.filter((c) => c === 'hook').length === 2;
+  });
+  assert.deepEqual(calls, ['observed', 'hook', 'observed', 'hook', 'stop']);
+  let time = 0;
+  await assert.rejects(bounded((s) => observeSession(agent, { listAll: async () => ({ sessions: [
+    { agent: 'copilot', activity: { userMessage: 'nonce' } }] }) }, 'nonce', s, async () => false,
+  { now: () => time += 60001 }), AbortSignal.timeout(1000)), /real-session-hook-not-observed/);
   await assert.rejects(observeSession({ finished: true }, {}, 'nonce', new AbortController().signal), /agent-failed/);
   await assert.rejects(observeSession(agent, { listAll: async () => {
     agent.finished = true; return { sessions: [{ agent: 'copilot', activity: { response: 'nonce' } }] };
@@ -120,6 +126,11 @@ test('session observation keeps the interactive CLI alive until the relay sees i
 });
 
 test('a stalled product uninstaller still gives the CLI its own bounded attempt', async () => {
+  let time = 0;
+  const slices = [], signal = new AbortController().signal, action = async () => { time += 10; };
+  await runUninstallers([action, action, action], signal, 90, {
+    now: () => time, timeout: (ms) => { slices.push(ms); return signal; } });
+  assert.deepEqual(slices, [30, 40, 70]);
   const calls = [], f = fixture();
   f.actions.uninstall = (signal, budget) => runUninstallers([
     () => new Promise(() => {}), async (s) => { s.throwIfAborted(); calls.push('cli'); },
@@ -174,26 +185,42 @@ test('exited children never reuse stale PIDs and inherited pipes fail cleanup wi
 });
 
 test('cancellation stops owned trees and uninstall waits for the CLI before any product command', async () => {
+  assert.throws(() => startSession('fake-copilot', 'nonce', { spawnProcess: () => assert.fail('unapproved launch') }),
+    /explicit-copilot-permissions-required/);
   for (const abort of [true, false]) {
     const children = new Set(), fake = new EventEmitter(), calls = [], controller = new AbortController();
     fake.pid = 43; fake.exitCode = null; fake.unref = () => fake.emit('close', 1);
-    const child = startSession('fake-copilot', 'nonce', { children, signal: controller.signal,
+    const child = startSession('fake-copilot', 'nonce', { children, signal: controller.signal, permissions: 'allow-all',
       spawnProcess: (_file, args, options) => {
-        assert.deepEqual(args, ['-i', 'Reply with exactly nonce. Do not use any tools.', '--no-ask-user']);
+        assert.deepEqual(args, ['-i', 'Reply with exactly nonce. Do not use any tools.', '--no-ask-user', '--allow-all']);
         assert.equal(options.stdio[0], 'inherit'); return fake;
       },
       killTree: async () => { calls.push('stopping'); await new Promise(setImmediate); calls.push('stopped'); } });
     assert.equal(typeof child.stop, 'function');
     if (abort) { controller.abort(); await child.closed; }
     else {
-      await assert.rejects(windowsSteps({}, { children, spawnProcess: () => {
+      await assert.rejects(windowsSteps({}, { children, existsPath: async () => false, spawnProcess: () => {
         calls.push('product-command');
         const command = new EventEmitter();
         queueMicrotask(() => { command.emit('error', new Error('fake-query')); command.emit('close', 1); });
         return command;
-      } }).uninstall(controller.signal), /fake-query/);
+      } }).uninstall(controller.signal), /uninstall-incomplete/);
     }
     assert.deepEqual(calls, abort ? ['stopping', 'stopped'] : ['stopping', 'stopped', 'product-command']);
+  }
+});
+
+test('failed or stalled owned shutdown still attempts both uninstallers', async () => {
+  for (const hung of [false, true]) {
+    const calls = [], children = new Set([{ stop: () => hung ? new Promise(() => {}) : Promise.reject(new Error('shutdown')) }]);
+    const actions = windowsSteps({}, { children, existsPath: async () => true, spawnProcess: (file) => {
+      calls.push(file);
+      const fake = new EventEmitter(); queueMicrotask(() => fake.emit('close', 1)); return fake;
+    } });
+    await assert.rejects(actions.hook(new AbortController().signal), /command-failed/);
+    calls.length = 0;
+    await assert.rejects(bounded((s) => actions.uninstall(s, 90), AbortSignal.timeout(1000)), /uninstall-incomplete/);
+    assert.deepEqual(calls, [path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridgeApp', 'Update.exe'), 'winget.exe']);
   }
 });
 

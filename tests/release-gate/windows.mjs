@@ -91,7 +91,8 @@ export function startChild(file, args, { signal, env, cwd, children, capture = t
 }
 
 export function startSession(file, marker, options) {
-  return startChild(file, ['-i', `Reply with exactly ${marker}. Do not use any tools.`, '--no-ask-user'],
+  if (options.permissions !== 'allow-all') { throw new Error('explicit-copilot-permissions-required'); }
+  return startChild(file, ['-i', `Reply with exactly ${marker}. Do not use any tools.`, '--no-ask-user', '--allow-all'],
     { ...options, interactive: true });
 }
 
@@ -157,29 +158,36 @@ export async function assertShortcutsClean(menu, query, list = readdir, source =
   }
 }
 
-export async function observeSession(agent, client, marker, signal) {
+export async function observeSession(agent, client, marker, signal, hookObserved, { now = () => performance.now() } = {}) {
+  let observedAt;
   while (true) {
     signal.throwIfAborted();
     if (agent.finished) { throw new Error('agent-failed'); }
     const { sessions } = await client.listAll();
     if (agent.finished) { throw new Error('agent-failed'); }
     if (sessionReachedClient(sessions, marker)) {
-      await bounded((s) => agent.stop(s), AbortSignal.any([signal, AbortSignal.timeout(1000)])); return;
+      observedAt ??= now();
+      if (await hookObserved()) {
+        await bounded((s) => agent.stop(s), AbortSignal.any([signal, AbortSignal.timeout(1000)])); return;
+      }
     }
+    if (observedAt !== undefined && now() - observedAt >= 60000) { throw new Error('real-session-hook-not-observed'); }
     await delay(200, null, { signal });
   }
 }
 
-export async function runUninstallers(actions, signal, budgetMs = 30000) {
+export async function runUninstallers(actions, signal, budgetMs = 30000,
+  { now = () => performance.now(), timeout = AbortSignal.timeout } = {}) {
+  const started = now();
   let failed = false;
-  for (const action of actions) {
-    const part = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.floor(budgetMs / actions.length)))]);
+  for (const [index, action] of actions.entries()) {
+    const part = AbortSignal.any([signal, timeout(Math.max(1, Math.floor((budgetMs - now() + started) / (actions.length - index))))]);
     try { await bounded(action, part); } catch { failed = true; }
   }
   if (failed) { throw new Error('uninstall-incomplete'); }
 }
 
-export function windowsSteps(options, { children = new Set(), spawnProcess = spawn } = {}) {
+export function windowsSteps(options, { children = new Set(), spawnProcess = spawn, existsPath = exists } = {}) {
   let scratch, env, host, setup, download, cliAttempted = false, client, relay, channels;
   const base = childEnvironment(process.env);
   const install = path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridgeApp');
@@ -329,27 +337,29 @@ export function windowsSteps(options, { children = new Set(), spawnProcess = spa
       client = new HostClient(channel);
       await client.hello();
       const marker = `release-gate-${randomUUID()}`;
-      const agent = startSession(cli, marker, { signal, cwd: scratch, children, spawnProcess,
+      const agent = startSession(cli, marker, { signal, cwd: scratch, children, spawnProcess, permissions: options['--copilot-permissions'],
         env: childEnvironment({ ...env, RELEASE_GATE_COPILOT_TOKEN: process.env.RELEASE_GATE_COPILOT_TOKEN }, true) });
       agent.stdout.resume();
       await observeSession(agent, { listAll: () => {
         if (exited()) { throw new Error('host-or-relay-exited'); }
         return client.listAll();
-      } }, marker, signal);
-      const log = await readFile(path.join(env.AGENT_BRIDGE_PROFILE_ROOT, 'default', 'runtime', 'agent-bridge-hook.log'), 'utf8');
-      if (!log.split(/\r?\n/).filter(Boolean).map(JSON.parse).some((r) => r.agent === 'copilot' && r.path === 'spool')) {
-        throw new Error('real-session-hook-not-observed');
-      }
+      } }, marker, signal, async () => {
+        let log;
+        try { log = await readFile(path.join(env.AGENT_BRIDGE_PROFILE_ROOT, 'default', 'runtime', 'agent-bridge-hook.log'), 'utf8'); }
+        catch (e) { if (e.code === 'ENOENT') { return false; } throw e; }
+        return log.split(/\r?\n/).slice(0, -1).filter(Boolean).map(JSON.parse).some((r) => r.agent === 'copilot' && r.path === 'spool');
+      });
     },
     async uninstall(signal, budgetMs = 30000) {
       const started = performance.now();
       client?.close(); channels?.failAll(new Error('finished')); relay?.close();
-      await Promise.all([...children].map((p) => p.stop(signal)));
-      await stopProduct(signal);
       const update = path.join(install, 'Update.exe');
       await runUninstallers([async (s) => {
-        if (await exists(update)) { await command(update, ['--uninstall', '--silent'], s, { capture: false }); }
-        else if (await exists(install)) { throw new Error('uninstall-incomplete'); }
+        await Promise.all([...children].map((p) => p.stop(s)));
+        await stopProduct(s);
+      }, async (s) => {
+        if (await existsPath(update)) { await command(update, ['--uninstall', '--silent'], s, { capture: false }); }
+        else if (await existsPath(install)) { throw new Error('uninstall-incomplete'); }
       }, async (s) => {
         if (cliAttempted) { await command('winget.exe', ['uninstall', '--id', 'GitHub.Copilot', '--exact',
           '--source', 'winget', '--scope', 'user', '--silent', '--disable-interactivity', '--accept-source-agreements'], s); }

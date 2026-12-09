@@ -113,15 +113,15 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   try {
     const args = process.argv.slice(2), options = {};
     if (args.length === 1 && args[0] === '--help') {
-      console.log('Disposable Azure Windows VM only: --manifest <download-page beta-release.json HTTPS URL> --vm-id <VM id> --relay-dll <absolute accept-relay.dll> --out <new absolute directory>. See README.md; never run on a live machine.');
+      console.log('Disposable Azure Windows VM only: --manifest <download-page beta-release.json HTTPS URL> --vm-id <VM id> --relay-dll <absolute accept-relay.dll> --out <new absolute directory> --copilot-permissions allow-all. See README.md; never run on a live machine.');
       process.exit(0);
     }
     for (let i = 0; i < args.length; i += 2) {
-      if (!['--manifest', '--vm-id', '--relay-dll', '--out'].includes(args[i]) ||
+      if (!['--manifest', '--vm-id', '--relay-dll', '--out', '--copilot-permissions'].includes(args[i]) ||
           !args[i + 1] || options[args[i]]) { throw new Error('arguments'); }
       options[args[i]] = args[i + 1];
     }
-    if (Object.keys(options).length !== 4 || !path.isAbsolute(options['--out']) ||
+    if (Object.keys(options).length !== 5 || options['--copilot-permissions'] !== 'allow-all' || !path.isAbsolute(options['--out']) ||
         !path.isAbsolute(options['--relay-dll'])) { throw new Error('arguments'); }
     const url = new URL(options['--manifest']);
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
@@ -133,7 +133,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.log(JSON.stringify(result));
     process.exitCode = result.result === 'PASS' ? 0 : 1;
   } catch {
-    console.error('release-gate: invalid arguments or evidence write failed. Use --manifest <download-page beta-release.json HTTPS URL> --vm-id <disposable Azure VM id> --relay-dll <absolute accept-relay.dll> --out <new absolute directory>.');
+    console.error('release-gate: invalid arguments or evidence write failed. Use --manifest <download-page beta-release.json HTTPS URL> --vm-id <disposable Azure VM id> --relay-dll <absolute accept-relay.dll> --out <new absolute directory> --copilot-permissions allow-all.');
     process.exitCode = 2;
   }
 }
