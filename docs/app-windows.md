@@ -984,6 +984,9 @@ controls consume that same contract; this extraction does not disable or remove 
     in preferences and retries on a later tick without a new press or failure backoff.
     HTTP timeouts remain reported failures, not internal cancellations.
     Signed presses retain their original expiry and every install rechecks the existing gates.
+    If an install was interrupted after a committed signed departure, its consumed departure is
+    never sent again: recovery waits for the ordinary idle-install checks, without extending the
+    signed lifetime or interrupting newly busy sessions.
     After Restart to update is chosen, another profile running from
     the installation is looked for again, since the dialog may have stayed open a while. One
     install at a time: a second press (the banner and Settings at once, or a device's Install) is

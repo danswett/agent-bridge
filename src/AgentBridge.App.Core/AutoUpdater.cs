@@ -1,6 +1,7 @@
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using static AgentBridge.App.Core.ObservedUpdater;
 
 namespace AgentBridge.App.Core;
 
@@ -251,6 +252,9 @@ public sealed class AutoUpdater
     // answer and the install, never dropped expired meanwhile (the host reads its life itself, and
     // one it committed within it is carried out).
     string? departing;
+    // A committed departure is single-use. After an interrupted install, only the ordinary idle
+    // path may retry, still bound to the signed release and original expiry.
+    string? interruptedDeparture;
 
     // How long an Update now waits for a Codex usage check on the host to end (#238, settled Q5):
     // HostManager.ProbeWait, the wait every install gives one.
@@ -585,6 +589,7 @@ public sealed class AutoUpdater
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
                 installRequest = request;
                 installVetted = null;
+                interruptedDeparture = null;
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
@@ -620,6 +625,7 @@ public sealed class AutoUpdater
             if (request == installRequest)
             {
                 now = installNow is not null;
+                interruptedDeparture = null;
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
             field = null;
@@ -719,6 +725,10 @@ public sealed class AutoUpdater
         // waiting over a whole snapshot, settled for SettleFor, never IdleFor or a backstop.
         if (NowPress)
         {
+            if (interruptedDeparture == installRequest)
+            {
+                return Due(now) ? "the interrupted Update now is retried after the machine has been idle" : null;
+            }
             if (!nowWaitsForQuiet) { return "Update now was pressed on another device"; }
             if (IdleSince(now, SettleFor)) { return "Update now was pressed on another device, and no session here has a turn running or a question waiting"; }
             if (idleSince is not null) { Arm(now); }
@@ -1095,7 +1105,7 @@ public sealed class AutoUpdater
                 // did replace it the install is not begun, as before (Stale), then the newer one is offered.
                 using var applying = await updater.ApplyingAsync();
                 if (Stale()) { return; }
-                if (goNow is not null) { await DepartAsync(because, LogInstalling); }
+                if (goNow is not null && interruptedDeparture != go) { await DepartAsync(because, LogInstalling); }
                 else { await InstallAsync(because, (go, false), beforeHandoff: LogInstalling); }
             }
             finally { Volatile.Write(ref claimed, 0); }
@@ -1700,9 +1710,6 @@ public sealed class AutoUpdater
     int claimed;
 
     // HttpClient timeouts also use cancellation exceptions, but remain visible failures.
-    static bool InternalCancellation(Exception error) =>
-        error is OperationCanceledException && error.InnerException is not TimeoutException;
-
     void RetryInterrupted(OperationCanceledException error)
     {
         checkNow = true;
@@ -1742,6 +1749,7 @@ public sealed class AutoUpdater
         var departed = answers is { Departed: true } ? request : null;
         var local = answers is null;
         var asked = !local && request is not null;
+        var recovering = !local && request is not null && interruptedDeparture == request;
         string? confirmed = null;
         bool open;
         try { open = WindowOpen(); }
@@ -1794,6 +1802,7 @@ public sealed class AutoUpdater
                 // package while the host stopped, and Velopack applies whatever is ready. Only the
                 // release chosen, from the source it was chosen on, is applied (Copilot, r4487830884).
                 if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(); }
+                ValidateRecoveryTerms();
                 // A successful real handoff ends this process, without the tick's finally.
                 beforeHandoff?.Invoke();
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
@@ -1803,7 +1812,11 @@ public sealed class AutoUpdater
         catch (OperationCanceledException e) when (InternalCancellation(e) && !prefs().UpdateHandedOver)
         {
             installing = false;
-            lock (asks) { if (departing == request) { departing = null; } }
+            lock (asks)
+            {
+                if (departed is not null && installRequest == request) { interruptedDeparture = request; idleSince = null; }
+                if (departing == request) { departing = null; }
+            }
             save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             RetryInterrupted(e);
             return Interrupted;
@@ -1839,6 +1852,10 @@ public sealed class AutoUpdater
         catch (InstallRefusedException e)
         {
             installing = false;
+            if (recovering && prefs().UpdateRequest == request && !prefs().UpdateHandedOver)
+            {
+                save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            }
             if (e.Hold)
             {
                 log($"auto-update: deferring {to} reason=not-quiet: the install conditions changed before handoff");
@@ -1871,7 +1888,8 @@ public sealed class AutoUpdater
         {
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while preparing the install"); }
             if (departed is not null) { return; }
-            if (!local && (Asked(UpdateAskKind.Install) != request || NowPress)) { throw new InstallRefusedException(NotNow); }
+            ValidateRecoveryTerms();
+            if (!local && (Asked(UpdateAskKind.Install) != request || (NowPress && !recovering))) { throw new InstallRefusedException(NotNow); }
             if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
             if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { throw new InstallRefusedException(why, ManageReason.Unavailable); }
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
@@ -1879,6 +1897,17 @@ public sealed class AutoUpdater
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
             if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException("the sessions changed after confirmation; choose Restart to update again"); }
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while validating the install"); }
+        }
+
+        void ValidateRecoveryTerms()
+        {
+            if (!recovering) { return; }
+            lock (asks)
+            {
+                if (installRequest != request || interruptedDeparture != request || installNow is not { } terms) { throw new InstallRefusedException(NotNow); }
+                if (time.GetUtcNow() >= terms.Until) { throw new InstallRefusedException(Expired, ManageReason.Expired); }
+                if (terms.Release != to) { throw new InstallRefusedException("the release ready changed after the interrupted departure", UpdateCode.ReleaseChanged); }
+            }
         }
 
         // How the press this answered ended: the one being carried out, or the Update now the host

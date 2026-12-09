@@ -173,7 +173,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
                     Raise();
                 });
             }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
             {
                 // Held against this source only: one that changed meanwhile owes it nothing.
                 if (Source == from) { failed = (release, time.GetUtcNow(), failed is { } before && before.Release == release ? before.Times + 1 : 1); }
@@ -190,6 +190,9 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             Raise();
         }
     }
+
+    internal static bool InternalCancellation(Exception error) =>
+        error is OperationCanceledException && error.InnerException is not TimeoutException;
 
     public void ApplyAndRestart(string version, Action? handedOver = null)
     {
