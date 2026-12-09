@@ -41,7 +41,9 @@ A person's own `session.reply` (the app, the host CLI or a current person pin, w
 a clear) is offered as `owner`, bound to the session's incarnation and the signed-in account (#5874).
 A read-only host (`delivery.readOnly`, G5) refuses it before filing and holds earlier mail unannounced until it may type.
 A wired lane that cannot choose a route (refused, stopped, journal in doubt) refuses it and types nothing; a
-same-device repeat with other words is refused. After a restart a wired lane loads its journal before it looks at the
+mailbox-off setting does not bypass that refusal. A same-device repeat with other words or a different signed-in
+account is refused; a matching shared-store refusal retains its saved reason. Typed-route reservations expire before
+the first retry after 24 hours is routed again. After a restart a wired lane loads its journal before it looks at the
 UUID, so a retry of mail filed earlier is never typed, even with the mailbox since turned off or no reader proven yet;
 if it cannot load the journal, every reply is refused and nothing is typed.
 With lane delivery off nothing is opened, so that retry keeps the typed path; this is left for #5865 activation.

@@ -38,6 +38,8 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
 
     ReplyResult? Claim(ReplyRequest request, Guid id, string peer)
     {
+        var now = time.GetUtcNow();
+        foreach (var old in routes.Where(r => !r.Value.Mailed && now - r.Value.At > RouteFor).ToArray()) { routes.Remove(old.Key); }
         // A cold lane (after a restart) has not loaded its journal yet: load it first, so mail filed before the restart is
         // seen below even when the route would now be typed (mailbox off, no reader proven). A wired lane that cannot load it
         // cannot tell, so it types nothing. An off or unwired lane opens nothing and keeps today's typed path.
@@ -45,8 +47,9 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         { return new(AnswerOutcome.Refused, "lane delivery cannot load its history now; nothing was typed"); }
         var sender = new DeliverySender(peer, Owner: true);
         var person = request.Intent == ReplyIntent.Steer;
-        if (person && lane.Status(id, request.Id, sender) is { State: not DeliveryOfferState.Refused } known &&
-            lane.SameBody(id, DeliveryEnvelope.NormalizeBody(request.Text ?? "")))
+        if (person && lane.Status(id, request.Id, sender) is { } known &&
+            lane.SameBody(id, DeliveryEnvelope.NormalizeBody(request.Text ?? "")) &&
+            (!lane.Mailed(id) || lane.SameAccount(id, account())))
         { return Map(known, lane.Mailed(id)); }
         // A UUID the lane holds, or was offered, is never typed as well, whoever repeats it.
         if (lane.Holds(id) || routes.TryGetValue(id, out var route) && route.Mailed)
@@ -74,9 +77,7 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
 
     ReplyResult? Route(Guid id, bool mailed)
     {
-        var now = time.GetUtcNow();
-        foreach (var old in routes.Where(r => !r.Value.Mailed && now - r.Value.At > RouteFor).ToArray()) { routes.Remove(old.Key); }
-        routes[id] = (mailed, now);
+        routes[id] = (mailed, time.GetUtcNow());
         return null;
     }
 

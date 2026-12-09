@@ -312,9 +312,9 @@ internal sealed class LaneComposition : IDisposable
         MailboxDelivery? mail;
         lock (sync) { mail = mailbox; }
         if (status != LaneStatus.Ready || mail is null) { return MessageRoute.Refused; }
-        if (mail.Off) { return MessageRoute.Typed; }
         // Resolve says Ready once the scheduler is built, even after the pump stops; ask again.
         if (!Accepting || Uncertain) { return MessageRoute.Refused; }
+        if (mail.Off) { return MessageRoute.Typed; }
         return mail.Choose(item) switch
         {
             { Route: MessageRoute.Refused, Code: null } => MessageRoute.Refused,
@@ -332,6 +332,10 @@ internal sealed class LaneComposition : IDisposable
     // Whether the UUID's record in this run's lane journal carries this normalized body: a repeat with other words is not it.
     internal bool SameBody(Guid request, string body) => Known() is { } known &&
         (known.Find(request) is { } record ? known.MatchesOffer(record, body) : known.MailboxOwns(request) && known.MailboxBody(request, body));
+
+    // Mail outcomes retain their authenticated acceptance's account binding, including after restart.
+    internal bool SameAccount(Guid request, string? account) => account is { Length: > 0 } &&
+        Known()?.Mailbox().Any(e => e.Id == request && e.Accepted.Mailbox!.Account == account) == true;
 
     // Whether the UUID was filed as mail, rather than queued to type.
     internal bool Mailed(Guid request) => Known()?.MailboxOwns(request) == true;

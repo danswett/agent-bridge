@@ -10,7 +10,7 @@ using Xunit;
 
 // #5874 (docs/design/doorbell-mailbox-delivery.md, Q1): a person's session.reply is owner mail wherever the lane would
 // leave it untyped; everything else keeps today's typed path.
-public sealed class PersonReplyMailboxTests : IDisposable
+public sealed partial class PersonReplyMailboxTests : IDisposable
 {
     const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-person-mail-" + Guid.NewGuid().ToString("N"));
@@ -26,6 +26,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
     MailboxDelivery? mailbox;
     string mode = MessageDeliverySettings.All;
     bool failAppend, failOpen;
+    long freeDisk = 2L << 30;
     string? readOnly, g5;
     Exception fault = new IOException("disk full");
 
@@ -54,7 +55,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
             OpenMailbox = j =>
             {
                 var store = new MailboxStore(Path.Combine(folder, "mail"), j, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
-                    blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
+                    blobs.ContainsKey, id => blobs.Remove(id), () => freeDisk, _ => { }, time, null);
                 return mailbox = new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
                     new DoorbellRinger(store, j, new NoComposer(), time, _ => { }, gate), j, _ => 1, _ => null, _ => new HashSet<Guid>());
             },
@@ -135,12 +136,48 @@ public sealed class PersonReplyMailboxTests : IDisposable
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
         failAppend = false;
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
-        // A day later an unrelated typed reply ages out typed routes; the uncertain one is kept until restart.
+        // A day later another request prunes typed routes, but uncertainty still refuses every new route.
         time.Advance(TimeSpan.FromHours(25));
         mode = MessageDeliverySettings.Off;
         await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "other" });
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
-        Assert.Single(replier.Typed);
+        Assert.Empty(replier.Typed);
+    }
+
+    [Theory]
+    [InlineData("other-account", false)]
+    [InlineData(null, false)]
+    [InlineData("other-account", true)]
+    public async Task A_mailbox_retry_requires_the_original_signed_in_account(string? current, bool restart)
+    {
+        string? signedIn = "account";
+        var data = new { id = S, request = Guid.NewGuid().ToString("D"), text = "please rebase" };
+        var service = Service(() => signedIn);
+        await Reply(service, "phone", data);
+        if (restart) { lane.Dispose(); lane = Lane(); service = Service(() => signedIn); }
+        signedIn = current;
+
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", data)).Outcome);
+        Assert.Single(Mail());
+        Assert.Empty(replier.Typed);
+    }
+
+    [Fact]
+    public async Task A_shared_store_refusal_keeps_its_reason_only_for_the_matching_retry()
+    {
+        var service = Service();
+        var request = Guid.NewGuid().ToString("D");
+        freeDisk = 0;
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" })).Outcome);
+        freeDisk = 2L << 30;
+
+        var retry = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" }));
+        Assert.Equal(AnswerOutcome.Refused, retry.Outcome);
+        Assert.Equal("lowDisk", retry.Reason);
+        Assert.DoesNotContain("lowDisk", Assert.IsType<ReplyResult>(await Reply(service, "app", new { id = S, request, text = "hi" })).Reason!);
+        Assert.DoesNotContain("lowDisk", Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "different" })).Reason!);
+        Assert.Empty(Mail());
+        Assert.Empty(replier.Typed);
     }
 
     [Fact]
@@ -161,7 +198,9 @@ public sealed class PersonReplyMailboxTests : IDisposable
     [InlineData("open")]
     [InlineData("stopped")]
     [InlineData("uncertain")]
+    [InlineData("uncertain off")]
     [InlineData("stopped late")]
+    [InlineData("stopped off")]
     [InlineData("read-only")]
     [InlineData("g5")]
     public async Task A_lane_that_cannot_choose_a_route_refuses_and_types_nothing(string why)
@@ -170,13 +209,14 @@ public sealed class PersonReplyMailboxTests : IDisposable
         var service = Service();
         if (why == "open") { failOpen = true; }
         if (why == "stopped") { lane.ObservePump(() => false); }
-        if (why == "stopped late") { Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); doors.Close(target); lane.ObservePump(() => false); }
-        if (why == "uncertain")
+        if (why is "stopped late" or "stopped off") { Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); doors.Close(target); lane.ObservePump(() => false); }
+        if (why.StartsWith("uncertain", StringComparison.Ordinal))
         {
             failAppend = true;
             await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "first" });
             failAppend = false;
         }
+        if (why.EndsWith(" off", StringComparison.Ordinal)) { mode = MessageDeliverySettings.Off; }
 
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" })).Outcome);
         Assert.Empty(replier.Typed);
