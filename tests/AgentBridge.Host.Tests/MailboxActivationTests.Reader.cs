@@ -7,6 +7,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed partial class MailboxActivationTests
@@ -58,12 +59,11 @@ public sealed partial class MailboxActivationTests
         return closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
-    [Theory]
+    [WindowsTheory("mailbox reader composition uses Windows process attribution")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task The_live_mailbox_uses_MCP_registration_and_scopes_its_reads_to_the_last_open_pipe(bool read)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         await ReaderComposition(async (mailbox, inbox) =>
         {
             Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
@@ -83,12 +83,11 @@ public sealed partial class MailboxActivationTests
         });
     }
 
-    [Theory]
+    [WindowsTheory("mailbox reader composition uses Windows process attribution")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_successful_CLI_read_keeps_its_proof_after_the_MCP_pipe_closes(bool readFirst)
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         await ReaderComposition(async (mailbox, inbox) =>
         {
             await using var pipe = ReaderPipe();
@@ -107,10 +106,9 @@ public sealed partial class MailboxActivationTests
         });
     }
 
-    [Fact]
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
     public async Task A_registered_pipe_does_not_prove_a_replacement_incarnation_or_reprove_the_ended_one()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         await ReaderComposition(async (mailbox, inbox) =>
         {
             await using var pipe = ReaderPipe();
@@ -121,5 +119,13 @@ public sealed partial class MailboxActivationTests
             Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
             Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox, new(42, Started)));
         });
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string why)
+        {
+            if (!OperatingSystem.IsWindows()) { Skip = why; }
+        }
     }
 }
