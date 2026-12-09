@@ -67,6 +67,7 @@ public sealed class RosterSideReadCensusTests
         Assert.Equal(Read("source.Snapshot();"), Read("source.Snapshot(); /* source.Get(\"ignored\"); */"));
         Assert.NotEqual(Read("_ = dir.GetDirectories()[0];"), Read("_ = dir.GetDirectories()[0].GetDirectories();"));
         Assert.Empty(Read("dir.MoveTo(\"elsewhere\");"));
+        Assert.Empty(Census([("src/Probe.cs", "unsafe class Probe { void Decide(string[] array, int* pointer) { _ = array[0]; _ = array?[0]; _ = pointer[0]; } }")]));
     }
 
     [Theory]
@@ -154,13 +155,23 @@ public sealed class RosterSideReadCensusTests
     }
 
     [Theory]
-    [InlineData("source[\"id\"]", "source[\"id\"][\"next\"]")]
-    [InlineData("source?[\"id\"]", "source?[\"id\"][\"next\"]")]
-    public void Chained_dynamic_indexers_have_distinct_census_positions(string once, string twice)
+    [InlineData("source[\"id\"]", "source[\"id\"][\"next\"]"), InlineData("this[\"state\"]", "this[\"state\"][\"next\"]")]
+    [InlineData("source?[\"id\"]", "source?[\"id\"][\"next\"]"), InlineData("this?[\"state\"]", "this?[\"state\"][\"next\"]")]
+    public void Chained_dynamic_and_inherited_indexers_have_distinct_census_positions(string once, string twice)
     {
-        string[] Read(string expression) => Census([("src/Probe.cs", "class Probe { void Decide(dynamic source) { _ = " + expression + "; } }")]);
+        string[] Read(string expression) => Census([("src/Probe.cs", "class Probe : Sdk.Client { void Decide(dynamic source) { _ = " + expression + "; } }")]);
         Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:this[] x1"], Read(once));
         Assert.Equal(["src/Probe.cs::Probe.Decide::unresolved:this[] x2"], Read(twice));
+    }
+
+    [Theory]
+    [InlineData("SessionWatchLoop", "held();", "held"), InlineData("SessionWatchLoop", "held.Invoke();", "held"), InlineData("SessionWatchLoop", "held?.Invoke();", "held"), InlineData("SessionWatchLoop", "this.held();", "held")]
+    [InlineData("SessionWatch", "ownerOf(\"id\");", "ownerOf"), InlineData("SessionWatch", "ended(\"id\");", "ended"), InlineData("SessionWatch", "this.ownerOf(\"id\");", "ownerOf"), InlineData("SessionWatch", "this.ended(\"id\");", "ended")]
+    public void Scalar_watch_callbacks_count_each_read(string owner, string body, string api)
+    {
+        string[] Read(string calls) => Census([("src/Probe.cs", "using System; namespace AgentBridge.Host.Core.Watch; class " + owner + " { Func<bool> held = null!; Func<string, string?> ownerOf = null!; Func<string, bool> ended = null!; void Decide() { " + calls + " } }")]);
+        Assert.Equal(["src/Probe.cs::" + owner + ".Decide::delegate:" + api + " x1"], Read(body));
+        Assert.Equal(["src/Probe.cs::" + owner + ".Decide::delegate:" + api + " x2"], Read(body + body));
     }
 
     [Theory]
@@ -168,6 +179,7 @@ public sealed class RosterSideReadCensusTests
     [InlineData("usage.Read();", "IWorktreeUsage.Read"), InlineData("held.Read();", "HeldWorktreeUsage.Read"), InlineData("restoring.Read();", "RestoreWorktreeUsage.Read"), InlineData("agents.Read();", "AgentWorktreeUsage.Read"), InlineData("launcher.LaunchStatuses();", "ISessionLauncher.LaunchStatuses"), InlineData("service.LaunchStatuses();", "LaunchService.LaunchStatuses")]
     [InlineData("channel.Events.ReadAllAsync(default);", "ChannelReader.ReadAllAsync; IClientChannel.Events"), InlineData("local.Events.ReadAllAsync(default);", "ChannelReader.ReadAllAsync; LocalChannel.Events"), InlineData("_ = secure.Events;", "SecureChannel.Events"), InlineData("events.ReadAsync(default);", "ChannelReader.ReadAsync"), InlineData("events.TryRead(out _);", "ChannelReader.TryRead"), InlineData("events.WaitToReadAsync(default);", "ChannelReader.WaitToReadAsync"), InlineData("derived.ReadAsync(default);", "DerivedReader.ReadAsync")]
     [InlineData("_ = Capabilities.Contains(\"capability\");", "HostConnection.Capabilities"), InlineData("_ = this.Capabilities.Contains(\"capability\");", "HostConnection.Capabilities")]
+    [InlineData("AgentBridge.Host.Core.Load.IProcessTable table = null!; table.Read();", "IProcessTable.Read"), InlineData("AgentBridge.Host.Core.Load.SystemProcessTable table = null!; table.Read();", "SystemProcessTable.Read")]
     public void Evidence_git_worktree_status_and_event_consumers_count_each_read(string body, string api)
     {
         string[] Read(string calls) => Census([("src/Probe.cs",
@@ -266,7 +278,7 @@ public sealed class RosterSideReadCensusTests
                             {
                                 MemberAccessExpressionSyntax access => access.Name.Identifier.ValueText,
                                 MemberBindingExpressionSyntax access => access.Name.Identifier.ValueText,
-                                ElementAccessExpressionSyntax or ElementBindingExpressionSyntax when kind is TypeKind.Dynamic or TypeKind.Error => "this[]",
+                                ElementAccessExpressionSyntax or ElementBindingExpressionSyntax when kind is not (TypeKind.Array or TypeKind.Pointer or TypeKind.FunctionPointer or TypeKind.Unknown or null) => "this[]",
                                 SimpleNameSyntax simple when simple.Parent is InvocationExpressionSyntax && simple.Identifier.ValueText != "nameof" ||
                                     simple.Parent is ArgumentSyntax { Parent.Parent: not InvocationExpressionSyntax { Expression: IdentifierNameSyntax { Identifier.ValueText: "nameof" } } } ||
                                     parent is EqualsValueClauseSyntax or ReturnStatementSyntax or ArrowExpressionClauseSyntax or AwaitExpressionSyntax or IfStatementSyntax or WhileStatementSyntax or DoStatementSyntax or ForStatementSyntax or ConditionalExpressionSyntax or IsPatternExpressionSyntax or PrefixUnaryExpressionSyntax or SwitchStatementSyntax or SwitchExpressionSyntax ||
@@ -299,6 +311,9 @@ public sealed class RosterSideReadCensusTests
                         var binding = model.GetSymbolInfo(node);
                         var method = binding.Symbol as IMethodSymbol ?? binding.CandidateSymbols.OfType<IMethodSymbol>().FirstOrDefault();
                         if (method is { MethodKind: MethodKind.DelegateInvoke } && ReturnsSession(method.ReturnType)) { Add(node, "delegate:session"); }
+                        var target = call?.Expression switch { MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Invoke" } access => access.Expression, MemberBindingExpressionSyntax { Name.Identifier.ValueText: "Invoke" } => call.Ancestors().OfType<ConditionalAccessExpressionSyntax>().First().Expression, var expression => expression };
+                        var callback = target is null ? null : model.GetSymbolInfo(target).Symbol;
+                        if (method is { MethodKind: MethodKind.DelegateInvoke } && callback is not null && (callback.ContainingType?.ToDisplayString(), callback.Name) is ("AgentBridge.Host.Core.Watch.SessionWatchLoop", "held") or ("AgentBridge.Host.Core.Watch.SessionWatch", "ownerOf" or "ended")) { Add(node, "delegate:" + callback.Name); }
                         var operation = method?.Parameters.FirstOrDefault(parameter => parameter.Name == "op" ||
                             method.ContainingType.ToDisplayString() == "AgentBridge.Transport.EarlyRequest" && parameter.Name == "Op") ??
                             (method is { MethodKind: MethodKind.DelegateInvoke } && method.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_Object)
@@ -374,6 +389,7 @@ public sealed class RosterSideReadCensusTests
             "System.IO.Path" => name == "Exists",
             "System.Diagnostics.Process" or "System.Diagnostics.ProcessStartInfo" or "System.Net.Http.HttpClient" or "System.Net.Http.HttpMessageInvoker" or "System.Net.Http.HttpContent" => member is IMethodSymbol or IPropertySymbol,
             _ => Implements(type, "AgentBridge.Host.Core.Processes.IProcessInspector") && ProcessReads.Contains(name) ||
+                Implements(type, "AgentBridge.Host.Core.Load.IProcessTable") && name == "Read" ||
                 Implements(type, "AgentBridge.Host.Delivery.IConsoleInjector") && name == "ReadScreenAsync" ||
                 Implements(type, "AgentBridge.Host.Shadow.IDaemonHomeAssistant") && name == "ReadAsync" ||
                 Implements(type, "AgentBridge.Host.Delivery.Launch.IWorktreeUsage") && name == "Read" || Implements(type, "AgentBridge.Transport.IClientChannel") && name == "Events" ||
