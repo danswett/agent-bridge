@@ -43,9 +43,11 @@ internal sealed partial class DeliveryLaneScheduler
             // A failed delete is not deferred: a retry may readmit that UUID, so the next restart tries again instead.
             if (journal.Uncertain || journal.MailboxDamaged) { return; }
             // Only an authenticated terminal counts as delivered: a legacy record without TerminalHmac replays unverified.
-            foreach (var (id, saved) in items.Where(item => !recoverable.Contains(item.Key) && !journal.MailboxOwns(item.Key)))
+            var unrecovered = items.Where(item => !recoverable.Contains(item.Key) && !journal.MailboxOwns(item.Key)).ToArray();
+            var routed = journal.Routed(unrecovered.Select(item => item.Key));
+            foreach (var (id, saved) in unrecovered)
             {
-                if (journal.Routed(id) && journal.Terminal(id, saved.Target, saved.Sender)?.Outcome != "delivered") { continue; }
+                if (routed.Contains(id) &&  journal.Terminal(id, saved.Target, saved.Sender)?.Outcome != "delivered") { continue; }
                 try { QueueStore?.Remove(id); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }

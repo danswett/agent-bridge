@@ -42,7 +42,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
         public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false,
             IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false,
-            Func<string, string?>? targetFailure = null)
+            Func<string, string?>? targetFailure = null, IDictionary<(string, string), DeliveryJournalRecord>? latest = null)
         {
             Gate = new(Clock);
             Journal = new(new byte[32], b =>
@@ -50,7 +50,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                 Writing?.Invoke();
                 if (FailWrite || Disk.Count == FailWriteAt || Disk.Count == FailAtWrite) { throw new IOException("full"); }
                 Disk.Add(b);
-            }, _ => { }, reservations, anchor) { ReceivingAccount = () => Person.Id };
+            }, _ => { }, reservations, anchor, latest) { ReceivingAccount = () => Person.Id };
             Scheduler = new(Journal, Gate, _ => Screen, async (_, header, _) =>
             {
                 Assert.Equal(DeliveryState.Handoff, Journal.State("target", header.Id) ??

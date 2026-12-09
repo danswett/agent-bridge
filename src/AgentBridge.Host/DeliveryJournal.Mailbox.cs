@@ -169,6 +169,17 @@ public sealed partial class DeliveryJournal
     // The pending-marker sweep knows no session, so damaged history keeps every blob.
     internal bool Routed(Guid id) { lock (gate) { return mailboxDamaged || Mailed(id.ToString("D"), "", true) || Find(id) is not null; } }
 
+    // #6428: the restore sweep reads the records once, not once per payload as Find would.
+    // A UUID two sessions share counts as routed here, where Find would throw.
+    internal HashSet<Guid> Routed(IEnumerable<Guid> ids)
+    {
+        lock (gate)
+        {
+            var known = latest.Values.Select(r => r.Header.Id).Concat(terminals.Keys).ToHashSet(StringComparer.Ordinal);
+            return ids.Where(id => mailboxDamaged || Mailed(id.ToString("D"), "", true) || known.Contains(id.ToString("D"))).ToHashSet();
+        }
+    }
+
     // True when an agent or system offer to this session must be refused for damaged history.
     internal bool MailboxDamagedFor(string session) { lock (gate) { return Damaged(session); } }
 

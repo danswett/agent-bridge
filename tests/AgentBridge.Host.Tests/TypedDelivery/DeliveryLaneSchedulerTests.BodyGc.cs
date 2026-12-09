@@ -67,6 +67,42 @@ public sealed partial class DeliveryLaneSchedulerTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    sealed class CountingLatest : Dictionary<(string, string), DeliveryJournalRecord>, IDictionary<(string, string), DeliveryJournalRecord>
+    {
+        public int Scans;
+        ICollection<DeliveryJournalRecord> IDictionary<(string, string), DeliveryJournalRecord>.Values { get { Scans++; return base.Values; } }
+    }
+
+    [Fact]
+    public async Task Restart_sweep_scans_the_journal_once_however_many_payloads_it_checks()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-body-gc-scan-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            var sender = new DeliverySender("user");
+            var delivered = Saved(Guid.NewGuid(), "first", sender);
+            var pending = Saved(Guid.NewGuid(), "second", sender);
+            using var original = new Fake(dispatch: true, store: store);
+            foreach (var item in new[] { delivered, pending })
+            { Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(item.Request, item.Target, item.Sender, item.Body, () => true, durable: item).State); }
+            Assert.Equal(LaneResult.HandedOff, await original.Next());
+            var legacy = original.Records.Where(r => r.Header.Id == delivered.Request.ToString("D") && r.State == "delivered")
+                .Select(r => r with { TerminalHmac = null });
+            Assert.True(store.Save(delivered));
+            foreach (var n in Enumerable.Range(0, 5)) { Assert.True(store.Save(Saved(Guid.NewGuid(), "orphan " + n, sender))); }
+            var latest = new CountingLatest();
+            // Without TerminalHmac the delivered UUID is routed only through latest, the path that used to scan per payload.
+            using var restarted = new Fake(original.Records.Where(r => r.State != "delivered").Concat(legacy), dispatch: true, store: store, latest: latest);
+            latest.Scans = 0;
+            restarted.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.Equal(new[] { delivered.Request.ToString("N"), pending.Request.ToString("N") }.Order(), Bins(folder).Order());
+            Assert.InRange(latest.Scans, 1, 2);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     [Fact]
     public async Task Restart_keeps_the_payload_of_a_legacy_delivered_record_without_terminal_proof()
     {
