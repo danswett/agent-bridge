@@ -15,6 +15,11 @@ from R8b's brief, which cites the 18eaece1 write-up (`merge-rule-triggers-propos
 be read from this session, so its figures are quoted and not re-derived.
 The concurrency argument was corrected Dec 7, 2026 PT; no historical counts were remeasured.
 
+The [Dec 9 publication-barrier design](merge-rule-publication-barrier.md) specifies
+Engineering's per-SHA publication-job recovery boundary and accepted old-head
+cancellation residual. It is design only, not a shipped replacement for the
+global lock or new measurements of this historical baseline.
+
 ## Completed-only trigger update
 
 The [completed-only slice](https://github.com/danswett/agent-bridge/issues/6326) deliberately
