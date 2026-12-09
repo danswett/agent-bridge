@@ -1,0 +1,69 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace AgentBridge.Host.Delivery.Control;
+
+public enum ControlVerb { CancelTurn, NextTurnSend }
+
+// Everything that identifies one control. A reused control id must carry the same request, or it
+// is an identity conflict, never a second effect. TurnId is null for a next-turn send (it expects
+// idle); PayloadDigest is null for a cancel.
+public sealed record ControlRequest(Guid ControlId, ControlVerb Verb, string RuntimeEpoch, string? TurnId, long OwnerRevision, string? PayloadDigest);
+
+// Outcome null means the request was recorded and the effect may have been attempted: a replay
+// reports Uncertain and never issues it again.
+public sealed record ControlRecord(ControlRequest Request, ControlOutcome? Outcome);
+
+public interface IControlJournal
+{
+    // Records the request without an outcome; false if the id is already recorded, by anyone.
+    bool TryClaim(ControlRequest request);
+    ControlRecord? Find(Guid controlId);
+    void Save(ControlRecord record);
+}
+
+// Interim durable journal: one write-through file per control. A claim never overwrites, so two
+// callers cannot both own an id; the outcome then replaces it atomically. Retention of settled
+// records belongs to the runtime-neutral store that will replace this.
+public sealed class ControlJournal(string folder) : IControlJournal
+{
+    static readonly JsonSerializerOptions Json = new()
+    {
+        RespectRequiredConstructorParameters = true,
+        RespectNullableAnnotations = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
+    string PathOf(Guid controlId) => Path.Combine(folder, controlId.ToString("N") + ".json");
+
+    public ControlRecord? Find(Guid controlId)
+    {
+        var path = PathOf(controlId);
+        if (!File.Exists(path)) { return null; }
+        var record = JsonSerializer.Deserialize<ControlRecord>(File.ReadAllBytes(path), Json) is { Request: not null } read ? read : throw new JsonException("empty control record");
+        return record.Request.ControlId == controlId ? record : throw new JsonException("control record under another id");
+    }
+
+    public bool TryClaim(ControlRequest request)
+    {
+        try { Write(new(request, null), overwrite: false); return true; }
+        catch (IOException) when (File.Exists(PathOf(request.ControlId))) { return false; }
+    }
+
+    public void Save(ControlRecord record) => Write(record, overwrite: true);
+
+    void Write(ControlRecord record, bool overwrite)
+    {
+        Directory.CreateDirectory(folder);
+        var path = PathOf(record.Request.ControlId);
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        {
+            JsonSerializer.Serialize(stream, record, Json);
+            stream.Flush(flushToDisk: true);
+        }
+        try { File.Move(temp, path, overwrite); }
+        finally { File.Delete(temp); }
+    }
+}
