@@ -148,6 +148,27 @@ public partial class AgentLiteSenderTests
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
     }
 
+    [WindowsFact("sender custody uses DPAPI")] public void Custody_fails_closed_until_new_directory_links_and_publication_are_synced()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(root);
+            var profile = Path.Combine(root, "profile"); var folder = Path.Combine(profile, "lite-outbox");
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "words", "normal", null, null, DateTimeOffset.UtcNow);
+            var synced = new List<string>(); var failAt = profile;
+            var outbox = new LiteSenderOutbox(profile, sync: dir => { synced.Add(dir); if (dir == failAt) { throw new IOException("sync failed"); } });
+            Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => outbox.Hold(item)).Code);
+            failAt = folder; synced.Clear();
+            Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => outbox.Hold(item)).Code);
+            Assert.Equal(new[] { profile, root, folder }, synced);
+            failAt = ""; synced.Clear();
+            Assert.False(outbox.Hold(item)); Assert.Equal(new[] { folder }, synced);
+            outbox.Release(item.Request); File.WriteAllText(Path.Combine(folder, item.Request.ToString("N") + ".bin"), "collision");
+            Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => new LiteSenderOutbox(profile).Hold(item)).Code);
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
     [WindowsFact("sender custody uses DPAPI")]
     public void The_outbox_is_bounded_and_expired_custody_makes_room()
     {
