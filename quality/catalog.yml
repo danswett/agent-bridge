@@ -516,7 +516,7 @@ suites:
     # every open pull request into main against main's quality/merge-rule.yml and posts the
     # merge-rule status main's ruleset requires. Never a pull request's own run, so it can't loosen
     # its own gate. Its logic is quality-tool's MergeRule.cs, tested there. Its triggers (#4104):
-    # every open-PR workflow's start and finish, CI's push run on main finishing only, statuses on any
+    # listed open-PR workflows finishing only (#6326), CI's push run on main finishing only, statuses on any
     # failure, error or pending and on success only for the contexts read by name; one run per key
     # (MergeRuleTests: the event table, the status table, the cancel proof).
     platforms: [linux-x64]
@@ -803,7 +803,7 @@ suites:
     # src/** is not a trigger (#1249): the app's folder and what it builds from (builds), the other
     # projects pack-app.ps1 publishes, and the packaging inputs are. app-package-host adds the
     # host's own closure.
-    triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/release-notes.ps1, build/notices/**, LICENSE, design/**]
+    triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/notices/**, LICENSE, design/**]
     command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
     where: ci.yml app, app-installer; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
