@@ -854,6 +854,8 @@ changed recovery images and stale plans refuse recovery. Orphan images are remov
 the next write. Two fixed working-image paths (`compaction.image` and its `.new`) can temporarily
 add twice the agents budget. No compaction bypasses broken or unverifiable evidence.
 Ordinary closed days still target 30 days; required evidence is never expired for age.
+Under quota pressure, closed prior days retire before admission through the same authenticated
+recovery plan, including when only one old day remains. Reservations stay with their own stream.
 If retained evidence plus reservations cannot fit, appending refuses the audited action
 instead of growing past the budget. Sticky `audit-incomplete` still refuses launches.
 Age pruning does not trust a clock jump; unreadable oldest evidence is held. A torn line is not joined to

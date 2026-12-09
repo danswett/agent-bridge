@@ -21,14 +21,22 @@ public sealed partial class AgentAuditLog
     static long PayloadBytes(string folder, bool launch) => new DirectoryInfo(folder)
         .EnumerateFiles((launch ? "launches-" : "agents-") + "*.jsonl", SearchOption.AllDirectories).Sum(f => f.Length);
 
-    static bool Optional(JsonObject row) => row.All(p => p.Key is "at" or "direction" or "request" or "principal" or "chain" or
+    static bool Known(JsonObject row) => row.All(p => p.Key is "at" or "direction" or "request" or "principal" or "chain" or
         "action" or "target" or "outcome" or "reason" or "dataSha256" or "textLength" or "v" or "previousSha256" or
-        "previousTailIncomplete" or "gate" or "grant" or "roleAuthorization") &&
-        row["previousTailIncomplete"]?.GetValue<bool>() != true &&
+        "previousTailIncomplete" or "gate" or "grant" or "roleAuthorization" or "coverage") &&
+        (row["previousTailIncomplete"] is null || row["previousTailIncomplete"] is JsonValue marker &&
+            marker.TryGetValue<bool>(out var incomplete) && !incomplete) &&
+        (row["coverage"] is not JsonObject proof || proof.All(p => p.Key is "root" or "sourceSha256" or "previousSha256" or "mac"));
+
+    static bool Optional(JsonObject row) => Known(row) &&
         !row.Any(p => p.Value is not null &&
         (p.Key.Equals("gate", StringComparison.OrdinalIgnoreCase) || p.Key.Equals("grant", StringComparison.OrdinalIgnoreCase) ||
             p.Key.Equals("roleAuthorization", StringComparison.OrdinalIgnoreCase))) &&
-        row["action"]?.GetValue<string>() is "agent.send" or "agent.reply" or "send";
+        row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
+        (name is "agent.send" or "agent.reply" or "send" && row["coverage"] is null ||
+            name == CheckpointAction && row["coverage"] is JsonObject);
+
+    static bool LaunchAction(string action) => action is "session.launch" or "fleet.role.accounting";
 
     long CompletionReserve(string folder, Line incoming)
     {
@@ -47,15 +55,16 @@ public sealed partial class AgentAuditLog
                     if (doc.RootElement.ValueKind != JsonValueKind.Object ||
                         !Member(doc.RootElement, "gate", out var value) || value.ValueKind != JsonValueKind.Object) { continue; }
                     var metadata = value.Deserialize<GateAuditMetadata>(Json) ?? throw new IOException("invalid audit reservation");
-                    Reserve(found, doc.RootElement.GetProperty("action").GetString()!, metadata,
-                        doc.RootElement.GetProperty("outcome").GetString()!, Encoding.UTF8.GetByteCount(raw));
+                    if (!Member(doc.RootElement, "action", out var action) || !Member(doc.RootElement, "outcome", out var outcome))
+                    { throw new IOException("invalid audit reservation"); }
+                    Reserve(found, action.GetString()!, metadata, outcome.GetString()!, Encoding.UTF8.GetByteCount(raw));
                 }
             }
             reservations = found; reservationSequence = sequence;
         }
         var unresolved = new Dictionary<(string, Guid), long>(reservations);
         Reserve(unresolved, incoming.Action, incoming.Gate, incoming.Outcome, JsonSerializer.SerializeToUtf8Bytes(incoming, Json).Length);
-        return unresolved.Values.Sum();
+        return unresolved.Where(p => LaunchAction(p.Key.Item1) == LaunchAction(incoming.Action)).Sum(p => p.Value);
     }
 
     static void Reserve(Dictionary<(string, Guid), long> into, string action, GateAuditMetadata? gate, string outcome, long bytes)
@@ -85,49 +94,75 @@ public sealed partial class AgentAuditLog
             CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(proof.Mac));
     }
 
-    void Compact(string folder, DateTimeOffset now)
+    void Compact(string folder, DateTimeOffset now, long required)
     {
         if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head ||
             VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return; }
+        var emptyAdoption = head.Adopted && head.AdoptedGatedRows == 0 && head.AdoptedPrefix is { } adopted &&
+            TryCountAdoptedRows(folder, false, adopted, out var count) && count == 0;
         var files = Files(folder, false).ToArray();
         var name = FileFor(now, false);
         if (files.Length == 0 || StringComparer.Ordinal.Compare(Path.GetFileName(files[^1]), name) > 0) { return; }
         var header = File.ReadLines(files[0]).First();
-        JsonObject[] rows;
-        try { rows = files.SelectMany(file => File.ReadLines(file).Skip(1)).Select(raw => JsonNode.Parse(raw)!.AsObject()).ToArray(); }
+        Dictionary<string, JsonObject[]> days;
+        try { days = files.ToDictionary(file => file, file => File.ReadLines(file).Skip(1)
+            .Select(raw => JsonNode.Parse(raw) as JsonObject ?? throw new JsonException("invalid audit row")).ToArray()); }
         catch (JsonException) { log("audit compaction skipped: partial evidence"); return; }
-        if (!rows.Any(Optional)) { return; }
+        var retired = new HashSet<string>(StringComparer.Ordinal);
+        var held = ScanRuns(folder, now).Held;
         var source = Measure(files);
+        var otherBytes = PayloadBytes(folder, false) - source.Length;
         var rootHash = Hash(Encoding.UTF8.GetBytes(header));
-        var previous = rootHash;
-        using var image = new MemoryStream();
-        void Write(string line) { image.Write(Encoding.UTF8.GetBytes(line + "\n")); }
-        Write(header);
-        foreach (var row in rows.Where(row => !Optional(row) && !(row["action"]!.GetValue<string>() == CheckpointAction &&
-            row["coverage"] is not null && row.Count(p => p.Key.Equals("action", StringComparison.OrdinalIgnoreCase)) == 1)))
+        while (true)
         {
-            row["previousSha256"] = previous;
-            var raw = row.ToJsonString(Json);
-            Write(raw);
-            previous = Hash(Encoding.UTF8.GetBytes(raw));
+            var previous = rootHash;
+            using var image = new MemoryStream();
+            void Write(string line) { image.Write(Encoding.UTF8.GetBytes(line + "\n")); }
+            Write(header);
+            foreach (var row in files.Where(f => !retired.Contains(f)).SelectMany(f => days[f]).Where(row => !Optional(row)))
+            {
+                row["previousSha256"] = previous;
+                if (row["coverage"] is JsonObject covered)
+                {
+                    var retained = covered.Deserialize<Coverage>(Json)! with { PreviousSha256 = previous, Mac = "" };
+                    var mac = Mac(retained, "agent-bridge audit coverage v1");
+                    foreach (var field in covered.Select(p => p.Key).Where(k => k.Equals("previousSha256", StringComparison.OrdinalIgnoreCase)).ToArray()) { covered[field] = previous; }
+                    foreach (var field in covered.Select(p => p.Key).Where(k => k.Equals("mac", StringComparison.OrdinalIgnoreCase)).ToArray()) { covered[field] = mac; }
+                }
+                var raw = row.ToJsonString(Json);
+                Write(raw);
+                previous = Hash(Encoding.UTF8.GetBytes(raw));
+            }
+            var proof = new Coverage(rootHash, source.Sha256, previous, "");
+            proof = proof with { Mac = Mac(proof, "agent-bridge audit coverage v1") };
+            var checkpoint = new Line(now, "local", Guid.NewGuid().ToString(), "host:local", [], CheckpointAction,
+                "profile", "compacted", "", null, null, PreviousSha256: previous, Coverage: proof);
+            var last = JsonSerializer.Serialize(checkpoint, Json);
+            Write(last);
+            if (image.Length > maxBytes - otherBytes - required)
+            {
+                var file = files.FirstOrDefault(f => !retired.Contains(f));
+                if (file is null || reservations is null || reservations.Keys.Any(k => !LaunchAction(k.Item1)) ||
+                    !TryDay(Path.GetFileName(file), out var day) || day >= now.UtcDateTime.Date ||
+                    held.Contains(Path.GetFileName(file)) || batchDays.Contains(Path.GetFileName(file)) || days[file].Any(row => !Known(row))) { return; }
+                retired.Add(file); continue;
+            }
+            if (image.Length >= source.Length) { return; }
+            var data = image.ToArray();
+            var next = head with { Root = name, RootSha256 = rootHash, Tail = name,
+                TailSha256 = Hash(Encoding.UTF8.GetBytes(last)), Length = data.Length, RetiringRoot = null,
+                RetainedThrough = retired.Select(f => LastGateSequence(folder, false, f)).Append(head.RetainedThrough).Max(),
+                AdoptedPrefix = emptyAdoption ? new("", "", "", "", 0, 0, Empty: true) : head.AdoptedPrefix };
+            var plan = new Compaction(name, Hash(data), next, head, "");
+            plan = plan with { Mac = Mac(plan, "agent-bridge audit compaction v1") };
+            Durable(CompactionImage(folder), stream => stream.Write(data));
+            CompactionStep?.Invoke(0);
+            Durable(CompactionFile(folder), stream => stream.Write(JsonSerializer.SerializeToUtf8Bytes(plan, Json)));
+            CompactionStep?.Invoke(1);
+            FinishCompaction(folder);
+            reservations = null;
+            return;
         }
-        var proof = new Coverage(rootHash, source.Sha256, previous, "");
-        proof = proof with { Mac = Mac(proof, "agent-bridge audit coverage v1") };
-        var checkpoint = new Line(now, "local", Guid.NewGuid().ToString(), "host:local", [], CheckpointAction,
-            "profile", "compacted", "", null, null, PreviousSha256: previous, Coverage: proof);
-        var last = JsonSerializer.Serialize(checkpoint, Json);
-        Write(last);
-        if (image.Length >= source.Length || image.Length > maxBytes - PayloadBytes(folder, false) + source.Length) { return; }
-        var data = image.ToArray();
-        var next = head with { Root = name, RootSha256 = rootHash, Tail = name,
-            TailSha256 = Hash(Encoding.UTF8.GetBytes(last)), Length = data.Length, RetiringRoot = null };
-        var plan = new Compaction(name, Hash(data), next, head, "");
-        plan = plan with { Mac = Mac(plan, "agent-bridge audit compaction v1") };
-        Durable(CompactionImage(folder), stream => stream.Write(data));
-        CompactionStep?.Invoke(0);
-        Durable(CompactionFile(folder), stream => stream.Write(JsonSerializer.SerializeToUtf8Bytes(plan, Json)));
-        CompactionStep?.Invoke(1);
-        FinishCompaction(folder);
     }
 
     void FinishCompaction(string folder)

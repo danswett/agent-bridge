@@ -26,6 +26,7 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly Action<byte[]> append;
     readonly Action<string> log;
     readonly TimeProvider time;
+    readonly bool readOnly;
     readonly IDictionary<(string, string), DeliveryJournalRecord> latest;
     readonly Dictionary<(string, string), DeliveryJournalRecord> handoffs = [];
     readonly HashSet<(string, string)> handoffHistory = [];
@@ -40,7 +41,7 @@ public sealed partial class DeliveryJournal : IDisposable
 
     internal DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time, Action<byte[]>? appendRecord, bool readOnly)
         : this(HostKey(diagnosticsFile), appendRecord ?? (b => Append(JournalFile(diagnosticsFile), b)), log,
-            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile, readOnly), time: time)
+            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time, readOnly: readOnly)
     {
         if (readOnly && tail.Torn != 0) { Dispose(); throw new InvalidDataException("Retired priority evidence has a torn tail."); }
         // Cut only after replay accepted every complete record: a replay refusal must leave the tail for review too.
@@ -48,25 +49,16 @@ public sealed partial class DeliveryJournal : IDisposable
     }
 
     // HostKey has already required Windows and made this folder private.
-    static IPriorityAnchor HeadAnchor(string diagnosticsFile, bool readOnly)
-    {
-        IPriorityAnchor anchor = OperatingSystem.IsWindows()
+    static IPriorityAnchor HeadAnchor(string diagnosticsFile) => OperatingSystem.IsWindows()
             ? new DpapiPriorityAnchor(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.head"))
             : throw new PlatformNotSupportedException("The priority head requires DPAPI.");
-        return readOnly ? new RetiredAnchor(anchor) : anchor;
-    }
-
-    sealed class RetiredAnchor(IPriorityAnchor anchor) : IPriorityAnchor
-    {
-        public byte[]? Load() => anchor.Load();
-        public void Store(byte[] head) => throw new IOException("Retired priority evidence cannot be resealed.");
-    }
 
     internal DeliveryJournal(byte[] key, Action<byte[]> append, Action<string> log,
         IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null,
-        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null, TimeProvider? time = null)
+        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null, TimeProvider? time = null, bool readOnly = false)
     {
         this.time = time ?? TimeProvider.System;
+        this.readOnly = readOnly;
         latest = latestRecords ?? new Dictionary<(string, string), DeliveryJournalRecord>();
         this.anchor = anchor;
         hmac = new HMACSHA256(key);

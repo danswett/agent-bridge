@@ -32,6 +32,26 @@ public sealed class AuditStorageBoundTests : IDisposable
             Gate: new(1, id, Guid.NewGuid(), 0, "intent", "local", "person-client", id, "none"));
     }
 
+    void PublishRow(Action<JsonObject> edit, bool checkpoint = false)
+    {
+        var file = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        var lines = File.ReadAllLines(file);
+        var index = checkpoint ? Array.FindIndex(lines, l => l.Contains("\"audit.checkpoint\"", StringComparison.Ordinal)) : lines.Length - 1;
+        var row = JsonNode.Parse(lines[index])!.AsObject(); edit(row); lines[index] = row.ToJsonString();
+        for (var i = index + 1; i < lines.Length; i++)
+        {
+            row = JsonNode.Parse(lines[i])!.AsObject();
+            row["previousSha256"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(lines[i - 1])));
+            lines[i] = row.ToJsonString();
+        }
+        File.WriteAllText(file, string.Join("\n", lines) + "\n");
+        var headFile = Path.Combine(Audit, "agents.head");
+        var head = JsonNode.Parse(File.ReadAllText(headFile))!;
+        head["length"] = new FileInfo(file).Length;
+        head["tailSha256"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(lines[^1])));
+        File.WriteAllText(headFile, head.ToJsonString());
+    }
+
     [Fact]
     public void Anchored_fragments_keep_their_incomplete_marker_without_permanently_blocking_appends()
     {
@@ -57,6 +77,82 @@ public sealed class AuditStorageBoundTests : IDisposable
     }
 
     [Fact]
+    public void Compatible_outcome_casing_does_not_block_completion()
+    {
+        var intent = Intent(); Assert.True(Writer(16000).Append(intent));
+        PublishRow(row =>
+        {
+            row["Outcome"] = row["outcome"]!.DeepClone(); row.Remove("outcome");
+        });
+        Assert.True(Writer(16000).Verify().Intact);
+        Assert.True(Writer(16000).Append(intent with { Outcome = "ended", Gate = intent.Gate! with { Phase = "terminal" } }));
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void Reservations_in_the_other_stream_cannot_refuse_an_admitted_terminal_or_ordinary_append(bool terminal)
+    {
+        var writer = Writer(terminal ? 32000 : 1000);
+        var launch = Intent() with { Action = "session.launch" };
+        Assert.True(writer.Append(launch));
+        if (terminal)
+        {
+            Assert.True(writer.Append(Intent()));
+            var archive = Directory.CreateDirectory(Path.Combine(Audit, "archive")).FullName;
+            var used = Directory.GetFiles(Audit, "launches-*.jsonl").Sum(f => new FileInfo(f).Length);
+            File.WriteAllBytes(Path.Combine(archive, "launches-fixture.jsonl"), new byte[AgentAuditLog.MaxLaunchBytes - used - 2000]);
+        }
+        Assert.True(writer.Append(terminal
+            ? launch with { Outcome = "started", Gate = launch.Gate! with { Phase = "terminal" } }
+            : new("local", "request", "person:local", [], "lookup", "profile", "found")));
+    }
+
+    [Theory]
+    [InlineData(-1, "none"), InlineData(0, "none"), InlineData(1, "none"), InlineData(2, "none"), InlineData(3, "none")]
+    [InlineData(-1, "active"), InlineData(-1, "unresolved"), InlineData(-1, "unknown")]
+    [InlineData(-1, "optional"), InlineData(-1, "adopted-zero"), InlineData(-1, "adopted-positive"), InlineData(-1, "adopted-invalid")]
+    public void A_full_anchored_day_retires_before_admission_only_when_settled_even_after_interruption(int step, string hold)
+    {
+        const long budget = 16000;
+        if (hold is "adopted-zero" or "adopted-invalid") { Assert.True(Writer(budget).Append(new("local", "request", "person:local", [], "lookup", "profile", "found"))); }
+        var intent = Intent(); intent = intent with { Gate = intent.Gate! with { Run = hold == "active" ? intent.Gate.Run : Guid.Empty } };
+        Assert.True(Writer(budget).Append(intent));
+        if (hold != "unresolved") { Assert.True(Writer(budget).Append(intent with { Outcome = "ended", Gate = intent.Gate! with { Phase = "terminal" } })); }
+        if (hold == "adopted-positive") { File.Delete(Path.Combine(Audit, "agents.head")); Assert.True(Writer(budget).Bootstrap()); }
+        for (var i = 0; i < (hold == "unresolved" ? 2 : 3); i++) { Assert.True(Writer(budget).Append(Optional() with { Action = hold == "optional" ? "agent.send" : "lookup" })); }
+        if (hold == "unknown") { PublishRow(row => row["futureEvidence"] = true); }
+        var headFile = Path.Combine(Audit, "agents.head");
+        if (hold == "adopted-invalid")
+        { var head = JsonNode.Parse(File.ReadAllText(headFile))!; head["adoptedPrefix"]!["length"] = -1; File.WriteAllText(headFile, head.ToJsonString()); }
+        clock.Advance(TimeSpan.FromDays(31));
+        var next = Intent();
+        if (hold is "active" or "unresolved" or "unknown")
+        {
+            Assert.False(Writer(budget).Append(next));
+            Assert.Contains(GateAuditProjection.Load(Profile).Rows, row => row.Gate?.Operation == intent.Gate!.Operation);
+            return;
+        }
+        if (step >= 0)
+        {
+            var interrupted = new AgentAuditLog(Profile, clock, messages.Add, budget)
+            { DeviceKey = key, CompactionStep = at => { if (at == step) { throw new IOException("fixture interrupted retirement"); } } };
+            Assert.False(interrupted.Append(next));
+        }
+        Assert.True(Writer(budget).Append(next), string.Join("\n", messages));
+        Assert.True(Writer(budget).Append(next with { Outcome = "ended", Gate = next.Gate! with { Phase = "terminal" } }));
+        Assert.True(Writer(budget).Verify().Intact);
+        Assert.True(GateAuditProjection.Load(Profile).Complete);
+        Assert.Equal(hold == "optional" ? 0 : 2, AgentAuditLog.RetainedThrough(Audit));
+        if (hold.StartsWith("adopted-", StringComparison.Ordinal))
+        {
+            var head = JsonNode.Parse(File.ReadAllText(headFile))!;
+            Assert.Equal(hold == "adopted-positive" ? 2 : 0, head["adoptedGatedRows"]!.GetValue<int>());
+            Assert.Equal(hold == "adopted-zero", head["adoptedPrefix"]!["empty"]!.GetValue<bool>());
+        }
+        Assert.InRange(Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length), 1, budget);
+    }
+
+    [Fact]
     public void Stripped_priority_state_remains_inert_without_refusing_replay()
     {
         var records = new List<DeliveryJournalRecord>();
@@ -71,22 +167,21 @@ public sealed class AuditStorageBoundTests : IDisposable
     }
 
     [Theory]
-    [InlineData("previousTailIncomplete"), InlineData("futureEvidence")]
-    public void Compaction_preserves_recovery_markers_and_unknown_optional_fields(string field)
+    [InlineData("previousTailIncomplete", false), InlineData("futureEvidence", false)]
+    [InlineData("previousTailIncomplete", true), InlineData("futureEvidence", true)]
+    [InlineData("futureCoverage", true)]
+    public void Compaction_preserves_recovery_markers_and_unknown_optional_fields(string field, bool checkpoint)
     {
         var writer = Writer(18000);
         Assert.True(writer.Append(Intent()));
         Assert.True(writer.Append(Optional()));
-        var file = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        if (checkpoint)
+        {
+            Assert.True(writer.Append(Optional()));
+            Assert.True(writer.Append(Optional()));
+        }
         // Model a compatible writer publishing an additional field and its matching durable head.
-        var lines = File.ReadAllLines(file);
-        var row = JsonNode.Parse(lines[^1])!; row[field] = true; lines[^1] = row.ToJsonString();
-        File.WriteAllText(file, string.Join("\n", lines) + "\n");
-        var headFile = Path.Combine(Audit, "agents.head");
-        var head = JsonNode.Parse(File.ReadAllText(headFile))!;
-        head["length"] = new FileInfo(file).Length;
-        head["tailSha256"] = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(lines[^1])));
-        File.WriteAllText(headFile, head.ToJsonString());
+        PublishRow(row => (field == "futureCoverage" ? row["coverage"]! : row)[field] = true, checkpoint);
         Assert.True(writer.Verify().Intact);
         Assert.True(writer.Append(Optional()));
         Assert.True(writer.Append(Optional()), string.Join("\n", messages));
@@ -94,6 +189,21 @@ public sealed class AuditStorageBoundTests : IDisposable
         Assert.Contains($"\"{field}\":true", string.Concat(Directory.GetFiles(Audit, "agents-*.jsonl").Select(File.ReadAllText)));
         if (field == "previousTailIncomplete") { Assert.False(evidence.Complete); }
         Assert.Contains(evidence.Rows, r => r.Action == "audit.checkpoint");
+    }
+
+    [Fact]
+    public async Task A_reader_waiting_on_the_writer_lock_observes_an_interrupted_compaction()
+    {
+        var writer = Writer(16000); Assert.True(writer.Append(Intent()));
+        using var held = new FileStream(Audit + ".lock", FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        using var started = new ManualResetEventSlim();
+        Thread? reader = null;
+        var verifying = Task.Run(() => { reader = Thread.CurrentThread; started.Set(); return writer.Verify().Intact; });
+        Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => (reader!.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(1)));
+        File.WriteAllText(Path.Combine(Audit, "compaction.pending"), "{}");
+        held.Dispose();
+        Assert.False(await verifying.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
@@ -222,7 +332,7 @@ public sealed class AuditStorageBoundTests : IDisposable
     }
 
     [WindowsTheory]
-    [InlineData("match"), InlineData("target"), InlineData("sender")]
+    [InlineData("match"), InlineData("target"), InlineData("sender"), InlineData("ahead")]
     public void A_demoted_mailbox_request_retires_only_after_its_matching_authenticated_terminal(string mismatch)
     {
         using var delivery = new DeliveryJournal(Path.Combine(root, "diagnostics-journal.jsonl"), messages.Add, clock);
@@ -232,15 +342,23 @@ public sealed class AuditStorageBoundTests : IDisposable
         {
             Assert.Equal("normal", run.Journal.DecidePriority(item.Request, item.Target, item.Sender, item.Body,
                 new("urgent", "fixture"), null, clock.GetUtcNow(), _ => true).Priority);
+            if (mismatch == "ahead" && OperatingSystem.IsWindows())
+            {
+                var previous = Assert.Single(Directory.GetDirectories(Path.Combine(root, "priority")));
+                var first = JsonSerializer.Deserialize<DeliveryJournalRecord>(File.ReadLines(Path.Combine(previous, "delivery.jsonl")).First(), ProtocolJson.Options)!;
+                new DpapiPriorityAnchor(Path.Combine(previous, "delivery.head")).Store(JsonSerializer.SerializeToUtf8Bytes(new { n = 1, tail = first.Hmac }));
+            }
             item = item with { Target = mismatch == "target" ? "other" : item.Target,
                 Sender = mismatch == "sender" ? new("other") : item.Sender };
             delivery.Mailboxed(item, "agent", "normal", 100);
         }
         var retained = Assert.Single(Directory.GetDirectories(Path.Combine(root, "priority")));
+        var head = File.ReadAllBytes(Path.Combine(retained, "delivery.head"));
         using (var pending = new PriorityRun(root, delivery, messages.Add, clock)) { Assert.True(Directory.Exists(retained)); }
+        Assert.Equal(head, File.ReadAllBytes(Path.Combine(retained, "delivery.head")));
         delivery.CommitMailbox(item.Target, [new(item.Request, "read")]);
         using var settled = new PriorityRun(root, delivery, messages.Add, clock);
-        Assert.Equal(mismatch != "match", Directory.Exists(retained));
+        Assert.Equal(mismatch is "target" or "sender", Directory.Exists(retained));
     }
 
     [WindowsFact("priority run keys use DPAPI")]

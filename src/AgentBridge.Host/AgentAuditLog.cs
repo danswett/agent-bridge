@@ -155,7 +155,8 @@ public sealed partial class AgentAuditLog
                 var launch = entry.Action is "session.launch" or "fleet.role.accounting";
                 var reserve = CompletionReserve(folder, line);
                 var required = JsonSerializer.SerializeToUtf8Bytes(line, Json).Length + 256L + reserve;
-                if (!launch && PayloadBytes(folder, false) > maxBytes - required) { Compact(folder, now); }
+                if (!launch && PayloadBytes(folder, false) > maxBytes - required)
+                { Compact(folder, now, required); reserve = CompletionReserve(folder, line); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
@@ -347,9 +348,9 @@ public sealed partial class AgentAuditLog
         {
             var folder = synchronize ? PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded")
                 : Path.Combine(profile, FolderName);
-            if (File.Exists(CompactionFile(folder))) { return (false, legacy); }
             using (var folderLock = synchronize ? Lock(folder) : null)
             {
+                if (File.Exists(CompactionFile(folder))) { return (false, legacy); }
                 var gated = false;
                 string? previous = null;
                 var chained = false;
