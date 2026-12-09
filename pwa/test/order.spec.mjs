@@ -174,13 +174,14 @@ for (const width of [390, 1280]) {
       await page.evaluate(() => {
         const host = window.agentBridgeDemo.host, receive = host.receive.bind(host);
         host.receive = (t, message) => message.op === 'session.title'
-          ? t.deliver({ re: message.id, ok: false, error: 'This device needs a current person pin' }) : receive(t, message);
+          ? t.deliver({ re: message.id, ok: false, error: 'Rename the session in Slipgates on that machine instead.' }) : receive(t, message);
       });
       await rename(page);
       const form = editor(page), input = form.getByLabel('Session name', { exact: true });
       await input.fill('Keep this text');
       await form.getByRole('button', { name: 'Save', exact: true }).click();
-      await expect(form.getByRole('alert')).toContainText('This device needs a current person pin');
+      // The host's words alone, without the protocol op in front (#6361).
+      await expect(form.getByRole('alert')).toHaveText('Rename the session in Slipgates on that machine instead.');
       await expect(input).toHaveValue('Keep this text');
       await expect(card(page, CODEX).locator('.row-title')).toHaveText(original);
       await form.getByRole('button', { name: 'Cancel', exact: true }).click();
