@@ -106,13 +106,13 @@ public sealed partial class FleetFindTests
         Assert.Equal(initiallyDisconnected ? 0 : 1, reads);
     }
 
-    [Theory, InlineData("initial"), InlineData("io-retry"), InlineData("replacement")]
+    [Theory, InlineData("initial"), InlineData("io-retry"), InlineData("replacement"), InlineData("last-attempt")]
     public async Task A_signed_in_connection_gap_recovers_at_each_read_boundary(string gapAt)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var link = new LiteLink { Account = AccountA };
         var afterIo = gapAt == "io-retry";
-        var (gap, captures, reads) = (gapAt == "initial", 0, 0);
+        var (gap, captures, reads) = (gapAt is "initial" or "last-attempt", 0, 0);
         var delays = new List<TimeSpan>();
         var lines = new List<string>();
         var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA)
@@ -127,12 +127,12 @@ public sealed partial class FleetFindTests
         var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
         {
             LogLookup = lines.Add,
-            LookupRetryDelay = (delay, ct) => { ct.ThrowIfCancellationRequested(); delays.Add(delay); gap = afterIo && delays.Count == 1; return Task.CompletedTask; },
+            LookupRetryDelay = (delay, ct) => { ct.ThrowIfCancellationRequested(); delays.Add(delay); gap = gapAt == "last-attempt" ? delays.Count < 3 : afterIo && delays.Count == 1; return Task.CompletedTask; },
         };
         Assert.Equal("found", (await Find(op, new { sessionId = Node })).GetProperty("result").GetString());
-        Assert.Equal(gapAt == "replacement" ? 4 : afterIo ? 3 : 2, captures);
+        Assert.Equal(gapAt is "replacement" or "last-attempt" ? 4 : afterIo ? 3 : 2, captures);
         Assert.Equal(gapAt == "replacement" ? 3 : afterIo ? 2 : 1, reads);
-        Assert.Equal((afterIo ? new[] { 1, 2 } : [1]).Select(s => TimeSpan.FromSeconds(s)), delays);
+        Assert.Equal((gapAt == "last-attempt" ? new[] { 1, 2, 4 } : afterIo ? [1, 2] : [1]).Select(s => TimeSpan.FromSeconds(s)), delays);
         Assert.Equal(["fleet.find outcome=found"], lines);
     }
 
