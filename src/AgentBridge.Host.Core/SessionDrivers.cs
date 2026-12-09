@@ -383,11 +383,11 @@ public sealed partial class SessionDriver
     // Whether a prompt shown is these words: exactly, or after the attachments delivery puts before
     // them ("@<path>" mentions, Codex's "[Image #n]" placeholders, which it runs together). Or,
     // where the shown prompt was cut to its limit, their start.
-    static bool Matches(string words, string? shown, bool truncated = true)
+    static bool Matches(string words, string? shown, bool truncated = true, string? normalized = null)
     {
         if (shown is null) { return false; }
         // The words as they are first: a reply may itself begin with "@README.md" or "[Image #1]".
-        var said = Collapse(shown);
+        var said = normalized ?? Collapse(shown);
         if (said == words) { return true; }
         // Then only what delivery put before them, whole: nothing of the reply's own is taken off.
         if (said.EndsWith(" " + words, StringComparison.Ordinal) && Attachments().IsMatch(said[..^(words.Length + 1)])) { return true; }

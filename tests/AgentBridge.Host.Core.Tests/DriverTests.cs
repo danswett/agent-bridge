@@ -1,4 +1,5 @@
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Parsing;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -466,7 +467,8 @@ public class DriverTests
                     from loss in (shape is (AgentKind.Claude, false) or (AgentKind.Codex, true)
                         ? new[] { "missing", "nonstring", "skim", "skim-nonstring", "partial", "skim-partial", "mixed" }
                         : new[] { "missing", "nonstring", "skim", "skim-nonstring" })
-                    select new object[] { loss, shape.Item1, shape.Item2 });
+                    select new object[] { loss, shape.Item1, shape.Item2 })
+            .Concat(new[] { "missingtype", "nonstringtype" }.Select(loss => new object[] { loss, AgentKind.Claude, false }));
 
     [Theory]
     [MemberData(nameof(PromptLosses))]
@@ -486,7 +488,7 @@ public class DriverTests
         if (loss is "malformed" or "launch") { Fixture.Append(events, Copilot.User("continue", 3)[..^2]); }
         if (loss == "torn") { Fixture.Append(events, Copilot.User("continue", 3).Replace("\"user.message\"", "\"user.mess", StringComparison.Ordinal)); }
         if (loss == "budget") { Fixture.Append(events, Copilot.User("continue", 3), Copilot.User(new string('y', HistoryLimits.Kept * HistoryLimits.Prompt), 4)); }
-        if (loss is "missing" or "nonstring" or "skim" or "skim-nonstring" or "partial" or "skim-partial" or "mixed")
+        if (loss is "missing" or "nonstring" or "skim" or "skim-nonstring" or "partial" or "skim-partial" or "mixed" or "missingtype" or "nonstringtype")
         {
             var broken = System.Text.Json.Nodes.JsonNode.Parse(User(agent, "continue", 3, alternate))!;
             var body = (agent == AgentKind.Claude ? broken[alternate ? "attachment" : "message"]! : agent == AgentKind.Codex
@@ -495,13 +497,25 @@ public class DriverTests
             if (loss is "missing" or "skim") { body.Remove(field); }
             else if (loss is "partial" or "skim-partial" or "mixed")
             { body[field] = System.Text.Json.Nodes.JsonNode.Parse("""[{"type":"text","text":"continue"},""" + (loss == "mixed" ? "42]" : """{"type":"text","text":42}]""")); }
+            else if (loss is "missingtype" or "nonstringtype")
+            { body[field] = System.Text.Json.Nodes.JsonNode.Parse("""[{"type":"text","text":"continue"},""" + (loss == "missingtype" ? """{"text":"lost"}]""" : """{"type":42,"text":"lost"}]""")); }
             else { body[field] = 42; }
+            if (loss.StartsWith("skim", StringComparison.Ordinal))
+            {
+                var state = new SessionState();
+                TranscriptParser parser = agent == AgentKind.Claude ? new ClaudeParser(state, f.Time)
+                    : agent == AgentKind.Codex ? new CodexParser(state, f.Time) : new CopilotParser(state, f.Time);
+                var lost = false;
+                parser.PromptsLost += () => lost = true;
+                parser.Skim(System.Text.Encoding.UTF8.GetBytes(broken.ToJsonString()));
+                Assert.True(lost);
+            }
             Fixture.Append(events, broken.ToJsonString());
         }
         if (loss.StartsWith("skim", StringComparison.Ordinal)) { Fixture.Append(events, Padding(agent, new string('x', 10000), 4)); }
         if (loss is "count" or "fresh") { Fixture.Append(events, [Copilot.User("continue", 3), .. Enumerable.Range(0, HistoryLimits.Kept).Select(i => Copilot.User("other " + i, 4 + i))]); }
         await source.RefreshAsync();
-        if (loss is "partial" or "skim-partial" or "mixed") { Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
+        if (loss is "partial" or "skim-partial" or "mixed" or "missingtype" or "nonstringtype") { Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
         if (loss == "seen") { Assert.Equal("continue", source.Get(Id)!.Activity.UserMessage); Assert.Null(source.Get(Id)!.Activity.UserMessageFrom); }
         if (loss == "fresh")
         {
@@ -516,6 +530,35 @@ public class DriverTests
         var turns = (await source.HistoryAsync(Id, null, 20)).Turns!;
         Assert.Equal(sender, turns[^1].Prompt!.From);
         Assert.All(turns.Take(turns.Count - 1), t => Assert.Null(t.Prompt?.From));
+    }
+
+    [Fact]
+    public void Matching_several_pending_sends_normalizes_each_prompt_only_once()
+    {
+        var driver = new SessionDrivers().For(Id);
+        foreach (var i in Enumerable.Range(0, 6)) { driver.ArmAgent(Fixture.T0, Principal, "other " + i, "other"); }
+        var text = new string('x', 4096);
+        driver.ArmAgent(Fixture.T0, Principal, text, "sender");
+        DriverPrompt[] prompts = [new("turn", text, null)];
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var attributed = driver.AttributePrompts(prompts, Fixture.T0);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(("turn", "sender"), Assert.Single(attributed));
+        Assert.True(allocated < 64 * 1024, $"One 4 KiB prompt allocated {allocated} bytes");
+    }
+
+    [Theory]
+    [InlineData("\" \"")]
+    [InlineData("""[{"type":"text","text":" "}]""")]
+    public void Readable_empty_Claude_prompts_do_not_discard_sender_evidence(string content)
+    {
+        var parser = new ClaudeParser(new SessionState(), TimeProvider.System);
+        var lost = false;
+        parser.PromptsLost += () => lost = true;
+        var line = System.Text.Encoding.UTF8.GetBytes("""{"type":"user","message":{"content":""" + content + "}}");
+        parser.Parse(line);
+        parser.Skim(line);
+        Assert.False(lost);
     }
 
     [Fact]

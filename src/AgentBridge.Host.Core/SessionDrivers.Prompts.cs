@@ -43,6 +43,7 @@ public sealed partial class SessionDriver
             // Discarded evidence may have consumed any pending send; do not guess which one.
             if (discarded) { expectedPrompts.Clear(); openingPrompt = null; }
             var fresh = prompts.DistinctBy(p => p.Turn).Where(p => !seenPrompts.Contains(p.Turn)).ToArray();
+            var normalized = fresh.ToDictionary(p => p.Turn, p => Collapse(p.Text), StringComparer.Ordinal);
             var attributed = new List<(string, string?)>();
             if (discarded || expected is not null)
             {
@@ -50,19 +51,19 @@ public sealed partial class SessionDriver
                 // After lost evidence, a seen owner prompt read again too; a known agent's keeps its sender.
                 foreach (var prompt in discarded ? prompts : fresh)
                 {
-                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, truncated: false)) { continue; }
+                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, truncated: false, normalized[prompt.Turn])) { continue; }
                     if (!promptAttributions.TryGetValue(prompt.Turn, out var had) || !had.IsAgent) { promptAttributions[prompt.Turn] = (false, null); }
                 }
             }
             var groups = expectedPrompts.Where(p => p.Words is not null).GroupBy(p => p.Words!).ToArray();
             foreach (var group in groups)
             {
-                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false)).ToArray();
+                var matches = fresh.Where(p => Matches(group.Key, p.Text, truncated: false, normalized[p.Turn])).ToArray();
                 if (matches.Length == 0) { continue; }
                 // Consume ambiguous matches too: they cannot claim a later owner's identical words.
                 foreach (var match in matches) { promptAttributions[match.Turn] = (false, null); }
                 if (matches.Length == 1 && group.Count() == 1
-                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false)) == 1 && (matches[0].From is null or UserMessageFrom.Agent))
+                    && groups.Count(g => Matches(g.Key, matches[0].Text, truncated: false, normalized[matches[0].Turn])) == 1 && (matches[0].From is null or UserMessageFrom.Agent))
                 {
                     var match = matches[0];
                     var label = group.First().Label;

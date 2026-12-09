@@ -632,11 +632,12 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
     internal static string? Prompt(JsonElement e, Action? unreadable = null)
     {
         var message = Json.Obj(e, "message");
+        if (message is not { } known || Json.Get(known, "content") is not { ValueKind: JsonValueKind.String or JsonValueKind.Array }) { unreadable?.Invoke(); return null; }
         string? text;
         if (message is { } m && Json.Get(m, "content") is { ValueKind: JsonValueKind.String } s) { text = Json.Text(s); }
         else
         {
-            if (message is { } all && Json.Arr(all, "content") is { } items && items.EnumerateArray().Any(b => b.ValueKind != JsonValueKind.Object)) { unreadable?.Invoke(); return null; }
+            if (message is { } all && Json.Arr(all, "content") is { } items && items.EnumerateArray().Any(b => b.ValueKind != JsonValueKind.Object || Json.Str(b, "type") is null)) { unreadable?.Invoke(); return null; }
             var blocks = Blocks(message).ToList();
             if (blocks.Any(b => Json.Str(b, "type") == "tool_result")) { return null; }
             var sb = new StringBuilder();
@@ -649,7 +650,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             text = sb.ToString();
         }
         text = Text.NonBlank(text);
-        if (text is null) { unreadable?.Invoke(); return null; }
+        if (text is null) { return null; }
         if (text.StartsWith("<command-", StringComparison.Ordinal) || text.StartsWith("<local-command-", StringComparison.Ordinal)) { return null; }
         return text;
     }
