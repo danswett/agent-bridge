@@ -1141,6 +1141,7 @@ public sealed class PushNotifierTests : IDisposable
     [InlineData("working")]
     [InlineData("error")]
     [InlineData("sign-in")]
+    [InlineData("question")]
     public async Task A_finished_offer_is_revalidated_after_a_transient_push_failure(string change)
     {
         Start();
@@ -1157,6 +1158,7 @@ public sealed class PushNotifierTests : IDisposable
             "working" => session with { Status = SessionStatus.Working },
             "error" => session with { Attention = new Attention { Kind = AttentionKind.Error, Since = T } },
             "sign-in" => session with { Attention = SignedOut },
+            "question" => session with { Question = Q("q1") },
             _ => session,
         };
         sender.Respond = null;
@@ -1202,6 +1204,7 @@ public sealed class PushNotifierTests : IDisposable
     [InlineData("held")]
     [InlineData("error")]
     [InlineData("sign-in")]
+    [InlineData("question")]
     public async Task A_queued_finished_offer_is_dropped_when_the_idle_episode_is_no_longer_current(string change)
     {
         Start();
@@ -1220,6 +1223,7 @@ public sealed class PushNotifierTests : IDisposable
                 "new-episode" => session with { StatusSince = T.AddMinutes(1) },
                 "error" => session with { Attention = new Attention { Kind = AttentionKind.Error, Since = T } },
                 "sign-in" => session with { Attention = SignedOut },
+                "question" => session with { Question = Q("q1") },
                 _ => session,
             });
         if (change == "held") source.Held = new DiscoveryHeld("incomplete", [AgentKind.Copilot]);
