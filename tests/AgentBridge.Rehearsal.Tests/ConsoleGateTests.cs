@@ -80,7 +80,7 @@ public class ConsoleGateTests
         }
     }
 
-    [Theory]
+    [Theory, Trait("Category", "Network")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_launcher_handoff_keeps_the_job_bootstrap_as_the_console_target(bool launcherExited)
