@@ -923,6 +923,8 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(result.Typed);
         Assert.True(result.Outcome is null or LiteKind.Refused);
         Assert.Equal("laneStopped", result.Code);
+        Assert.Equal(!built, result.HistoryUnread); // unbuilt: refused before any history read, so never certifies a restart reoffer refused (#3891)
+        Assert.False(result.MayHaveTyped);
         Assert.Equal(before, writes);
         Assert.Equal(built ? 2 : 0, opens);
         Assert.Empty(f.Typed);
@@ -952,7 +954,8 @@ public sealed class AgentLiteDeliveryTests
             openQueue: () => { queueOpens++; throw new InvalidDataException("no queue"); });
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
         var deliver = f.Build(composition: lane);
-        Assert.Equal(LiteCodes.Busy, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Code);
+        var journalRefused = await deliver.DeliverAsync(Envelope("hi"), "hi", default);
+        Assert.Equal((LiteCodes.Busy, true), (journalRefused.Code, journalRefused.HistoryUnread));
         pump.BeginStop(); f.Asking = true; f.Log.Clear();
         var refused = await deliver.DeliverAsync(Envelope("hi", Guid.NewGuid().ToString("D")), "hi", default);
         Assert.False(refused.Typed);

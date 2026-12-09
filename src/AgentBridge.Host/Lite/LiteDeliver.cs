@@ -97,9 +97,10 @@ public sealed class LiteDeliver(
         if (lane is null && Composition is { } composition && (session is null || SubmitGuard.Supports(session.Agent)))
         {
             var resolved = composition.Resolve();
+            // These refuse before the lane reads this id's history, so a restart reoffer must not certify its first attempt refused (#3891).
             if (resolved.Status == LaneStatus.Stopped || resolved.Status == LaneStatus.Refused && !composition.Accepting)
-            { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
-            if (resolved.Status == LaneStatus.Refused) { return Refused(LiteCodes.Busy, LiteRefusalCause.Journal); }
+            { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane) with { HistoryUnread = true }; }
+            if (resolved.Status == LaneStatus.Refused) { return Refused(LiteCodes.Busy, LiteRefusalCause.Journal) with { HistoryUnread = true }; }
             lane = resolved.Scheduler;
         }
         // A query is never a send: without a lane a replay is refused and nothing is typed.
@@ -137,7 +138,7 @@ public sealed class LiteDeliver(
         // The text was signed for one account, and a local send checks it only before this await (#3595): an account
         // switch (or no account) while the composer is read or the typing slot is awaited types nothing, here and at both replier fences.
         bool Signed() => account is null || account() == body.Account;
-        if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
+        if (!Signed()) { return Refused(LiteReceiver.NotSameAccount) with { HistoryUnread = lane is not null }; }
         if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.

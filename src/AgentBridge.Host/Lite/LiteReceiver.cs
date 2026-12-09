@@ -141,8 +141,9 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime())
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
-        // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
-        if (!replay && result.MayHaveTyped && ack.Status == "refused") { Replays.Record(key, generation, "unconfirmed", ack.Code); return ack; } // no proof nothing was typed (#3891)
+        // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt. A refusal before the
+        // lane read the id's history (stopped after a restart) is the same: it still refunds above, but never certifies refused (#3891).
+        if (!replay && (result.MayHaveTyped || result.HistoryUnread) && ack.Status == "refused") { Replays.Record(key, generation, "unconfirmed", ack.Code); return ack; } // no proof nothing was typed (#3891)
         return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);
 
         // Past the identity checks, every answer says when this host stopped lane delivery.

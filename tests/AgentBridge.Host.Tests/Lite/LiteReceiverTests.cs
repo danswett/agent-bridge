@@ -527,6 +527,16 @@ public class LiteReceiverTests
         Assert.Equal(1, r.Deliver.Calls);
     }
 
+    // After a receiver restart the journal has no entry, so a same-payload reoffer is offered again; a lane refusal returned before
+    // its history of the id was read still acks refused and refunds the rate, but never certifies the first attempt refused (#3891).
+    [Theory, InlineData("laneStopped"), InlineData("busy")]
+    public async Task A_restart_reoffer_refused_before_lane_history_was_read_leaves_the_receipt_unconfirmed(string code)
+    {
+        using var r = new Rig(new LiteDelivery(false, code) { HistoryUnread = true });
+        for (var i = 1; i <= RateCap.PerMinute + 1; i++) { Refused(await r.Send(r.Request(id: Id(i.ToString()))), code); }
+        Receipt(await r.Send(r.Probe(id: Id("1"))), "unconfirmed", Id("1"));
+    }
+
     sealed class OverlappingReceipt(Task<LiteDelivery> older, bool replay) : ILiteDeliver, ILiteReplayQuery
     {
         int queries;
