@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Text.RegularExpressions;
 using Xunit;
 
 namespace AgentBridge.Quality.Tests;
@@ -7,7 +6,7 @@ namespace AgentBridge.Quality.Tests;
 // Fail closed (R8b, Quality B221/B222): a runner is hosted only when every value it can take resolves to a known
 // GitHub-hosted label. A matrix counts when its values (include: too) are literals, or built from literals alone,
 // or it is the one named key, ci.yml product's fromJSON(needs.plan.outputs.product-os), whose values this file pins.
-public sealed partial class CiRunnerResolutionTests
+public sealed class CiRunnerResolutionTests
 {
     const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
@@ -122,7 +121,7 @@ public sealed partial class CiRunnerResolutionTests
         => Assert.Equal(allowed, Check(Workflow("${{ (" + Guard + " || " + Dispatch + ") && 'ab-ci' || 'windows-latest' }}", triggers: triggers)).Count == 0);
 
     // The named key's chain: ci.yml product's matrix and plan's product-os binding are pinned by CiPlan; the binding's
-    // literals are CiPlan.ProductRunners, and the rest comes from plan.ps1's $runners map. All of it must be hosted.
+    // literals are CiPlan.ProductRunners; the native producer is pinned by ProductOsPin. All of it must be hosted.
     [Fact]
     public void The_product_os_values_are_the_hosted_allowlist()
     {
@@ -134,10 +133,7 @@ public sealed partial class CiRunnerResolutionTests
 
         var root = AppContext.BaseDirectory;
         while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
-        var plan = File.ReadAllText(Path.Combine(root, "quality", "plan.ps1"));
-        var map = RunnersMap().Match(plan);
-        Assert.True(map.Success, "plan.ps1 has no $runners = [ordered]@{ ... } map");
-        Assert.Equal(allowlist, MapValue().Matches(map.Groups[1].Value).Select(m => m.Groups[1].Value));
+        Assert.Empty(RunnerRouting.ProductOsProblems(root));
         // Every write of product-os is pinned by ProductOsPinTests (the parser, not the text).
     }
 
@@ -194,8 +190,4 @@ public sealed partial class CiRunnerResolutionTests
             steps:
               - run: echo hi
         """));
-    [GeneratedRegex(@"\$runners\s*=\s*\[ordered\]@\{([^}]*)\}")]
-    private static partial Regex RunnersMap();
-    [GeneratedRegex(@"=\s*'([^']*)'")]
-    private static partial Regex MapValue();
 }

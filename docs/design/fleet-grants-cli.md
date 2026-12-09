@@ -171,7 +171,7 @@ also exits 2.
   receiver's own launch records, G3). Either form matches; an id outside that set,
   including a live session of another grant or none, refuses `scope`.
 
-## Batch end payload contract (preparatory)
+## Batch end payload contract and CLI
 
 [Batch contract slice](https://github.com/danswett/agent-bridge/issues/5582),
 under [native batch end](https://github.com/danswett/agent-bridge/issues/5511):
@@ -188,15 +188,29 @@ The only outcomes are `ended`, `already-ended`, `refused` and `unproved`.
 Uncertainty is never converted to proof; malformed or unknown results refuse
 parsing. A collection may mix all four states without hiding a refused target.
 
-This slice adds no CLI, pipe operation, authentication envelope, routing,
-execution or retry behavior. The existing single-end command and wrapper mapping
-below remain unchanged until the later batch slices wire the contract. Those
-slices must apply the same idle/protection, provenance, grant, audit and kill
-checks separately to every target; parsing grants no authority or confirmation.
+`fleet end --grant <uuid> --request <uuid>` also accepts repeated
+`--session-id <id>` OR `--session-ids-file <path>`, never both or `--session`.
+The UTF-8 file contains one ID per line, no blank lines, at most 16 KiB.
+`--profile` and `--target` retain their existing meanings. The CLI authenticates
+once and sends one `fleet.end.batch` envelope with `request`, `grant`, `sessions`
+and optional `target`; the local adapter requires the same live agent credential
+as single-end. Each target uses the existing idle/protection, provenance, grant,
+audit and kill checks. Parsing grants no authority or confirmation.
+The batch waits for the full serial result rather than the pipe's default
+15-second call timeout; handshake and legacy single-end timeouts are unchanged.
+
+Batch stdout is one line per target (`<id>: ended`, `already-ended`,
+`refused:<reason>` or `unproved[:<reason>]`); `--json` returns one version-1 object
+with ordered `results`, `outcome: "completed"` and `uncertain` when any target
+is unproved. A complete mixed batch exits 0, even with refused or unproved
+targets. Only a whole-request failure exits nonzero; malformed or lost replies
+are unconfirmed (7) and are never retried. Legacy `--session` keeps its existing
+JSON and exit mapping. Cross-machine batch routing is not added here.
 
 ## Output shapes
 
-One JSON object on stdout for every exit, including refusals.
+Legacy single-session commands emit one JSON object on stdout for every exit,
+including refusals. Batch end uses the text/`--json` shapes above.
 
 ```json
 {
