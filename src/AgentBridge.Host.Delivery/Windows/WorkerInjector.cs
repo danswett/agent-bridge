@@ -37,7 +37,7 @@ public sealed class WorkerInjector : IConsoleInjector
         if (!File.Exists(path)) { return Nothing($"the injector is missing beside the host ({FileName})"); }
         try { await One.WaitAsync(cancellationToken); }
         // No worker was started, so none can be typing.
-        catch (Exception e) { throw new InjectorWorkerException(e, Task.CompletedTask); }
+        catch (Exception e) { throw new InjectorWorkerException(e, Task.CompletedTask) { Unstarted = true }; }
         try
         {
             if (plan.Proceed?.Invoke() is { } stop) { return Nothing($"stopped before typing: {stop}"); }

@@ -352,6 +352,8 @@ public sealed class StopService : ISessionStopper
                     async Task<InjectionResult> InjectAsync(KeyPlan keys)
                     {
                         try { return await injector.InjectAsync(pid, keys, deadline.Token); }
+                        catch (InjectorWorkerException e) when (e.Unstarted)
+                        { return new InjectionResult(InjectionStatus.NothingTyped, e.Message); }
                         catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
                         { return new InjectionResult(InjectionStatus.Interrupted, e.Message); }
                         catch (Exception e)
@@ -416,8 +418,9 @@ public sealed class StopService : ISessionStopper
                         uncertainEnter = typing.Status == InjectionStatus.Interrupted;
                     }
                     if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
-                    // A self-end whose /exit did not go through whole is never turned into a termination.
-                    if (stillAllowed is not null && pendingWorker is null && typing.Status != InjectionStatus.Typed && !uncertainEnter)
+                    // A self-end whose /exit did not go through whole is never turned into a termination;
+                    // an unproven paste worker still holds its fence and handle until it exits.
+                    if (stillAllowed is not null && typing.Status != InjectionStatus.Typed && !uncertainEnter)
                     {
                         log($"self-end of {Short(session.Id)} (pid {pid}) stopped: {typing.Status} {typing.Detail}");
                         return Refused("the session's input box changed before /exit was submitted; nothing was ended");

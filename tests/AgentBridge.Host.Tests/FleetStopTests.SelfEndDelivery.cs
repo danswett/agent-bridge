@@ -104,6 +104,27 @@ public sealed partial class FleetStopTests
         }
     }
 
+    [Fact]
+    public async Task Self_end_enter_that_never_got_the_injector_slot_is_refused_not_uncertain()
+    {
+        control.ExitOnTyping = false;
+        injector.SubmitFailure = new InjectorWorkerException(new OperationCanceledException(), Task.CompletedTask) { Unstarted = true };
+        Assert.Equal(StopOutcome.Refused, (await SelfEndDelivery()).Outcome);
+        Assert.Equal((2, 0), (injector.Calls, control.Terminations));
+    }
+
+    [Fact]
+    public async Task Self_end_with_an_unproven_paste_worker_is_refused_and_holds_its_fence_until_it_exits()
+    {
+        var quiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        injector.Failure = new InjectorWorkerException(new IOException("unknown worker"), quiet.Task);
+        Assert.Equal(StopOutcome.Refused, (await SelfEndDelivery()).Outcome);
+        Assert.Equal((1, 0, 1), (injector.Calls, control.Terminations, control.Disposals));
+        Assert.NotNull(deliveryGate.WorkerProof());
+        quiet.SetResult();
+        await control.Released.Task.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     [Theory]
     [InlineData(InjectionStatus.NothingTyped)]
     [InlineData(InjectionStatus.Interrupted)]
