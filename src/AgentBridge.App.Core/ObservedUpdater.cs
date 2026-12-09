@@ -103,6 +103,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             if (Busy) { deferred = true; return Offered(this.found); }
             // Attempted, whatever comes of it: a feed that fails is asked at the next check, not at every tick.
             deferred = false;
+            confirmable = false;
             var from = Bound();
             var found = await inner.CheckAsync(pressed);
             // A check that finished after its source changed answers for the old one.
@@ -110,8 +111,11 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             if (Found != found) { (Bytes, Total) = (null, null); }
             Found = found;
             CheckedAt = time.GetUtcNow();
-            FoundAsOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
+            var asOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
+            // A check answered from the kept copy a probe has confirmed since keeps that confirmation.
+            FoundAsOf = confirmed is { } seen && seen.Kept == inner.DiscoveredAt && seen.AsOf > asOf && seen.AsOf <= CheckedAt ? seen.AsOf : asOf;
             CheckSource = inner.CheckSource;
+            confirmable = true;
             return Offered(found);
         }
         finally
@@ -123,6 +127,32 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     }
 
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, retryRelease: null);
+
+    // Whether the last check here succeeded, on this source, so a probe confirming the list it read may say so;
+    // and the last confirmation, with the kept copy (its DiscoveredAt) it confirmed.
+    bool confirmable;
+    (DateTimeOffset? Kept, DateTimeOffset AsOf)? confirmed;
+
+    // Between checks (#6366): the feed's list confirmed unchanged moves FoundAsOf (the card's last-checked time) on,
+    // as of the relay's copy, never CheckedAt (when a check last ran, which ends holds). Not while one is under way.
+    public async Task<ReleaseProbe?> ProbeAsync()
+    {
+        if (Busy || !checking.Wait(0)) { return null; }
+        try
+        {
+            var from = Bound();
+            var probe = await inner.ProbeAsync();
+            if (Bound() != from) { return null; }
+            if (probe is { Changed: false, CurrentAsOf: { } asOf } && confirmable && asOf > FoundAsOf && asOf <= time.GetUtcNow())
+            {
+                FoundAsOf = asOf;
+                confirmed = (inner.DiscoveredAt, asOf);
+                Raise();
+            }
+            return probe;
+        }
+        finally { checking.Release(); }
+    }
 
     internal async Task DownloadAsync(Action<int> progress, string? retryRelease)
     {
@@ -240,6 +270,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public void SourceChanged()
     {
         changes++;
+        (confirmable, confirmed) = (false, null);
         Found = null;
         CheckedAt = null;
         FoundAsOf = null;
@@ -259,7 +290,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     string Bound()
     {
         var now = inner.Source;
-        if (bound is not null && bound != now) { (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total) = (null, null, null, null, null, null, null); }
+        if (bound is not null && bound != now) { (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total, confirmable, confirmed) = (null, null, null, null, null, null, null, false, null); }
         bound = now;
         return now;
     }

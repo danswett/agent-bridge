@@ -915,6 +915,34 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         Assert.Equal(otherList, saved.RootElement.GetProperty("relayExpired").GetBoolean());
     }
 
+    // #6366: between checks the relay alone is probed, with its ETag: a list like the one served (download counts aside)
+    // confirms it as of the relay's copy; a new one is told once, and the next check reads the relay past the copy kept.
+    [Fact]
+    public async Task A_probe_confirms_the_list_served_and_tells_a_new_one_once_for_the_next_check_to_read()
+    {
+        await GitHubAnswered();
+        using var discovery = Discovery();
+        await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win");
+        var (relay, tag, age) = (ListOf("0.1.2").Replace("\"name\"", "\"download_count\":7,\"name\""), "\"r1\"", TimeSpan.FromSeconds(30));
+        github.Answer = r => r.RequestUri!.AbsoluteUri != ReleaseDiscovery.CdnList ? new(HttpStatusCode.Forbidden)
+            : r.Headers.IfNoneMatch.ToString() == tag ? new(HttpStatusCode.NotModified) { Headers = { Age = age, ETag = new(tag) } }
+            : new(HttpStatusCode.OK) { Content = new StringContent(relay), Headers = { Age = age, ETag = new(tag) } };
+        github.Requests.Clear();
+
+        Assert.Equal(new ReleaseProbe(false, Now - age), await discovery.ProbeAsync(CancellationToken.None));
+        Assert.Equal(new ReleaseProbe(false, Now - age), await discovery.ProbeAsync(CancellationToken.None));
+        (relay, tag) = (ListOf("0.1.3"), "\"r2\"");
+        Assert.Equal(new ReleaseProbe(true, null), await discovery.ProbeAsync(CancellationToken.None));
+        Assert.Equal(new ReleaseProbe(false, null), await discovery.ProbeAsync(CancellationToken.None));
+        var cdn = ReleaseDiscovery.CdnList;
+        Assert.Equal(new (string, string?)[] { (cdn, null), (cdn, "\"r1\""), (cdn, "\"r1\""), (cdn, "\"r2\"") }, github.Requests);
+
+        Assert.Equal(ListOf("0.1.3"), await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win"));
+        Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
+        Assert.Equal(new ReleaseProbe(false, Now - age), await discovery.ProbeAsync(CancellationToken.None));
+        Assert.All(github.Requests, r => Assert.Equal(cdn, r.Url));
+    }
+
     sealed class SlowContent(string body, Action read) : HttpContent
     {
         protected override bool TryComputeLength(out long length) { length = System.Text.Encoding.UTF8.GetByteCount(body); return true; }

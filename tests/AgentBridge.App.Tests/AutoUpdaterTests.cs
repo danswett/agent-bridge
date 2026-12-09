@@ -88,6 +88,9 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         public int? GitHubRemaining { get; set; }
         public DateTimeOffset? GitHubQuotaAt { get; set; }
         public string? PendingNotes => Found is null ? null : $"What {Found} changes";
+        public int Probes;
+        public Func<ReleaseProbe?>? Probe;
+        public Task<ReleaseProbe?> ProbeAsync() { Probes++; return Task.FromResult(Probe?.Invoke()); }
         public async Task<string?> CheckAsync()
         {
             Checks++;
@@ -2030,6 +2033,65 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         time.Advance(AutoUpdater.CheckEvery);
         await auto.TickAsync();
         Assert.Equal(checks + 1, updater.Checks);
+    }
+
+    // #6366: between checks the relay is probed, at most every PollEvery: a new list there is checked for on that tick, and one
+    // confirming the list the last check read moves the card's last-checked time on (FoundAsOf), never the check's (CheckedAt).
+    [Fact]
+    public async Task A_probe_checks_at_once_for_a_new_relay_list_and_one_confirming_the_last_moves_the_last_checked_time_on()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.Found = null;
+        updater.DiscoveredAt = time.GetUtcNow();
+        await StartAsync();
+        await auto.TickAsync();
+        var checkedAt = shared.CheckedAt;
+        Assert.Equal((1, 0), (updater.Checks, updater.Probes));
+
+        time.Advance(AutoUpdater.PollEvery);
+        var asOf = time.GetUtcNow() - TimeSpan.FromSeconds(5);
+        updater.Probe = () => new(false, asOf);
+        await auto.TickAsync();
+        Assert.Equal((1, 1, asOf, checkedAt), (updater.Checks, updater.Probes, auto.State.CheckedAt, shared.CheckedAt));
+        // A check answered from the same kept copy keeps what the probe confirmed.
+        await shared.CheckAsync(false);
+        Assert.Equal((2, asOf, time.GetUtcNow()), (updater.Checks, shared.FoundAsOf, shared.CheckedAt));
+
+        time.Advance(AutoUpdater.PollEvery / 2);
+        await auto.TickAsync();
+        Assert.Equal(1, updater.Probes);
+
+        time.Advance(AutoUpdater.PollEvery);
+        updater.Probe = () => new(true, null);
+        await auto.TickAsync();
+        Assert.Equal((3, 2), (updater.Checks, updater.Probes));
+        // Another change under a minute after that check is checked too, not answered from it.
+        time.Advance(AutoUpdater.PollEvery);
+        await auto.TickAsync();
+        Assert.Equal((4, 3), (updater.Checks, updater.Probes));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_relay_change_probed_as_Install_retries_the_known_download_is_still_checked_at_the_next_tick()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        Assert.Equal((1, 1), (updater.Checks, updater.Downloads));
+
+        time.Advance(AutoUpdater.PollEvery);
+        updater.DownloadFails = null;
+        updater.Probe = () => new(true, null);
+        await auto.Ask(UpdateAskKind.Install, Press);
+        await auto.TickAsync();
+        Assert.Equal((2, 1), (updater.Downloads, updater.Probes));
+
+        updater.Probe = () => new(false, null);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
     }
 
     sealed class Recording(List<Action> posted) : IUiDispatcher

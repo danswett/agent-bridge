@@ -71,6 +71,9 @@ namespace AgentBridge.App.Core;
 public sealed class AutoUpdater
 {
     public static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(30);
+    // Between checks the feed's relay is probed this often (#6366), at the app's minute ticks: a new release is
+    // checked for on the tick that sees it, within about two minutes of its publishing. CheckEvery stays the backstop.
+    public static readonly TimeSpan PollEvery = TimeSpan.FromSeconds(50);
     // While the host the last update installed has failed (HostWatch), a fix is looked for this
     // often instead: roll forward only, nothing is downgraded (#568).
     public static readonly TimeSpan CheckAfterFailedHost = TimeSpan.FromMinutes(5);
@@ -165,6 +168,8 @@ public sealed class AutoUpdater
     // (HostManager.StopAndApplyAsync), so an update that cannot replace them stops nothing.
     readonly Func<CancellationToken, string?>? preflight;
     DateTimeOffset? checkedAt;
+    DateTimeOffset? polledAt;
+    bool relayChanged;
     // The last check's end, and its failure if it failed, which a press soon after is answered with.
     DateTimeOffset? lastCheckAt;
     string? lastCheckFailed;
@@ -939,7 +944,7 @@ public sealed class AutoUpdater
                 if (checkDue) { (checksHeldUntil, checksHeld, lastCheckAt, lastCheckFailed) = (null, null, null, null); }
             }
             // Or one put off while a download or an install was under way: a newer release is looked for as soon as it ends.
-            else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred; }
+            else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred || await PolledAsync(now); }
             if (checkNow || checkDue)
             {
                 checkNow = false;
@@ -1070,6 +1075,17 @@ public sealed class AutoUpdater
         }
     }
 
+    // The relay probed at most every PollEvery between checks, never before the first: true when its list moved,
+    // until a check asks the feed (an Install retrying the known download does not), as the relay reports each once.
+    async Task<bool> PolledAsync(DateTimeOffset now)
+    {
+        if (relayChanged) { return true; }
+        if (checkedAt is null || polledAt is { } at && now >= at && now - at < PollEvery) { return false; }
+        polledAt = now;
+        try { return relayChanged = (await updater.ProbeAsync())?.Changed == true; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+    }
+
     async Task CheckAsync(DateTimeOffset now)
     {
         // The presses this check answers; any that come while it runs get a check of their own.
@@ -1084,8 +1100,8 @@ public sealed class AutoUpdater
                 found = retry;
             }
             // A check a moment ago answers: its release, or its failure, unless one from Settings
-            // has succeeded since.
-            else if (lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
+            // has succeeded since, or the relay's list has moved since.
+            else if (!relayChanged && lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at)) { throw new InvalidOperationException(failed); }
                 found = updater.Found;
@@ -1095,6 +1111,7 @@ public sealed class AutoUpdater
                 // Held off after the feed's rate limit: asking again only extends it (#800).
                 if (checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
+                relayChanged = false;
                 try { found = await updater.CheckAsync(); }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
