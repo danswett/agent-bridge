@@ -98,7 +98,7 @@ codex_waiver:
 # Unknown failing steps, more than one failed step and missing/empty step data hold.
 # Cancellation needs proof tests never ran; a step that failed before it needs its own evidence.
 # A bare name covers a dynamic family: at least one entry, and every present instance green.
-# The aggregate quality-gate waits on installer, so only its test inputs are listed.
+# The required quality-gate excludes packaging; app tests below still hold main independently.
 # Installer, sign and publish jobs do not hold, but their results are printed by the evaluator.
 # A pull request with one of these labels is the fix, and skips this check alone: every
 # other requirement, the independent review included, still applies. Adding a label takes triage
