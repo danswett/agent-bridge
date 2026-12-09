@@ -289,6 +289,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
+    internal void ObserveRetired(string session) => Built?.ObserveRetired(session);
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
 
     internal QueueDeferral? ReadDeferral(string session)

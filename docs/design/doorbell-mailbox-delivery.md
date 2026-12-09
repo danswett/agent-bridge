@@ -3,8 +3,10 @@
 Part of https://github.com/danswett/agent-bridge/issues/5863 (parent of leaves #5864-#5868, under #5826).
 Part of https://github.com/danswett/agent-bridge/issues/3574. Related: https://github.com/danswett/agent-bridge/issues/4791.
 
-**Status, Dec 5, 2026 PT:** design only. P0 by owner decision (17:12 PT, relayed by Chief S34).
-Nothing here enables a setting or changes runtime behavior. The owner answered the seven open
+**Status, Dec 8, 2026 PT:** Copilot mailbox activation and the
+[fleet detection, migration and late-sighting follow-ups](https://github.com/danswett/agent-bridge/issues/6192)
+are implemented behind `messageDelivery.mailbox`; its default remains `off`. No deployment or fleet configuration change is claimed.
+The owner answered the seven open
 questions on Dec 5 (about 17:55 PT, via Chief S35); answers are listed at the end as **Qn**.
 [Message delivery](../message-delivery.md) stays the implementation reference until the
 activating slice updates it in the same PR.
@@ -429,8 +431,9 @@ plus at most one doorbell for the rest, instead of 190 typed turns. Handed-off a
 items keep today's rule: never replayed. Turning the setting off routes new messages to typed
 delivery; unread mailbox messages stay readable until read, expired or purged.
 
-#5934 supplies the unwired move (`DeliveryLaneScheduler.MigrateToMailbox` over `MailboxStore.Migrate`);
-#5865 calls it under the setting, reader proof and gate. Items move in typed lane order. An item the
+#5934 supplies the move (`DeliveryLaneScheduler.MigrateToMailbox` over `MailboxStore.Migrate`);
+#6192 wires it before typed expiry/reservation under the current setting, reader proof and dispatch gate,
+checking each payload's current authority and exact process binding. Items move in typed lane order. An item the
 caps refuse, or one not provably pending (a lane class its authenticated owner flag or typed `From`
 contradicts, for example), stays typed and in order, as does a granted urgent agent item with its fence.
 Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
@@ -443,8 +446,11 @@ Both initial and recovery Enter require the whole pointer on one exact drawn row
 or hard-newline edits park without submitting. Every key also rechecks the launch-readiness hold.
 Only the `default` profile activates mailbox routing and doorbells: the bounded pointer's read command
 addresses that profile. Named profiles stay typed, even with a proven reader; already accepted mail
-remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed. Still to come: the
-migration batch, `inbox.person`, fleet-launch detection, launch prompt text and other CLIs' composers.
+remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed.
+Fleet mode now uses the launcher's authenticated fleet-worker provenance for the live process, never
+a display name or launch prompt. Source changes observe retired-ring sightings even without pending
+delivery; a valid sighting settles only its own ring, without delivering mail or settling its replacement.
+Still to come: `inbox.person` and other CLIs' composers; launch prompt text is tracked under #5942.
 
 ## 6. Person-only inbox commands
 

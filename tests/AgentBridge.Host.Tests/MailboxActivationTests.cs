@@ -250,7 +250,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         gate = new DeliveryGate(time); var adverts = new InboxReaderAdverts(source);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
-            new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), profileFolder, _ => { }, time,
+            new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,
             () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
                 (_, _, _) => true, () => readOnly ? "read-only" : null) };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); if (reader) { adverts.Read(First); }

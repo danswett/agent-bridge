@@ -137,6 +137,26 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Empty(composer.Typed);
     }
 
+    // #6350 review: the ringer's wake reads the clock, so a retired ring's later retry is weighed against one sample of it;
+    // a second sample could miss the re-ring the first saw due.
+    [Fact]
+    public void A_retired_rings_later_retry_never_hides_a_re_ring_due_when_the_clock_moves_between_looks()
+    {
+        var rig = Open(); Offer(rig);
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        var old = rig.Journal.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+        rig.Journal.CloseRing(S, old, "ring-retired", "lane-clear");
+        var last = rig.Journal.Ring(S, new(Guid.NewGuid().ToString("D"), 1, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+        rig.Journal.CloseRing(S, last, "ring-settled");
+        var due = rig.Ringer.WakeAt(S)!.Value;
+        time.Advance(due - time.GetUtcNow() - TimeSpan.FromMilliseconds(500));
+        var mail = new MailboxDelivery(() => mode, _ => agent, _ => false, readers, rig.Store, rig.Ringer, rig.Journal, _ => ++position,
+            _ => (() => current, () => revoked), _ => new HashSet<Guid>()) { Time = time };
+        mail.ObserveRetired(S); // no bound incarnation yet: a retry a second from now, after the re-ring
+        time.AutoAdvanceAmount = TimeSpan.FromSeconds(1);
+        Assert.Equal(due, mail.Due(S));
+    }
+
     [Fact]
     public async Task A_proven_reader_gets_mail_not_keys_and_one_doorbell_with_n_and_range_covers_every_message_queued_before_its_safe_point()
     {
