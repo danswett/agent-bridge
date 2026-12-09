@@ -54,6 +54,40 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract, end.ToString());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_off_or_unwired_person_mailbox_preserves_the_recorded_typed_outcome_and_replay(bool wired)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
+            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), Time = clock,
+        }) { Mailbox = wired ? new(_ => false, new DisabledMailbox()) : null };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("D"), Text = Body, IntentSource = () => ReplyIntent.Steer };
+
+        var result = await replier.ReplyAsync(request, "person-device");
+
+        Assert.Equal((AnswerOutcome.Delivered, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
+        Assert.Equal(result, await replier.ReplyAsync(request, "person-device"));
+        Assert.Equal(Body, Assert.Single(console.Recorded));
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+        Assert.Empty(console.Box);
+    }
+
+    sealed class DisabledMailbox : IReplyMailboxSubmit
+    {
+        public ReplyResult? Find(ReplyRequest request, string peer) => null;
+        public ReplyResult Submit(ReplyRequest request, string peer, SessionProcess incarnation) =>
+            throw new InvalidOperationException("a disabled mailbox must not accept a typed reply");
+    }
+
     // Red cases still run their floor, and fail loudly once a fix makes them meet the full contract, so the fix must move
     // the case to Meets (where a later regression is caught) instead of leaving it asserting only the floor.
     [Theory]
