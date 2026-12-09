@@ -19,7 +19,7 @@ namespace AgentBridge.App;
 // session, saves a picture of each page beside the result file, writes what it saw and exits.
 static partial class SelfTest
 {
-    public static async Task RunAsync(MainWindow window, MainViewModel main, LaunchViewModel launch, string outFile, DemoHost demo, DemoHost remote, Action<int> exit, SelfTestShard? shardOf = null)
+    public static async Task RunAsync(MainWindow window, MainViewModel main, LaunchViewModel launch, string outFile, DemoHost demo, DemoHost remote, DemoFleetLink demoFleet, Action<int> exit, SelfTestShard? shardOf = null)
     {
         var shard = shardOf ?? SelfTestShard.Whole;
         var result = new Dictionary<string, object?>();
@@ -323,7 +323,7 @@ static partial class SelfTest
                 "latest: records Windows view check timings");
             await CheckHistoryBottomBounce(window, main, demo, Check, outFile);
             await CheckWheelNotches(window, main, demo, Check, outFile);
-            await CheckHistoryScrollPreserve(window, main, demo, Check);
+            await CheckHistoryScrollPreserve(window, main, demo, Check, demoFleet);
             await CheckHistoryYourMessages(window, main, Check);
             await CheckMessageTimes(window, main, Check);
             await CheckHistoryScrollBudget(window, main, demo, Check, result);

@@ -10,9 +10,13 @@ namespace AgentBridge.Host;
 public sealed class InboxReadOps
 {
     public const string Read = "inbox.read", Commit = "inbox.commit", Register = "inbox.register";
-    readonly MailboxReader reader;
+    readonly Func<MailboxReader?> reader;
 
-    internal InboxReadOps(MailboxReader reader) => this.reader = reader;
+    internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
+    internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
+    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful read proves the
+    // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
+    internal Action<DoorbellTarget>? ReadBy { get; init; }
 
     // The proven-reader evidence of design section 5 (#6156): what ProvenReaderGate listens to.
     internal InboxReaders Readers { get; } = new();
@@ -22,7 +26,7 @@ public sealed class InboxReadOps
     // incarnation's for as long as this pipe stays open. `attributed` is the session of the channel's live agent credential.
     internal static object HandleRegister(InboxReadOps? ops, IProtocolChannel channel, JsonElement data, string? attributed, Action<string>? log)
     {
-        if (ops is null || channel is not LocalChannel local) { return Refuse("unavailable", Register, log); }
+        if (ops?.reader() is not { } reader || channel is not LocalChannel local) { return Refuse("unavailable", Register, log); }
         string? session, name; string?[] verbs;
         try
         {
@@ -40,7 +44,7 @@ public sealed class InboxReadOps
         if (name != ProvenReaderGate.Capability || !verbs.Contains("read")) { return Refuse("reader", Register, log); }
         if (attributed is null) { return Refuse("unattributed", Register, log); }
         if (attributed != session) { return Refuse("session-mismatch", Register, log); }
-        if (ops.reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound) { return refused; }
+        if (reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound) { return refused; }
         ops.Readers.Add(local, new(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0), name, ["read"]));
         log?.Invoke($"inbox reader registered: session={bound.Id}");
         return new { registered = true };
@@ -49,8 +53,7 @@ public sealed class InboxReadOps
     // ops is null until the mailbox is wired on this host (activation is #5865); a relay channel has no ancestry.
     internal static InboxReply Handle(InboxReadOps? ops, IProtocolChannel channel, string op, JsonElement data, Action<string>? log)
     {
-        if (ops is null || channel is not LocalChannel local) { return Refuse("unavailable", op, log); }
-        var reader = ops.reader;
+        if (ops?.reader() is not { } reader || channel is not LocalChannel local) { return Refuse("unavailable", op, log); }
         string? session, through, page;
         try
         {
@@ -64,7 +67,12 @@ public sealed class InboxReadOps
         catch (InvalidOperationException) { return Refuse("request", op, log); }
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
-        return page is null ? reader.Read(session, caller, through) : through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log);
+        if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
+        // #6191: the advert names the binding the read served, never a second lookup that may resolve another incarnation.
+        InboxSession? served = null;
+        if (reader.Read(session, caller, through, b => served = b) is var reply && served is { } bound)
+        { ops.ReadBy?.Invoke(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0)); }
+        return reply;
     }
 
     // A closed reason and the op only: never the caller's text, a body or a sender.
