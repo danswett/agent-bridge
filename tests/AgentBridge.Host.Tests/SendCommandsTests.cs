@@ -578,7 +578,7 @@ public sealed class SendCommandsTests
     {
         var run = await DeliveryTimeRun(withTime: false);
         Assert.Equal(0, run.Exit);
-        Assert.Equal("delivered", run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal("acknowledged", run.Reply.GetProperty("outcome").GetString());
         Assert.False(run.Reply.TryGetProperty("at", out _));
     }
 
@@ -592,15 +592,15 @@ public sealed class SendCommandsTests
     }
 
     [Theory]
-    [InlineData("pending")]
-    [InlineData("queued")]
-    [InlineData("unconfirmed")]
-    [InlineData("refused")]
-    public async Task Non_delivered_acknowledgements_never_claim_delivery_time(string status)
+    [InlineData("pending", "queued")]
+    [InlineData("queued", "queued")]
+    [InlineData("unconfirmed", "unconfirmed")]
+    [InlineData("refused", "refused")]
+    public async Task Non_delivered_acknowledgements_never_claim_delivery_time(string status, string outcome)
     {
         var run = await DeliveryTimeRun(status: status);
         Assert.False(JsonSerializer.SerializeToElement(run.Outcome, ProtocolJson.Options).TryGetProperty("at", out _));
-        Assert.Equal(status, run.Reply.GetProperty("outcome").GetString());
+        Assert.Equal(outcome, run.Reply.GetProperty("outcome").GetString());
         Assert.False(run.Reply.TryGetProperty("at", out _));
     }
 
