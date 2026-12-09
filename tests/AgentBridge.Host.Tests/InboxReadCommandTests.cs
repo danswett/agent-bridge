@@ -28,11 +28,138 @@ public sealed class InboxReadCommandTests
     Task<int> Run(Func<string, object?, Task<JsonElement>> host, TextWriter output, TextWriter error, params string[] options) =>
         InboxReadCommand.ExecuteAsync(["inbox", "read", .. options], output, error, host);
 
+    Task<int> Ingest(string folder, Func<string, object?, Task<JsonElement>> host, TextWriter output, params string[] options) =>
+        InboxReadCommand.ExecuteAsync(["inbox", "read", "--session-id", Session, .. options], output, TextWriter.Null, host, folder);
+
+    static string Folder() => Directory.CreateTempSubdirectory("ab-ingest-").FullName;
+
+    // #6400: the host serves in-flight messages again until a commit lands, so two reads before it must not ingest twice.
+    [Fact]
+    public async Task Pages_served_again_before_their_commit_landed_print_each_body_once()
+    {
+        var folder = Folder();
+        try
+        {
+            var host = Host(Served(Page));
+            Func<string, object?, Task<JsonElement>> lost = (op, data) => op == "inbox.commit" ? throw new IOException("lost") : host(op, data);
+            using var first = new StringWriter(); using var second = new StringWriter();
+            Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, lost, first));
+            Assert.Equal(Page + Environment.NewLine, first.ToString());
+            Assert.Equal(InboxReadCommand.Exit.Empty, await Ingest(folder, host, second));
+            Assert.DoesNotContain("SECRET-BODY", second.ToString());
+            Assert.StartsWith("No unread messages.", second.ToString());
+            Assert.Equal(Json(new { session = Session, page = Token }).GetRawText(), sent[^1].GetRawText());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task A_body_ingested_but_never_printed_is_printed_when_the_host_serves_its_page_again()
+    {
+        var folder = Folder();
+        try
+        {
+            Assert.Equal(InboxReadCommand.Exit.PrintFailed, await Ingest(folder, Host(Served(Page)), new Recorder(events, fail: true)));
+            using var output = new StringWriter();
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), output));
+            var text = output.ToString();
+            Assert.True(text.IndexOf("[ab:section=owner]") < text.IndexOf("] hi") && text.IndexOf("] hi") < text.IndexOf("[ab:section=agent]")
+                && text.IndexOf("[ab:section=agent]") < text.IndexOf("] SECRET-BODY"), text);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Every_body_is_durably_ingested_before_its_page_is_printed_or_committed()
+    {
+        var folder = Folder();
+        try
+        {
+            var host = Host(Served(Page));
+            string Logged() => string.Concat(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Select(File.ReadAllText));
+            Func<string, object?, Task<JsonElement>> check = (op, data) =>
+            {
+                if (op == "inbox.commit") { Assert.Contains("SECRET-BODY", Logged()); Assert.Contains("flushed", events); }
+                return host(op, data);
+            };
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, check, new Recorder(events)));
+            Assert.Contains("inbox.commit", events);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task A_page_replay_is_neither_deduplicated_nor_logged()
+    {
+        var folder = Folder();
+        try
+        {
+            using var first = new StringWriter(); using var replay = new StringWriter();
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), first));
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), replay, "--page", "last"));
+            Assert.Equal(Page + Environment.NewLine, replay.ToString());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // A larger expiry summary can make the host split a message already printed whole; its parts are not shown again.
+    [Fact]
+    public async Task Parts_of_a_message_already_printed_whole_are_not_printed_again()
+    {
+        var folder = Folder();
+        try
+        {
+            var host = Host(Served(Page));
+            Func<string, object?, Task<JsonElement>> lost = (op, data) => op == "inbox.commit" ? throw new IOException("lost") : host(op, data);
+            Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, lost, TextWriter.Null));
+            using var output = new StringWriter();
+            var split = "[ab:section=agent]\nMessages from other agents.\n\n[ab:from=a|id=y|seq=m2|at=t|pri=normal|n=1|part=1/2] SECRET\n\n" +
+                "end page=" + Token + " through=m2 more=true";
+            Assert.Equal(InboxReadCommand.Exit.Empty, await Ingest(folder, Host(Served(split)), output));
+            Assert.DoesNotContain("SECRET", output.ToString());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // A page printed but not durably marked printed is not committed: committing it would let the log print it again.
+    [Fact]
+    public async Task A_page_whose_print_could_not_be_recorded_is_not_committed()
+    {
+        var folder = Folder();
+        try
+        {
+            FileStream? held = null;
+            var output = new Recorder(events, onFlush: () => held = new FileStream(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Single(),
+                FileMode.Open, FileAccess.ReadWrite, FileShare.None));
+            try { Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, Host(Served(Page)), output)); }
+            finally { held?.Dispose(); }
+            Assert.DoesNotContain("inbox.commit", events);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // Two reads of one session at once: the second waits for the first to finish printing, else prints nothing.
+    [Fact]
+    public async Task A_read_while_another_read_of_the_session_is_printing_prints_nothing()
+    {
+        var folder = Folder();
+        try
+        {
+            using var other = new StringWriter();
+            var code = 0;
+            var output = new Recorder(events, onFlush: () => code = Ingest(folder, Host(Served(Page)), other).GetAwaiter().GetResult());
+            Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page)), output));
+            Assert.Equal(InboxReadCommand.Exit.Unavailable, code);
+            Assert.Equal("", other.ToString());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     // Records the moment the page reaches stdout, so the test can see the commit follows it.
-    sealed class Recorder(List<string> events, bool fail = false) : StringWriter
+    sealed class Recorder(List<string> events, bool fail = false, Action? onFlush = null) : StringWriter
     {
         public override void Write(string? value) { if (fail) { throw new IOException("stdout closed"); } base.Write(value); }
-        public override void Flush() { events.Add("flushed"); base.Flush(); }
+        public override void Flush() { events.Add("flushed"); base.Flush(); onFlush?.Invoke(); }
     }
 
     [Fact]

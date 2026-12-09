@@ -16,7 +16,8 @@ public interface IMcpConnection : IMcpCalls
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
 // speaks it. It lists only the tools the connection's effective capabilities name, and the acting ones only for an accepted agent principal; it sends the
 // host only the agent ops of those tools, and the host decides everything else (it classes this process by ancestry as the agent).
-public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
+// ingest: the profile folder that keeps read_inbox's ingest log (#6400); none in tests that do not exercise it.
+public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
 
@@ -58,8 +59,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     ];
 
     readonly McpTools.LaunchLedger ledger = new();
-    // The page of the result being written, committed only once that write has flushed (read = ack).
-    (IMcpConnection Conn, string Session, string Page)? commit;
+    // The page of the result being written, committed only once that write has flushed (read = ack), and the frames it emits.
+    (IMcpConnection Conn, string Session, string Page, InboxIngestLog? Log, string[] Keys)? commit;
 
     // The `agent-bridge-host mcp` command: the server on stdio, finding its host lazily and again after the host goes. Nothing but
     // protocol lines goes to stdout.
@@ -74,7 +75,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             try { current = await McpHost.OpenAsync(where, McpHost.TokenFrom(env), ct: ct); } catch (McpToolException) { current = null; }
             return current;
         }
-        await new McpServer(Ensure).RunAsync(input, output, ct);
+        await new McpServer(Ensure, McpEndpoint.ProfileFolder(env)).RunAsync(input, output, ct);
         if (current is not null) { await current.DisposeAsync(); }
         return 0;
     }
@@ -93,7 +94,17 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             commit = null;
             var reply = await HandleAsync(line, ct);
             if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); await writer.FlushAsync(ct); }
-            if (commit is { } c) { commit = null; await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct); }
+            if (commit is { } c)
+            {
+                commit = null;
+                // A crash before the mark shows these frames once more on the next read; it never drops one. A page whose showing
+                // could not be recorded is not committed, so the host serves it again.
+                using (c.Log)
+                {
+                    try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                }
+                await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct);
+            }
         }
     }
 
@@ -156,7 +167,19 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             {
                 var session = McpInbox.SessionOf(conn.Principal)!;
                 var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
-                if (page is not null) { commit = (conn, session, page); }
+                if (page is null) { return result; }
+                InboxIngestLog? log = null;
+                string[] keys = [];
+                if (ingest is not null && result["content"]![0]!["text"] is JsonValue shown)
+                {
+                    try { log = new InboxIngestLog(ingest, session); (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        log?.Dispose();
+                        throw new McpToolException("read_inbox could not record the page before showing it; it was not shown or committed.", McpFailure.Unavailable);
+                    }
+                }
+                commit = (conn, session, page, log, keys);
                 return result;
             }
             JsonObject value = name switch

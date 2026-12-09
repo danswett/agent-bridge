@@ -11,6 +11,8 @@ namespace AgentBridge.Host;
 // The agent's door into its own mailbox (#5919, docs/protocol/local-pipe.md "inbox.read and inbox.commit").
 // A read prints the host's page, flushes stdout, and only then commits it, so a page the agent never saw stays unread.
 // A --page replay commits nothing. Every outcome has its own fixed exit code; stderr carries closed words only.
+// The host serves a page again until its commit lands, so before printing, each frame is durably ingested in a local
+// log (#6400): a frame already printed is dropped, and one never printed stays on its uncommitted page.
 public static class InboxReadCommand
 {
     public const string Usage = "agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]";
@@ -45,14 +47,15 @@ public static class InboxReadCommand
             await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
             connected = true;
             return await ExecuteAsync(args, output, error,
-                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync()) : await channel.CallAsync(op, data));
+                async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync()) : await channel.CallAsync(op, data),
+                Path.Combine(root, options.Profile));
         }
         // On Linux and macOS a socket path too long for the OS throws ArgumentOutOfRangeException from UnixDomainSocketEndPoint.
         catch (Exception e) when (Failure(e) || !connected && e is ArgumentException) { return Unreachable(error); }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
-        Func<string, object?, Task<JsonElement>> request)
+        Func<string, object?, Task<JsonElement>> request, string? ingest = null)
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return Exit.Usage; }
         JsonElement reply;
@@ -65,9 +68,23 @@ public static class InboxReadCommand
         catch (Exception e) when (Failure(e)) { return Unreachable(error); }
         if (Refusal(reply) is { } refused) { return Refuse(refused, error); }
         if (Text(reply, "text") is not { } text || Text(reply, "page") is not { } page) { return Unreachable(error); }
+        InboxIngestLog? log = null;
+        string[] keys = [];
+        if (ingest is not null && options.Page is null)
+        {
+            try { log = new InboxIngestLog(ingest, options.Session); (text, keys) = log.Admit(text); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            { log?.Dispose(); error.WriteLine("inbox read: could not record the page before printing it; it was not printed or committed"); return Exit.Unavailable; }
+        }
+        using var held = log;
         try { output.Write(text); output.WriteLine(); output.Flush(); }
         catch (Exception e) when (e is IOException or ObjectDisposedException)
         { error.WriteLine("inbox read: could not print the page; it was not committed"); return Exit.PrintFailed; }
+        // A crash before the mark prints these frames once more on the next read; it never drops one. A page whose print could
+        // not be recorded is not committed, so the host serves it again.
+        try { log?.MarkEmitted(keys); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { error.WriteLine("inbox read: the page was printed but could not be recorded; it was not committed"); return Exit.Uncommitted; }
         var code = !text.StartsWith(Empty, StringComparison.Ordinal) ? Exit.Ok
             : text.AsSpan(Empty.Length).StartsWith("expired from=", StringComparison.Ordinal) ? Exit.Expired : Exit.Empty;
         if (options.Page is not null) { return code; }

@@ -310,7 +310,15 @@ With `more=true` the agent reads again for the next unread page.
 then sends `commit <token>` back over the host pipe; the MCP server sends the commit after writing
 and flushing the tool result. Only then does the host write the `read` batch. This proves the
 reader's process emitted the page; downstream receipt by the model is not proven. If the reader
-dies before commit, the messages stay unread and are shown again later. If output is lost after
+dies before commit, the messages stay unread and the host serves them again. To keep the reader
+from showing a body twice, each door first durably records the page's frames as *ingested* in a
+local log (`<profile>\inbox-ingest`, private to the user, frames kept 7 days), and after flushing marks
+them *emitted* before it commits. A frame already emitted (or a part of a message emitted whole) is
+left out when served again; one ingested but never emitted stays on its uncommitted page and is
+shown when the host serves it again. If the emitted mark cannot be written the page is not
+committed. Concurrent reads of one session are refused rather than interleaved. Claim (served, uncommitted), ingested, emitted and
+`read` (committed) are separate states, and none proves the model *processed* the body (#6400).
+A `--page` replay is shown as it is and not logged. If output is lost after
 commit, the messages count as read; recovery is `inbox read --page` (the agent can also ask for
 its last page with `--page last`) or a person's `show`, both only while the blob is retained
 (7 days, or less under the cap). **Q7** accepts this boundary. A committed page survives a host
@@ -540,4 +548,5 @@ Owner answers, about 17:55 PT via Chief S35:
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.
 - **Q6** Accepted: 64 MiB mailbox cap, 1 GiB free-disk floor, spill quotas, 10-minute re-ring.
-- **Q7** The ack boundary is accepted as written.
+- **Q7** The ack boundary is accepted as written, with the reader-side ingest log (#6400) so a
+  page served again before its commit lands does not show an emitted body twice.

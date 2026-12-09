@@ -679,6 +679,20 @@ With `page` it replays that earlier page instead. Either way it commits nothing.
 **Committing.** `inbox.commit` is the ack: it marks that page's messages as `read`. Commit only after
 the page has been printed.
 
+**Ingest log (#6400).** The host serves a page again until its commit lands, so a lost commit would
+show the same bodies twice. Both reader doors (`inbox read` and the MCP `read_inbox`) therefore keep
+a consumer-side log at `<profile>\inbox-ingest\<hash of session>.log`. Before showing a page they
+durably write an `i` (ingested) record per frame, keyed by message id and part. After writing and
+flushing the output they write an `e` (emitted) record, then commit. A frame already emitted, or a
+part whose whole message was emitted, is left out of a page served again. A frame ingested but not
+emitted stays on its uncommitted page and is shown when the host serves that page again. If the
+emitted record cannot be written, the door does not commit, so the host serves the page again. One
+reader of a session holds the log at a time; a second concurrent read waits about a second, then is
+refused as unavailable. The log keeps each ingested frame, body included, in a folder private to the
+user, and drops records older than 7 days. The states stay distinct: the host's
+claim (served, not committed), the door's ingested and emitted records, and the host's `read`
+(committed). Whether the model processed a body is not proven by any of them.
+
 **The reply.** Every reply is `{ text, page, through, more }`, or `{ page }` for a commit, or only
 `{ refused }`. A refusal reason is one of: `unavailable`, `request`, `session-mismatch`,
 `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget` or `page`.
@@ -694,9 +708,11 @@ with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pi
 #### The `inbox read` command
 
 `agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]`
-sends `hello`, then `inbox.read`. It prints `text` to stdout as it is, flushes stdout, and only then
-sends `inbox.commit` for the page it served. If printing fails, it commits nothing. A `--page` replay
-commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
+sends `hello`, then `inbox.read`. Before printing, it records each new frame in its local ingest log
+(see below) and drops frames it already printed. It then prints the text to stdout, flushes stdout,
+and only then sends `inbox.commit` for the page it served. If the ingest log cannot be written, it
+prints nothing, commits nothing and exits 20. If printing fails, it commits nothing. A `--page`
+replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
 fixed words only: never a body, a sender or host error text. Exit codes:
 
 | Code | Meaning |
@@ -708,7 +724,7 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 20 | refused `unavailable`, or the host could not be reached or answered something unexpected |
 | 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
 | 29 | refused for a reason this command does not know |
-| 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
+| 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
 ### `inbox.register` (#6156)

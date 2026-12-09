@@ -93,6 +93,24 @@ public sealed class McpInboxTests
     }
 
     [Fact]
+    public async Task With_an_ingest_folder_a_page_served_again_before_its_commit_landed_shows_each_body_once()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        const string framed = "[ab:section=owner]\nMessages from your user...\n\n[ab:from=user|id=m1|seq=1|at=t|pri=normal|n=1] SECRET-BODY\n\nend page=p1 through=m1 more=false\n";
+        var conn = new Conn("agent:m/s1", "inbox.read");
+        conn.Answer = op => op == "inbox.commit" ? throw new McpToolException("closed", McpFailure.Unavailable) : new JsonObject { ["text"] = framed, ["page"] = "p1" };
+        async Task<string> Read()
+        {
+            var output = new MemoryStream();
+            await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output);
+            return Text(JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!);
+        }
+        Assert.Equal(framed, await Read());
+        Assert.Equal("No unread messages.\n\nend page=p1 through=m1 more=false\n", await Read());
+        Assert.Equal(["inbox.read", "inbox.commit", "inbox.read", "inbox.commit"], conn.Calls.Select(c => c.Op));
+    }
+
+    [Fact]
     public async Task A_replay_by_page_commits_nothing_and_a_failed_commit_leaves_the_server_answering()
     {
         var conn = new Conn("agent:m/s1", "inbox.read");
