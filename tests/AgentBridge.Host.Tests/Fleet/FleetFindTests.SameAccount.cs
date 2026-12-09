@@ -106,16 +106,23 @@ public sealed partial class FleetFindTests
         Assert.Equal(initiallyDisconnected ? 0 : 1, reads);
     }
 
-    [Theory, InlineData(false), InlineData(true)]
-    public async Task A_signed_in_connection_gap_recovers_before_or_after_an_io_retry(bool afterIo)
+    [Theory, InlineData("initial"), InlineData("io-retry"), InlineData("replacement")]
+    public async Task A_signed_in_connection_gap_recovers_at_each_read_boundary(string gapAt)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var link = new LiteLink { Account = AccountA };
-        var (gap, captures, reads) = (!afterIo, 0, 0);
+        var afterIo = gapAt == "io-retry";
+        var (gap, captures, reads) = (gapAt == "initial", 0, 0);
         var delays = new List<TimeSpan>();
         var lines = new List<string>();
         var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA)
-        { Reading = () => { if (++reads == 1 && afterIo) { throw new IOException("blip"); } } };
+        {
+            Reading = () =>
+            {
+                if (++reads == 1 && afterIo) { throw new IOException("blip"); }
+                if (gapAt == "replacement" && reads <= 2) { link.Connection = new(); gap = reads == 2; }
+            },
+        };
         var own = new LiteFleetRoster(() => { captures++; return gap ? null : link.Capture(frames); }, new LiteKill(root), () => AccountA, new());
         var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
         {
@@ -123,8 +130,8 @@ public sealed partial class FleetFindTests
             LookupRetryDelay = (delay, ct) => { ct.ThrowIfCancellationRequested(); delays.Add(delay); gap = afterIo && delays.Count == 1; return Task.CompletedTask; },
         };
         Assert.Equal("found", (await Find(op, new { sessionId = Node })).GetProperty("result").GetString());
-        Assert.Equal(afterIo ? 3 : 2, captures);
-        Assert.Equal(afterIo ? 2 : 1, reads);
+        Assert.Equal(gapAt == "replacement" ? 4 : afterIo ? 3 : 2, captures);
+        Assert.Equal(gapAt == "replacement" ? 3 : afterIo ? 2 : 1, reads);
         Assert.Equal((afterIo ? new[] { 1, 2 } : [1]).Select(s => TimeSpan.FromSeconds(s)), delays);
         Assert.Equal(["fleet.find outcome=found"], lines);
     }

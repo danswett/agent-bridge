@@ -91,10 +91,12 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         {
             if (mayRetry) { throw new ConnectionReplaced(captured.Account); }
             // A retry's connection replaced again by another account is an account difference, not a reconnect: name it.
-            if (connection() is { } replacement && replacement.Account != captured.Account)
+            var replacement = connection();
+            if (replacement is not null && replacement.Account != captured.Account)
             { throw Mismatch(identity, replacement.Account, "its relay reconnected for"); }
-            throw new InvalidOperationException($"refused: {NotConnected}: this host's relay connection (same account, {Redact(identity)})"
-                + " changed again during lookup; nothing was sent. Retry once the host stays connected");
+            var message = $"refused: {NotConnected}: this host's relay connection (same account, {Redact(identity)})"
+                + " changed again during lookup; nothing was sent. Retry once the host stays connected";
+            throw replacement is null && RegistryReads.LookupAccount is not null ? new ReconnectPending(message) : new InvalidOperationException(message);
         }
     }
 
