@@ -690,7 +690,7 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |
 | Attention kind, open-ask count, observed time (owner decision A1) | Never | Relay sees, and agents with read scope through `fleet.list` | Closed shapes from existing state only; no question text, composer length or keyed hash; negotiated with `rosterEvidence` |
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
-| Storage | Machine blob, 30 s writes | Registry is **not** in the blob | Memory only; lost on relay restart, rebuilt from host heartbeats within 20 s |
+| Storage | Machine blob, 30 s writes | Registry is **not** in the machine blob | Memory, with an azure-backend snapshot blob a restarted relay rehydrates as stale rows until each host puts again ([roster.md](../protocol/roster.md#session-registry-each-machines-sessions), #6420) |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
 
 ## Per client change
@@ -954,7 +954,7 @@ The former is now `rosterEvidence`; the current A1 producer emits no `approval` 
 
 * The allow-list and its pinning test (host and relay both), including that a prompt and a folder
   name can never become a name.
-* That the registry is memory-only and absent from the blob, logs and metrics.
+* That the registry is absent from the machine blob, logs and metrics (its own snapshot blob aside, #6420).
 * Same-account fan-out, host-only put, and refusal of cross-account requests.
 * The name rules, the "untrusted display text" marking, that `fleet.find`'s exact-ID branch never
   echoes a session name (display-role discovery exposes names only with `include: "content"`), and

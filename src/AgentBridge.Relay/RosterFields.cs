@@ -124,37 +124,82 @@ public static class RosterFields
 }
 
 // The newest accepted record per machine, in memory. Gone when the host's socket is, and rebuilt
-// from its next snapshot, so the relay's restart or a machine's leaving leaves no session behind.
+// from its next snapshot. RegistrySnapshot keeps a copy in the store; a restarted relay rehydrates
+// it as stale rows, shown at once and gone within a minute unless the host puts again (#6420).
 public sealed class SessionRegistry(TimeProvider time)
 {
-    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Truncated, bool Announced = false, bool Erased = false);
+    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Truncated, bool Announced = false, bool Erased = false, bool Stale = false);
     static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
+    long version;
+
+    // Bumped by every change a snapshot would show.
+    public long Version => Interlocked.Read(ref version);
+
+    string? Parse(string machine, JsonElement record, out Held? next)
+    {
+        next = null;
+        var json = record.GetRawText();
+        if (Encoding.UTF8.GetByteCount(json) > RosterFields.MaxRecordBytes) { return "too-large"; }
+        if (RosterFields.Check(record, machine, out var epoch, out var seq, out var at) is { } why) { return why; }
+        next = new Held(epoch, seq, at, time.GetUtcNow(), json, record.GetProperty("truncated").GetBoolean());
+        return null;
+    }
 
     // Null when kept, else why not: too-large, bad-record, or stale (not newer than what is held).
     public string? Put(string account, string machine, JsonElement record)
     {
-        var json = record.GetRawText();
-        if (Encoding.UTF8.GetByteCount(json) > RosterFields.MaxRecordBytes) { return "too-large"; }
-        if (RosterFields.Check(record, machine, out var epoch, out var seq, out var at) is { } why) { return why; }
+        if (Parse(machine, record, out var next) is { } why) { return why; }
         var key = (account, machine);
         while (true)
         {
-            var next = new Held(epoch, seq, at, time.GetUtcNow(), json, record.GetProperty("truncated").GetBoolean());
+            next = next! with { ReceivedAt = time.GetUtcNow() };
             if (!held.TryGetValue(key, out var old))
             {
-                if (held.TryAdd(key, next)) { return null; }
+                if (held.TryAdd(key, next)) { Interlocked.Increment(ref version); return null; }
                 continue;
             }
-            // Within an epoch a record must rise; a new epoch (a restarted host) must be later.
-            if (old.Epoch == epoch ? seq <= old.Seq : at <= old.At) { return "stale"; }
-            if (held.TryUpdate(key, next, old)) { return null; }
+            // Within an epoch a record must rise; a new epoch (a restarted host) must be later. A
+            // rehydrated row yields to its host's first put whatever it says.
+            if (!old.Stale && (old.Epoch == next.Epoch ? next.Seq <= old.Seq : next.At <= old.At)) { return "stale"; }
+            if (held.TryUpdate(key, next, old)) { Interlocked.Increment(ref version); return null; }
         }
     }
 
+    // Rows a host has confirmed to this relay and that are still fresh: what a snapshot keeps.
+    public List<(string Account, string Machine, string Json)> Snapshot()
+    {
+        var now = time.GetUtcNow();
+        return [.. held.Where(h => !h.Value.Stale && !h.Value.Erased && now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow)
+            .Select(h => (h.Key.Account, h.Key.Machine, h.Value.Json))];
+    }
+
+    // Adds stored rows as stale, never over one already put. Rows that fail the put checks are skipped.
+    public int Rehydrate(IEnumerable<(string Account, string Machine, string Json)> rows)
+    {
+        var added = 0;
+        foreach (var (account, machine, json) in rows)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                if (Parse(machine, doc.RootElement, out var next) is null && held.TryAdd((account, machine), next! with { Stale = true })) { added++; }
+            }
+            catch (JsonException) { }
+        }
+        return added;
+    }
+
+    public bool IsStale(string account, string machine) => held.TryGetValue((account, machine), out var h) && h.Stale;
+
     // True when subscribers still think the machine is online: one already announced offline (a quiet
     // minute) is not announced again.
-    public bool Drop(string account, string machine) => held.TryRemove((account, machine), out var old) && !old.Announced;
+    public bool Drop(string account, string machine)
+    {
+        if (!held.TryRemove((account, machine), out var old)) { return false; }
+        Interlocked.Increment(ref version);
+        return !old.Announced;
+    }
 
     // Machines whose record has gone a minute without a new snapshot and was not yet announced. Read
     // only: the caller marks each under its own account's gate, where a newer put wins.
@@ -168,8 +213,10 @@ public sealed class SessionRegistry(TimeProvider time)
     public bool MarkExpired(string account, string machine)
     {
         var key = (account, machine);
-        return held.TryGetValue(key, out var h) && !h.Announced && (h.Erased || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow)
-            && held.TryUpdate(key, h with { Announced = true, Erased = true, Json = ExpiredJson(h) }, h);
+        if (!(held.TryGetValue(key, out var h) && !h.Announced && (h.Erased || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow)
+            && held.TryUpdate(key, h with { Announced = true, Erased = true, Json = ExpiredJson(h) }, h))) { return false; }
+        Interlocked.Increment(ref version);
+        return true;
     }
     // The account's held machines. Fresh is false once a host has gone a minute without a new
     // snapshot: its sessions are then withheld and it reads as offline, whatever its socket says.

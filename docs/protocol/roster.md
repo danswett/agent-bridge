@@ -214,7 +214,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
-  record's liveness still takes precedence. Older relays can omit the flag.
+  record's liveness still takes precedence. Older relays can omit the flag. A record rehydrated
+  after a relay restart and not yet confirmed by its host reads `online: true` with
+  `stale: true` (#6420); readers that ignore the member see it as before.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
   session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
   name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
@@ -328,9 +330,18 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
   `startedAt` is the publishing host's bound process start, UTC whole seconds only;
   it remains absent when unknown and is preserved by host peer reads, including stale cached rows.
-* **Same account only; memory only.** Records are never logged, never in the roster blob, and
+* **Same account only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
+  With the `azure` backend the relay also keeps a snapshot (`registry/v1.json` in the roster
+  container, written at most every `FlushEvery` when changed, never while draining) of the
+  fresh records hosts confirmed to it. A restarted relay loads it before it listens and holds
+  each row as stale: shown at once, replaced by the host's next put whatever its order, and
+  gone after 60 quiet seconds like any record. Forgetting the machine drops it, and public
+  counts skip it until confirmed. A failed read starts empty, a failed write
+  retries, and neither blocks a put; memory and off backends keep the registry volatile. The
+  blob holds account ids and records at rest; at-rest controls are
+  [#6406](https://github.com/danswett/agent-bridge/issues/6406).
   On an expired read or sweep, relay memory erases session JSON but retains ordering,
   last-seen and completeness metadata; an internal `truncated`-only projection keeps public
   counts conservative. Erased records stay offline until replaced; projections never go on wire.
