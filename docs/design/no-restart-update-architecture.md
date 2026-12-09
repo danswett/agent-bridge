@@ -1,7 +1,6 @@
 # No-restart update architecture (#6371)
 
 Status: design for review (Opus writes; gpt-6-astra reviews before any build slice, owner 21:07 PT Dec 8).
-Recut of #6385 from 99bc198c with its review repair re-applied (ENG312 carve 1: design first).
 Epic: [#6362](https://github.com/danswett/agent-bridge/issues/6362). S4 [#6367](https://github.com/danswett/agent-bridge/issues/6367)
 and S5 [#6368](https://github.com/danswett/agent-bridge/issues/6368) stay HELD for approved design and census; S4 also needs timings.
 Doc only. The §6 table check, its pins and test selection, the durable receiver journal, sender
@@ -66,10 +65,10 @@ Each release is filled whole into `root\slots\<release-identity>-<package-digest
 then immutable (update-coordinator.md C/D). Readers hold leases; in-use slots are never deleted.
 The app or host stages under `UpdateCoordinator`'s single package-writer lock. Host discovery
 already uses the shared `ReleaseDiscovery` cache (src/AgentBridge.Host/HostUpdates.cs:28).
-Under that lock, staging defers while a transaction is pending (§5b); terminal failure follows
-§5 step 7. No extraction or validation holds the lock during pending handoff, health or recovery.
-U7 moves the App.Core slot types into a shared library for headless staging; no Windows service:
-this is a per-user LocalAppData install with an always-on logon-task hostw/host pair.
+Under that lock, staging defers while a transaction is pending and proceeds inertly after terminal
+`failed-recovery` (§5b). U7 moves the App.Core slot types into a shared library for headless
+staging; no Windows service: this is a per-user LocalAppData install with an always-on logon-task
+hostw/host pair.
 
 Trust stays: feed checksum before/after download (`VelopackUpdater.DownloadAsync`,
 src/AgentBridge.App/Platform.cs:171-189), publish Authenticode checks and `HostwBundle` validation.
@@ -91,11 +90,11 @@ The UI app stays on its slot while shown. It self-relaunches only when tray-only
 approval or Needs-you prompt is shown; otherwise it swaps at next open/sign-in. This is not an
 update wait: the update has already committed and the host serves the old app (below). It only
 avoids destroying a prompt the person is looking at; prompt state lives in the host and
-reattaches. Only the tray icon re-registers. The host must serve
-**every running app generation**, known from leases, with negotiated capabilities rather than
-a hard version match. The compatibility set also includes the last-healthy slot's app generation
-even without a lease: an app opened during pending health is pinned there (§5 step 2).
-Defer activation if the candidate or rollback host would drop support for any generation in that set.
+reattaches. Only the tray icon re-registers. The host must serve **every running app generation**,
+known from leases, with negotiated capabilities rather than a hard version match. The
+compatibility set also includes the last-healthy slot's app generation even without a lease: an
+app opened during pending health is pinned there (§5 step 2). Defer activation if the candidate
+or rollback host would drop support for any generation in that set.
 "Reopen Slipgates to finish updating" remains a counted defect if a too-old app is refused.
 `VersionSkewHeal` still heals host-older-than-app; app-older-than-host is expected.
 
@@ -150,19 +149,24 @@ roster entry, and its code changes in every release.
      unhealthy candidate the next rollback target;
    - complete that **switch transaction record** `update-txn.json` (generation, new slot, previous
      target (slot or absent-pointer legacy `current`), release, old pair identities and exit deadline).
-     Write each JSON file to a
-     same-directory temporary file, flush/close it, then atomically rename for first publication
-     or `File.Replace` for an existing destination (D1); never replace an absent destination;
+     Write each JSON file to a same-directory temporary file, flush/close it, then atomically rename
+     for first publication or `File.Replace` for an existing destination (D1); never replace an
+     absent destination;
    - the root alias must acknowledge independent transaction observation **before** publication.
      Bind acknowledgment to transaction and alias pid/start time; recheck that instance immediately
      before pointer publication. Observation acknowledgment must not wait on the writer's held lock.
-     Without it, do not commit. Startup           reconciliation uses the same package lock: an abandoned, expired or explicitly aborted
-     unpublished transaction follows Abort handoff before discard, leaving the old pair running;
+     Without it, do not commit. Startup reconciliation, under the same lock, sends an abandoned,
+     expired or aborted unpublished transaction through Abort handoff before discard (old pair runs);
    - publish `active-slot.json` using that first-publication/replacement protocol: the single
      commit point, with `pending-health` phase already persisted. Before it, the old pointer
      remains authoritative. No power-loss durability claim.
-   - **Launch pinning.** App launches and any new app start resolve the last-healthy slot recorded
-     in the transaction, not the pointer, until health commits (step 6). Both the candidate and
+   - **Launch pinning.** While any transaction record exists (any phase, including failed-recovery),
+     app launches and new app starts use its recorded last-healthy slot, not the pointer. Readers
+     take no package lock, so selection is one generation-validated read: read `update-txn.json`
+     (generation, phase), then the pointer, lease the chosen slot, then re-read both; if either
+     changed, drop that lease and retry. The record is written before the pointer, cleared only after
+     health commits or an acknowledged unpublished abort (pointer unchanged), and every pointer change
+     carries a new generation, so a racing start retries and never starts the candidate. Both the candidate and
      the rollback target must serve every leased app generation AND the last-healthy slot's app
      generation even when no app is open; otherwise do not commit.
 3. **Exit.** Release the commit lock; record departure (#2507), checkpoint `RestoreRecorder`,
@@ -183,8 +187,7 @@ roster entry, and its code changes in every release.
      triggers recovery. It must confirm the old pair ended before starting either replacement.
      A normal switch reads the pointer once and starts the new slot's hostw, then its host.
    - **Ownership.** HostJob ties each host to its own slot hostw (#420), so the old pair has fully
-     ended first.
-   - **The exit code value** is U2's to fix.
+     ended first. **The exit code value** is U2's to fix.
    - **First switch on a legacy machine.** The legacy `HostSupervisor` restarts the host itself
      on 75, from its own folder (HostSupervisor.cs, `HostLauncherContract.Restart`). So the first
      switch must not use 75. U3 instead:
@@ -235,22 +238,20 @@ roster entry, and its code changes in every release.
      the retained post-baseline queue and unchanged live baseline identities. Retain the queue
      and transaction until its replay/write-resumption acknowledgment; a crash resumes replay.
      Candidate replay is not proof of rollback replay. No custody cleanup before rollback health;
-   - persist the failure to `UpdateState.last` with `step: host-start` (#2507). The card shows
-     it in plain words (#6222).
+   - persist the failure to `UpdateState.last` with `step: host-start` (#2507), shown plainly (#6222).
    - **Lock-out.** A durable per-machine, per-release record lives beside the transaction
      record. It holds the set of counted failed generations; the count is that set's size.
      Accounting adds the generation in one atomic write (same protocol), so a replay is a no-op
      and a crash cannot double-count or lose it. After two failed switches, that release is not
      activated on that machine again until a newer one appears. It survives host and app exits.
-   - `UpdateApplyRetry` (E) is **not** the recovery path: its `BeforeCommitAsync` retries only
-     before the commit (src/AgentBridge.App.Core/UpdateApplyRetry.cs:29). Recovery and
-     reactivation are specified here, separately.
+   - `UpdateApplyRetry` (E) is **not** the recovery path: `BeforeCommitAsync` retries only before
+     the commit (src/AgentBridge.App.Core/UpdateApplyRetry.cs:29); recovery is specified here.
 
    **Failed recovery.** If rollback fails or remains unhealthy, stop waiting by the original 60 s
    deadline. After the once-only accounting above, atomically persist terminal `failed-recovery`
    with the reason, recorded pair/pointer identities and last-healthy target; release the lock.
    The observer records the failure in `UpdateState.last` for app display, never success. Staging
-   may proceed, but every entry (including logon/root aliases) starts/adopts hosts only via a fenced
+   proceeds (§5b), but every entry (including logon/root aliases) starts/adopts hosts only via a fenced
    successor; a surviving rollback pair keeps journaling registrations, not normal registry writes.
    The observer re-probes prerequisites on startup, owner retry and bounded backoff, without a
    host-restart loop. Restored prerequisites admit same-slot recovery of the recorded rollback/
@@ -287,15 +288,12 @@ S1 ([#6364](https://github.com/danswett/agent-bridge/issues/6364)) must measure 
 | Restore, relay connect, first heartbeat | ≤ 15 s | S1 to measure |
 | Health gate | ≤ 30 s | caps the outage |
 
-Download and staging precede the outage while the old host serves; there is no drain wait.
-
 **Coordination members (H1), phase-aware.** The owner's later 21:28 PT Dec 8 decision
 ([#6381](https://github.com/danswett/agent-bridge/issues/6381), [#6382](https://github.com/danswett/agent-bridge/issues/6382))
-defers messaging/agent restrictions to Phase 2. Phase 1 update recovery must not leave members
-policy-paused awaiting signed Resume; only the own-account boundary and owner kill switch remain
-policy gates. Trust prompts remain person-only and token handling is unchanged.
-H1's restart pause/signed Resume (agent-principals.md:1882-1897) is retained Phase 2 policy,
-to be inventoried under #6382 and re-enabled only on owner go-ahead, not an update prerequisite.
+defers messaging/agent restrictions to Phase 2: Phase 1 update recovery never leaves members
+policy-paused awaiting signed Resume; only the own-account boundary and owner kill switch remain.
+Trust prompts stay person-only; token handling is unchanged. H1's restart pause/signed Resume
+(agent-principals.md:1882-1897) is Phase 2 policy (#6382, owner go-ahead), not an update prerequisite.
 
 ## 5a. Host updating or restarting mid-send or mid-launch (owner scenario, Dec 9)
 
@@ -311,10 +309,10 @@ mid-flight on the target host. Required behavior, with no new vendor hooks (toda
   same-UUID retry must be unchanged (message-delivery.md:651, :703-709).
 - **Launches.** A launch request is keyed by `(scope, callerScopeKey, machine, requestId)` and is
   discoverable before any session exists (roster-launch-request-index.md:29-48). It queues under
-  the **same request id** and runs once when the host is back. A request whose process may already
-  have started is resolved from roster/process evidence, never relaunched blindly; ambiguous ones
-  HOLD. `unconfirmed`/`busy`/`unknown` keep that identity (:141); a new id or reused expired id is
-  never recovery (:146-149).
+  the **same request id** and runs exactly once per request id when the host is back. A request
+  whose process may already have started is resolved from roster/process evidence, never
+  relaunched blindly; ambiguous ones HOLD. `unconfirmed`/`busy`/`unknown` keep that identity
+  (:141); a new id or reused expired id is never recovery (:146-149).
 - **Outcome.** The sender sees a truthful `pending: host updating`, never a refusal or a loss.
   The roster shows `restarting` (host-gone.md:353) for the same window.
 - **Maximum window.** Target: 60 s from old-host exit to a healthy host, including rollback (§5).
@@ -337,9 +335,11 @@ Updates never wait on sessions or questions. Every remaining skip or defer, with
 - **Transaction serialization** (§5 step 2). Staging and commit both check under the package lock
   and defer while any transaction is pending baseline handoff, health, abort or recovery. A stager
   already holding the lock finishes before transaction creation; no extraction/validation may
-  acquire or retain it during pending health/recovery. Recovery therefore never queues behind
-  background staging. Terminal `failed-recovery` releases this defer only through step 7's fenced
-  successor admission, retaining custody and the healthy target; it never waits on sessions.
+  acquire or retain it during pending health/recovery, so recovery never queues behind staging.
+  Terminal `failed-recovery` releases the lock and the staging defer: inert staging into a new
+  leased slot proceeds, so a corrective release first published after the failure can be prepared.
+  It never touches transaction evidence or the failed, last-healthy or leased slots. Activation,
+  host start/adoption and successor replacement still need step 7's fenced successor admission.
 - **Two-failure lockout** (§5 step 7). Prevents a crash loop on a release that failed twice.
 - **Shown-window app relaunch** (§4). Times only the app's own relaunch, never the update.
 - **Trigger: owner press, Update all, or the 02:00-05:00 PT window.** These choose when an update
@@ -357,8 +357,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 
 **Rule (shrink only):**
 
-- "Restart now" is the truth on main today. A slice that removes a restart edits its row in the
-  same PR.
+- "Restart now" is the truth on main today; a slice that removes a restart edits its row in the PR.
 - The check pins the set of **yes** rows in each column. A yes set that differs from its pinned
   set fails it: a new yes fails, and so does a pinned row that is no longer yes until the pin is
   removed in the same PR.
@@ -416,10 +415,10 @@ Slices U1-U11 follow. Each slice starts with its tests and stays under the size 
 | U2 | D1 pointer, plus D2 root alias with the *switch* exit code and re-resolve | U1 | update-coordinator.md D1/D2, `HostwBundle` | Tests: two prepared slots. A switch exit code makes the root alias start the other slot's hostw exactly once. An invalid pointer fails closed. A pointer replace mid-read leaves readers on one generation. |
 | U3 | D3a-c migration and stable entries | U2 | `SlotMigration` design, `SlotPreparation` | Legacy `current` is intact. The first commit routes the logon task and Run entry through the root aliases (tests). The first switch on a legacy machine uses the stop marker, not 75: a test starts from a running legacy launcher and checks that both the launcher and the host exit before the root alias starts, and that the legacy launcher never restarts the old host. |
 | U4 | Host-only switch (S4 core) | U3 | `host.restart`, `VersionSkewHeal`'s ask path, `RestoreRecorder` | On a fleet VM with the setting on: these hold across three switches, from host logs: the same session ids and instance ids before and after; the app not restarted; the host serving within 20 s of exit. |
-| U5 | Health gate and automatic recovery (S4) | U4, S0, S1 | #6221 health check, #2507 `step` | Tests: reject foreign health and missing/stale alias acknowledgment; reconcile on alias startup. Committer death before or after acknowledgment, including immediately after provisional publication, leaves the old pair untouched and failure count unchanged. The running observer aborts on owner death/deadline, preserves a live unexpired owner, and refuses that owner's late commit after abort. Failed acknowledgment and pre-publication death replay post-baseline registrations on the old host and resume writes before discard; crash during abort replay loses or duplicates none. Crash/hang after commit recovers without 75; first-switch failure restores legacy and clears the marker. Recovery generations never repeat. Pending transactions refuse commit AND staging; race staging lock acquisition with commit/recovery and prove extraction never delays rollback. Race recovery/cleanup with a newer generation and preserve its pair, pointer and transaction. Rollback completes inside the same 60 s. Failed start rolls back, serves within 60 s and shows the reason. Two failed switches durably lock out the release. Strict health: a missing live baseline session, a changed session or instance id, or an unreplayed queued registration fails health; absence passes only with verified termination. Fail the candidate before/during replay AND after replay with a new registration while another health gate remains pending: rollback replays every registration exactly once and resumes writes before cleanup; crash/restart the rollback host during replay too. Crash the observer at each recovery boundary, including after stopping the candidate and before/after rollback pointer publication: the actual watchdog relaunches within 2 s and recovery resumes from intent, publishes once and counts once, inside the original 60 s. A late successful candidate health result after recovery intent, before and after observer relaunch, cannot clear recovery or failure accounting. Kill the candidate after health-file publication but before health commit; delay success consumption to/past its deadline: neither commits success or deletes evidence. Fail candidate AND rollback health with the relay unavailable: terminal failure and lock release by 60 s, one failure count, unchanged last-healthy/app pin, retained baseline/queue/IDs and a truthful failure. Restore prerequisites without a new release, exercise logon/manual start and late rollback health, or stage a newer corrective release: only a fenced successor starts/adopts a host and resumes writes, preserving custody and release lockout. Crash at archive/replacement boundaries; count each failed successor once and replay once; reject superseded observers' late stop/start/health actions. App launches resolve the last-healthy slot until health commits. |
+| U5 | Health gate and automatic recovery (S4) | U4, S0, S1 | #6221 health check, #2507 `step` | Tests: reject foreign health and missing/stale alias acknowledgment; reconcile on alias startup. Committer death before or after acknowledgment, up to `update-txn.json` publication but before `active-slot.json` publication, follows Abort handoff: old pair untouched, failure count unchanged. Committer death after pointer publication: the observer completes the switch or recovers, counting a failed switch generation exactly once. The running observer aborts on owner death/deadline, preserves a live unexpired owner, and refuses that owner's late commit after abort. Failed acknowledgment and pre-publication death replay post-baseline registrations on the old host and resume writes before discard; crash during abort replay loses or duplicates none. Crash/hang after commit recovers without 75; first-switch failure restores legacy and clears the marker. Recovery generations never repeat. Pending transactions refuse commit AND staging; race staging lock acquisition with commit/recovery and prove extraction never delays rollback. Race recovery/cleanup with a newer generation and preserve its pair, pointer and transaction. Rollback completes inside the same 60 s. Failed start rolls back, serves within 60 s and shows the reason. Two failed switches durably lock out the release. Strict health: a missing live baseline session, a changed session or instance id, or an unreplayed queued registration fails health; absence passes only with verified termination. Fail the candidate before/during replay AND after replay with a new registration while another health gate remains pending: rollback replays every registration exactly once and resumes writes before cleanup; crash/restart the rollback host during replay too. Crash the observer at each recovery boundary, including after stopping the candidate and before/after rollback pointer publication: the actual watchdog relaunches within 2 s and recovery resumes from intent, publishes once and counts once, inside the original 60 s. A late successful candidate health result after recovery intent, before and after observer relaunch, cannot clear recovery or failure accounting. Kill the candidate after health-file publication but before health commit; delay success consumption to/past its deadline: neither commits success or deletes evidence. Fail candidate AND rollback health with the relay unavailable: terminal failure and lock release by 60 s, one failure count, unchanged last-healthy/app pin, retained baseline/queue/IDs and a truthful failure. Restore prerequisites without a new release, exercise logon/manual start and late rollback health, or publish a newer corrective release only after terminal failure (never pre-staged): it stages inertly under the released lock, then only a fenced successor starts/adopts a host and resumes writes, preserving custody and release lockout. Crash at archive/replacement boundaries; count each failed successor once and replay once; reject superseded observers' late stop/start/health actions. App launches resolve the last-healthy slot until health commits. |
 | U6 | Roster freshness across the switch (S4) | U4, #6308 | `restarting` witness, heartbeat | Machine `lastSeen` advances within one heartbeat of the new host connecting. The PWA shows no gap beyond the `restarting` window (test plus a VM log check). |
 | U7 | Headless staging and commit by the host (S5) | U4 | `ReleaseDiscovery`, slot types moved to a shared library, #3810/#3938/#3948 where they fit | With the app closed on a fleet VM, an owner press takes the machine from release N to N+1 through U4's switch. The app opened later relaunches into N+1. |
-| U8 | App swap on next use and N-1 pipe compatibility | U4 | capability negotiation in the pipe hello | An app on N works against a host on N+1 (test). A hidden, idle app relaunches into N+1, and a shown window never does (test). With an app on N kept shown across two successive updates, activation of N+2 is deferred while N+2 would drop pipe support that app needs (test). With the app closed on N, reject N+2 if either host cannot serve N; when compatible, open the app during pending health and verify its N pin works with both candidate and rollback hosts. |
+| U8 | App swap on next use and N-1 pipe compatibility | U4 | capability negotiation in the pipe hello | An app on N works against a host on N+1 (test). A hidden, idle app relaunches into N+1, and a shown window never does (test). With an app on N kept shown across two successive updates, activation of N+2 is deferred while N+2 would drop pipe support that app needs (test). With the app closed on N, reject N+2 if either host cannot serve N; when compatible, open the app during pending health and verify its N pin works with both candidate and rollback hosts. With a fake file system, interleave app starts at every boundary of transaction write, pointer publication, rollback publication and health-commit cleanup: only a validated selection starts, which is the last-healthy slot until health commits and never the candidate; every tentative lease from a retried read is released. |
 | U9 | Slot retention and disk budget | U3 | lease rules of D1 | At most three managed slots plus leased slots are kept. Tests: a leased slot survives cleanup; a held lease blocks deletion; the free-space check counts leased slots, and low disk defers or refuses with `low-disk` in `UpdateState.last`. |
 | U10 | Acceptance proof, then activation on | U5-U9 | update-coordinator.md "acceptance proof" | SRE runs the native acceptance proof on a fleet VM. The owner turns `SlotActivation` on. In that PR the table's Restart now values drop to their Target values, and the pins shrink to match. |
 | U11 | Retire the legacy in-place path | U10, soak | C2 legacy path | Once every machine runs on slots, `StopAndApplyAsync`'s file-replace route is removed. The Restart Manager wait is gone. |
