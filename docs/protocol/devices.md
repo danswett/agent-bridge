@@ -572,6 +572,7 @@ Both messages are text frames from an admitted device of any kind, counted again
 * One append carries 1 to 16 entries, offered in the order given (a parent before its child). Anything else is `{"error":"bad-request"}`; a store that could not be reached is `{"error":"unavailable"}` and nothing was kept.
   A canonical `roster-append` text frame (starting with `{"t":"roster-append"`) has a separate
   108 KiB envelope limit, so a maximum-size removal and its four ancestors fit together.
+  This per-message limit is distinct from the 108 KiB stored-byte reserve below.
   Binary frames and other control messages keep their existing limits; exceeding a message's
   limit closes the connection with `frame-too-large`.
 * The first entry kept for an account must be a genesis whose `account` is the account's id; its `generation` then fixes the log. Any other first entry is refused `genesis`, a genesis for another account `account`.
