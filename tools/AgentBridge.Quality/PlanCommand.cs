@@ -12,7 +12,7 @@ static class PlanCommand
                [--fast-ring] [--pull-request] [--main-push] [--compare-ring1]
                [--narrow JOB[,JOB...]] [--exclude-platform PLATFORM...]
                [--github-output FILE] [--summary FILE]
-              Native plan.ps1 parity; appends GitHub outputs and the Markdown summary.
+              Plans CI jobs; appends GitHub outputs and the Markdown summary.
               Without paths or GITHUB_OUTPUT/GITHUB_STEP_SUMMARY, prints both locally.
         """;
     static readonly JsonSerializerOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
