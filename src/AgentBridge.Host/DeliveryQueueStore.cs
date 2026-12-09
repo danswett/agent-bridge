@@ -8,7 +8,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 internal sealed record DeliveryQueueItem(Guid Request, string Target, string Address, DeliverySender Sender,
-    string Body, string Account, SessionProcess Process, DateTimeOffset At);
+    string Body, string Account, SessionProcess Process, DateTimeOffset At, bool FleetOnly = false);
 
 // Payload recovery is separate from the metadata journal: a payload alone never authorizes keys.
 internal sealed class DeliveryQueueStore

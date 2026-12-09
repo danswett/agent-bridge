@@ -173,6 +173,8 @@ public static class LiteComposition
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>
     {
+        // Fleet authority dies with its host run; a later ordinary grant cannot revive that admission.
+        if (saved.FleetOnly) { return (() => false, () => true); }
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
             source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
         bool Current() => account() == saved.Account && targetFence(saved.Target)() &&

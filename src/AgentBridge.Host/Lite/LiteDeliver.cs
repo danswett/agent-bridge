@@ -183,7 +183,7 @@ public sealed class LiteDeliver(
                 (incarnation is null || source.ProcessOf(id) == incarnation) &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
             var durable = incarnation is null ? null : new DeliveryQueueItem(request, id, target, sender, laneBody,
-                body.Account, incarnation, time.GetUtcNow());
+                body.Account, incarnation, time.GetUtcNow(), FleetOnly: fleetOnly);
             // #5876: the first answer is all this sender hears, so every new offer reads the composer now; a cached size missed cold targets
             // and shrunk windows. A readable too-small box refuses (tooLargeToVerify) at Offer; an unreadable one (null) never does. Offer rechecks every fence after this await.
             var fit = await ComposerFitAsync(pid, ct);
