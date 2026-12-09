@@ -101,7 +101,9 @@ is in the shared state file `%LOCALAPPDATA%\AgentBridge\app\release-discovery.js
 beside its lock file), under the key `haltPolicy`: `policy` (the verified release and its `halted` list), `at` (the time the policy
 counts from; fresh for six hours after it, never past the relay grace), `notBefore` (the next ask), `attemptedAt`, `attempt`,
 `verified`, `phase` and `eTag`; `gitHubAnsweredAt` beside it is when GitHub last answered the release list here.
-The typed snapshot exposes `Unknown`, `Renewing`, `Verified` or `RetryPending`, and a pending renewal's `RetryAt`.
+The typed snapshot exposes `Unknown`, `Renewing`, `Verified` or `RetryPending`, and a pending renewal's `RetryAt`,
+the later of its own deadline and the normalized shared discovery backoff. For caches without `phase`,
+outstanding attempts (`attempt > verified`) project as `RetryPending` before a retained policy projects as `Verified`.
 Failure retains the last verified body, halts and observation time without renewing freshness; the next existing
 update check after the persisted deadline retries, including in another process. Invalid replacement bytes never
 become the last-good policy. These phases describe acquisition, not permission to install or cancel an update.

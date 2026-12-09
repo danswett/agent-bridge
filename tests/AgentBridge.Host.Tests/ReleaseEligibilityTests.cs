@@ -475,6 +475,84 @@ public sealed class ReleaseEligibilityTests : IDisposable
         Assert.Equal(time.GetUtcNow() + ReleaseDiscovery.FirstBackoff, (await source.ReadSnapshotAsync(default)).RetryAt);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task A_legacy_policy_cache_projects_outstanding_attempts_before_retained_verification(bool retained, bool failed)
+    {
+        var body = Encoding.UTF8.GetBytes("""{"v":1,"halted":["0.1.2349"]}""");
+        var failing = false;
+        var handler = new ReplyHandler(request => failing ? new(HttpStatusCode.ServiceUnavailable)
+            : new(HttpStatusCode.OK) { Content = new ByteArrayContent(request.RequestUri!.AbsoluteUri == GitHubHaltListSource.Releases ? Metadata("2349", body) : body) });
+        var source = Policy(handler);
+        if (retained) { await source.ReadSnapshotAsync(default); }
+        if (failed) { time.Advance(ReleaseDiscovery.PolicyInterval); }
+        failing = failed;
+        var before = failed ? await source.ReadSnapshotAsync(default) : source.Snapshot;
+        ForgetObservation("phase");
+        var calls = handler.Requests.Count;
+
+        var reader = Policy(handler);
+        var resumed = await reader.ReadSnapshotAsync(default);
+
+        Assert.Equal(failed ? HaltPolicyPhase.RetryPending : HaltPolicyPhase.Verified, resumed.Phase);
+        Assert.Equal(failed ? before.RetryAt : null, resumed.RetryAt);
+        Assert.Equal(before.At, resumed.At);
+        Assert.Equal(retained ? ["0.1.2349"] : null, resumed.Policy?.Halted);
+        Assert.Equal(resumed, reader.Snapshot);
+        Assert.Equal(calls, handler.Requests.Count);
+        if (failed)
+        {
+            failing = false;
+            time.Advance(ReleaseDiscovery.FirstBackoff);
+            Assert.Equal(HaltPolicyPhase.Verified, (await reader.ReadSnapshotAsync(default)).Phase);
+            Assert.True(reader.Snapshot.Fresh);
+            Assert.Null(reader.Snapshot.RetryAt);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_policy_retry_reports_the_later_normalized_shared_deadline(bool lockUnavailable, bool invalidSharedDeadline)
+    {
+        var body = Encoding.UTF8.GetBytes("""{"v":1,"halted":["0.1.2349"]}""");
+        var failing = false;
+        var handler = new ReplyHandler(request => request.RequestUri!.AbsoluteUri == ReleaseDiscovery.GitHubList
+            ? new(HttpStatusCode.Forbidden) { Headers = { RetryAfter = new(TimeSpan.FromMinutes(30)) } }
+            : failing ? new(HttpStatusCode.ServiceUnavailable)
+            : new(HttpStatusCode.OK) { Content = new ByteArrayContent(request.RequestUri.AbsoluteUri == GitHubHaltListSource.Releases ? Metadata("2349", body) : body) });
+        var source = Policy(handler);
+        var verified = await source.ReadSnapshotAsync(default);
+        time.Advance(ReleaseDiscovery.PolicyInterval);
+        failing = true;
+        var pending = await source.ReadSnapshotAsync(default);
+        using var peer = new ReleaseDiscovery(folder, handler, time, random: () => 0, cdn: false);
+        var refusal = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => peer.ReleasesAsync(ReleaseDiscovery.GitHubList, default));
+        if (invalidSharedDeadline)
+        {
+            var path = Path.Combine(folder, ReleaseDiscovery.FileName);
+            var state = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+            state["notBefore"] = time.GetUtcNow().AddDays(2);
+            File.WriteAllText(path, state.ToJsonString());
+        }
+        time.Advance(invalidSharedDeadline ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(2));
+        using var reader = new ReleaseDiscovery(folder, handler, time, random: () => 0);
+        if (lockUnavailable) { reader.OpenLock = _ => throw new IOException("the lock cannot be opened"); }
+        var calls = handler.Requests.Count;
+
+        var resumed = await reader.ReadHaltPolicyAsync((_, _) => throw new InvalidOperationException("the shared deadline still holds"));
+
+        Assert.Equal(HaltPolicyPhase.RetryPending, resumed.Phase);
+        Assert.Equal(invalidSharedDeadline ? pending.RetryAt : refusal.RetryAt, resumed.RetryAt);
+        Assert.Equal(verified.At, resumed.At);
+        Assert.Equal(["0.1.2349"], resumed.Policy!.Halted);
+        Assert.Equal(resumed, reader.HaltPolicy);
+        Assert.Equal(calls, handler.Requests.Count);
+    }
+
     [Fact]
     public async Task A_reader_that_observed_an_in_flight_reservation_cannot_postpone_the_completed_retry()
     {

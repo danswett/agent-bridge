@@ -24,14 +24,26 @@ public sealed partial class ReleaseDiscovery
     internal sealed record HaltPolicyCache(VerifiedHaltPolicy? Policy, DateTimeOffset? At, DateTimeOffset NotBefore, string? ETag,
         DateTimeOffset? AttemptedAt = null, long Attempt = 0, long Verified = 0, HaltPolicyPhase Phase = HaltPolicyPhase.Unknown);
 
-    public HaltPolicySnapshot HaltPolicy => PolicyView(memory.HaltPolicy);
-    HaltPolicySnapshot PolicyView(HaltPolicyCache? policy) => new(policy?.Policy, policy?.At,
-        !unsaved && policy?.Policy?.Body is not null && policy.At is { } at && at <= time.GetUtcNow()
-        && time.GetUtcNow() - at < GithubRevalidateEvery)
+    public HaltPolicySnapshot HaltPolicy => PolicyView(memory);
+    HaltPolicySnapshot PolicyView(State state)
     {
-        Phase = policy is { Phase: HaltPolicyPhase.Unknown, Policy: not null } ? HaltPolicyPhase.Verified : policy?.Phase ?? HaltPolicyPhase.Unknown,
-        RetryAt = policy?.Phase is HaltPolicyPhase.Renewing or HaltPolicyPhase.RetryPending ? policy.NotBefore : null,
-    };
+        var now = time.GetUtcNow();
+        var policy = state.HaltPolicy;
+        var phase = policy?.Phase ?? HaltPolicyPhase.Unknown;
+        if (phase == HaltPolicyPhase.Unknown && policy is not null)
+        {
+            phase = policy.Attempt > policy.Verified ? HaltPolicyPhase.RetryPending
+                : policy.Policy is not null ? HaltPolicyPhase.Verified : HaltPolicyPhase.Unknown;
+        }
+        DateTimeOffset? retry = phase is HaltPolicyPhase.Renewing or HaltPolicyPhase.RetryPending ? policy?.NotBefore : null;
+        if (retry is { } due && Sane(state, now).NotBefore is { } shared && shared > due) { retry = shared; }
+        return new(policy?.Policy, policy?.At,
+            !unsaved && policy?.Policy?.Body is not null && policy.At is { } at && at <= now && now - at < GithubRevalidateEvery)
+        {
+            Phase = phase,
+            RetryAt = retry,
+        };
+    }
     public async Task<HaltPolicySnapshot> ReadHaltPolicyAsync(
         Func<string, CancellationToken, Task<VerifiedHaltPolicy>> verify, CancellationToken cancellationToken = default)
     {
@@ -42,14 +54,14 @@ public sealed partial class ReleaseDiscovery
             var now = time.GetUtcNow();
             var state = Sane(Read(), now);
             var policy = state.HaltPolicy ?? new(null, null, DateTimeOffset.MinValue, null);
-            if (held is null) { log?.Invoke("update policy: shared lock unavailable; no policy request made"); return PolicyView(policy); }
+            if (held is null) { log?.Invoke("update policy: shared lock unavailable; no policy request made"); return PolicyView(state); }
             if (policy.AttemptedAt > now || policy.NotBefore > now + PolicyInterval + BackoffJitter)
             {
                 policy = policy with { At = null, NotBefore = now + PolicyInterval, AttemptedAt = now, Attempt = NextAttempt(policy), Phase = HaltPolicyPhase.RetryPending };
                 state = state with { HaltPolicy = policy };
                 Write(state);
             }
-            if (now < policy.NotBefore || state.NotBefore is { } until && now < until) { return PolicyView(policy); }
+            if (now < policy.NotBefore || state.NotBefore is { } until && now < until) { return PolicyView(state); }
             // Reserve budget and revoke freshness durably before any request.
             policy = policy with { NotBefore = now + PolicyInterval, AttemptedAt = now, Attempt = NextAttempt(policy), Phase = HaltPolicyPhase.Renewing };
             state = state with { HaltPolicy = policy with { At = null } };
@@ -57,7 +69,7 @@ public sealed partial class ReleaseDiscovery
             if (unsaved)
             {
                 log?.Invoke("update policy: request budget could not be saved; no policy request made");
-                return PolicyView(policy);
+                return PolicyView(state with { HaltPolicy = policy });
             }
             var answer = await AskAsync(HaltPolicyList, policy.ETag, cancellationToken);
             state = ObservedQuota(state, answer);
@@ -132,7 +144,7 @@ public sealed partial class ReleaseDiscovery
                 policy = policy with { Phase = HaltPolicyPhase.RetryPending, NotBefore = retry };
             }
             Write(state with { HaltPolicy = policy });
-            return PolicyView(policy);
+            return HaltPolicy;
         }
         finally { turn.Release(); }
     }
