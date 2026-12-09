@@ -63,7 +63,10 @@ owns it. Damaged state fails closed; failed writes retain the previous live stat
 Queued, held and unknown evidence never clear a marker, including across restart.
 Clearance requires verified delivery and a later Working observation attributed
 to that exact request and incarnation, or a separately authorized person stop.
-No expiry, eviction, routing, grants or session termination are introduced.
+A marker unsettled a day after it was written expires (https://github.com/danswett/agent-bridge/issues/6430):
+open and each new marker reclaim expired ones, so a full file refuses only while every
+marker is younger; open also deletes temp writes a crash left. No eviction,
+routing, grants or session termination are introduced.
 S12b owns CLI/wire, verified attribution, queue recovery and production wiring.
 First S12b slice (https://github.com/danswett/agent-bridge/issues/5658):
 `send --session-id <id> --expects-reply` has the host write the marker
@@ -77,7 +80,7 @@ or `notReplyTarget` when keys may have been typed), any other outcome or an
 error keeps it. `expectsReply` must be a
 JSON boolean or the send is refused (`badExpectsReply`) before audit or delivery.
 A kept receiver refusal reports `unconfirmed` (exit 2, do not resend) with its
-code and correlation; marker expiry is a follow-up, so busy refusals keep markers.
+code and correlation; busy refusals keep markers until they expire.
 A refusal the sending host made before anything left it carries
 `nothingSent: true` and stays `refused` (exit 1). An older host ignores
 `expectsReply`, writes no marker and cannot tell its refusals apart, so the CLI
@@ -86,7 +89,8 @@ reports any `refused` without `nothingSent` (such as `deliveryFailed`, `busy` or
 reply without a correlation also reports `unconfirmed`.
 Limits: the host checks only that the full id names the routed node, and a
 marker binds the account signed in when it is written, even if a sign-in
-switch lands mid-send. Delivery attribution and Observe wiring come later.
+switch lands mid-send. `ReplyMarkers.Delivered` and `Observe` route settlement to
+the shared store; the inbound reply attribution that calls them comes later.
 `HasOutstanding(account, sender, incarnation)` is the read-only roster seam for
 https://github.com/danswett/agent-bridge/issues/5316; inject the shared store's query.
 An incomplete process binding returns unknown (`null`), not a false clear signal.
