@@ -334,6 +334,8 @@ internal sealed partial class DeliveryLaneScheduler
                     {
                         lanes.Urgent.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
+                        // A drained lane ends any parked episode, as RemoveItem does (#6335 review).
+                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
                     }
                     NoteReadiness(session, (null, null), ready: true);
                     return LaneResult.Waiting;
