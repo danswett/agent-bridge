@@ -586,7 +586,7 @@ public sealed class HostManagerTests : IAsyncLifetime
                     await retryQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
                     var quitLog = new List<string>();
                     exiting = Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add));
-                    await Wait.UntilAsync(() => !m.UpdateUnderWay, "Quit to capture the retry");
+                    await Wait.UntilAsync(() => !m.UpdateUnderWay && m.CheckInstallationFilesAsync(null, new(clock)).IsCanceled, "Quit to cancel the retry's waits");
                     retryRelease.TrySetResult();
                     await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry.WaitAsync(TimeSpan.FromSeconds(5)));
                     Volatile.Write(ref departed, 1);
