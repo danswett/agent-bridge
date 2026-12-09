@@ -305,6 +305,7 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 if (session.Question is { } asking) { return Asking(asking); }
                 if (LaunchHeld?.Invoke(session.Id) is { } held) { return Refused(held); }
+                if (Mailbox?.Route(request, session, peer, source, guard) is { } mailed) { return mailed; }
                 if (refs.Count > 0)
                 {
                     (claim, var problem) = attachments!.Claim(peer, refs);
