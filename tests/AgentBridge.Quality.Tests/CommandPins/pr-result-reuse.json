@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--help"],"Code":0,"Text":"pr-result-reuse --snapshot FILE","Usage":[
+  "  pr-result-reuse --snapshot FILE",
+  "      Offline PR-result reuse decision from supplied verified facts, not authentication.",
+  "      Prints reuse/full-run with a reason; invalid input exits 2 and requires a full run."
+]}
