@@ -7,8 +7,20 @@ using Xunit;
 
 public sealed partial class SlotPreparationTests
 {
-    SlotPreparation.Prepared Prepare(string? version = null, PackageDigest? digest = null) =>
-        SlotPreparation.Prepare(Root, version ?? Version, Package, digest ?? Digest, static v => v == " v0.2.0+build " ? Version : v);
+    SlotPreparation.Prepared Prepare(string? version = null, PackageDigest? digest = null)
+    {
+        Directory.CreateDirectory(Root);
+        return SlotPreparation.Prepare(Root, version ?? Version, Package, digest ?? Digest, static v => v == " v0.2.0+build " ? Version : v);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public void Missing_install_roots_are_refused_without_creating_components(bool nested)
+    {
+        MakePackage();
+        var root = nested ? Path.Combine(Root, "missing", "install") : Root;
+        Assert.Throws<InvalidDataException>(() => SlotPreparation.Prepare(root, Version, Package, Digest, static v => v));
+        Assert.False(Directory.Exists(Root));
+    }
 
     public static TheoryData<string> InvalidVersions => new()
     {
@@ -56,14 +68,14 @@ public sealed partial class SlotPreparationTests
     {
         MakePackage(extra: "lib/app/" + string.Concat(Enumerable.Repeat("a/", depth)) + "file");
         if (depth == 30) { Prepare(); Assert.True(Directory.Exists(Slot)); }
-        else { Assert.Throws<InvalidDataException>(() => Prepare()); Assert.False(Directory.Exists(Root)); }
+        else { Assert.Throws<InvalidDataException>(() => Prepare()); Assert.Empty(Directory.GetFileSystemEntries(Root)); }
     }
     [Theory, MemberData(nameof(InvalidVersions))]
     public void Invalid_or_mismatched_release_identities_are_rejected_before_writing(string version)
     {
         MakePackage();
         Assert.Throws<InvalidDataException>(() => Prepare(version));
-        Assert.False(Directory.Exists(Root));
+        Assert.Empty(Directory.GetFileSystemEntries(Root));
     }
 
     [Fact]
@@ -71,7 +83,7 @@ public sealed partial class SlotPreparationTests
     {
         MakePackage();
         Assert.Throws<PackageMismatchException>(() => Prepare(digest: new(PackageDigest.Sha256, new string('0', 64))));
-        Assert.False(Directory.Exists(Root));
+        Assert.Empty(Directory.GetFileSystemEntries(Root));
     }
 
     [Theory, InlineData(false), InlineData(true)]
@@ -92,6 +104,25 @@ public sealed partial class SlotPreparationTests
         finally { locked?.Dispose(); }
         Assert.Equal(blockCleanup && OperatingSystem.IsWindows() ? 2 : 1, Directory.GetDirectories(Path.Combine(Root, "slots")).Length);
         Assert.Equal("existing", File.ReadAllText(Path.Combine(existing, "keep")));
+    }
+
+    [Fact]
+    public void Staging_is_private_from_creation_despite_inherit_only_parent_grants()
+    {
+        var parent = Directory.CreateDirectory(Path.Combine(temp, "staging-parent"));
+        if (OperatingSystem.IsWindows())
+        {
+            var acl = parent.GetAccessControl();
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                FileSystemRights.Write, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.InheritOnly, AccessControlType.Allow));
+            parent.SetAccessControl(acl);
+        }
+        var staging = Path.Combine(parent.FullName, "claimed");
+        SlotPreparation.ClaimStaging(staging);
+        Assert.True(AgentBridge.Host.Delivery.Staging.PrivateFolder.IsPrivate(staging));
+        Assert.Empty(Directory.GetFileSystemEntries(staging));
+        Assert.True(AgentBridge.Host.Delivery.Staging.PrivateFolder.IsPrivate(Directory.CreateDirectory(Path.Combine(staging, "child")).FullName));
     }
 
     [Fact]
@@ -154,7 +185,7 @@ public sealed partial class SlotPreparationTests
         }
         ReplaceEntry(name, System.Text.Encoding.UTF8.GetBytes(text.PadRight(4 * 1024 * 1024 + 1)), payload: false);
         Assert.Matches("metadata|manifest", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
-        Assert.False(Directory.Exists(Root));
+        Assert.Empty(Directory.GetFileSystemEntries(Root));
     }
 
     void ReplaceEntry(string name, byte[] contents, bool payload = true)
@@ -183,7 +214,7 @@ public sealed partial class SlotPreparationTests
         ReplaceEntry(executable + ".runtimeconfig.json", System.Text.Encoding.UTF8.GetBytes(config));
         var error = Record.Exception(() => Prepare());
         Assert.True(error is InvalidDataException or System.Text.Json.JsonException, error?.ToString() ?? "Invalid runtime configuration was accepted.");
-        Assert.False(Directory.Exists(Root));
+        Assert.Empty(Directory.GetFileSystemEntries(Root));
     }
 
     [Theory, InlineData(false, false, "agent-bridge-hostw"), InlineData(true, false, "agent-bridge-hostw"), InlineData(true, true, "agent-bridge-hostw")]
@@ -194,7 +225,7 @@ public sealed partial class SlotPreparationTests
         var image = HostwBundleTests.Bundle(omit: incomplete ? "dependency.dll" : null);
         if (!bundled) BinaryPrimitives.WriteInt64LittleEndian(image.AsSpan(0x210), 0);
         ReplaceEntry(executable + ".exe", image);
-        if (bundled) { Assert.Throws<InvalidDataException>(() => Prepare()); Assert.False(Directory.Exists(Root)); }
+        if (bundled) { Assert.Throws<InvalidDataException>(() => Prepare()); Assert.Empty(Directory.GetFileSystemEntries(Root)); }
         else { Prepare(); Assert.True(Directory.Exists(Slot)); }
     }
 
