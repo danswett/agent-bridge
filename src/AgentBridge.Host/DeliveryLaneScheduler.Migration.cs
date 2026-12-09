@@ -22,12 +22,6 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
-    internal void ObserveRetired(string session)
-    {
-        try { Mailbox?.ObserveRetired(session); }
-        finally { lock (sync) { LatchJournalUncertainty(); } }
-    }
-
     internal int MigrateToMailbox(string session, MailboxStore store, Func<Guid, DeliveryQueueItem?> load) =>
         MigrateToMailbox(session, store, load, out _);
 

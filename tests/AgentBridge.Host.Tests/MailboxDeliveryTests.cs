@@ -764,9 +764,9 @@ public sealed class MailboxDeliveryTests : IDisposable
     {
         var rig = Open(); var id = Guid.NewGuid(); Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
         rig.Store.Commit(S, [new(id, "read")]); (current, failRemove) = (false, fails);
-        Assert.True(rig.Mail!.Authorized(S)); Assert.False(rig.Mail.Readable(id, () => true));
+        rig.Mail!.Authorized(S); Assert.False(rig.Mail.Readable(id, () => true)); // judged for its fence pruning; no unread mail rings nothing (#6417)
         time.Advance(TimeSpan.FromDays(8)); rig.Store.Trim();
-        Assert.True(rig.Mail.Authorized(S)); Assert.Equal(!fails, rig.Mail.Readable(id, () => true));
+        rig.Mail.Authorized(S); Assert.Equal(!fails, rig.Mail.Readable(id, () => true));
     }
 
     // #6192: an offer's retained revocation latch is probed by concurrent reads; a stalled read that saw none never clears what another saw.
@@ -796,6 +796,19 @@ public sealed class MailboxDeliveryTests : IDisposable
         }
         finally { release.Set(); Assert.True(reader.Join(TimeSpan.FromSeconds(10))); }
         Assert.Null(failed);
+        Assert.False(rig.Mail.Readable(id, () => true));
+    }
+
+    // #6350 review: a read probes revocation before currency, so a revocation seen while the fence is not current stays latched.
+    [Fact]
+    public void A_read_page_revoked_while_not_current_stays_unreadable_once_both_recover()
+    {
+        var rig = Open(); var id = Guid.NewGuid(); var sender = new DeliverySender("peer", Owner: false);
+        var item = new DeliveryQueueItem(id, S, S, sender, "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(id, S, sender, "private words", () => current, () => revoked, durable: item).State);
+        rig.Store.Commit(S, [new(id, "read")]); (current, revoked) = (false, true);
+        Assert.False(rig.Mail!.Readable(id, () => true));
+        (current, revoked) = (true, false);
         Assert.False(rig.Mail.Readable(id, () => true));
     }
 }

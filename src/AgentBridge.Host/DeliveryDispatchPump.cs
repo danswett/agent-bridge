@@ -108,13 +108,6 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         {
             if (!lane.Initialized) { foreach (var target in lane.RecoverTargets()) { Wake(target); } }
         }
-        try { lane.ObserveRetired(change.Id); }
-        catch (Exception e) when (e is not OutOfMemoryException)
-        {
-            Stop(true, lane.JournalUncertain ? "journal" : "pump-exception");
-            log($"retired doorbell observation failed ({e.GetType().Name}); stopped for this host run, no retry");
-            return;
-        }
         // Removal wakes the final journaled refusal; it must not abandon accepted pending work.
         Wake(change.Id);
     }
@@ -131,8 +124,6 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         try
         {
             lock (run.Sync) { slot.Dirty = false; }
-            // #6192: a retired ring's retry (WakeAt) returns here with no source change to look again.
-            lane.ObserveRetired(session);
             while (Current(session, slot) && Available() && lane.Enabled())
             {
                 if (!lane.HasPending(session)) { drained = true; break; }
