@@ -113,6 +113,7 @@ public sealed class RerunKnownFlakesTests
     [InlineData("app-gate", true)] [InlineData("app-gate-unknown", false)] [InlineData("app-gate-alone", false)]
     [InlineData("app-gate-unrelated", false)] [InlineData("app-gate-build", false)] [InlineData("app-gate-contract", false)]
     [InlineData("app-gate-installer", true)] [InlineData("app-gate-timeout", true)] [InlineData("app-gate-linux-timeout", false)]
+    [InlineData("app-gate-quality", false)]
     [InlineData("complete-failure", true)] [InlineData("complete-timeout", true)]
     [InlineData("complete-alone", false)] [InlineData("complete-unrelated", false)]
     [InlineData("complete-unknown", false)] [InlineData("complete-build", false)]
@@ -218,13 +219,15 @@ public sealed class RerunKnownFlakesTests
                 case "contract-failed-mixed": logs["7"] += "\n[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]"; break;
                 case "case-duplicate": jobs.Add(Job(9, "PRODUCT (WINDOWS-LATEST)", "failure")); logs["9"] = logs["7"]; logs["7"] = "  Failed New.Real.Failure [1 s]"; break;
             }
-            if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal)) jobs.Add(Job(8, "quality-gate", "failure"));
+            if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal))
+            { jobs.Add(Job(8, "quality-gate", "failure")); logs["8"] = "Error: selected but did not succeed"; }
             if (scenario.StartsWith("app-gate", StringComparison.Ordinal))
             {
                 jobs.Add(Job(8, "app-gate", "failure", "ubuntu-latest"));
                 logs["8"] = "Error: selected but did not succeed";
                 if (scenario != "app-gate-unrelated") job["name"] = "app (win-x64)";
                 if (scenario == "app-gate-installer") job["name"] = "app-installer (win-x64)";
+                if (scenario == "app-gate-quality") { jobs.Add(Job(9, "quality-gate", "failure")); logs["9"] = logs["8"]; }
                 if (scenario == "app-gate-linux-timeout") job["labels"] = new JsonArray("ubuntu-latest");
                 if (scenario == "app-gate-alone") job["conclusion"] = "success";
                 if (scenario == "app-gate-build") logs["7"] = "error CS1002: ; expected";

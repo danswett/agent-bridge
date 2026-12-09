@@ -1860,7 +1860,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **Known flakes on `main` are re-run once, automatically**
   ([rerun-known-flakes.yml](../.github/workflows/rerun-known-flakes.yml), owner decision
   2026-11-08). When a push run of CI on `main` ends red, `quality/rerun-known-flakes.ps1` reads
-  each failed job's log (not `quality-gate`, nor `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
+  each failed job's log (except gates explained by a failed own dependency, and `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
   a job failed without a test failure in its log (a build error, a hang), a non-Windows job timed out, the run
@@ -1896,8 +1896,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
   Evidence contains capped, mention-neutralised job/test names, never raw logs; unreadable logs are noted.
   Each failure has a row in its entry/step-summary table: FLAKE for trusted exact/`class-only` matches,
-  NEW if unmatched, UNKNOWN for unreadable/full flaky lists, INFRA for no test evidence. `quality-gate` is
-  AGGREGATE, as is `app-gate` only beside a failed app/installer input, and `product-complete` only
+  NEW if unmatched, UNKNOWN for unreadable/full flaky lists, INFRA for no test evidence. `quality-gate` and
+  `app-gate` are AGGREGATE only beside a failed own dependency (`plan` is shared), and `product-complete` only
   beside a failed product leg. `-REPEATED` marks previous-attempt
   failures; recurrence resets on recovery. NEW failures rank up to three suspects by test/product PR paths
   since preceding green; missing/incomplete baseline, compare or PR-file evidence, or over 20 commits, says unavailable.
@@ -1911,7 +1911,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   means blocking (an unreadable catalog warns; it never loses the alert). If a later entry has a blocking
   failure, a post-merge-only issue title is promoted to the ordinary main-red title before that entry is posted.
   B3b: when two entries in a row (no green between) name the same single test, and every failed job in
-  each but `quality-gate` and an echoing `app-gate` is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
+  each, excluding only explained gate echoes, is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
   line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
   command. `main-red.ps1` then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
   only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078

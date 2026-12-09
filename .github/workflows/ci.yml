@@ -1858,8 +1858,8 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
         run: |
           msg="Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects."
-          echo "::notice title=quality-gate (partial)::$msg"
-          echo "### quality-gate: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=$GITHUB_JOB (partial)::$msg"
+          echo "### $GITHUB_JOB: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
 
   app-gate:
     # Keep selected/skipped checks and the exact Arm64 waiver identical in both paths.

@@ -110,9 +110,9 @@ public class MainRedTests
         Assert.Contains("post-merge tier only", Eval().Title);
         Assert.Contains("never counts these jobs", Eval().Body);
         Assert.Contains("post-merge tier only", Eval(E with { Tiers = [new() { Tier = "POST-MERGE", TierJobs = ["pwa-e2e"] }] }).Title);
-        foreach (var jobs in new Job[][] { [J(), J("quality-gate")], [J(), J("probe, light")] })
+        foreach (var jobs in new Job[][] { [J(), J("probe, light")] })
             Assert.Contains("post-merge tier only", Eval(E with { Jobs = jobs }).Title);
-        foreach (var jobs in new Job[][] { [], [J("quality-gate")], [J("product"), J()], [J("light")], [J("PWA-E2E")] })
+        foreach (var jobs in new Job[][] { [], [J("quality-gate")], [J(), J("quality-gate")], [J("product"), J()], [J("light")], [J("PWA-E2E")] })
             Assert.Contains("CI failing", Eval(E with { Jobs = jobs }).Title);
         foreach (var tiers in new IReadOnlyList<Suite>?[] { null, [], [new() { Tier = "blocking", TierJobs = ["pwa-e2e"] }] })
             Assert.Contains("CI failing", Eval(E with { Tiers = tiers }).Title);
@@ -145,13 +145,16 @@ public class MainRedTests
     {
         var evidence = E with
         {
-            Jobs = [J(job), J("app-gate") with { Tests = [] }, J("quality-gate") with { Tests = [] }],
+            Jobs = [J(job), J("app-gate") with { Tests = [] }],
             Tiers = [new() { Tier = "post-merge", TierJobs = ["app (win-arm64)", "app-installer (win-x64)", "pwa-e2e"] }]
         };
         var plan = Eval(evidence);
         Assert.Contains(postOnly ? "post-merge tier only" : "CI failing", plan.Title);
         Assert.Equal(postOnly ? Test : null, SingleTest(plan.Body!));
         Assert.Contains("CI failing", Eval(evidence with { Jobs = [J("app-gate")] }).Title);
+        var unexplained = Eval(evidence with { Jobs = [.. evidence.Jobs!, J("quality-gate") with { Tests = [] }] });
+        Assert.Contains("CI failing", unexplained.Title);
+        Assert.Null(SingleTest(unexplained.Body!));
     }
 
     [Theory]
@@ -160,7 +163,7 @@ public class MainRedTests
     [InlineData("A.B", false)] [InlineData("A.B.C\n  A.B.Other", false)] [InlineData("A.B.C [sanitized]", false)]
     public void Only_one_supported_ordinal_test_per_post_merge_job_can_request(string test, bool valid)
     {
-        var entry = $"Job (post-merge-tier): pwa-e2e\n  {test}\nJob: quality-gate\n  ignored";
+        var entry = $"Job (post-merge-tier): light\n  {test}\nJob: quality-gate\n  ignored";
         Assert.Equal(valid ? test : null, SingleTest(entry));
         Assert.Null(SingleTest(entry + "\nJob: product\n  " + test));
         Assert.Null(SingleTest(entry + "\nJob (post-merge-tier): other\n  Other.Test.Name"));
@@ -183,10 +186,10 @@ public class MainRedTests
         Assert.Null(Eval(Pair with { Comments = [C(pair.Body!.Replace($"quarantine-request: test={Test}", "quarantine-request: test=A.B.C.Other"))] }, R(n: 3)).QuarantineTest);
         Assert.Null(Eval(Pair with { Comments = [C(pair.Body! + $"\nquarantine-completed: test={Test}")] }, R(n: 3)).QuarantineTest);
         Assert.Equal(Test, Eval(Pair with { Comments = [C(pair.Completion!, author: "stranger")] }, R(n: 3)).QuarantineTest);
-        foreach (var jobs in new Job[][] { [J(), J("probe, light")], [J(), J("quality-gate")] })
+        foreach (var jobs in new Job[][] { [J(), J("probe, light")] })
             Assert.Equal(Test, Eval(Pair with { Jobs = jobs }, R(n: 2)).QuarantineTest);
         foreach (var jobs in new Job[][] { [J() with { LogReadable = false }], [J() with { Tests = [] }], [J(test: "A.B.C.M\u200beth")],
-            [J(), J("probe, light", "a.B.C.Method")], [J() with { Tests = [Test, Test] }], [J("quality-gate")], [J("product")] })
+            [J(), J("probe, light", "a.B.C.Method")], [J() with { Tests = [Test, Test] }], [J(), J("quality-gate")], [J("quality-gate")], [J("product")] })
             Assert.Null(Eval(Pair with { Jobs = jobs }, R(n: 2)).QuarantineTest);
         foreach (var enabled in new[] { null, "", "ON", "o\u200bn" }) Assert.False(CanRequest(enabled, true));
         Assert.False(CanRequest("on", false)); Assert.True(CanRequest("on", true));

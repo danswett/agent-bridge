@@ -135,12 +135,6 @@ function Get-EntryTests([string]$Entry) {
 function Get-EntryBodies($Issue, $Comments) {
     foreach ($o in @($Issue) + @($Comments)) { if ($o -and $o.PSObject.Properties['body'] -and $o.body) { [string]$o.body } }
 }
-function Get-CiGateEchoes([string[]]$Names) {
-    $gates = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    [void]$gates.Add('quality-gate')
-    if (@($Names | Where-Object { $_ -cmatch '^(?:app|app-installer)(?: \(|$)' }).Count) { [void]$gates.Add('app-gate') }
-    return ,$gates
-}
 function Get-RedClassification($Jobs, $Issues, [Collections.Generic.HashSet[string]]$Previous, [hashtable]$Earlier = @{}) {
     $gateJobs = Get-CiGateEchoes @($Jobs | ForEach-Object { $_.Name })
     if (@($Jobs | Where-Object { $_.Name -match '^product(?: \(|$)' }).Count) { [void]$gateJobs.Add('product-complete') }

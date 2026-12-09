@@ -4,10 +4,14 @@ static class CiGateJobs
 {
     internal static HashSet<string> Echoes(IEnumerable<string> failedJobs, StringComparer comparer)
     {
-        var gates = new HashSet<string>(comparer) { "quality-gate" };
-        // A standalone app-gate failure is not evidence of a test flake or a post-merge-only failure.
-        if (failedJobs.Any(name => new[] { "app", "app-installer" }.Contains(name.Split(" (")[0], comparer)))
-            gates.Add("app-gate");
+        var gates = new HashSet<string>(comparer);
+        foreach (var name in failedJobs.Select(name => name.Split(" (")[0]))
+        {
+            if (new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "light" }.Contains(name, comparer))
+                gates.Add("quality-gate");
+            if (new[] { "plan", "app", "app-installer" }.Contains(name, comparer))
+                gates.Add("app-gate");
+        }
         return gates;
     }
 }

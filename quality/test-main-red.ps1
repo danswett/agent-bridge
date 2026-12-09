@@ -336,7 +336,7 @@ Reset-Scenario; $s.extraJobs = @(@{ id = 8; name = 'pwa-e2e'; conclusion = 'fail
 Assert ($s.title -match '^Main red: CI failing' -and $s.body -match '(?m)^Job: product$' -and
     $s.body -match '(?m)^Job \(post-merge-tier\): pwa-e2e$' -and $s.body -notmatch 'post-merge tier only') 'a blocking failure beside a post-merge one stays an ordinary main-red entry'
 Reset-Scenario; $s.jobName = 'pwa-e2e'; $s.extraJobs = @(@{ id = 8; name = 'quality-gate'; conclusion = 'failure' }); Detect
-Assert ($s.title -match 'post-merge tier only' -and $s.body -match '(?m)^Job: quality-gate$') 'the quality-gate aggregate echoing a post-merge failure keeps it post-merge only'
+Assert ($s.title -match '^Main red: CI failing' -and $s.body -notmatch '\| quality-gate \| - \| AGGREGATE \|') 'a PWA failure cannot explain quality-gate after the split'
 Reset-Scenario; $s.jobName = 'light'; Detect
 Assert ($s.body -match '(?m)^Job: light$' -and $s.body -notmatch 'post-merge tier only') 'a comma inside a quoted tier job name invents no post-merge job'
 Reset-Scenario; $s.jobName = 'pwa-ui (webkit 1/3)'; $script:CatalogPath = "$tierPath.missing"; Detect; $script:CatalogPath = $tierPath
@@ -369,9 +369,14 @@ $s.extraJobs = @(@{ id = 8; name = 'app-gate'; conclusion = 'failure' }); Detect
 Assert ($s.title -match 'post-merge tier only' -and $s.body -match '\| app-gate \| - \| AGGREGATE \|') 'the active detector treats app-gate as the failed installer echo'
 $s.attempt = 2; Detect
 Assert (@(Get-Requests).Count -eq 1 -and @(Get-GeneratorCalls).Count -eq 1) 'an installer test repeated beside app-gate still reaches the quarantine generator'
+Reset-Quarantine; $s.jobName = 'app-installer (win-x64)'
+$s.extraJobs = @(@{ id = 8; name = 'app-gate'; conclusion = 'failure' }, @{ id = 9; name = 'quality-gate'; conclusion = 'failure' })
+Detect; $s.attempt = 2; Detect
+Assert ($s.title -match '^Main red: CI failing' -and @(Get-Requests).Count -eq 0 -and
+    @(Get-GeneratorCalls).Count -eq 0 -and $s.body -notmatch '\| quality-gate \| - \| AGGREGATE \|') 'an unexplained quality-gate failure beside packaging blocks classification and quarantine'
 foreach ($other in @('', 'light', 'app-other', 'App')) {
     Reset-Quarantine; $s.jobName = 'app-gate'
-    if ($other) { $s.extraJobs = @(@{ id = 8; name = $other; conclusion = 'failure' }) }
+    if ($other) {     $s.extraJobs = @(@{ id = 8; name = $other; conclusion = 'failure' }) }
     Detect; $s.attempt = 2; Detect
     Assert ($s.title -match '^Main red: CI failing' -and @(Get-Requests).Count -eq 0 -and
         @(Get-GeneratorCalls).Count -eq 0 -and $s.body -notmatch '\| app-gate \| - \| AGGREGATE \|') "app-gate without a failed packaging input stays blocking (other=$other)"
@@ -498,7 +503,11 @@ $issues = @((Issue 1 'Flaky: FakeHostTestsX.Other'), (Issue 2 'Flaky: FakeHostTe
 Assert ($null -eq (Find-FlakyFamily 'FakeHostTests' $issues) -and (Find-FlakyFamily 'sign-in.spec.mjs' $issues).number -eq 3) 'a family matches standing alone, from a trusted author only'
 $issues = @((Issue 10 'Flaky: A.B.C.Method'), (Issue 11 'Flaky: DTests.Other'))
 $aggregate = @(Get-RedClassification @((Job 'quality-gate' @() $false)) $null $null)
-Assert ($aggregate.Count -eq 1 -and $aggregate[0].Verdict -ceq 'AGGREGATE') 'quality-gate is aggregate even when its log and the flaky list are unreadable'
+Assert ($aggregate.Count -eq 1 -and $aggregate[0].Verdict -ceq 'INFRA') 'an unexplained quality-gate with an unreadable log stays blocking'
+foreach ($inputJob in @('plan', 'runner-pool', 'product', 'product (windows-latest, 2/4)', 'product-complete', 'ha-integration', 'light')) {
+    $rows = @(Get-RedClassification @((Job 'quality-gate' @() $false), (Job $inputJob @('A.B.C.Method'))) $issues $null)
+    Assert ($rows[0].Verdict -ceq 'AGGREGATE') "quality-gate echoes a failed own input ($inputJob)"
+}
 foreach ($inputJob in @('app', 'app (win-x64)', 'app-installer', 'app-installer (win-x64)')) {
     $rows = @(Get-RedClassification @((Job 'app-gate' @() $false), (Job $inputJob @('A.B.C.Method'))) $issues $null)
     Assert ($rows.Count -eq 2 -and $rows[0].Verdict -ceq 'AGGREGATE' -and $rows[1].Verdict -ceq 'FLAKE') "app-gate echoes the failed $inputJob input even with an unreadable aggregate log"
@@ -612,7 +621,7 @@ foreach ($e in @($fx.entries)) {
     foreach ($x in (Get-EntryTests $e)) { $earlier[$x] = 1 + $(if ($earlier.ContainsKey($x)) { $earlier[$x] } else { 0 }) }
 }
 $got = ($tally.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
-Assert ($got -ceq 'AGGREGATE=7 FLAKE class-only=5 FLAKE exact=3 INFRA=6 NEW=7') "tonight's 8 reds: $got"
+Assert ($got -ceq 'AGGREGATE=5 FLAKE class-only=5 FLAKE exact=3 INFRA=8 NEW=7') "historical reds under split-gate dependencies: $got"
 Assert ($fakeHost.Verdict -ceq 'NEW' -and $fakeHost.Evidence -match 'also in 4 earlier entries') 'tonight''s FakeHost failure, in 5 of 8 entries with no flaky issue, reads as a recurring NEW'
 Remove-Item -LiteralPath $tierPath
 if ($script:failures) { "$script:failures of $script:checks checks failed"; exit 1 }
