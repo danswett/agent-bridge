@@ -103,6 +103,7 @@ static partial class RunnerRouting
     static bool TrustedMainJob(string file, string name, YamlMappingNode job, YamlNode route)
     {
         if (file != "merge-rule.yml" || name != "backstop" || HasMergeKey(job)
+            || !job.Children.TryGetValue("if", out var condition) || Text(condition) != "github.event_name == 'schedule'"
             || Regex.Replace(Text(route), @"\s+", " ").Trim() != TrustedMainControl
             || !job.Children.TryGetValue("steps", out var node) || node is not YamlSequenceNode steps) return false;
         var commands = steps.Children.OfType<YamlMappingNode>().ToList();

@@ -124,6 +124,7 @@ public class CiMainPriorityTests
     [InlineData("ref: main", "ref: ${{ github.event.pull_request.head.sha }}")]
     [InlineData("persist-credentials: false", "persist-credentials: true")]
     [InlineData("github.ref == 'refs/heads/main'", "github.ref != ''")]
+    [InlineData("if: github.event_name == 'schedule'", "if: github.event_name != ''")]
     [InlineData("ref: main", "ref: main\n          repository: other/repo")]
     [InlineData("git clean -ffdx", "echo '${{ github.event.pull_request.title }}'")]
     public void The_trusted_main_exception_never_admits_a_PR_checkout_or_a_widened_route(string before, string after)
