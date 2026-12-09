@@ -99,6 +99,11 @@ Do not move repo deployment policy into the generic host.
 
 ### `quality`: repo automation, execution and regressions (37 at baseline; 36 retained)
 
+`agent-bridge-quality main-red --run-id N --repository OWNER/REPO [--dry-run]`
+now applies the native incident plans, including classification and guarded quarantine
+requests. Dry run writes neither GitHub nor step summaries. The workflow and legacy
+`main-red.ps1` remain unchanged until their separate cutover/removal slices.
+
 Automation group: `ci-speed.ps1`, `main-red.ps1`, `merge-rule-backstop.ps1`,
 `merge-rule-sweep.ps1`, `pages-candidate.ps1`, `pages-gate.ps1`,
 `post-receipt.ps1`, `red-minutes.ps1`, `rerun-known-flakes.ps1`,

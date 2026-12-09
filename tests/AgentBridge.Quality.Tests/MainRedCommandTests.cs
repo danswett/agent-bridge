@@ -1,0 +1,186 @@
+using System.Text.Json;
+using static AgentBridge.Quality.MainRed;
+
+namespace AgentBridge.Quality.Tests;
+
+public class MainRedCommandTests
+{
+    [Fact]
+    public void Registered_command_explains_its_inputs_and_write_free_dry_run()
+    {
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["main-red", "--help"], output));
+        Assert.Contains("--run-id N", output.ToString());
+        Assert.Contains("--dry-run", output.ToString());
+    }
+
+    [Fact]
+    public void Opens_the_incident_with_legacy_text_and_renames_a_blocking_recurrence()
+    {
+        var fake = new Fake();
+        fake.Run();
+        Assert.Equal(new[] { "label create", "issue create" }, fake.Writes.Select(a => a[0] + " " + a[1]));
+        var body = fake.Field(fake.Writes[^1], "--body");
+        Assert.Equal("main-red: run=100 attempt=1 sha=abcdef01\nCI on main: https://github.com/o/r/actions/runs/100\n\n```\n" +
+            "Job: product\n  no test name was found\n```\n\nclassification (#2558): INFRA 1\n\n" +
+            "| job | test | verdict | evidence |\n|---|---|---|---|\n| product | - | INFRA | no test failed in its log &#40;build, timeout or runner&#41; |", body);
+        fake = new Fake { Incident = new(9, "github-actions", "old", Title: "Main red, post-merge tier only (old)") };
+        fake.Run();
+        Assert.Equal(new[] { "issue edit", "issue comment" }, fake.Writes.Select(a => a[0] + " " + a[1]));
+        fake = new Fake { Attempt = 2, Log = "  Failed A.B.Test [1 ms]",
+            Incident = new(9, "github-actions", "main-red: run=100 attempt=1 sha=abcdef01\n```\nJob: product\n  A.B.Test\n```", "CLOSED") };
+        fake.Run();
+        Assert.Contains("FLAKE-REPEATED", fake.Field(fake.Writes[^1], "--body"));
+    }
+
+    [Theory]
+    [InlineData(false)] [InlineData(true)]
+    public void Recovery_comments_once_and_retries_a_failed_close(bool recorded)
+    {
+        var fake = new Fake { Conclusion = "success", Attempt = 2,
+            Incident = new(9, "github-actions", "main-red: run=100 attempt=1 sha=abcdef01\n```\nJob: product\n  A.B.Test\n```") };
+        fake.Comments = recorded ? [new("github-actions", "main-red: green again, run=100 attempt=2, sha=abcdef01")] : [];
+        fake.Run();
+        Assert.Equal(recorded ? 1 : 2, fake.Writes.Count);
+        Assert.Equal("close", fake.Writes[^1][1]);
+        if (!recorded) Assert.Contains("flake confirmed, passed on retry: A.B.Test", fake.Field(fake.Writes[0], "--body"));
+        Assert.DoesNotContain(fake.Reads, p => p.Contains("/jobs", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("on", true, true)] [InlineData("off", true, false)] [InlineData("ON", true, false)] [InlineData("on", false, false)]
+    public void Stores_intent_before_the_guarded_generator_and_completion(string flag, bool exists, bool requested)
+    {
+        var fake = Repeated();
+        fake.Run(flag: flag, exists: exists);
+        Assert.Equal(requested ? 1 : 0, fake.Requests);
+        Assert.Contains("quarantine-request: test=A.B.Test", fake.Field(fake.Writes[0], "--body"));
+        Assert.Equal(requested ? 2 : 1, fake.Writes.Count);
+        if (requested) Assert.Equal("quarantine-completed: test=A.B.Test run=100 attempt=2", fake.Field(fake.Writes[^1], "--body"));
+        fake = Repeated(); fake.FailWrite = true;
+        Assert.Throws<InvalidOperationException>(() => fake.Run(flag: "on", exists: true));
+        Assert.Equal(0, fake.Requests);
+        fake = Repeated(); fake.GeneratorResult = false;
+        fake.Run(flag: "on", exists: true);
+        Assert.Single(fake.Writes);
+    }
+
+    [Theory]
+    [InlineData("failure", false)] [InlineData("failure", true)] [InlineData("success", true)]
+    public void Dry_run_never_writes_issues_summary_or_quarantine(string conclusion, bool existing)
+    {
+        var fake = existing ? Repeated() : new Fake();
+        fake.Conclusion = conclusion;
+        var summary = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".md");
+        fake.Run(dry: true, flag: "on", exists: true, summary: summary);
+        Assert.Empty(fake.Writes); Assert.Equal(0, fake.Requests); Assert.False(File.Exists(summary));
+        Assert.Contains("dry run", fake.Output.ToString());
+    }
+
+    [Fact]
+    public void Replayed_entries_and_bad_inputs_make_no_effects()
+    {
+        var fake = new Fake { Incident = new(9, "github-actions", "main-red: run=100 attempt=1 sha=abcdef01") };
+        fake.Run(); Assert.Empty(fake.Writes);
+        foreach (var args in new string[][] { [], ["--run-id", "0"], ["--run-id", "1", "--repository", "bad\nrepo"],
+            ["--run-id", "1", "--run-id", "2"], ["--wat"] })
+            Assert.Throws<ArgumentException>(() => MainRedCommand.Run(args, TextWriter.Null, fake.Gh, (_, _, _) => false));
+    }
+
+    [Fact]
+    public void Completed_event_keeps_red_evidence_before_a_newer_retry_recovery()
+    {
+        var fake = new Fake { Attempt = 2, Conclusion = "success", Log = "  Failed A.NewTests.Method [1 ms]", Flaky = "[]" };
+        var completedEvent = "{\"workflow_run\":" + fake.RunJson().Replace("\"run_attempt\":2", "\"run_attempt\":1").Replace("\"success\"", "\"failure\"") + "}";
+        fake.Run(eventJson: completedEvent);
+        Assert.Contains("suspects: no green main", fake.Field(fake.Writes[1], "--body"));
+        Assert.Equal("close", fake.Writes[^1][1]);
+        Assert.Single(fake.Reads, p => p.StartsWith("actions/workflows/", StringComparison.Ordinal));
+        Assert.DoesNotContain("actions/runs/100", fake.Reads);
+    }
+
+    [Fact]
+    public void Large_classification_replaces_partial_comments_before_committing_the_entry()
+    {
+        var fake = new Fake { Incident = new(9, "github-actions", "old"), Comments = [
+            new("github-actions", "classification continuation: run=100 attempt=1 part=2\nstale", Id: 12)],
+            Log = string.Join("\n", Enumerable.Range(1, 800).Select(n => $"  Failed A.B.Test{n} [1 ms]")) };
+        fake.Run();
+        Assert.Equal(new[] { "api", "-X", "DELETE", "repos/o/r/issues/comments/12" }, fake.Writes[0]);
+        var bodies = fake.Writes.Skip(1).Select(a => fake.Field(a, "--body")).ToArray();
+        Assert.True(bodies.Length > 1);
+        Assert.All(bodies, b => Assert.True(System.Text.Encoding.UTF8.GetByteCount(b) < 60000));
+        Assert.StartsWith("classification continuation:", bodies[0]);
+        Assert.StartsWith("main-red: run=100 attempt=1", bodies[^1]);
+    }
+
+    [Fact]
+    public void New_failures_rank_suspects_from_one_batched_pull_file_read()
+    {
+        var fake = new Fake { Log = "  Failed A.NewTests.Method [1 ms]", Flaky = "[]" };
+        var green = fake.RunJson().Replace(":100", ":99").Replace("\"failure\"", "\"success\"").Replace("abcdef0123456789", "1111111123456789");
+        fake.Answers["actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100"] = "{\"workflow_runs\":[" + fake.RunJson() + "," + green + "]}";
+        fake.Answers["compare/1111111123456789...abcdef0123456789"] = """{"total_commits":1,"commits":[{"sha":"abcdef0123456789","commit":{"message":"fix @mention\nbody"}}]}""";
+        fake.Answers["graphql"] = """{"data":{"repository":{"c0":{"associatedPullRequests":{"nodes":[{"number":5,"files":{"nodes":[{"path":"tests/NewTests.cs"}],"pageInfo":{"hasNextPage":false}}}]}}}}}""";
+        fake.Run();
+        Assert.Contains("classification (#2558): NEW 1", fake.Field(fake.Writes[^1], "--body"));
+        Assert.Contains("- abcdef01 #5 fix &#91;at&#93;mention (touches NewTests)", fake.Field(fake.Writes[^1], "--body"));
+        Assert.Single(fake.Reads, p => p == "graphql");
+    }
+
+    static Fake Repeated() => new() { Attempt = 2, PostMerge = true, Log = "  Failed A.B.Test [1 ms]",
+        Incident = new(9, "github-actions", "main-red: run=100 attempt=1 sha=abcdef01\n```\nJob (post-merge-tier): pwa\n  A.B.Test\n```") };
+
+    sealed class Fake
+    {
+        internal Issue? Incident;
+        internal Comment[] Comments = [];
+        internal string Conclusion = "failure", Log = "Build FAILED.", Flaky = """[{"number":7,"user":{"login":"github-actions"},"body":"A.B.Test","state":"open","title":"flake"}]""";
+        internal int Attempt = 1, Requests;
+        internal bool PostMerge, FailWrite, GeneratorResult = true;
+        internal readonly List<string[]> Writes = [];
+        internal readonly List<string> Reads = [];
+        internal readonly Dictionary<string, string> Answers = [];
+        internal readonly StringWriter Output = new();
+        internal string Field(string[] args, string name) => args[Array.IndexOf(args, name) + 1];
+        internal string RunJson() => $$$"""{"id":100,"run_number":100,"run_attempt":{{{Attempt}}},"conclusion":"{{{Conclusion}}}","head_sha":"abcdef0123456789","status":"completed","path":".github/workflows/ci.yml","event":"push","head_branch":"main","head_repository":{"full_name":"o/r"}}""";
+        internal string Gh(IReadOnlyList<string> args)
+        {
+            if (args[0] != "api" || args.Contains("-X"))
+            {
+                if (FailWrite) throw new InvalidOperationException("write failed");
+                Writes.Add(args.ToArray());
+                if (args[0] == "issue" && args[1] == "create") Incident = new(9, "github-actions", Field(args.ToArray(), "--body"));
+                if (args[0] == "issue" && args[1] == "comment") Comments = [.. Comments, new("github-actions", Field(args.ToArray(), "--body"))];
+                return args[1] == "create" && args[0] == "issue" ? "https://github.com/o/r/issues/9\n" : "";
+            }
+            var path = args[1] == "graphql" ? "graphql" : args.First(a => a.StartsWith("repos/", StringComparison.Ordinal))["repos/o/r/".Length..];
+            Reads.Add(path);
+            if (Answers.TryGetValue(path, out var answer)) return answer;
+            return path switch
+            {
+                "actions/runs/100" => RunJson(),
+                "actions/runs/100/attempts/1" => RunJson().Replace($"\"run_attempt\":{Attempt}", "\"run_attempt\":1").Replace("\"success\"", "\"failure\""),
+                "actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100" => "{\"workflow_runs\":[" + RunJson() + "]}",
+                "issues?labels=main-red&state=all&per_page=100" or "issues?labels=main-red&state=open&per_page=100" => JsonSerializer.Serialize(Incident is null ? [] :
+                    new[] { new { number = Incident.Number, user = new { login = Incident.Author }, body = Incident.Body, state = Incident.State, title = Incident.Title } }),
+                "issues/9/comments?per_page=100&page=1" => JsonSerializer.Serialize(Comments.Select(c => new { id = c.Id, user = new { login = c.Author }, body = c.Body, created_at = "2026-11-20T12:00:00Z" })),
+                var p when p.EndsWith("/jobs?per_page=100&page=1", StringComparison.Ordinal) => $$"""{"jobs":[{"id":1,"name":"{{(PostMerge ? "pwa" : "product")}}","conclusion":"failure"}]}""",
+                "actions/jobs/1/logs" => Log,
+                "issues?labels=flaky&state=open&per_page=100" => Flaky,
+                _ => throw new InvalidOperationException("Unexpected fake read: " + path)
+            };
+        }
+        internal void Run(bool dry = false, string? flag = null, bool exists = false, string? summary = null, string? eventJson = null)
+        {
+            var catalog = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".yml");
+            try
+            {
+                File.WriteAllText(catalog, "suites:\n  - id: pwa\n    tier: post-merge\n    tier_jobs: [pwa]");
+                MainRedCommand.Run(["--run-id", "100", "--repository", "o/r", .. dry ? new[] { "--dry-run" } : []], Output, Gh,
+                    (_, _, _) => { Assert.NotEmpty(Writes); Requests++; return GeneratorResult; }, flag, exists, catalog, summary, eventJson);
+            }
+            finally { File.Delete(catalog); }
+        }
+    }
+}
