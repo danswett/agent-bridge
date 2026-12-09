@@ -74,7 +74,7 @@ public static class LiteComposition
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
-                recovery: recovery) { ReceivingAccount = account, OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
+                recovery: recovery) { ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
@@ -82,6 +82,10 @@ public static class LiteComposition
         var busyStore = new BusyQueueStore(TimeProvider.System);
         return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
+
+    // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.
+    static string MailboxMode(string folder, Func<MessageDeliverySettings> settings, Func<string?>? readOnly) =>
+        Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default" && readOnly?.Invoke() is null ? settings().Mailbox : MessageDeliverySettings.Off;
 
     // #5865: the lane's mailbox; a proven reader's inbox.read succeeded (InboxReaderAdverts), and reads before the journal opens are unavailable.
     // A read-only host (settings or G5) mailboxes, serves and types nothing; a mailbox that fails to open leaves the lane typed.
@@ -99,7 +103,7 @@ public static class LiteComposition
             var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
             var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
-            var delivery = new MailboxDelivery(() => defaultProfile && Writable() ? settings().Mailbox : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
+            var delivery = new MailboxDelivery(() => MailboxMode(folder, settings, readOnly), s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             {

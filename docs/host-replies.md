@@ -9,11 +9,23 @@ one session at once.
 
 ## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
 
-`serve`'s single, non-evicting `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
+`serve`'s single `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
 including skim/schedule/notification replies, in its profile. Each tail read flushes before publication: session,
 one-based sequence, zero-based `assistant.turn_start` index, offset, UTF-8 SHA-256 and timestamp, never text.
 Replay deduplicates offsets, checks hash/turn/time and detects missing messages on full replay. Unread windows/boundaries/time/text log `transcript-gap`.
 Corrupt journals refuse startup. Runtime write/order/hash failures are loud, not receipts, without blocking display; torn appends are truncated/logged and rebuilt.
+
+Retention ([#6429](https://github.com/danswett/agent-bridge/issues/6429)): whenever the file doubles (at least 4,096 lines), it is rewritten
+beside itself as `.compact` and renamed over the journal; a leftover `.compact` is deleted at startup. Each session keeps its newest
+16 receipts; older ones fold into one checkpoint holding the last folded sequence, turn, offset and time plus a SHA-256 chain over every
+folded receipt. A full replay must match both the folded receipt count and hash chain, so dedup and missing/changed detection still cover it;
+a session whose pass is still in progress is not folded until that pass ends.
+After 7 days without a receipt or replay, optional detail folds into the checkpoint; the last replay evidence is never age-deleted.
+Loaded sessions get a fresh retention window because message timestamps do not record replay freshness. Idle live tails continue
+appending with uninterrupted sequence numbers, without requiring a reset. Storage is bounded per session, not globally across distinct
+unacknowledged sessions: one checkpoint remains for each until an authoritative acknowledgement or evidence transfer permits deletion.
+The checkpoint is stored as the session's receipt 1 (its hash is the chain, plus a `Covered` count) and later receipts renumber
+from 2, so a build without checkpoints still loads the file and at most logs the folded prefix as inconsistent evidence.
 
 Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
 
