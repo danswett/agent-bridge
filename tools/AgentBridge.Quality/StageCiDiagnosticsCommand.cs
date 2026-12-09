@@ -31,7 +31,7 @@ static class StageCiDiagnosticsCommand
             }
             Require(options.ContainsKey("--kind") && options.ContainsKey("--results") && options.ContainsKey("--out"));
             Require(options["--kind"] is "coverage" or "selftest");
-            var destination = Path.GetFullPath(options["--out"]);
+            var destination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(options["--out"]));
             Require(!Path.Exists(destination));
             AssertUnlinked(Path.GetDirectoryName(destination)!);
             AssertUnlinked(options["--results"]);

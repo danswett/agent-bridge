@@ -25,6 +25,23 @@ public sealed class StageCiDiagnosticsCommandTests : IDisposable
     }
 
     [Theory]
+    [InlineData("coverage", false)]
+    [InlineData("coverage", true)]
+    [InlineData("selftest", false)]
+    [InlineData("selftest", true)]
+    public void Fresh_output_with_a_trailing_separator_is_published(string kind, bool alternate)
+    {
+        Write("ok.trx", TrxSanitizeCommandTests.Fixture);
+        Write("app-exit-cause.json", Cause);
+        var separator = alternate ? Path.AltDirectorySeparatorChar : Path.DirectorySeparatorChar;
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["stage-ci-diagnostics", "--kind", kind, "--results", Results,
+            "--out", Out + separator], output));
+        Assert.True(File.Exists(Path.Combine(Out, kind == "coverage" ? "coverage-summary.json" : "attempt-1.json")));
+        Assert.Empty(Directory.GetDirectories(root, "*.stage-*"));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public void Coverage_rebuilds_TRX_with_retry_markers_and_only_numeric_summary(bool coverage)
@@ -119,7 +136,7 @@ public sealed class StageCiDiagnosticsCommandTests : IDisposable
         Assert.False(Directory.Exists(Out));
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void Linked_inputs_are_refused_and_their_targets_are_left_untouched()
     {
         var target = Directory.CreateDirectory(Path.Combine(root, "target"));
