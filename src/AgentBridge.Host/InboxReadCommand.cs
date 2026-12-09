@@ -14,13 +14,13 @@ namespace AgentBridge.Host;
 public static class InboxReadCommand
 {
     public const string Usage = "agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]";
-    const string Empty = "No unread messages.\n\n";
+    const string Empty = "No unread messages.\n\n", Held = "[ab:held=";
     // Far above any session id, page token or m<N>, and far below the 48 KiB pipe frame, so no value can overflow it.
     const int MaxValue = 256;
 
     public static class Exit
     {
-        public const int Ok = 0, Usage = 2, Empty = 10, Expired = 11, Unavailable = 20, Request = 21, SessionMismatch = 22,
+        public const int Ok = 0, Usage = 2, Empty = 10, Expired = 11, Held = 12, Unavailable = 20, Request = 21, SessionMismatch = 22,
             AncestryUnreadable = 23, AncestryAmbiguous = 24, Through = 25, StoreDamaged = 26, PageBudget = 27, Page = 28,
             Refused = 29, Uncommitted = 30, PrintFailed = 31;
     }
@@ -68,7 +68,7 @@ public static class InboxReadCommand
         try { output.Write(text); output.WriteLine(); output.Flush(); }
         catch (Exception e) when (e is IOException or ObjectDisposedException)
         { error.WriteLine("inbox read: could not print the page; it was not committed"); return Exit.PrintFailed; }
-        var code = !text.StartsWith(Empty, StringComparison.Ordinal) ? Exit.Ok
+        var code = text.StartsWith(Held, StringComparison.Ordinal) ? Exit.Held : !text.StartsWith(Empty, StringComparison.Ordinal) ? Exit.Ok
             : text.AsSpan(Empty.Length).StartsWith("expired from=", StringComparison.Ordinal) ? Exit.Expired : Exit.Empty;
         if (options.Page is not null) { return code; }
         try
