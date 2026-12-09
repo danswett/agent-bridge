@@ -50,17 +50,39 @@ public static class KeepAwakePass
     // which the API never reports, so the only way to find the headroom is to ask for less.
     public static readonly int[] DelayLadder = [8, 6, 4, 2, 1];
     public const double ActionableHours = 24;
+    public static readonly TimeSpan Deadline = TimeSpan.FromSeconds(60);
 
     public static async Task<KeepAwakeResult> RunAsync(DevBoxIdentity? identity, IDevCenterToken tokens, IDevCenterHttp http, DateTimeOffset now, bool dryRun,
-        Action<string> log, CancellationToken cancellationToken = default)
+        Action<string> log, CancellationToken cancellationToken = default, TimeProvider? deadlineTime = null)
+    {
+        using var deadline = new CancellationTokenSource(Deadline, deadlineTime ?? TimeProvider.System);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+        var step = "token lookup";
+        try { return await RunCoreAsync(identity, tokens, http, now, dryRun, log, s => step = s, limit.Token); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+        { return new(KeepAwakeResult.Failed, $"overall pass deadline of {Deadline.TotalSeconds:F0} s exceeded during {step}"); }
+    }
+
+    static async Task<KeepAwakeResult> RunCoreAsync(DevBoxIdentity? identity, IDevCenterToken tokens, IDevCenterHttp http, DateTimeOffset now, bool dryRun,
+        Action<string> log, Action<string> step, CancellationToken cancellationToken)
     {
         if (identity is null) { return new(KeepAwakeResult.NotADevBox, "this machine is not a Dev Box"); }
         string token;
-        try { token = await tokens.GetAsync(cancellationToken); }
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            token = await tokens.GetAsync(identity, step, cancellationToken).WaitAsync(cancellationToken);
+        }
         catch (DevBoxException e) { return new(KeepAwakeResult.Failed, e.Message); }
 
         DevCenterResponse listed;
-        try { listed = await http.SendAsync(HttpMethod.Get, identity.Url("actions", $"api-version={ApiVersion}"), token, cancellationToken); }
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            step("Dev Center actions list");
+            listed = await http.SendAsync(HttpMethod.Get, identity.Url("actions", $"api-version={ApiVersion}"), token, cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)
         {
             return new(KeepAwakeResult.Failed, $"Dev Center could not be reached to list {identity.DevBox}'s actions ({e.Message})");
@@ -74,6 +96,7 @@ public static class KeepAwakePass
         var outcomes = new List<KeepAwakeResult>();
         foreach (var (name, scheduled) in stops)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             // The ordinary state while someone is connected: the pool's Stop action is defined, but
             // no occurrence of it is scheduled. Reading next unconditionally took agent-ha-bridge's
             // whole pass down on 15 of 24 passes on 2026-10-02/03, so a Dev Box simply still
@@ -94,7 +117,7 @@ public static class KeepAwakePass
                 outcomes.Add(new(KeepAwakeResult.DryRun, $"would clear '{name}'"));
                 continue;
             }
-            outcomes.Add(await ReprieveAsync(identity, token, http, name, at, log, cancellationToken));
+            outcomes.Add(await ReprieveAsync(identity, token, http, name, at, log, step, cancellationToken));
         }
 
         if (outcomes.Count == 0) { return new(KeepAwakeResult.NoAction, $"no pending stop on {identity.DevBox}"); }
@@ -104,9 +127,10 @@ public static class KeepAwakePass
 
     // Clears one pending stop: skip, then delay as far as the service still allows.
     static async Task<KeepAwakeResult> ReprieveAsync(DevBoxIdentity identity, string token, IDevCenterHttp http, string name, DateTimeOffset scheduled,
-        Action<string> log, CancellationToken cancellationToken)
+        Action<string> log, Action<string> step, CancellationToken cancellationToken)
     {
         var action = $"actions/{Uri.EscapeDataString(name)}";
+        step("Dev Center skip");
         var skipped = await PostAsync(http, identity.Url($"{action}:skip", $"api-version={ApiVersion}"), token, cancellationToken);
         if (skipped.Ok) { return new(KeepAwakeResult.Skipped, $"skipped '{name}'"); }
         log($"keep-awake: skip refused for '{name}' ({skipped.Code}); trying delay");
@@ -115,6 +139,7 @@ public static class KeepAwakePass
         foreach (var hours in DelayLadder)
         {
             var until = scheduled.ToUniversalTime().AddHours(hours).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+            step("Dev Center delay");
             var delayed = await PostAsync(http, identity.Url($"{action}:delay", $"until={until}&api-version={ApiVersion}"), token, cancellationToken);
             if (delayed.Ok)
             {
@@ -137,7 +162,9 @@ public static class KeepAwakePass
     {
         try
         {
-            var response = await http.SendAsync(HttpMethod.Post, uri, token, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = await http.SendAsync(HttpMethod.Post, uri, token, cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             return (response.Ok, response.Ok ? "" : ErrorCode(response), response.Body);
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !cancellationToken.IsCancellationRequested)

@@ -140,6 +140,7 @@ public sealed record HostSettings(bool RemoteApproval)
     public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems).Concat(MessageDeliveryProblems);
 
     public bool Push { get; init; } = true;
+    public bool SessionWatch { get; init; } = true;
     public bool FleetShare { get; init; } = true;
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
@@ -179,7 +180,7 @@ public sealed record HostSettings(bool RemoteApproval)
     // anyway would read a setting meant as off as on.
     static HostSettings Off => Default with
     {
-        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
+        RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
         AgentMessaging = AgentMessagingSettings.Closed,
@@ -293,6 +294,18 @@ public sealed record HostSettings(bool RemoteApproval)
                             _ => throw new JsonException("push.enabled is not true or false"),
                         },
                     };
+                }
+            }
+            if (root.TryGetProperty("sessionWatch", out var sessionWatch) && sessionWatch.ValueKind != JsonValueKind.Null)
+            {
+                if (sessionWatch.ValueKind != JsonValueKind.Object) { throw new JsonException("sessionWatch is not an object"); }
+                if (sessionWatch.TryGetProperty("enabled", out var watchEnabled) && watchEnabled.ValueKind != JsonValueKind.Null)
+                {
+                    settings = settings with { SessionWatch = watchEnabled.ValueKind switch
+                    {
+                        JsonValueKind.True => true, JsonValueKind.False => false,
+                        _ => throw new JsonException("sessionWatch.enabled is not true or false"),
+                    } };
                 }
             }
             if (root.TryGetProperty("sessions", out var sessions) && sessions.ValueKind != JsonValueKind.Null)

@@ -37,13 +37,14 @@ internal enum DoorbellKeys { Submitted, Interrupted, Uncertain, NotTyped }
 // evidence and an exact composer prefix. Matching the [ab:inbox shape is never proof, since anyone can type it.
 internal interface IDoorbellComposer
 {
+    bool CanType(string session, string text) => true;
     // #5968: re-reads the console fresh and runs `paste` (the caller's full fence) right before paste. Before Enter it proves a fresh
     // read holds exactly its own complete text in the composer (never an Empty screen), then runs `enter` (cancellation, uncertainty,
     // target identity). NotTyped: no key landed; a refusal after any key is Interrupted or Uncertain. The caller holds the session's
     // claim and the typing slot.
     DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter);
     // #5984: `enter` runs after the fresh own-prefix proof read, right before Enter; false refuses it with no key.
-    bool SubmitOwnPrefix(string session, string text, Func<bool> enter);
+    bool? SubmitOwnPrefix(string session, string text, Func<bool> enter);
 }
 
 // The bound incarnation: a ring settles or clears only for the process it was typed into.
@@ -63,6 +64,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
+    readonly ConcurrentDictionary<string, byte> unowned = new(StringComparer.Ordinal); // #6191: its recovery Enter given up for good
+    internal void Relinquish(string ring) => unowned[ring] = 0;
 
     // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
     // #5968: the doorbell takes the session claim and the one typing slot that typed replies use, so no reply interleaves with it;
@@ -95,6 +98,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
+            if (!composer.CanType(target.Session, text)) { return "not-current"; }
             if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
                 position, target.Pid, target.StartedAt, default)).Id;
@@ -139,7 +143,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     }
 
     // Re-checked at every safe point. Only positive evidence retires a pending ring; retirement marks nothing read or settled.
-    internal string Check(DoorbellTarget target, DoorbellLane lane)
+    // `enter` (#6191) is the lane's own fence, held up to a recovery Enter.
+    internal string Check(DoorbellTarget target, DoorbellLane lane, Func<bool>? enter = null)
     {
         lock (store.SessionLock(target.Session))
         {
@@ -154,7 +159,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "lane-clear"; }
             // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
             // #5968: under the same session claim and typing slot as any typed reply; busy keeps it parked for a later check.
-            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id))
+            if (lane is { Ended: false, Idle: true } && unsure.ContainsKey(ring.Id) && !unowned.ContainsKey(ring.Id))
             {
                 var claim = Guid.NewGuid();
                 if (!gate.TryClaim(target.Session, claim)) { return "doorbell-parked"; }
@@ -163,9 +168,10 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                 {
                     if (unsure.TryRemove(ring.Id, out _))
                     {
-                        var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), true); lastKey[ring.Id] = DateTimeOffset.MaxValue;
-                        try { if (keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => !journal.Uncertain && !gate.Uncertain)) { submitted[ring.Id] = 0; } }
-                        finally { if (keyed) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
+                        var (prior, keyed) = (lastKey.GetValueOrDefault(ring.Id), (bool?)null); lastKey[ring.Id] = DateTimeOffset.MaxValue;
+                        try { if ((keyed = composer.SubmitOwnPrefix(target.Session, Text(target.Session, ring)!, () => enter?.Invoke() != false && !journal.Uncertain && !gate.Uncertain)) == true) { submitted[ring.Id] = 0; } }
+                        // Only a sure refusal (false) returns it; a landed or unknown (null, or a throw) Enter stays spent.
+                        finally { if (keyed != false) { lastKey[ring.Id] = time.GetUtcNow(); } else { (lastKey[ring.Id], unsure[ring.Id]) = (prior, 0); } }
                     }
                 }
                 finally { gate.DoneTyping(); gate.Release(target.Session, claim); }

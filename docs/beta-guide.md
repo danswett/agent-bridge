@@ -205,8 +205,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    In its original credential-bearing session, an agent can run the installed host's
    `agent-bridge-host send --session-id <ID> --machine <device-ID> --text-file -`, supplying text on
    standard input. It uses the inherited session credential, never a token argument,
-   resolves the exact ID with `fleet.find`, then calls `agent.send`; exit 6 (pending/queued)
-   or 2 (unconfirmed/discarded) must not be resent.
+   resolves the exact ID with `fleet.find`, then calls `agent.send`; exit 6 (`queued`)
+   or 2 (`unconfirmed`) must not be resent. See [native send outcomes](host-replies.md#native-send-outcomes).
    Direct pipe sends use `agent.hello`, then `agent.send` with `{machine, session, text}`
    (optional `priority`/`reason`): exact device ID, exact `agent_bridge_` node ID and at most
    4096 characters. Do not work around a refusal or resend queued/unconfirmed text.

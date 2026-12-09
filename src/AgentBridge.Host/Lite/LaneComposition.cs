@@ -39,6 +39,7 @@ internal sealed class LaneComposition : IDisposable
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     DeliveryJournal? priorityJournal;
+    MailboxDelivery? mailbox;
     long? recoveryProbe;
     ITimer? recoveryWake;
     bool disposed;
@@ -73,7 +74,7 @@ internal sealed class LaneComposition : IDisposable
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
-    internal Func<DeliveryJournal, MailboxDelivery>? OpenMailbox { get; init; }
+    internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -101,6 +102,15 @@ internal sealed class LaneComposition : IDisposable
     }
 
     sealed class SettingsFence(Action restore) : IDisposable { public void Dispose() => restore(); }
+
+    // agentMessaging.copilotBusyQueue (#6154) holds for every key choice and send under a fence; a setting that cannot be read is off.
+    bool CopilotBusyQueue() { try { return ReadSettings().CopilotBusyQueue; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } }
+
+    IDisposable BeginFence()
+    { var settings = BeginSettingsFence(); var busy = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue()); return new SettingsFence(() => { busy.Dispose(); settings.Dispose(); }); }
+
+    Func<ReplyRequest, CancellationToken, Task<ReplyResult>> WithBusyQueue(Func<ReplyRequest, CancellationToken, Task<ReplyResult>> dispatch) =>
+        async (r, c) => { using var busy = QueueSubmitPolicy.UseBusyQueue(CopilotBusyQueue()); return await dispatch(r, c); };
 
     internal void ObservePump(Func<bool> accepting, Func<(string Reason, DateTimeOffset Since)?>? stopped = null)
     { lock (sync) { pumpAccepting = accepting; pumpStopped = stopped; } }
@@ -152,13 +162,14 @@ internal sealed class LaneComposition : IDisposable
                 var queue = recovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = (request, cancellation) => replier.ReplyAsync(request, null, cancellation), BeginFence = BeginSettingsFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = OpenMailbox?.Invoke(journal) };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
                 if (queue is not null && recovery is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
                 ready = scheduler;
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
+                StopSweep();
                 journal?.Dispose();
                 priorityJournal?.Dispose();
                 priorityJournal = null;
@@ -192,11 +203,13 @@ internal sealed class LaneComposition : IDisposable
             return !stopped;
         }
         // Check the pump after the live authority fence, only for new admission: history and later typing fences ignore it.
+        // #6154: a per-offer dispatch types outside the lane's own dispatch, so it carries the busy-queue setting too.
+        var gated = dispatch is null ? null : WithBusyQueue(dispatch);
         DeliveryOfferStatus status;
         try
         {
             status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-                preview: preview, durable: durable, dispatch: dispatch, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit);
+                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit);
         }
         finally { NoteStop(); }
         if (stopped && status.State == DeliveryOfferState.Refused)
@@ -326,5 +339,6 @@ internal sealed class LaneComposition : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; journal?.Dispose(); priorityJournal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
+    void StopSweep() { mailbox?.Sweep?.DisposeAsync().AsTask().GetAwaiter().GetResult(); mailbox = null; } // waits out a running sweep
 }

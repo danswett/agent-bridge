@@ -11,11 +11,20 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     readonly SemaphoreSlim gate = new(1, 1);
+    readonly object lifetime = new();
     readonly string target = Path.Combine(folder, "roster-snapshot.json");
     Task<FleetRosterSnapshot>? pendingRead;
     Task? loop;
+    Lazy<Task>? shutdown;
 
-    public void Start() => loop ??= LoopAsync();
+    public void Start()
+    {
+        lock (lifetime)
+        {
+            if (shutdown is not null) { log("roster snapshot: refused (stopping); no immediate retry"); return; }
+            loop ??= Task.Run(LoopAsync);
+        }
+    }
 
     bool Allowed()
     {
@@ -26,7 +35,11 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
 
     public async Task CycleAsync(CancellationToken ct = default)
     {
-        if (!await gate.WaitAsync(0, ct)) { log("roster snapshot: overlap skipped"); return; }
+        lock (lifetime)
+        {
+            if (shutdown is not null) { log("roster snapshot: refused (stopping); no immediate retry"); return; }
+            if (!gate.Wait(0, ct)) { log("roster snapshot: overlap skipped"); return; }
+        }
         string? temporary = null;
         var committing = false;
         try
@@ -112,18 +125,45 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
 
     async Task LoopAsync()
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1), clock);
+        var interval = TimeSpan.FromMinutes(1);
+        var started = clock.GetTimestamp();
+        long previousTick = -1;
+        using var timer = new PeriodicTimer(interval, clock);
         try
         {
-            do { await CycleAsync(stop.Token); } while (await timer.WaitForNextTickAsync(stop.Token));
+            do
+            {
+                // Timer callbacks can precede the high-resolution minute boundary slightly.
+                var tick = (clock.GetElapsedTime(started) + TimeSpan.FromSeconds(1)).Ticks / interval.Ticks;
+                if (tick <= previousTick) { continue; }
+                var missed = tick - previousTick - 1;
+                previousTick = tick;
+                if (missed > 0) { log($"roster snapshot: missed wakes ({missed}); no catch-up replay"); }
+                await CycleAsync(stop.Token);
+            } while (await timer.WaitForNextTickAsync(stop.Token));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        await stop.CancelAsync();
-        if (loop is not null) { await loop; }
-        stop.Dispose();
+        Lazy<Task> completion;
+        lock (lifetime) { completion = shutdown ??= new(StopAsync); }
+        return new(completion.Value);
+    }
+
+    async Task StopAsync()
+    {
+        try { await stop.CancelAsync(); }
+        finally
+        {
+            try { if (loop is not null) { await loop; } }
+            finally
+            {
+                await gate.WaitAsync();
+                gate.Release();
+                stop.Dispose();
+            }
+        }
     }
 }
