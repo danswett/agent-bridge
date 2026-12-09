@@ -20,6 +20,7 @@ internal sealed record SessionHealthObservation(SessionHealthIdentity Identity, 
     public bool BackgroundWork { get; init; }
     public bool Question { get; init; }
     public AgentFailure? Error { get; init; }
+    public DateTimeOffset? Since { get; init; }
     public bool VerifiedIdle { get; init; }
     public bool BoundedProbeExhausted { get; init; }
     public bool ExitedAndQuiescent { get; init; }
@@ -54,7 +55,7 @@ internal sealed record SessionHealthState(SessionHealthIdentity Identity, Guid? 
             || started.Offset != TimeSpan.Zero || started == default || started > fact.At
             || fact.SourceRun == Guid.Empty || !fact.Complete || fact.Held || fact.Gap
             || fact.Revision < 0 || fact.CompletedRevision != fact.Revision
-            || fact.At > now || fact.ValidUntil < fact.At)
+            || fact.At > now || fact.ValidUntil < fact.At || fact.Since > fact.At)
             return state;
         if (fact.At < state.LastVerifiedAt)
             return state;
@@ -77,7 +78,8 @@ internal sealed record SessionHealthState(SessionHealthIdentity Identity, Guid? 
         if (fact.Revision < state.Revision || fact.Revision == state.Revision && kind != state.Kind)
             return state;
         return new(identity, fact.SourceRun, fact.Revision, kind,
-            state.Kind == kind ? state.EnteredAt : now, fact.At, now, SessionHealthEvidence.Current);
+            state.Kind == kind && !(fact.Since > state.EnteredAt) ? state.EnteredAt : now,
+            fact.At, now, SessionHealthEvidence.Current);
 
         void Add(bool present, SessionHealthKind candidate)
         {

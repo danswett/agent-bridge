@@ -14,8 +14,6 @@ internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentia
         return (row, revision, at) => Read(row, revision, at, live);
     }
 
-    public SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at) => Capture()(row, revision, at);
-
     SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at, IReadOnlySet<AgentCredential>? live)
     {
         var process = row.Process ?? new(0, null);
@@ -33,6 +31,7 @@ internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentia
         {
             Complete = true, Working = session.Status == SessionStatus.Working, BackgroundWork = busy,
             Question = question, Error = error,
+            Since = session.Attention?.Since is { } since && since > session.StatusSince ? since : session.StatusSince,
             VerifiedIdle = session.Status == SessionStatus.Idle && !question && !busy && session.Attention is null,
         });
     }

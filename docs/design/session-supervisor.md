@@ -154,20 +154,18 @@ Disabling the policy, unverified or lost evidence, or
 a cycle without a written receipt discards the prior states, reconciling the
 discontinuity rather than carrying an age across it.
 
-**Native producer:** the serving host reuses its guarded stop-safety snapshot and
-existing credential metadata to bind each observation to a recorded launch UUID,
-exact live PID/UTC start time and a stable runtime UUID. This read-only lookup
-issues, renews and authorizes nothing. Missing, expired, revoked, adopted or
-unbound credentials, incomplete transcripts and unsupported agents remain unknown;
-launch identities are never invented. Current work, questions and classified
-faults prevent an idle display from becoming verified idle. A display watchdog
-or Ending label is not bounded-probe exhaustion or verified exit. Acquisition
-retains its start timestamp, two-minute budget, non-overlap and cancellation.
-Process probes precede discovery and run outside the credential lock; the
-guarded snapshot uses only cheap metadata revalidation. With stalePolicy off,
-the host skips health acquisition and process probes entirely.
-Receipts remain bounded to 256 files/16 MiB/seven days; increased cadence does
-not increase those budgets. Health fields are omitted with stalePolicy off.
+**Native producer:** guarded stop-safety and credential metadata bind each observation
+to a recorded launch UUID, exact live PID/UTC start and stable runtime UUID. This
+issues, renews and authorizes nothing. Missing, expired, revoked, adopted or unbound
+credentials, incomplete transcripts and unsupported agents stay unknown; launches
+are never invented. Work, questions and classified faults prevent verified idle.
+A display watchdog or Ending label is not bounded-probe exhaustion or verified exit. Native status/
+attention episode boundaries restart, never backdate, observed health age;
+errors carry the parser's existing failure classification. Acquisition retains
+its start timestamp, two-minute budget, non-overlap and cancellation.
+Process probes precede discovery outside the credential lock; guarded snapshots
+revalidate metadata only. With stalePolicy off, no health acquisition, probes or health fields.
+Receipts remain bounded to 256 files/16 MiB/seven days regardless of cadence.
 
 **Runtime effects remain outside this slice:** there is no audited,
 episode-deduplicated probe/notify executor. Nothing changes the wire schema or

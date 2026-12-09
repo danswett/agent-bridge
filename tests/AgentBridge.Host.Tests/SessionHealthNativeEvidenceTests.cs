@@ -31,7 +31,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     SessionHealthState Read(Session? session = null, SessionProcess? process = null, bool complete = true,
         DateTimeOffset? at = null)
     {
-        var fact = producer.Read(new(session ?? Idle, process ?? Process, true, complete), 1, at ?? clock.GetUtcNow());
+        var fact = producer.Capture()(new(session ?? Idle, process ?? Process, true, complete), 1, at ?? clock.GetUtcNow());
         return SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
     }
 
@@ -40,7 +40,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
     {
         var first = Read();
         clock.Advance(TimeSpan.FromSeconds(30));
-        var fact = producer.Read(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+        var fact = producer.Capture()(new(Idle, Process, true, true), 1, clock.GetUtcNow());
         var second = SessionHealthState.Reduce(fact.Identity, first, fact.Observation, clock);
         Assert.Equal(first.Identity, second.Identity);
         Assert.Equal(launch, first.Identity.Launch);
@@ -49,6 +49,40 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         Assert.Equal(SessionHealthEvidence.Current, first.Evidence);
         Assert.Equal(TimeSpan.FromSeconds(30), second.Age);
         Assert.Equal(1, credentials.Count);
+    }
+
+    [Theory]
+    [InlineData(null, "Idle", AgentFailureCause.Unknown)]
+    [InlineData("No response was returned. Send your message again to retry.", "AgentError", AgentFailureCause.EmptyResponse)]
+    [InlineData("session event delivery failed: session host did not acknowledge the event", "AgentError", AgentFailureCause.HostWedge)]
+    public async Task Transcript_episodes_classify_errors_and_restart_age_when_native_boundaries_change_between_ticks(
+        string? message, string expected, AgentFailureCause cause)
+    {
+        fixture.Time.SetUtcNow(clock.GetUtcNow());
+        fixture.Processes.Run(AgentKind.Copilot, Process.Id, startedAt: Process.StartedAt);
+        var path = fixture.CopilotSession(Idle.Id, Process.Id, lockWrite: Process.StartedAt);
+        var t = (int)(clock.GetUtcNow() - Fixture.T0).TotalSeconds;
+        string End(int at) => message is null ? Copilot.TurnEnd(at)
+            : Copilot.Event("session.error", new { errorType = "query", message }, at);
+        Fixture.Append(path, Copilot.User("fixture", t - 3), Copilot.TurnStart(t - 2), End(t - 1));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var row = Assert.Single(source.CaptureStopSafety()!.Sessions);
+        var fact = producer.Capture()(row, source.Revision, clock.GetUtcNow());
+        var first = SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
+        Assert.Equal(expected, first.Kind?.ToString());
+        if (message is not null) Assert.Equal(cause, fact.Observation!.Error!.Cause);
+        Fixture.Append(path, message is null
+            ? [Copilot.User("next", t + 10), Copilot.TurnStart(t + 11), End(t + 20)]
+            : [End(t + 20)]);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        fixture.Time.SetUtcNow(clock.GetUtcNow());
+        await source.RefreshAsync();
+        row = Assert.Single(source.CaptureStopSafety()!.Sessions);
+        fact = producer.Capture()(row, source.Revision, clock.GetUtcNow());
+        var second = SessionHealthState.Reduce(fact.Identity, first, fact.Observation, clock);
+        Assert.Equal(expected, second.Kind?.ToString());
+        Assert.Equal(TimeSpan.Zero, second.Age);
     }
 
     [Theory]
@@ -130,7 +164,7 @@ public sealed class SessionHealthNativeEvidenceTests : IDisposable
         var unreadable = new AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
         Assert.NotNull(unreadable.Problem);
         var fact = new SessionHealthNativeEvidence("fixture", unreadable)
-            .Read(new(Idle, Process, true, true), 1, clock.GetUtcNow());
+            .Capture()(new(Idle, Process, true, true), 1, clock.GetUtcNow());
         Assert.Equal(Guid.Empty, fact.Identity.Launch);
         Assert.Null(fact.Observation);
     }
