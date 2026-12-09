@@ -341,19 +341,7 @@ wiring remain deferred; no capability is advertised.
 
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 
-`Control/TurnControl` cancels the turn the sender saw, or sends a next turn only while the
-session is idle; it never types Escape or Ctrl+C and adds no vendor hooks. Every control names a
-fence (runtime epoch, turn id, owner revision) checked against `TurnLedger` after the claim,
-right before the call. `ControlJournal` keeps one write-through file per control id and fsyncs
-its folder on Unix: a claim never overwrites, so one caller in any process owns an id. A replay
-returns the stored outcome; an unreadable or outcome-less record replays `Uncertain` and is never
-issued again; the same id with a different request is `IdentityConflict`. A runtime that compares
-the fence at the effect (`ExactFence`) reports `Cancelled`, `AlreadyCompleted`, `Stale` or
-`Started`. None does today: Copilot `session.abort`, Claude `interrupt()` and Codex
-`turn/interrupt` (check and abort not atomic) or `turn/start` (starts or steers). So results are
-best effort, verified from runtime events: `CancelledUnfenced` or `StartedUnfenced` only for
-exactly the expected turn, else a labelled `PossiblyAffectedSuccessor` or `SteeredSuccessor`,
-never a silent hit. A wrapper mutex is not a fence.
+`Control/TurnControl` cancels the turn the sender saw, or sends a next turn only while the session is idle; it never types Escape or Ctrl+C and adds no vendor hooks. Every control names a fence (runtime epoch, turn id, owner revision) checked against `TurnLedger` after the claim, right before the call. `ControlJournal` keeps one write-through file per control id, publishes it with a write-through rename on Windows and flushes its folder and its links (fsync of every ancestor to the root on Unix; `FlushFileBuffers` back to the nearest existing ancestor on Windows, where NTFS logs metadata in order), failing closed if it cannot, before any effect: a claim never overwrites, so one caller in any process owns an id. A replay returns the stored outcome; an unreadable or outcome-less record replays `Uncertain` and is never issued again; the same id with a different request is `IdentityConflict`. A runtime that compares the fence at the effect (`ExactFence`) reports `Cancelled`, `AlreadyCompleted`, `Stale` or `Started`. None does today: Copilot `session.abort`, Claude `interrupt()` and Codex `turn/interrupt` (check and abort not atomic) or `turn/start` (starts or steers). So results are best effort, verified from runtime events: `CancelledUnfenced` or `StartedUnfenced` only for exactly the expected turn, else a labelled `PossiblyAffectedSuccessor` or `SteeredSuccessor`, never a silent hit. A wrapper mutex is not a fence.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."

@@ -55,29 +55,42 @@ public sealed class ControlJournal(string folder, Action<string>? sync = null) :
 
     void Write(ControlRecord record, bool overwrite)
     {
-        if (!linked) { Directory.CreateDirectory(folder); sync(Path.GetDirectoryName(Path.GetFullPath(folder))!); linked = true; }
+        if (!linked) { Link(Path.GetFullPath(folder)); linked = true; }
         var path = PathOf(record.Request.ControlId);
         var temp = $"{path}.{Guid.NewGuid():N}.tmp";
-        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        try
         {
-            JsonSerializer.Serialize(stream, record, Json);
-            stream.Flush(flushToDisk: true);
+            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough)) { JsonSerializer.Serialize(stream, record, Json); stream.Flush(flushToDisk: true); }
+            // Windows: write-through returns only once the rename is on disk, before any effect.
+            if (!OperatingSystem.IsWindows()) { File.Move(temp, path, overwrite); }
+            else if (!MoveWindows(temp, path, 0x8 | (overwrite ? 0x1 : 0))) { throw new IOException($"control record publish failed ({Marshal.GetLastPInvokeError()})"); }
         }
-        try { File.Move(temp, path, overwrite); }
         finally { File.Delete(temp); }
         sync(folder);
     }
 
-    // Unix makes a create or rename durable only once its directory is fsynced; Windows has no
-    // managed directory flush and NTFS journals the rename.
-    static void SyncDirectory(string directory)
+    // Unix syncs every link up to the root: an existing ancestor may be unsynced after a crashed init. NTFS
+    // logs metadata in order and needs no root access, so Windows syncs links back to the nearest existing ancestor.
+    void Link(string full)
     {
-        if (OperatingSystem.IsWindows()) { return; }
+        var stop = OperatingSystem.IsWindows() ? Path.GetDirectoryName(full) : null;
+        while (stop is not null && !Directory.Exists(stop)) { stop = Path.GetDirectoryName(stop); }
+        Directory.CreateDirectory(full);
+        for (var dir = full; dir != stop && Path.GetDirectoryName(dir) is { } parent; dir = parent) { sync(parent); }
+    }
+
+    // A create or rename is durable only once its directory is flushed (fsync on Unix,
+    // FlushFileBuffers on a backup-semantics write handle on Windows); failing to flush throws.
+    internal static void SyncDirectory(string directory)
+    {
         var closeOnExec = OperatingSystem.IsLinux() ? 0x80000 : OperatingSystem.IsMacOS() ? 0x1000000 : 0;
-        using var handle = new SafeFileHandle(OpenUnix(directory, closeOnExec), ownsHandle: true);
-        if (handle.IsInvalid || SyncUnix(handle) != 0) { throw new IOException($"control journal directory sync failed ({Marshal.GetLastPInvokeError()})"); }
+        using var handle = OperatingSystem.IsWindows() ? OpenWindows(directory, 0x40000000, 7, 0, 3, 0x02000000, 0) : new SafeFileHandle(OpenUnix(directory, closeOnExec), ownsHandle: true);
+        if (handle.IsInvalid || !(OperatingSystem.IsWindows() ? FlushWindows(handle) : SyncUnix(handle) == 0)) { throw new IOException($"control journal directory sync failed ({Marshal.GetLastPInvokeError()})"); }
     }
 
     [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(SafeFileHandle handle);
+    [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)] static extern SafeFileHandle OpenWindows(string path, uint access, uint share, nint security, uint disposition, uint flags, nint template);
+    [DllImport("kernel32", EntryPoint = "FlushFileBuffers", SetLastError = true)] static extern bool FlushWindows(SafeFileHandle handle);
+    [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveWindows(string from, string to, int flags);
 }

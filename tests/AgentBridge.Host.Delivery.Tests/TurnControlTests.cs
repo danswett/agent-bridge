@@ -29,8 +29,7 @@ public sealed class TurnControlTests : IDisposable
         return await cancel;
     }
 
-    [Fact]
-    public async Task A_delayed_cancel_for_turn_A_leaves_the_owners_turn_B_running_when_the_runtime_fences_at_the_effect()
+    [Fact] public async Task A_delayed_cancel_for_turn_A_leaves_the_owners_turn_B_running_when_the_runtime_fences_at_the_effect()
     {
         var (control, runtime) = Open(fences: true);
         var outcome = await RaceCancelAgainstOwnerTurn(control, runtime, RunningA(runtime));
@@ -39,8 +38,7 @@ public sealed class TurnControlTests : IDisposable
         Assert.Empty(runtime.Interrupted);
     }
 
-    [Fact]
-    public async Task An_unfenceable_runtime_that_hits_turn_B_reports_it_truthfully_and_replays_that_after_restart()
+    [Fact] public async Task An_unfenceable_runtime_that_hits_turn_B_reports_it_truthfully_and_replays_that_after_restart()
     {
         var (control, runtime) = Open(fences: false);
         var outcome = await RaceCancelAgainstOwnerTurn(control, runtime, RunningA(runtime));
@@ -51,8 +49,7 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal(0, fresh.Calls);
     }
 
-    [Fact]
-    public async Task A_cancel_aimed_at_an_older_owner_revision_or_epoch_never_reaches_the_runtime()
+    [Fact] public async Task A_cancel_aimed_at_an_older_owner_revision_or_epoch_never_reaches_the_runtime()
     {
         var (control, runtime) = Open(fences: false);
         var fence = RunningA(runtime);
@@ -63,8 +60,7 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal("A", runtime.Active);
     }
 
-    [Theory, InlineData(true, ControlOutcomeKind.Cancelled), InlineData(false, ControlOutcomeKind.CancelledUnfenced)]
-    public async Task An_unraced_cancel_reports_its_scope_remaining_work_and_whether_it_was_fenced(bool fences, ControlOutcomeKind kind)
+    [Theory, InlineData(true, ControlOutcomeKind.Cancelled), InlineData(false, ControlOutcomeKind.CancelledUnfenced)] public async Task An_unraced_cancel_reports_its_scope_remaining_work_and_whether_it_was_fenced(bool fences, ControlOutcomeKind kind)
     {
         var (control, runtime) = Open(fences);
         var outcome = await control.CancelTurnAsync(this.control, RunningA(runtime));
@@ -72,8 +68,7 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal(["A"], runtime.Interrupted);
     }
 
-    [Fact]
-    public async Task A_control_recorded_before_a_crash_replays_uncertain_and_a_reused_id_conflicts_without_another_effect()
+    [Fact] public async Task A_control_recorded_before_a_crash_replays_uncertain_and_a_reused_id_conflicts_without_another_effect()
     {
         var (control, runtime) = Open(fences: true);
         var fence = RunningA(runtime);
@@ -99,8 +94,7 @@ public sealed class TurnControlTests : IDisposable
         return await send;
     }
 
-    [Theory, InlineData(true), InlineData(false)]
-    public async Task A_queue_only_send_held_after_idle_does_not_follow_newer_owner_input_when_start_is_atomic(bool successorRuns)
+    [Theory, InlineData(true), InlineData(false)] public async Task A_queue_only_send_held_after_idle_does_not_follow_newer_owner_input_when_start_is_atomic(bool successorRuns)
     {
         var (control, runtime) = Open(fences: true);
         Assert.Equal(new ControlOutcome(ControlOutcomeKind.Stale, true), await RaceSendAgainstOwnerTurn(control, runtime, successorRuns));
@@ -108,16 +102,14 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal(successorRuns ? "B" : null, runtime.Active);
     }
 
-    [Fact]
-    public async Task A_start_or_steer_runtime_that_steers_turn_B_reports_it_and_never_claims_a_started_turn()
+    [Fact] public async Task A_start_or_steer_runtime_that_steers_turn_B_reports_it_and_never_claims_a_started_turn()
     {
         var (control, runtime) = Open(fences: false);
         Assert.Equal(new ControlOutcome(ControlOutcomeKind.SteeredSuccessor, false, AffectedTurnId: "B"), await RaceSendAgainstOwnerTurn(control, runtime));
         Assert.Equal([("B", "next")], runtime.Inputs);
     }
 
-    [Fact]
-    public async Task A_next_turn_send_while_idle_starts_a_new_turn_and_is_refused_while_a_turn_runs()
+    [Fact] public async Task A_next_turn_send_while_idle_starts_a_new_turn_and_is_refused_while_a_turn_runs()
     {
         var (control, runtime) = Open(fences: false);
         var outcome = await control.SendNextTurnAsync(this.control, "epoch-1", 0, "next");
@@ -126,8 +118,7 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal(1, runtime.Calls);
     }
 
-    [Fact]
-    public async Task A_second_controller_reusing_an_in_flight_id_neither_repeats_the_send_nor_hides_a_conflict()
+    [Fact] public async Task A_second_controller_reusing_an_in_flight_id_neither_repeats_the_send_nor_hides_a_conflict()
     {
         var (first, runtime) = Open(fences: false);
         var (second, other) = Open(fences: false);
@@ -142,20 +133,31 @@ public sealed class TurnControlTests : IDisposable
     }
 
     ControlRequest Claimed(ControlJournal journal) { var request = new ControlRequest(control, ControlVerb.CancelTurn, "epoch-1", "A", 0, null); Assert.True(journal.TryClaim(request)); return request; }
+    static string[] Above(string dir) => OperatingSystem.IsWindows() || Path.GetDirectoryName(dir) is not { } up ? [] : [up, .. Above(up)];
 
-    [Fact]
-    public void The_journal_fsyncs_the_folder_link_before_its_first_claim_and_every_claim_and_replace_so_a_crash_keeps_them()
+    [Fact] public void The_journal_fsyncs_the_folder_link_before_its_first_claim_and_every_claim_and_replace_so_a_crash_keeps_them()
     {
         var synced = new List<string>();
         var journal = new ControlJournal(folder, synced.Add);
         journal.Save(new(Claimed(journal), new ControlOutcome(ControlOutcomeKind.AlreadyCompleted, true)));
         Assert.True(new ControlJournal(folder, synced.Add).TryClaim(new(Guid.NewGuid(), ControlVerb.CancelTurn, "epoch-1", "A", 0, null)));
         var parent = Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar);
-        Assert.Equal([parent, folder, folder, parent, folder], synced);
+        Assert.Equal([parent, .. Above(parent), folder, folder, parent, .. Above(parent), folder], synced);
+        synced.Clear();
+        var nested = Path.Combine(folder, "a", "b");
+        Assert.True(new ControlJournal(nested, synced.Add).TryClaim(new(control, ControlVerb.CancelTurn, "epoch-1", "A", 0, null)));
+        Assert.Equal([Path.Combine(folder, "a"), folder, .. Above(folder), nested], synced); // every new link; Unix also every existing one
     }
 
-    [Fact]
-    public void A_replay_read_shares_delete_so_it_never_blocks_the_owners_atomic_replace()
+    [Fact] public void A_failed_write_leaves_no_temp_file_and_a_directory_sync_fails_closed_on_every_platform()
+    {
+        var journal = new ControlJournal(folder, _ => { });
+        Assert.ThrowsAny<System.Text.Json.JsonException>(() => journal.Save(new(new(control, ControlVerb.CancelTurn, null!, "A", 0, null), null)));
+        Assert.Empty(Directory.GetFiles(folder));
+        Assert.ThrowsAny<IOException>(() => ControlJournal.SyncDirectory(Path.Combine(folder, "missing")));
+    }
+
+    [Fact] public void A_replay_read_shares_delete_so_it_never_blocks_the_owners_atomic_replace()
     {
         var journal = new ControlJournal(folder);
         var request = Claimed(journal);
@@ -164,8 +166,7 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal(request, journal.Find(control)?.Request);
     }
 
-    [Fact]
-    public void A_claim_the_folder_denies_on_an_already_recorded_id_is_lost_not_thrown()
+    [Fact] public void A_claim_the_folder_denies_on_an_already_recorded_id_is_lost_not_thrown()
     {
         var journal = new ControlJournal(folder);
         var request = Claimed(journal);
