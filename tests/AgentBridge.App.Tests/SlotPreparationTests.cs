@@ -52,11 +52,12 @@ public sealed partial class SlotPreparationTests
         acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.WorldSid, null),
             target is "parent" or "ancestor" ? FileSystemRights.DeleteSubdirectoriesAndFiles : FileSystemRights.Write, AccessControlType.Allow));
         void Set() { if (directory) new DirectoryInfo(path).SetAccessControl((DirectorySecurity)acl); else new FileInfo(path).SetAccessControl((FileSecurity)acl); }
+        FileSystemSecurity Read() => directory ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
         try
         {
-            Set(); var unsafeAcl = acl.GetSecurityDescriptorSddlForm(AccessControlSections.All);
+            Set(); var unsafeAcl = Read().GetSecurityDescriptorSddlForm(AccessControlSections.All);
             Assert.Throws<InvalidDataException>(() => Prepare());
-            FileSystemSecurity after = directory ? new DirectoryInfo(path).GetAccessControl() : new FileInfo(path).GetAccessControl();
+            var after = Read();
             Assert.Equal(unsafeAcl, after.GetSecurityDescriptorSddlForm(AccessControlSections.All));
             if (target is "parent" or "ancestor") { Directory.Delete(Slot, true); Assert.Throws<InvalidDataException>(() => Prepare()); }
         }
@@ -122,7 +123,13 @@ public sealed partial class SlotPreparationTests
         SlotPreparation.ClaimStaging(staging);
         Assert.True(AgentBridge.Host.Delivery.Staging.PrivateFolder.IsPrivate(staging));
         Assert.Empty(Directory.GetFileSystemEntries(staging));
-        Assert.True(AgentBridge.Host.Delivery.Staging.PrivateFolder.IsPrivate(Directory.CreateDirectory(Path.Combine(staging, "child")).FullName));
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var child = Directory.CreateDirectory(Path.Combine(staging, "child"));
+            foreach (FileSystemAccessRule rule in child.GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)))
+                Assert.Equal(identity.User, rule.IdentityReference);
+        }
     }
 
     [Fact]
@@ -233,6 +240,7 @@ public sealed partial class SlotPreparationTests
     public void Required_archive_names_are_published_at_their_canonical_paths()
     {
         MakePackage(omit: "agent-bridge-host.exe", extra: "lib/app/Agent-Bridge-Host.exe");
+        ReplaceEntry("Agent-Bridge-Host.exe", SidecarImage());
         ReplaceEntry("AgentBridge.deps.json", System.Text.Encoding.UTF8.GetBytes("""{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"Agent-Bridge-Host.exe":{}}}}}}"""));
         ReplaceEntry("agent-bridge-hostw.deps.json", System.Text.Encoding.UTF8.GetBytes("""{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"Dependency.dll":{}}}}}}"""));
         using (var zip = ZipFile.OpenRead(Package))
@@ -246,6 +254,20 @@ public sealed partial class SlotPreparationTests
         Assert.Contains("agent-bridge-host.exe", Directory.GetFiles(Slot).Select(Path.GetFileName));
         Assert.Contains("dependency.dll", Directory.GetFiles(Slot).Select(Path.GetFileName));
         Assert.Equal(Prepare(), Prepare());
+    }
+
+    [Theory, InlineData("AgentBridge", false), InlineData("agent-bridge-host", false), InlineData("agent-bridge-hostw", false)]
+    [InlineData("agent-bridge-injector", false), InlineData("agent-bridge-host-hook", false)]
+    [InlineData("AgentBridge", true), InlineData("agent-bridge-host", true), InlineData("agent-bridge-hostw", true)]
+    [InlineData("agent-bridge-injector", true), InlineData("agent-bridge-host-hook", true)]
+    public void Sidecar_executables_require_matching_native_PE_headers(string executable, bool wrongArchitecture)
+    {
+        MakePackage();
+        var image = wrongArchitecture ? SidecarImage() : "not an executable"u8.ToArray();
+        if (wrongArchitecture) BinaryPrimitives.WriteUInt16LittleEndian(image.AsSpan(0x84), 0xAA64);
+        ReplaceEntry(executable + ".exe", image);
+        Assert.Contains("executable", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
+        Assert.False(Directory.Exists(Slot));
     }
 
     [Theory, InlineData("agent-bridge-host.exe", "Agent-Bridge-Host.exe"), InlineData("Assets/nested/resource.dat", "Assets/nested/Resource.dat")]

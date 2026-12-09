@@ -24,12 +24,21 @@ public sealed partial class SlotPreparationTests : IDisposable
     PackageDigest Digest => new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Package))));
     string Slot => Path.Combine(Root, "slots", $"{Version}-{Digest.Hex.ToLowerInvariant()}");
 
+    static byte[] SidecarImage()
+    {
+        var image = HostwBundleTests.Bundle();
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(image.AsSpan(0x210), 0);
+        return image;
+    }
+
     void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version)
     {
         using var zip = ZipFile.Open(Package, ZipArchiveMode.Create);
         foreach (var name in Required.Append("Assets/nested/resource.dat").Where(n => n != omit))
         {
-            using var writer = new StreamWriter(zip.CreateEntry("lib/app/" + name).Open());
+            using var output = zip.CreateEntry("lib/app/" + name).Open();
+            if (name.EndsWith(".exe", StringComparison.Ordinal)) { output.Write(SidecarImage()); continue; }
+            using var writer = new StreamWriter(output);
             writer.Write(name.EndsWith(".deps.json", StringComparison.Ordinal)
                 ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}}}}}"""
                 : name.EndsWith(".runtimeconfig.json", StringComparison.Ordinal) ? """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":["packages"]}}"""
