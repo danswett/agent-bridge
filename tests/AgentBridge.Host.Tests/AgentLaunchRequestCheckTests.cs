@@ -47,14 +47,19 @@ public sealed class AgentLaunchRequestCheckTests
 
     [Theory]
     [InlineData("\"claim\":42")]
-    [InlineData("\"claim\":\"\"")]
-    [InlineData("\"claim\":\"a\\nb\"")]
     [InlineData("\"endWhenIdle\":\"true\"")]
     [InlineData("\"queueDeadline\":\"tomorrow\"")]
     [InlineData("\"followingDeadline\":42")]
     [InlineData("\"surprise\":true")]
     public void Invalid_or_unknown_launch_metadata_refuses(string fields) =>
         Assert.NotNull(AgentLaunchRequestCheck.Check(Request(fields), []));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a\\nb")]
+    public void A_malformed_claim_with_a_known_role_has_a_format_specific_refusal(string claim) =>
+        Assert.Equal("claim must be 1 to 200 characters without control characters",
+            AgentLaunchRequestCheck.Check(Request($"\"claim\":\"{claim}\",\"displayRole\":\"builder\""), []));
 
     [Theory]
     [InlineData("\"endWhenIdle\":true")]
