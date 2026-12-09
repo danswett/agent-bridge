@@ -21,6 +21,9 @@ public sealed class ConversationResponseTests
     [Fact]
     public void A_plain_append_preserves_the_numeric_restore_queued_by_a_wholesale_replacement() => RunProbe("QueuedUpdate", "append");
 
+    [Fact]
+    public void A_width_pass_blocked_by_an_earlier_scroll_remains_pending_until_it_can_run() => RunProbe("WidthPending");
+
     static void RunProbe(string run, string? anchor = null)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -28,6 +31,8 @@ public sealed class ConversationResponseTests
         Assert.NotNull(root);
         var method = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
             .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "ShowResponse");
+        var correction = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
+            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "CorrectAfterLayout");
         var preserve = run == "QueuedUpdate"
             ? CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.History.cs")))
                 .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "KeepPlace").ToString()
@@ -41,7 +46,7 @@ public sealed class ConversationResponseTests
             using Microsoft.UI.Xaml;
             namespace Microsoft.UI.Xaml { public class FrameworkElement { public void UpdateLayout() { } } }
             namespace Microsoft.UI.Dispatching { public enum DispatcherQueuePriority { Low } }
-            public sealed class Node { public object? ItemsSource; public double Height; }
+            public sealed class Node { public object? ItemsSource; public double Height; public bool IsLoaded = true; }
             public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; }
             public sealed class Queue {
                 readonly Queue<Action> pending = new();
@@ -62,6 +67,9 @@ public sealed class ConversationResponseTests
                 readonly Follow follow = new();
                 Scroll? ConversationScroll = null;
                 bool pinEnd;
+                bool attached = true, conversationWidthChanged, widthBlocked;
+                readonly List<bool> widthPasses = [];
+                Action? duringWidth;
                 ScrollAnchor? anchor = null;
                 bool atEnd, panning, scrolling;
                 bool ReaderScrolling => scrolling;
@@ -81,9 +89,31 @@ public sealed class ConversationResponseTests
                 double Top(FrameworkElement row, Scroll scroll) => 0;
                 void Anchoring(Scroll scroll, double target) { anchoring = target; scroll.Targets.Add(target); }
                 void TakeAnchor() { }
+                bool RestoreReading() => false;
+                void FollowPinnedEnd() { }
+                bool KeepAnchoredBlock(bool widthChanged = false) {
+                    widthPasses.Add(widthChanged);
+                    duringWidth?.Invoke();
+                    return !widthBlocked;
+                }
                 int kept;
                 {{preserve}}
                 {{method}}
+                {{correction}}
+                public static void WidthPending() {
+                    var pane = new Probe { conversationWidthChanged = true, widthBlocked = true };
+                    pane.CorrectAfterLayout();
+                    if (!pane.conversationWidthChanged || !pane.widthPasses.SequenceEqual(new[] { true }))
+                        throw new InvalidOperationException("The in-flight scroll consumed an unevaluated width change.");
+                    pane.widthBlocked = false;
+                    pane.CorrectAfterLayout();
+                    if (pane.conversationWidthChanged || !pane.widthPasses.SequenceEqual(new[] { true, true }))
+                        throw new InvalidOperationException("The deferred width change did not run once the scroll settled.");
+                    pane.duringWidth = () => pane.conversationWidthChanged = true;
+                    pane.CorrectAfterLayout();
+                    if (!pane.conversationWidthChanged)
+                        throw new InvalidOperationException("The correction lost a new reentrant width change.");
+                }
                 public static void Run() {
                     var pane = new Probe();
                     pane.ShowResponse(reset: false);
