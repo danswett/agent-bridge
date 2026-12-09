@@ -218,7 +218,9 @@ public sealed partial class FleetListTests
         var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started);
         var frame = JsonSerializer.SerializeToElement(new
         {
-            machine = "M", online = true, record = new
+            machine = "M",
+            online = true,
+            record = new
             {
                 epoch = "0123456789abcdef",
                 seq = 1,
