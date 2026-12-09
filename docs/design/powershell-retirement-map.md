@@ -100,7 +100,7 @@ Do not move repo deployment policy into the generic host.
 ### `quality`: repo automation, execution and regressions (37 at baseline; 36 retained)
 
 Automation group: `ci-speed.ps1`, `main-red.ps1`, `merge-rule-backstop.ps1`,
-`merge-rule-sweep.ps1`, `pages-candidate.ps1`, `pages-gate.ps1`,
+`merge-rule-sweep.ps1`, `pages-candidate.ps1`, `pages-gate.ps1` (source/caller retired; native `pages-gate`),
 `post-receipt.ps1`, `red-minutes.ps1`, `rerun-known-flakes.ps1`,
 `revert-culprit.ps1`.
 
@@ -112,7 +112,7 @@ Execution/evidence group: `efficiency-active-session.ps1`,
 Regression group: `efficiency-active-session.Tests.ps1`,
 `test-ci-diagnostics.ps1`, `test-ci-speed.ps1`, `test-halts-upload.ps1`,
 `test-main-red.ps1`, `test-merge-rule-backstop.ps1`,
-`test-merge-rule-sweep.ps1`, `test-pages-gate.ps1`,
+`test-merge-rule-sweep.ps1`, `test-pages-gate.ps1` (retired; native gate tests and combined workflow fixtures remain),
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
 `test-product-crash.ps1`, `test-product-retry.ps1`,
 `test-product-shards.ps1`, `test-public-results.ps1`,
