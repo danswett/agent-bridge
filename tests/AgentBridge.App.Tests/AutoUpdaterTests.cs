@@ -1552,14 +1552,18 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
     }
 
+    async Task TickAfterAsync(TimeSpan delay) { time.Advance(delay); await auto.TickAsync(); }
+
     [Theory]
     [InlineData("manual", "Restart to update")]
     [InlineData("between-turns", "question")]
     [InlineData("hold", "updates are held")]
     [InlineData("policy", "bad-release protection")]
+    [InlineData("failed-handoff", "0.2.0")]
     [Trait("Category", "Network")]
     public async Task A_staged_update_logs_one_decision_at_each_window_edge(string mode, string reason)
     {
+        updaterUi = new Recording([]);
         if (mode != "manual") { InstallBetweenTurns(); }
         if (mode == "hold") { prefs = prefs with { InstallHold = true }; }
         if (mode == "policy") { updater.HaltPolicy = new(null, Make.T0, false); }
@@ -1574,12 +1578,26 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains("0.2.0", opened);
         Assert.Contains(reason, opened);
 
+        if (mode == "failed-handoff")
+        {
+            processes.OnStart = () => host.Start();
+            updater.ApplyFails = new IOException("the fixture installer failed");
+            host.StopsWhenAsked(_ => AdvanceTo(WindowOpens.AddHours(3)));
+            await GoIdleAsync("s1");
+            await auto.TickAsync();
+            AdvanceTo(WindowOpens.AddHours(3).AddSeconds(-30));
+            await auto.TickAsync();
+            Assert.False(updater.Applied);
+            Assert.Equal("0.2.0", auto.Pending);
+            Assert.Single(host.Sent(HostOps.Stop));
+            Assert.Contains(log, l => l.Contains("installing 0.2.0 failed: the fixture installer failed", StringComparison.Ordinal));
+        }
         AdvanceTo(WindowOpens.AddHours(3));
         await auto.TickAsync();
         await auto.TickAsync();
         var closed = Assert.Single(log, l => l.Contains("update window closed", StringComparison.Ordinal));
-        Assert.Contains(reason, closed);
-        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains(mode == "failed-handoff" ? "): installing 0.2.0" : reason, closed);
+        if (mode != "failed-handoff") { Assert.Empty(host.Sent(HostOps.Stop)); }
     }
 
     [Theory]
@@ -1621,8 +1639,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(failure, auto.State.Waiting);
         await auto.TickAsync();
         Assert.Equal(failOnRead, reads);
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
 
         Assert.True(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
@@ -1640,16 +1657,13 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
         AdvanceTo(WindowOpens.AddHours(1));
         await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
         Assert.Equal(2, reads);
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
         Assert.Equal(2, reads);
         Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
         Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
         await auto.TickAsync();
 
         Assert.Equal(3, reads);
@@ -1669,8 +1683,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         AdvanceTo(WindowOpens.AddHours(3));
         await auto.TickAsync();
-        time.Advance(AutoUpdater.CheckEvery);
-        await auto.TickAsync();
+        await TickAfterAsync(AutoUpdater.CheckEvery);
         Assert.Equal(1, reads);
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Contains("waits for the update window", auto.State.Waiting);
@@ -1719,22 +1732,17 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task Exhausted_status_reads_resume_in_the_next_window_even_when_sleep_skips_the_closed_period(bool overnight)
     {
-        InstallBetweenTurns();
-        DefaultWindow();
         updaterUi = new Recording([]);
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
         if (overnight) { prefs = prefs with { InstallWindowStart = "23:00", InstallWindowEnd = "02:00" }; }
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        await auto.TickAsync();
         var reads = 0;
         var failed = true;
         host.On(HostOps.Status, _ => { reads++; return failed ? throw new IOException("the pipe is closed") : host.Status; });
         var opens = overnight ? WindowOpens.AddHours(21) : WindowOpens;
         AdvanceTo(opens.AddHours(2));
         await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(2));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        await TickAfterAsync(TimeSpan.FromMinutes(2));
         Assert.Equal(3, reads);
 
         failed = false;
@@ -1743,8 +1751,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.True(reads > 3);
         Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
         await GoIdleAsync("s1");
-        time.Advance(AutoUpdater.SettleFor);
-        await auto.TickAsync();
+        await TickAfterAsync(AutoUpdater.SettleFor);
         Assert.True(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
     }
@@ -1753,20 +1760,16 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task An_overnight_windows_status_read_bound_does_not_reset_at_midnight()
     {
-        InstallBetweenTurns();
-        prefs = prefs with { InstallWindowStart = "23:00", InstallWindowEnd = "02:00" };
         updaterUi = new Recording([]);
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        await auto.TickAsync();
+        await StartWindowAsync(Make.Session("s1", SessionStatus.Working));
+        prefs = prefs with { InstallWindowStart = "23:00", InstallWindowEnd = "02:00" };
         var reads = 0;
         host.On(HostOps.Status, _ => { reads++; throw new IOException("the pipe is closed"); });
         var opens = WindowOpens.AddHours(21);
         AdvanceTo(opens.AddMinutes(56));
         await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(2));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        await TickAfterAsync(TimeSpan.FromMinutes(2));
         Assert.Equal(3, reads);
 
         AdvanceTo(opens.AddHours(1).AddMinutes(1));
@@ -1789,32 +1792,25 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         var reads = 0;
         var failed = true;
         host.On(HostOps.Status, _ => { reads++; return failed ? throw new IOException("the pipe is closed") : host.Status; });
-        time.Advance(AutoUpdater.WaitAtMost);
-        await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
-        time.Advance(TimeSpan.FromMinutes(2));
-        await auto.TickAsync();
+        await TickAfterAsync(AutoUpdater.WaitAtMost);
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
+        await TickAfterAsync(TimeSpan.FromMinutes(2));
         Assert.Equal(3, reads);
         Assert.StartsWith("Needs you", auto.State.Waiting);
 
         failed = failsAgain;
         await GoIdleAsync("s1");
-        time.Advance(AutoUpdater.CheckEvery - TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
+        await TickAfterAsync(AutoUpdater.CheckEvery - TimeSpan.FromMinutes(1));
         Assert.Equal(3, reads);
-        time.Advance(TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(1));
         Assert.True(reads > 3);
         if (failsAgain)
         {
             Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
             failed = false;
-            time.Advance(TimeSpan.FromMinutes(1));
-            await auto.TickAsync();
+            await TickAfterAsync(TimeSpan.FromMinutes(1));
         }
-        time.Advance(AutoUpdater.SettleFor);
-        await auto.TickAsync();
+        await TickAfterAsync(AutoUpdater.SettleFor);
         Assert.True(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
     }
@@ -1829,8 +1825,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         AdvanceTo(WindowOpens.AddHours(1));
         await auto.TickAsync();
         prefs = prefs with { InstallHold = true };
-        time.Advance(TimeSpan.FromMinutes(5));
-        await auto.TickAsync();
+        await TickAfterAsync(TimeSpan.FromMinutes(5));
 
         Assert.Equal(1, reads);
         Assert.Contains("updates are held", auto.State.Waiting);

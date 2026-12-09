@@ -1131,11 +1131,15 @@ public sealed class AutoUpdater
 
         void LogInstalling()
         {
-            opened |= ObserveWindow().Opened;
-            if (!opened || openingLogged) { return; }
-            windowDecision = $"installing {Pending}";
-            log($"auto-update: update window opened ({window.Label}): {windowDecision}");
-            openingLogged = true;
+            var current = ObserveWindow();
+            opened |= current.Opened;
+            if (current.Open || current.WasOpen == true) { windowDecision = $"installing {Pending}"; }
+            if (opened && !openingLogged)
+            {
+                log($"auto-update: update window opened ({window.Label}): {windowDecision}");
+                openingLogged = true;
+            }
+            if (!current.Open && current.WasOpen == true) { log($"auto-update: update window closed ({current.Window.Label}): {windowDecision}"); }
         }
     }
 
