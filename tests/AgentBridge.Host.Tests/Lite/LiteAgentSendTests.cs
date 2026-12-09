@@ -530,6 +530,25 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.Single(MarkersOnDisk());
     }
 
+    // #6430: expects-reply sends whose replies arrive settle through the production wrapper, so the bounded file never refuses.
+    [Fact]
+    public async Task Many_expects_reply_sends_that_complete_settle_and_the_marker_file_never_reaches_its_cap()
+    {
+        var caller = SessionCaller();
+        using var markers = new ReplyMarkers(root, () => Account) { MaxBytes = 2048 };
+        for (var i = 0; i < 50; i++)
+        {
+            sender.Next = new(LiteKind.Delivered, null, "r" + i);
+            var correlation = Assert.IsType<LiteSendReply>(await Expect(caller, markers)).Correlation!.Value;
+            var reply = new AgentBridge.Host.Delivery.ReplyEvidence(Guid.NewGuid(), Account, Device, Addressee, Caller,
+                new AgentBridge.Host.Core.SessionProcess(100, Started));
+            Assert.False(markers.Observe(correlation, reply, SessionStatus.Working));
+            Assert.True(markers.Delivered(correlation, reply));
+            Assert.True(markers.Observe(correlation, reply, SessionStatus.Working));
+        }
+        Assert.Empty(MarkersOnDisk());
+    }
+
     [Fact]
     public async Task Expects_reply_withdraws_a_not_sent_marker_even_when_the_terminal_audit_fails()
     {
