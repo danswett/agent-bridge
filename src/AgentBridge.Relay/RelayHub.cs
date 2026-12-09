@@ -560,6 +560,21 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 return (generation, revision);
             });
         }
+        var frames = RegistryFrames(parts, watermark, conn.RegistryFrameMax);
+        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
+        // Page sets fall under it too until readers can assemble them (cut 4): one machine, one frame.
+        if (frames is null)
+        {
+            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
+            return;
+        }
+        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
+        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+    }
+
+    static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax)
+    {
+        if (parts.DistinctBy(p => p["machine"]).Count() != parts.Count) { return null; }
         var frames = new List<byte[]>(parts.Count);
         for (var p = 0; p < parts.Count; p++)
         {
@@ -569,15 +584,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             parts[p]["revision"] = watermark.Revision;
             frames.Add(JsonSerializer.SerializeToUtf8Bytes(parts[p], RegistryJson));
         }
-        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
-        // Page sets fall under it too until readers can assemble them (cut 4): one machine, one frame.
-        if (frames.Any(f => f.Length > conn.RegistryFrameMax) || parts.DistinctBy(p => p["machine"]).Count() != parts.Count)
-        {
-            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
-            return;
-        }
-        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
-        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+        return frames.Any(f => f.Length > frameMax) ? null : frames;
     }
 
     // registry-changed to the account's subscribed sockets. Callers hold the account's RegistryGate, so the

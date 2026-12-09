@@ -224,6 +224,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
   assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
   rather than show one page; the host publisher and reader assembly are #6129.
+  The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
+  24 KiB frame budgets; it still does not assemble page sets or negotiate larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record, `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`

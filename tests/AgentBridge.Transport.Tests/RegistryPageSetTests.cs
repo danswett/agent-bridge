@@ -179,6 +179,26 @@ public sealed class RegistryPageSetTests
     }
 
     [Fact]
+    public void Multi_page_reads_are_refused_before_any_payload_is_serialized()
+    {
+        var frames = typeof(RelayHub).GetMethod("RegistryFrames", BindingFlags.Static | BindingFlags.NonPublic)!;
+        List<Dictionary<string, object?>> parts = [
+            new() { ["machine"] = "m", ["record"] = (Action)(() => throw new InvalidOperationException("must not serialize")) },
+            new() { ["machine"] = "m" }];
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes]));
+        parts.RemoveAt(1);
+        parts[0]["record"] = "kept";
+        var bytes = Assert.Single(Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes])));
+        using var record = JsonDocument.Parse(bytes);
+        Assert.Equal("kept", record.RootElement.GetProperty("record").GetString());
+        Assert.Equal(1, record.RootElement.GetProperty("part").GetInt32());
+        Assert.Equal(1, record.RootElement.GetProperty("of").GetInt32());
+        Assert.Equal("generation", record.RootElement.GetProperty("generation").GetString());
+        Assert.Equal(1, record.RootElement.GetProperty("revision").GetInt64());
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), bytes.Length - 1]));
+    }
+
+    [Fact]
     [Trait("Category", "Network")]
     public async Task The_relay_advertises_page_sets_and_refuses_reads_and_streams_rather_than_show_one_page()
     {

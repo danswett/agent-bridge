@@ -33,7 +33,7 @@ export const registrySignedBytes = (record) => frame(utf8('agent-bridge fleet re
 function schema(r, machine) {
   return members(r, recordFields) && r.v === 1 && r.machine === machine && hex16(r.epoch)
     && typeof r.seq === 'number' && r.seq >= 1 && typeof r.at === 'string' && isUtc(r.at) && typeof r.truncated === 'boolean'
-    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions) && r.sessions.length <= 64
+    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions)
     && (r.total === undefined || (r.truncated && Number.isInteger(r.total) && r.total > r.sessions.length && r.total <= 2147483647))
     && r.sessions.every((s) => members(s, sessionFields) && hex16(s.id) && typeof s.node === 'string'
       && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending', 'errored'].includes(s.state)
