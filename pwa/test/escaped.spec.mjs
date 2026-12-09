@@ -42,6 +42,37 @@ test.afterEach(async ({ page }) => {
 
 test.use({ viewport: { width: 390, height: 664 }, hasTouch: true });
 
+for (const reset of [false, true]) {
+  test(`${reset ? 'resetting' : 'renaming'} a session refreshes its next approval sheet without replacing the panel or an open sheet`, async ({ page }) => {
+    await openDemo(page);
+    const original = await page.evaluate((id) => window.agentBridgeDemo.host.get(id).title, COPILOT);
+    if (reset) { await page.evaluate((id) => window.agentBridgeDemo.client.setTitle(id, 'Shared approval session'), COPILOT); }
+    const q = await ask(page, ESCAPED);
+    const panel = await q.elementHandle();
+    const session = view(page, COPILOT);
+    await q.getByRole('button', { name: 'Approve once…' }).tap();
+    const sheet = page.getByRole('dialog', { name: 'Approve a command with hidden characters?' });
+    const opened = await sheet.elementHandle();
+    await expect(sheet.getByRole('button', { name: 'Cancel' })).toBeFocused();
+
+    await page.evaluate(({ id, title }) => window.agentBridgeDemo.client.setTitle(id, title),
+      { id: COPILOT, title: reset ? '' : 'Renamed approval session' });
+    const expected = reset ? original : 'Renamed approval session';
+    await expect(session.locator('.session-title')).toHaveText(expected);
+    expect(await q.evaluate((el, before) => el === before, panel)).toBe(true);
+    expect(await sheet.evaluate((el, before) => el === before, opened)).toBe(true);
+    await expect(sheet.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await sheet.getByRole('button', { name: 'Cancel' }).tap();
+    await expect(sheet).toHaveCount(0);
+
+    await q.getByRole('button', { name: 'Approve once…' }).tap();
+    await expect(sheet.locator('.sheet-where')).toContainText(expected);
+    await sheet.getByRole('button', { name: 'Cancel' }).tap();
+    expect(await log(page)).toEqual([]);
+    expect(await confirms(page)).toEqual([]);
+  });
+}
+
 test('a confirmation pressed as its machine goes is not taken for sent: the sheet says so, and a press once it is back sends it', async ({ page }) => {
   // The route gone while the confirmation was signed (#269's gate): nothing is queued, so the sheet
   // stays open saying so, its button the Try again (#836 review 5780082443).

@@ -33,11 +33,12 @@ public sealed class RosterOptions
     public TimeSpan WriteInterval { get; set; } = TimeSpan.FromSeconds(30);
     // How often an online host's "last seen" is brought up to date in storage, so a relay that
     // dies without draining leaves it at most this stale.
-    public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromMinutes(10);
+    public TimeSpan RefreshInterval { get; set; } = TimeSpan.FromSeconds(20);
     // How long after first reading an account's roster it is read again: long enough for a relay
     // handing over in a deploy to have written its last (RosterWriter.FinalFlush). After that,
-    // every RefreshInterval while any of the account's devices is connected.
+    // every ReadInterval while any of the account's devices is connected.
     public TimeSpan ReadAgainAfter { get; set; } = TimeSpan.FromSeconds(60);
+    public TimeSpan ReadInterval { get; set; } = TimeSpan.FromMinutes(10);
     // How often the writer looks for something to write.
     public TimeSpan FlushEvery { get; set; } = TimeSpan.FromSeconds(5);
     // How long, and how many, forgets are kept: they settle a forget on one relay against the
@@ -574,7 +575,7 @@ public sealed class MachineRoster
             var shown = Shown(a);
             a.ETag = stored?.ETag;
             // Soon after the first read, for a relay handing over; then now and then.
-            a.ReadAgainAt = Now + (a.Loaded ? o.RefreshInterval : o.ReadAgainAfter);
+            a.ReadAgainAt = Now + (a.Loaded ? o.ReadInterval : o.ReadAgainAfter);
             a.Loaded = true;
             var theirs = (doc?.Machines ?? [])
                 .Where(m => Wire.IsDeviceId(m.Id) && m.Name is not null)
