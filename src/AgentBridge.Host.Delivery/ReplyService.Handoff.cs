@@ -155,7 +155,9 @@ public sealed partial class ReplyService
                     if (screen.Box is not null) { owned = null; released = true; return Observed(recorded()); }
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
                         Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box) { return Refuse("unreadable"); }
-                    if (!Current(false)) { return Refuse("authority"); }
+                    // #6307: a lapse seen at this look (a question since answered, a status flicker) keeps ours owned, so a later look
+                    // still takes our own words back out; the clear's fence asks the authority again before any key.
+                    if (!Current(false)) { return Refuse("authority", keep: true); }
                     if (owned is null) { return Refuse("not-owned"); }
                     // A box still drawing shows only the start of the words: they stay owned for the next look (#6110). The
                     // same start on two looks is not drawing (#6307): that prefix alone is ours and is taken back out below.

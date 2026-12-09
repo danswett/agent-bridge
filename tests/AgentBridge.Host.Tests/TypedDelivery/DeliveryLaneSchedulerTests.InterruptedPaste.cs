@@ -16,10 +16,12 @@ public sealed partial class DeliveryLaneSchedulerTests
     // wrap into a hard newline and a space, which Content's trimmed rows hide, so no key. Only Ctrl+End reaches a wrapped end.
     // "capped": a person's words before ours fill a row, and the window shrinks to four rows, where Copilot shows one input row
     // and scrolls theirs out above. The visible row reads exactly ours, but Ctrl+U would delete theirs too, so no key.
+    // "lapsed" (#6307): authority lapses at the first readable look itself (a question answered, a status flicker); ours stays
+    // owned, so a later look still takes it back out and an owner's reply is not refused over our own leftover words.
     [Theory]
     [InlineData("background"), InlineData("busy"), InlineData("turn"), InlineData("typed"), InlineData("idle"), InlineData("narrow"), InlineData("refused")]
     [InlineData("wrapped"), InlineData("incident"), InlineData("authority"), InlineData("question"), InlineData("uncertain"), InlineData("sent"), InlineData("spaced")]
-    [InlineData("capped")]
+    [InlineData("capped"), InlineData("lapsed")]
     public async Task An_interrupted_paste_is_removed_or_completed_and_a_persons_words_are_never_touched(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
@@ -59,6 +61,13 @@ public sealed partial class DeliveryLaneSchedulerTests
             _ => null,
         };
         console.InterruptClear = mode == "sent";
+        if (mode == "lapsed")
+        {
+            current = false;
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal((partial, 0, null), (console.Text, console.Submits, console.Cleared));
+            Assert.Contains(logs, l => l.EndsWith(" refused=authority", StringComparison.Ordinal));
+            current = true; await screens.RefreshAsync(id);
+        }
         if (mode is "refused" or "authority" or "question" or "uncertain" or "sent")
         {
             // "refused": a turn starts while the worker attaches, so the clear's checks refuse it with nothing typed.

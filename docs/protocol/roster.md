@@ -230,7 +230,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   ID/name matching also treats it as live, and optional roster snapshots preserve it.
   Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
   older reader hosts can omit unfamiliar states from their ID/name matching.
-  Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
+  Only a relay advertising `registryLaneErrors` receives `errored` (a session with a live turn stays `working`, #6566) and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
   binding again before returning `fleet.find`'s `found.session.sessionId`

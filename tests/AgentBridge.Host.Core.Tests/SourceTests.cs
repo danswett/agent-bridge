@@ -31,6 +31,24 @@ public class SourceTests
         Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).QueueDeferral);
     }
 
+    // #6566: a lane park overlays errored only once no turn is live; while one is, the session reads working and keeps the park.
+    [Fact]
+    public async Task A_working_session_with_a_parked_lane_shows_working_until_its_turn_ends()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        var deferral = new QueueDeferral("composer-unverified", f.Time.GetUtcNow(), f.Time.GetUtcNow(), 0, true) { LaneError = "composer-unverified" };
+        source.QueueDeferral = _ => deferral;
+        await source.RefreshAsync();
+        Assert.Equal((SessionStatus.Working, null, deferral), (source.Get(Id)!.Status, source.Get(Id)!.Attention, source.Get(Id)!.QueueDeferral));
+        Fixture.Append(events, Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Equal((SessionStatus.Errored, "lane-parked"), (source.Get(Id)!.Status, source.Get(Id)!.Attention?.Code));
+    }
+
     [Fact]
     public async Task An_unbound_start_stays_unknown_across_an_unobserved_return_host_restart_and_replacement()
     {
