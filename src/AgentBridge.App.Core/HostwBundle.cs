@@ -48,7 +48,10 @@ internal static class HostwBundle
             || options.TryGetProperty("additionalProbingPaths", out var probing) && probing.ValueKind != JsonValueKind.String
                 && (probing.ValueKind != JsonValueKind.Array || !probing.EnumerateArray().All(p => p.ValueKind == JsonValueKind.String))
             || options.TryGetProperty("rollForward", out var roll) && (roll.ValueKind != JsonValueKind.String
-                || !new[] { "Disable", "LatestPatch", "Minor", "LatestMinor", "Major", "LatestMajor" }.Contains(roll.GetString(), StringComparer.OrdinalIgnoreCase))
+                || !new[] { "Disable", "LatestPatch", "Minor", "LatestMinor", "Major", "LatestMajor" }.Contains(roll.GetString(), StringComparer.OrdinalIgnoreCase)
+                || options.TryGetProperty("applyPatches", out _) || options.TryGetProperty("rollForwardOnNoCandidateFx", out _))
+            || options.TryGetProperty("configProperties", out var properties) && properties.ValueKind != JsonValueKind.Object
+            || options.TryGetProperty("tfm", out var tfm) && tfm.ValueKind != JsonValueKind.String
             || !names.Contains("Microsoft.NETCore.App"))
         { throw new InvalidDataException("Runtime configuration is not self-contained."); }
     }

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -30,12 +31,13 @@ public static class SlotPreparation
             || version.Split('-')[0].Split('+')[0] == "0.0.0"
             || !Regex.IsMatch(digest.Hex, digest.Algorithm switch { PackageDigest.Sha256 => @"\A[0-9a-fA-F]{64}\z", PackageDigest.Sha1 => @"\A[0-9a-fA-F]{40}\z", _ => @"\b\B" }))
         { throw new InvalidDataException("A slot requires a known relative release identity and release package digest."); }
-        var relative = Path.Combine("slots", $"{version}-{digest.Hex.ToLowerInvariant()}");
-        var destination = Path.Combine(Path.GetFullPath(root), relative);
-        NoLinks(destination);
         NoLinks(Path.GetFullPath(package));
         using var held = DownloadMark.Hold(package, digest)
             ?? throw new PackageMismatchException("Slot preparation refused: package bytes do not match the release digest.");
+        var sha256 = digest.Algorithm == PackageDigest.Sha256 ? digest.Hex : Convert.ToHexString(SHA256.HashData(held));
+        var relative = Path.Combine("slots", $"{version}-{sha256.ToLowerInvariant()}");
+        var destination = Path.Combine(Path.GetFullPath(root), relative);
+        NoLinks(destination);
         BoundArchive(held);
         using var zip = new ZipArchive(held, ZipArchiveMode.Read);
         var (files, manifestIdentity, runtime, bundledHostw, requiredPaths) = Payload(zip, version, releaseIdentity);
@@ -50,8 +52,7 @@ public static class SlotPreparation
         NoLinks(slots);
         Directory.CreateDirectory(slots);
         var staging = Path.Combine(slots, ".preparing-" + Guid.NewGuid().ToString("N"));
-        if (Path.Exists(staging)) { throw new IOException("Slot staging path already exists."); }
-        Directory.CreateDirectory(staging);
+        ClaimStaging(staging);
         try
         {
             secureStaging(staging);
@@ -77,7 +78,18 @@ public static class SlotPreparation
         }
     }
 
-    internal static void ClaimStaging(string path) => Directory.CreateDirectory(path);
+    internal static void ClaimStaging(string path)
+    {
+        if (OperatingSystem.IsWindows() && !path.StartsWith(@"\\?\", StringComparison.Ordinal) && !path.StartsWith(@"\\.\", StringComparison.Ordinal))
+            path = path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
+        if (OperatingSystem.IsWindows() ? CreateDirectory(path, 0) == 0 : Mkdir(path, 0x1C0) != 0)
+            throw new IOException("Cannot exclusively claim slot staging.", new System.ComponentModel.Win32Exception(Marshal.GetLastPInvokeError()));
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern int CreateDirectory(string path, nint security);
+    [DllImport("libc", EntryPoint = "mkdir", SetLastError = true)]
+    static extern int Mkdir([MarshalAs(UnmanagedType.LPUTF8Str)] string path, uint mode);
 
     static void BoundArchive(Stream archive)
     {
@@ -148,6 +160,9 @@ public static class SlotPreparation
                 throw new InvalidDataException($"Slot preparation refused unsafe archive entry: {entry.FullName}");
             if (!entry.FullName.StartsWith(prefix, StringComparison.Ordinal) || entry.FullName.EndsWith('/')) continue;
             var name = entry.FullName[prefix.Length..];
+            if (new[] { "AgentBridge", "agent-bridge-host", "agent-bridge-hostw" }.Any(exe =>
+                string.Equals(name, exe + ".runtimeconfig.dev.json", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("Slot preparation refuses development runtime configurations.");
             files.Add((Required.Concat(sidecars).FirstOrDefault(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase)) ?? name).Replace('/', Path.DirectorySeparatorChar), entry);
         }
         foreach (var path in files.Keys)
@@ -164,7 +179,7 @@ public static class SlotPreparation
         }
         var manifests = zip.Entries.Where(e => !e.FullName.Contains('/') && e.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (manifests.Length != 1 || manifests[0].Length > 4 * 1024 * 1024)
-            throw new InvalidDataException("Slot metadata requires one bounded release manifest.");
+            throw new InvalidDataException("Slot package requires one bounded release manifest.");
         using var manifest = new PayloadStream(manifests[0]);
         using var xml = XmlReader.Create(manifest, new() { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
         var metadata = XDocument.Load(xml).Root?.Elements().SingleOrDefault(e => e.Name.LocalName == "metadata");
@@ -180,7 +195,7 @@ public static class SlotPreparation
             using var config = JsonDocument.Parse(configStream, new() { AllowDuplicateProperties = false });
             HostwBundle.RequireSelfContained(config.RootElement);
             var entry = files[executable + ".deps.json"];
-            if (entry.Length > 4 * 1024 * 1024) throw new InvalidDataException("Slot dependency metadata exceeds its limit.");
+            if (entry.Length > 4 * 1024 * 1024) throw new InvalidDataException("Slot dependency manifest exceeds its limit.");
             using var stream = new PayloadStream(entry);
             using var deps = JsonDocument.Parse(stream, new() { AllowDuplicateProperties = false });
             var target = deps.RootElement.GetProperty("runtimeTarget").GetProperty("name").GetString();
@@ -227,9 +242,10 @@ public static class SlotPreparation
                 using var actual = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
                 using var source = new PayloadStream(entry);
                 var digest = new PackageDigest(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(source)));
-                if (actual.Length != entry.Length || !digest.Matches(actual))
+                var helper = bundledHostw && string.Equals(name, "agent-bridge-hostw.exe", StringComparison.OrdinalIgnoreCase);
+                if (actual.Length != entry.Length || !helper && !digest.Matches(actual))
                 { throw new InvalidDataException($"Slot payload differs from the verified package: {name}"); }
-                if (bundledHostw && string.Equals(name, "agent-bridge-hostw.exe", StringComparison.OrdinalIgnoreCase)) { HostwBundle.Verify(actual, digest, runtime); }
+                if (helper) { HostwBundle.Verify(actual, digest, runtime); }
             }
         }
         if (matched.Count != expected.Count) { throw new InvalidDataException("Slot payload is incomplete."); }

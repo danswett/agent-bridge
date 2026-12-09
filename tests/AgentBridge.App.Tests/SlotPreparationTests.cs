@@ -13,8 +13,7 @@ public sealed partial class SlotPreparationTests
         "../escape", @"..\escape", "two/parts", @"two\parts", "..", "0.2..0",
         "/absolute", @"C:\absolute", @"\\server\share", "0.2.0:stream", "0.0.0", "0.3.0"
     };
-    [Theory]
-    [MemberData(nameof(InvalidVersions))]
+    [Theory, MemberData(nameof(InvalidVersions))]
     public void Invalid_or_mismatched_release_identities_are_rejected_before_writing(string version)
     {
         MakePackage();
@@ -31,32 +30,13 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
-    public void Either_feed_checksum_reuses_one_sha256_slot_and_retains_its_receipt()
+    public void Staging_claims_and_failed_permissions_preserve_other_attempts()
     {
         MakePackage();
-        var sha1 = new PackageDigest(PackageDigest.Sha1, Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(Package))));
-        var first = Prepare(digest: sha1);
-        Assert.Equal(sha1, first.Digest);
-        Assert.Equal(Path.Combine("slots", Path.GetFileName(Slot)), first.RelativePath);
-        Assert.Equal(first.RelativePath, Prepare().RelativePath);
-        Assert.Single(Directory.GetDirectories(Path.Combine(Root, "slots")));
-    }
-
-    [Fact]
-    public void Staging_claims_never_adopt_an_existing_directory()
-    {
-        var existing = Directory.CreateDirectory(Path.Combine(temp, ".preparing-existing")).FullName;
-        File.WriteAllText(Path.Combine(existing, "keep"), "existing");
-        Assert.Throws<IOException>(() => SlotPreparation.ClaimStaging(existing));
-        Assert.Equal("existing", File.ReadAllText(Path.Combine(existing, "keep")));
-    }
-
-    [Fact]
-    public void Failed_staging_permissions_clean_up_only_this_attempt()
-    {
-        MakePackage();
+        SlotPreparation.ClaimStaging(Path.Combine(Directory.CreateDirectory(Path.Combine(temp, new string('p', 230))).FullName, "staging"));
         var existing = Directory.CreateDirectory(Path.Combine(Root, "slots", ".preparing-existing")).FullName;
         File.WriteAllText(Path.Combine(existing, "keep"), "existing");
+        Assert.Throws<IOException>(() => SlotPreparation.ClaimStaging(existing));
         Assert.Throws<IOException>(() => SlotPreparation.Prepare(Root, Version, Package, Digest, static v => v,
             path => { Directory.CreateDirectory(path); throw new IOException("Permission setup failed."); }));
         Assert.Equal(new[] { existing }, Directory.GetDirectories(Path.Combine(Root, "slots")));
@@ -74,21 +54,21 @@ public sealed partial class SlotPreparationTests
         File.WriteAllText(pointer, "existing pointer");
         using var pinLegacy = new FileStream(legacy, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var pinPointer = new FileStream(pointer, FileMode.Open, FileAccess.Read, FileShare.Read);
-        var prepared = Prepare();
+        var sha1 = new PackageDigest(PackageDigest.Sha1, Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(Package))));
+        var prepared = Prepare(digest: sha1);
         Assert.Equal(Path.Combine("slots", Path.GetFileName(Slot)), prepared.RelativePath);
         Assert.Equal(Version, prepared.Version);
-        Assert.Equal(Digest, prepared.Digest);
+        Assert.Equal(sha1, prepared.Digest);
         Assert.Equal("AgentBridgeApp/ v0.2.0+build ", prepared.ManifestIdentity);
         Assert.Equal(Required.Length + 1, Directory.GetFiles(Slot, "*", SearchOption.AllDirectories).Length);
         Assert.Equal("verified Assets/nested/resource.dat", File.ReadAllText(Path.Combine(Slot, "Assets", "nested", "resource.dat")));
-        Assert.Equal(prepared, Prepare());
+        Assert.Equal(prepared with { Digest = Digest }, Prepare());
+        Assert.Single(Directory.GetDirectories(Path.Combine(Root, "slots")));
         Assert.Equal("existing pointer", File.ReadAllText(pointer));
         Assert.Equal("running legacy", File.ReadAllText(legacy));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public void Existing_slots_with_different_or_extra_bytes_are_never_repaired_in_place(bool extra)
     {
         MakePackage();
@@ -125,17 +105,11 @@ public sealed partial class SlotPreparationTests
             text = reader.ReadToEnd();
         }
         ReplaceEntry(name, System.Text.Encoding.UTF8.GetBytes(text.PadRight(4 * 1024 * 1024 + 1)), payload: false);
-        Assert.Contains("metadata", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
+        Assert.Matches("metadata|manifest", Assert.Throws<InvalidDataException>(() => Prepare()).Message);
         Assert.False(Directory.Exists(Root));
     }
 
-    [Theory]
-    [InlineData(3, false)]
-    [InlineData(0, true)]
-    [InlineData(1, false)]
-    [InlineData(1, true)]
-    [InlineData(2, false)]
-    [InlineData(2, true)]
+    [Theory, InlineData(3, false), InlineData(0, true), InlineData(1, false), InlineData(1, true), InlineData(2, false), InlineData(2, true)]
     public void Archive_preflight_accepts_bounded_zip32_and_zip64_but_counts_actual_headers(int oversized, bool zip64)
     {
         MakePackage();
@@ -177,53 +151,35 @@ public sealed partial class SlotPreparationTests
         output.Write(contents);
     }
 
+    const string Framework = "\"includedFrameworks\":[{\"name\":\"Microsoft.NETCore.App\",\"version\":\"10.0.0\"}]";
     [Theory]
-    [InlineData("AgentBridge", "malformed")]
-    [InlineData("agent-bridge-host", "malformed")]
-    [InlineData("agent-bridge-hostw", "malformed")]
-    [InlineData("AgentBridge", "framework")]
-    [InlineData("agent-bridge-host", "framework")]
-    [InlineData("agent-bridge-hostw", "framework")]
-    [InlineData("AgentBridge", "frameworks")]
-    [InlineData("AgentBridge", "missing")]
-    [InlineData("AgentBridge", "shape")]
-    [InlineData("AgentBridge", "duplicate")]
-    [InlineData("AgentBridge", "version")]
-    [InlineData("AgentBridge", "version-shape")]
-    [InlineData("AgentBridge", "version-invalid")]
-    [InlineData("agent-bridge-host", "member")]
-    [InlineData("agent-bridge-hostw", "probing")]
-    [InlineData("AgentBridge", "probing-array")]
-    [InlineData("AgentBridge", "duplicate-name")]
-    [InlineData("agent-bridge-host", "roll-forward")]
-    [InlineData("agent-bridge-hostw", "roll-forward-shape")]
-    [InlineData("AgentBridge", "properties-shape")]
-    [InlineData("agent-bridge-host", "tfm-shape")]
-    [InlineData("agent-bridge-hostw", "roll-patches")]
-    [InlineData("AgentBridge", "roll-legacy")]
-    public void Unbundled_runtime_configuration_must_be_valid_and_self_contained(string executable, string damage)
+    [InlineData("AgentBridge", "not JSON"), InlineData("agent-bridge-host", "not JSON"), InlineData("agent-bridge-hostw", "not JSON")]
+    [InlineData("AgentBridge", Framework + ",\"framework\":{}")]
+    [InlineData("agent-bridge-host", Framework + ",\"framework\":{}")]
+    [InlineData("agent-bridge-hostw", Framework + ",\"framework\":{}")]
+    [InlineData("AgentBridge", Framework + ",\"frameworks\":[]")]
+    [InlineData("AgentBridge", "")]
+    [InlineData("AgentBridge", "\"includedFrameworks\":null")]
+    [InlineData("AgentBridge", """{"runtimeOptions":null}""")]
+    [InlineData("AgentBridge", """{"runtimeOptions":{},"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""")]
+    [InlineData("AgentBridge", Framework + "," + Framework)]
+    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App"}] """)]
+    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":false}] """)]
+    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"not-a-version"}] """)]
+    [InlineData("agent-bridge-host", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"version":"10.0.0"}] """)]
+    [InlineData("agent-bridge-hostw", Framework + ",\"additionalProbingPaths\":false")]
+    [InlineData("AgentBridge", Framework + ",\"additionalProbingPaths\":[\"ok\",false]")]
+    [InlineData("AgentBridge", """ "includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"name":"Microsoft.NETCore.App","version":"10.0.1"}] """)]
+    [InlineData("agent-bridge-host", Framework + ",\"rollForward\":\"unknown\"")]
+    [InlineData("agent-bridge-hostw", Framework + ",\"rollForward\":false")]
+    [InlineData("AgentBridge", Framework + ",\"configProperties\":[]")]
+    [InlineData("agent-bridge-host", Framework + ",\"tfm\":10")]
+    [InlineData("agent-bridge-hostw", Framework + ",\"rollForward\":\"Minor\",\"applyPatches\":false")]
+    [InlineData("AgentBridge", Framework + ",\"rollForward\":\"Minor\",\"rollForwardOnNoCandidateFx\":1")]
+    public void Unbundled_runtime_configuration_must_be_valid_and_self_contained(string executable, string options)
     {
         MakePackage();
-        var config = damage switch
-        {
-            "malformed" => "not JSON", "missing" => """{"runtimeOptions":{}}""",
-            "shape" => """{"runtimeOptions":null}""",
-            "version" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""",
-            "version-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":false}]}}""",
-            "version-invalid" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"not-a-version"}]}}""",
-            "member" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"version":"10.0.0"}]}}""",
-            "probing" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":false}}""",
-            "probing-array" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":["ok",false]}}""",
-            "duplicate-name" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"},{"name":"Microsoft.NETCore.App","version":"10.0.1"}]}}""",
-            "roll-forward" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":"unknown"}}""",
-            "roll-forward-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":false}}""",
-            "properties-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"configProperties":[]}}""",
-            "tfm-shape" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"tfm":10}}""",
-            "roll-patches" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":"Minor","applyPatches":false}}""",
-            "roll-legacy" => """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"rollForward":"Minor","rollForwardOnNoCandidateFx":1}}""",
-            "duplicate" => """{"runtimeOptions":{},"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""",
-            _ => """{"runtimeOptions":{"POLICY":{},"includedFrameworks":[{"name":"Microsoft.NETCore.App"}]}}""".Replace("POLICY", damage)
-        };
+        var config = options.StartsWith('{') ? options : "{\"runtimeOptions\":{" + options + "}}";
         ReplaceEntry(executable + ".runtimeconfig.json", System.Text.Encoding.UTF8.GetBytes(config));
         var error = Record.Exception(() => Prepare());
         Assert.True(error is InvalidDataException or System.Text.Json.JsonException, error?.ToString() ?? "Invalid runtime configuration was accepted.");
@@ -244,9 +200,7 @@ public sealed partial class SlotPreparationTests
         Assert.True(Directory.Exists(Slot));
     }
 
-    [Theory]
-    [InlineData(63, false)]
-    [InlineData(65, true)]
+    [Theory, InlineData(63, false), InlineData(65, true)]
     public void Actual_central_directory_bytes_are_bounded_even_when_the_footer_understates_them(int count, bool oversized)
     {
         MakePackage();
@@ -266,10 +220,7 @@ public sealed partial class SlotPreparationTests
         else { Prepare(); Assert.True(Directory.Exists(Slot)); }
     }
 
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(true, true)]
     public void Sidecars_cannot_override_the_helpers_embedded_layout(bool bundled, bool incomplete)
     {
         MakePackage();

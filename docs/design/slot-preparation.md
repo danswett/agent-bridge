@@ -14,6 +14,6 @@ The helper can retain its three sidecars or be a sidecar-free closed bundle; the
 latter must pass the shared `HostwBundle` verifier for the app/host runtime target.
 Neither form is execution proof or a compatibility-marker/activation gate.
 `Prepare` verifies custody, privately extracts canonical required paths and publishes without activation; reuse never repairs bytes or names.
-Staging permission failures clean up only this attempt. Runtime configs (4 MiB maximum) require unique ordinal framework names and valid case-insensitive roll-forward policies; bundled/sidecar mixing is refused.
+Staging is exclusively claimed before cleanup is enabled. Feed SHA-1/SHA-256 receipts retain their algorithm but share a SHA-256 slot key. Runtime configs (4 MiB maximum) require typed options, unique framework names and nonconflicting roll-forward policies; development configs and bundled/sidecar mixing are refused.
 Actual ZIP32/ZIP64 directory metadata is bounded at 4 MiB before materialization; footer totals are untrusted and Velopack link markers are rejected. Atomic activation remains a separate slice of
 https://github.com/danswett/agent-bridge/issues/2869.
