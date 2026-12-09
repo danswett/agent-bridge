@@ -205,7 +205,9 @@ All members are required unless noted.
   starts at 1 in each epoch and rises by one per snapshot. Neither needs to be stored across a
   restart (see "Freshness and replay").
 * **truncated and total.** `truncated: true` when the host has more usable live session IDs than it may
-  publish; `total` is then the usable count. Invalid IDs are skipped and counted in host status.
+  publish, or discovery is held for an agent kind. Held rows are omitted; `total` is absent during
+  a hold because the usable count is unknown. Otherwise `total` is the usable count for count/byte
+  truncation. Invalid IDs are skipped and counted in host status.
   See "Size and paging".
 * **sig.** Optional in `v: 1`. Absent until #1776 implements registry signing; see "Signing".
 * **machine online.** Not in the host's record: the relay adds it from its own socket knowledge
@@ -243,7 +245,7 @@ socket (`RelayHub.cs:261-264`). So no frame may ever be built from "all machines
   open and the old record stays in place. (A frame above 65,561 bytes still closes the socket,
   as today, but a conforming host never builds one.)
 * **More than 64 usable sessions.** The host publishes the 64 with the most recent state change, sets
-  `truncated: true` and `total` to the usable count; planned byte fitting may publish fewer
+  `truncated: true` and, unless discovery is held, `total` to the usable count; planned byte fitting may publish fewer
   (59 in the estimate above), also marked truncated. Both fields are signed once signing exists. Nothing is
   silently dropped: see "Names and lookup" for how `fleet.find` reports an incomplete list.
   Hitting the cap is logged on the host as a count, never a name.
