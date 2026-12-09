@@ -291,6 +291,7 @@ jobs:
       - name: Shadow PR-result reuse (never skips tests)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
+        timeout-minutes: 1
         env:
           GH_TOKEN: ${{ github.token }}
           AB_CI_RESULT_REUSE: ${{ vars.AB_CI_RESULT_REUSE }}

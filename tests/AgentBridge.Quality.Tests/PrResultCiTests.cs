@@ -158,9 +158,16 @@ public sealed class PrResultCiTests
         }
         var attest = Workflow("pr-result-attest.yml");
         Assert.True(((YamlMappingNode)attest["on"]).Children.ContainsKey("workflow_run"));
+        Assert.Contains(Catalog.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "catalog.yml")).Suites,
+            s => s.Where is { } where && Completeness.ParseWhere(where).Any(w => w.File == "pr-result-attest.yml" && w.Jobs.Contains("attest-result")));
         var steps = (YamlSequenceNode)((YamlMappingNode)((YamlMappingNode)attest["jobs"])["attest-result"])["steps"];
         Assert.Equal("${{ github.workflow_sha }}", ((YamlMappingNode)((YamlMappingNode)steps[0])["with"])["ref"].ToString());
-        var product = (YamlMappingNode)((YamlMappingNode)Workflow("ci.yml")["jobs"])["product"];
+        var jobs = (YamlMappingNode)Workflow("ci.yml")["jobs"];
+        var shadow = ((YamlSequenceNode)((YamlMappingNode)jobs["plan"])["steps"]).Children.Cast<YamlMappingNode>()
+            .Single(s => s.Children.TryGetValue("name", out var n) && n.ToString() == "Shadow PR-result reuse (never skips tests)");
+        Assert.Equal("1", shadow["timeout-minutes"].ToString());
+        Assert.Equal("true", shadow["continue-on-error"].ToString());
+        var product = (YamlMappingNode)jobs["product"];
         var proof = ((YamlSequenceNode)product["steps"]).Children.Cast<YamlMappingNode>()
             .Single(s => s.Children.TryGetValue("name", out var n) && n.ToString() == "Prove reusable head tests");
         Assert.Equal("steps.reuse-proof.outcome == 'success'", proof["if"].ToString());

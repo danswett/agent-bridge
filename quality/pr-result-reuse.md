@@ -1,33 +1,23 @@
 # PR-result reuse: shadow attestation wiring
 
-T4 now adds a protected `workflow_run` producer and `--ci-shadow` main adapter.
-Both are OFF unless `AB_CI_RESULT_REUSE=shadow` and
-`AB_CI_RESULT_REUSE_KILL_SWITCH=clear`; this PR changes neither setting.
-ENFORCE is deliberately unsupported until Quality approves the 50-main-SHA
-shadow comparison below. **No tests or required checks are skipped.**
-The remaining sections describe the eventual enforcement contract.
+T4 adds a protected `workflow_run` producer and `--ci-shadow` main adapter.
+Both default OFF; collection requires `AB_CI_RESULT_REUSE=shadow` and
+`AB_CI_RESULT_REUSE_KILL_SWITCH=clear`. This PR changes neither setting.
+**No tests or required checks are skipped; ENFORCE remains unsupported.**
 
-The producer checks out its own default-branch workflow SHA, never executes PR
-code, and signs `result.json` with GitHub build provenance before immutable
-one-day artifact upload. The verifier pins repository, workflow, main ref,
-signer/source commit and hosted issuer, then compares every signed record field
-against fresh API/git facts. Missing/ambiguous, stale, forked or rerun evidence
-fails closed. Lookup is bounded to one page and fails closed on truncation.
-Only all eight x64 product shards with full-solution, unfiltered first-pass
-TRX proof on the explicit head qualify (normal static/platform skips allowed,
-but no original failed test, even when its retry passed). Product uses that head
-only when its tree equals the original synthetic merge checkout; otherwise the
-existing merge checkout/tests run and no reusable record is made.
-The manifest also includes plan, product-complete and quality-gate; other jobs
-stay independent. ENG304 is not a dependency: caches are never result evidence.
-Left for enforcement: per-job revalidation/success publication and Quality's
-race/window approval. Shadow logs are neither skip instructions nor latency claims.
+The producer checks out its own protected workflow SHA, never executes PR code,
+and signs `result.json` before one-day artifact upload. The verifier pins the
+repository, workflow, main ref, signer/source commit and hosted issuer, comparing
+every signed field with fresh API/git facts; incomplete one-page lookups fail closed.
+All eight x64 shards need full-solution, unfiltered first-pass TRX at the explicit
+head matching the synthetic merge tree; the complete eligibility contract is below.
+The optional main lookup has a one-minute step timeout so full planning continues.
 
+Still required: enforced per-job revalidation/publication and Quality's race/window
+approval and 50-main-SHA shadow comparison. Caches never establish result evidence.
 Shadow implementation for Quality approval, not enabled reuse. Part of
 [caching slice 4](https://github.com/danswett/agent-bridge/issues/6330) and
 [CI throughput](https://github.com/danswett/agent-bridge/issues/4104).
-Workflow wiring is **T4, after T2 and T3**. This cut preserves all existing
-required checks, merge rules and cache policies.
 It makes no latency or deployed-reuse claim.
 
 ## Trust boundary
