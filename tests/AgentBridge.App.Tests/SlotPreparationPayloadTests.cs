@@ -1,11 +1,15 @@
 using System.IO.Compression;
 using System.Security.Cryptography;
 using AgentBridge.App.Core;
+using AgentBridge.Host.Delivery.Staging;
 using Xunit;
 
 public sealed partial class SlotPreparationTests : IDisposable
 {
-    readonly string temp = Directory.CreateTempSubdirectory("ab-slots-").FullName;
+    // The verified-slot fixture must not inherit unrelated shared TEMP write grants.
+    readonly string temp = PrivateFolder.Ensure(OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ab-slots-" + Guid.NewGuid().ToString("N"))
+        : Directory.CreateTempSubdirectory("ab-slots-").FullName);
     const string Version = "0.2.0";
     static readonly string[] Required = ["AgentBridge.exe", "AgentBridge.pri", "agent-bridge-host.exe",
         "agent-bridge-hostw.exe", "agent-bridge-injector.exe", "agent-bridge-host-hook.exe",
