@@ -310,7 +310,7 @@ public sealed partial class FleetFindTests : IDisposable
         var link = new LiteLink();
         string? IdentityAccount()
         {
-            if (++checks == 3) { Assert.True(Monitor.IsEntered(gate)); link.Connection = new(); }
+            if (++checks == 4) { Assert.True(Monitor.IsEntered(gate)); link.Connection = new(); }
             return "account-a";
         }
         var own = LiteRoster(new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => reads++ }, new LiteKill(root), link, IdentityAccount, gate);
@@ -319,7 +319,7 @@ public sealed partial class FleetFindTests : IDisposable
             : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }))), Web);
         if (find) { Assert.Equal("found", result.GetProperty("result").GetString()); }
         Assert.Equal(2, reads);
-        Assert.True(checks > 3);
+        Assert.True(checks > 4);
     }
 
     [Theory]
