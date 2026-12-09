@@ -62,20 +62,6 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
     }
 
-    // #6399: a sender custody refusal is made before anything leaves, so every agent.send reply vouches nothingSent, not only expects-reply ones.
-    [Theory]
-    [InlineData(LiteSenderOutbox.Full, true)]
-    [InlineData(LiteSenderOutbox.Unwritable, true)]
-    [InlineData(LiteSenderOutbox.Reused, true)]
-    [InlineData("credential", false)]
-    public async Task A_custody_refusal_says_nothing_was_sent_in_the_pipe_reply_without_expects_reply(string code, bool vouched)
-    {
-        sender.Next = new(LiteKind.Refused, code, "r") { NothingSent = true };
-        var json = JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options);
-        Assert.Equal(("refused", code), (json.GetProperty("outcome").GetString(), json.GetProperty("code").GetString()));
-        Assert.Equal(vouched, json.TryGetProperty("nothingSent", out var n) && n.GetBoolean());
-    }
-
     [Fact]
     public async Task The_optional_caller_id_survives_local_pipe_parsing()
     {

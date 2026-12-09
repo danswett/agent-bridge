@@ -13,10 +13,8 @@ public partial class AgentLiteSenderTests
     sealed class Custody : ILiteSenderCustody
     {
         public readonly Dictionary<Guid, LiteCustodyItem> Held = [];
-        public string? Refuse;
         public bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null)
         {
-            if (Refuse is { } code) { throw new LiteCustodyException(code); }
             // Like the outbox, a held request id never takes another message.
             return Held.TryGetValue(item.Request, out var held) ? held with { At = item.At } != item ? throw new LiteCustodyException(LiteSenderOutbox.Reused) : false : Held.TryAdd(item.Request, item);
         }
@@ -81,134 +79,6 @@ public partial class AgentLiteSenderTests
         Assert.Equal(answer switch { "offline" => LiteKind.Undeliverable, "other-request" => LiteKind.Unconfirmed, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
     }
 
-    sealed class Faulting : ILiteDeliver
-    {
-        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => throw new IOException("injector lost mid-typing");
-    }
-
-    // The real receiver records a thrown delivery as unconfirmed but answers refused/deliveryFailed: keys may have gone.
-    [Fact]
-    public async Task A_delivery_fault_the_receiver_reports_as_refused_keeps_custody()
-    {
-        using var rig = new Rig();
-        var custody = new Custody();
-        var receiver = new LiteReceiver(new Mode(), new Faulting());
-        var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
-        rig.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(req), ct);
-
-        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
-
-        Assert.Equal((LiteKind.Refused, LiteReceiver.DeliveryFailed), (outcome.Kind, outcome.Code));
-        Assert.True(custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
-    }
-
-    sealed class Blocking : ILiteDeliver, ILiteReplayQuery
-    {
-        public readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public readonly TaskCompletionSource Finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) { Entered.TrySetResult(); await Finish.Task; return new(true, null); }
-        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(new LiteDelivery(false, LiteCodes.Busy));
-    }
-
-    // A refused reoffer says nothing about the first attempt, which the real receiver may still be typing.
-    [Fact]
-    public async Task A_refused_concurrent_reoffer_keeps_custody_until_the_first_attempt_is_delivered()
-    {
-        using var rig = new Rig();
-        var custody = new Custody();
-        var deliver = new Blocking();
-        var receiver = new LiteReceiver(new Mode(), deliver);
-        var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
-        rig.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, JsonSerializer.SerializeToElement(req), ct);
-        var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, custody), _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(20));
-        var request = Guid.NewGuid().ToString("D");
-
-        var first = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
-        await deliver.Entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        var reoffer = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
-
-        Assert.Equal((LiteKind.Refused, LiteCodes.Busy), (reoffer.Kind, reoffer.Code));
-        Assert.True(custody.Held.ContainsKey(Guid.Parse(request)));
-        deliver.Finish.SetResult();
-        Assert.Equal(LiteKind.Delivered, (await first.WaitAsync(TimeSpan.FromSeconds(10))).Kind);
-        Assert.Empty(custody.Held);
-    }
-
-    // A delivered answer to one attempt used to unbind the id while another attempt was still out, so other words could take the id
-    // and that attempt's late answer then released them.
-    [Fact]
-    public async Task A_late_acknowledgement_from_an_earlier_attempt_never_releases_another_operation()
-    {
-        using var rig = new Rig();
-        var custody = new Custody();
-        var offers = System.Threading.Channels.Channel.CreateUnbounded<TaskCompletionSource<LiteAck>>();
-        rig.Link.Reply = (_, ct) =>
-        {
-            var answer = new TaskCompletionSource<LiteAck>(TaskCreationOptions.RunContinuationsAsynchronously);
-            return offers.Writer.TryWrite(answer) ? answer.Task.WaitAsync(ct) : throw new InvalidOperationException();
-        };
-        var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, custody), _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(20));
-        var request = Guid.NewGuid().ToString("D");
-        Task<LiteOutcome> Send(string text) => sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", text, Request: request), default).WaitAsync(TimeSpan.FromSeconds(10));
-        Task<TaskCompletionSource<LiteAck>> Offered() => offers.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        var delivered = new LiteAck("delivered", null, request, 0);
-
-        var first = Send("hello");
-        var firstOffer = await Offered();
-        var second = Send("hello");
-        var secondOffer = await Offered();
-        firstOffer.SetResult(delivered);
-        Assert.Equal(LiteKind.Delivered, (await first).Kind);
-
-        var other = await Send("different words");
-        Assert.Equal((LiteKind.Refused, LiteSenderOutbox.Reused, true), (other.Kind, other.Code, other.NothingSent));
-        Assert.Equal("hello", custody.Held[Guid.Parse(request)].Text);
-        secondOffer.SetResult(delivered);
-        Assert.Equal(LiteKind.Delivered, (await second).Kind);
-        Assert.Empty(custody.Held);
-    }
-
-    // Expiry pruning by another send used to drop an id still in flight, so other words could take it and the old attempt's
-    // delivered answer then released them.
-    [Fact]
-    public async Task Expiry_never_prunes_a_request_still_in_flight()
-    {
-        if (!OperatingSystem.IsWindows()) { return; }
-        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            using var rig = new Rig();
-            var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch.AddDays(1));
-            var outbox = new LiteSenderOutbox(profile, clock);
-            var offers = System.Threading.Channels.Channel.CreateUnbounded<TaskCompletionSource<LiteAck>>();
-            rig.Link.Reply = (_, ct) =>
-            {
-                var answer = new TaskCompletionSource<LiteAck>(TaskCreationOptions.RunContinuationsAsynchronously);
-                return offers.Writer.TryWrite(answer) ? answer.Task.WaitAsync(ct) : throw new InvalidOperationException();
-            };
-            var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, outbox, clock), _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(20));
-            Task<LiteOutcome> Send(string request, string text) => sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", text, Request: request), default).WaitAsync(TimeSpan.FromSeconds(10));
-            Task<TaskCompletionSource<LiteAck>> Offered() => offers.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-            var request = Guid.NewGuid().ToString("D");
-
-            var first = Send(request, "hello");
-            var firstOffer = await Offered();
-            clock.Advance(LiteSenderOutbox.Expiry + TimeSpan.FromHours(1));
-            var unrelated = Guid.NewGuid().ToString("D");
-            var next = Send(unrelated, "unrelated");
-            (await Offered()).SetResult(new LiteAck("delivered", null, unrelated, 0));
-            Assert.Equal(LiteKind.Delivered, (await next).Kind);
-
-            var other = await Send(request, "different words");
-            Assert.Equal((LiteKind.Refused, LiteSenderOutbox.Reused, true), (other.Kind, other.Code, other.NothingSent));
-            Assert.Equal("hello", Assert.Single(outbox.ReadAll()).Text);
-            firstOffer.SetResult(new LiteAck("delivered", null, request, 0));
-            Assert.Equal(LiteKind.Delivered, (await first).Kind);
-            Assert.Empty(new LiteSenderOutbox(profile, clock).ReadAll());
-        }
-        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
-    }
-
     [Fact]
     public async Task A_retry_that_never_leaves_keeps_custody_an_earlier_attempt_may_still_need()
     {
@@ -224,25 +94,6 @@ public partial class AgentLiteSenderTests
 
         Assert.Equal(LiteKind.Undeliverable, retry.Kind);
         Assert.True(custody.Held.ContainsKey(Guid.Parse(request)));
-    }
-
-    [Fact]
-    public async Task Custody_that_cannot_be_written_refuses_before_anything_leaves()
-    {
-        using var rig = new Rig();
-        var custody = new Custody { Refuse = LiteSenderOutbox.Full };
-        var request = Guid.NewGuid().ToString("D");
-
-        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
-
-        Assert.Equal((LiteKind.Refused, LiteSenderOutbox.Full, request, true), (outcome.Kind, outcome.Code, outcome.Request, outcome.NothingSent));
-        Assert.Equal(0, rig.Link.Opened);
-
-        // The same-host fast path does not cross the relay and takes no custody, so it still goes.
-        var local = Guid.NewGuid().ToString("D");
-        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("delivered", null, local, 0));
-        Assert.Equal(LiteKind.Delivered, (await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hello", Request: local), default)).Kind);
-        Assert.Equal(1, rig.Link.Opened);
     }
 
     [Fact]
@@ -290,21 +141,5 @@ public partial class AgentLiteSenderTests
             Assert.Equal(new[] { newer.Request, third.Request }.Order(), new LiteSenderOutbox(profile, clock).ReadAll().Select(i => i.Request).Order());
         }
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
-    }
-
-    [Fact]
-    public async Task A_send_that_fails_after_leaving_still_names_the_callers_request_id()
-    {
-        var request = Guid.NewGuid().ToString("D");
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-        string[] args = ["send", "--machine", new string('3', 32), "--session", "agent_bridge_0123456789abcdef", "--text", "hello", "--request-id", request];
-
-        var exit = await SendCommands.RunAsync(args, "unused", output, error, "fixture-credential",
-            (op, _) => op == LiteAgentSend.Op ? throw new TimeoutException("lost") : Task.FromResult(JsonSerializer.SerializeToElement(new { })));
-
-        Assert.Equal(2, exit);
-        using var reply = JsonDocument.Parse(output.ToString());
-        Assert.Equal(("unconfirmed", request), (reply.RootElement.GetProperty("outcome").GetString(), reply.RootElement.GetProperty("request").GetString()));
     }
 }

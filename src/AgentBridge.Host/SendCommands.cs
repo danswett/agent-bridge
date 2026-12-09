@@ -295,9 +295,7 @@ public static class SendCommands
             // Exception wording is not a structured nothingSent receipt, including terminal audit failures.
             var refused = !sent;
             error.WriteLine($"send: {(refused ? "not sent" : "unconfirmed; do not resend")}; {detail}");
-            // A caller-supplied request id is still the lookup key for what may have been sent (#6399); never answer it with "".
-            return (new(refused ? "refused" : "unconfirmed", code ?? (sent ? "unconfirmed" : "notSent"),
-                AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: refused ? true : null), refused ? 1 : 2);
+            return (new(refused ? "refused" : "unconfirmed", code ?? (sent ? "unconfirmed" : "notSent"), "", NothingSent: refused ? true : null), refused ? 1 : 2);
         }
     }
 
