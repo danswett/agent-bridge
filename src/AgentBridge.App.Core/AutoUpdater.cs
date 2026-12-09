@@ -1844,7 +1844,7 @@ public sealed class AutoUpdater
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
             // #6481 (51 seen): a turn, question or session that came or went after the person chose
-            // Restart to update no longer undoes it; the sessions are taken up again after the update.
+            // Restart to update no longer undoes that install attempt.
             // With no dialog shown (all idle), a session that became busy was never accepted.
             if (local && !accepted && WaitingOnYou is not null) { throw new InstallRefusedException("a session became busy before the update started; choose Restart to update again"); }
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while validating the install"); }
