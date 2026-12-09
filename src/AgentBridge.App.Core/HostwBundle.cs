@@ -189,10 +189,7 @@ internal static class HostwBundle
         if (deps.GetProperty("runtimeTarget").GetProperty("name").GetString() != runtimeTarget) { throw Bad("Embedded runtime target differs from the package."); }
         // The SDK's embedded deps defines native closure; static apphost components have no separate entry.
         foreach (var (name, type) in SlotPayloadRules.RuntimeAssets(deps, runtimeTarget)) { Require(name, type); }
-        var options = documents[4].GetProperty("runtimeOptions");
-        if (options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _)
-            || !options.GetProperty("includedFrameworks").EnumerateArray().Any(f => f.GetProperty("name").GetString() == "Microsoft.NETCore.App"))
-        { throw Bad("Hostw bundle is not self-contained."); }
+        RequireSelfContained(documents[4]);
     }
 
     static InvalidDataException Bad(string message) => new("Hostw bundle: " + message);
