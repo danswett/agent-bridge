@@ -171,19 +171,22 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     [InlineData(true)]
     [InlineData(false, "files")]
     [InlineData(false, "clear")]
-    public async Task A_cached_mailbox_reply_refuses_changed_text_or_added_content_without_changing_the_original_outcome(bool turnOff, string change = "text")
+    [InlineData(false, "files", true)]
+    [InlineData(true, "clear", true)]
+    public async Task A_cached_mailbox_reply_refuses_changed_text_or_added_content_without_changing_the_original_outcome(bool turnOff, string change = "text", bool restarted = false)
     {
-        var replier = Replier();
+        using var store = new AttachmentStore(new() { StagingRoot = Path.Combine(fixture.Root, "staging") }, sweep: false);
+        var replier = Replier(attachments: store);
         var request = Request();
         var original = await replier.ReplyAsync(request, Peer);
         enabled = !turnOff;
 
-        var collision = await replier.ReplyAsync(change switch { "files" => request with { Attachments = [new() { Id = Guid.NewGuid().ToString("D") }] }, "clear" => request with { Clear = new() { Body = "b", By = "d", Mac = "m" } }, _ => request with { Text = "different" } }, Peer);
+        var collision = await (restarted ? Replier(attachments: store) : replier).ReplyAsync(change switch { "files" => request with { Attachments = [new() { Id = Guid.NewGuid().ToString("D") }] }, "clear" => request with { Clear = new() { Body = "b", By = "d", Mac = "m" } }, _ => request with { Text = "different" } }, Peer);
 
         Assert.Equal(AnswerOutcome.Refused, collision.Outcome);
         Assert.DoesNotContain("fixture mailbox accepted", collision.Reason);
         Assert.Equal(original, await replier.ReplyAsync(request, Peer));
-        Assert.Equal(1, mailbox.Lookups);
+        Assert.Equal(restarted ? 2 : 1, mailbox.Lookups);
         Assert.Equal(1, mailbox.Submissions);
         Assert.Equal(0, console.Calls);
     }

@@ -26,10 +26,10 @@ public sealed class ReplyMailboxRouter(Func<Session, bool> enabled, IReplyMailbo
     internal ReplyResult? Route(ReplyRequest request, bool person, Session session, string peer, ISessionSource source, ITargetGuard guard)
     {
         // Previously filed mail cannot become typed after a restart, turning the setting off, losing person intent
-        // or an internal retry. A failed lookup throws and refuses before typing; only a person sees the filed receipt.
+        // or an internal retry. A failed lookup throws and refuses before typing; only a person's retry without added attachments or clear sees the filed receipt.
         var internalRequest = Internal(request);
         if (mailbox.Find(request, peer) is { } known)
-        { return person && !internalRequest ? known : new(AnswerOutcome.Refused, "this request UUID was already filed as a person's mailbox reply; it is not typed again"); }
+        { return person && !internalRequest && request.Attachments is not { Count: > 0 } && request.Clear is null && request.ClearConfirmation is null ? known : new(AnswerOutcome.Refused, "this request UUID was already filed as a person's mailbox reply; it is not typed again"); }
         if (!person || internalRequest) { return null; }
         // Composition evaluates messageDelivery.mailbox and the existing proven-reader/coverage rules.
         if (!enabled(session)) { return null; }
