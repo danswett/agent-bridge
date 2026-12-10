@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.App.Core;
+using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -34,6 +35,7 @@ public partial class App : Application
     RegisteredWaitHandle? showWait;
     bool quitting;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
+    readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
 
     internal App(AppOptions options, SingleInstance single, bool installed)
     {
@@ -66,7 +68,10 @@ public partial class App : Application
         var ui = new QueueDispatcher(queue);
         if (options.SelfTest is null && !options.Demo)
         {
-            hangWatchdog = new UiHangWatchdog(ui, new WindowsMiniDump(Path.Combine(Paths.DataRoot, "dumps"), TimeProvider.System), TimeProvider.System, AppLog.Write);
+            var uiThreadId = Environment.CurrentManagedThreadId;
+            hangWatchdog = new UiHangWatchdog(ui, new WindowsMiniDump(Path.Combine(Paths.DataRoot, "dumps"), TimeProvider.System), TimeProvider.System, AppLog.Write,
+                uiState: () => UiStateReader.Read(window?.Content?.XamlRoot),
+                recordHang: stalled => Program.Marker?.RecordHang(uiThreadId, stalled, AppLog.RecentLines()));
             hangWatchdog.Start();
             resumeNotifier = new ResumeNotifier(hangWatchdog.NoteResume);  // a sleep is not a hang
         }
@@ -179,12 +184,14 @@ public partial class App : Application
         // The account's other machines, through the relay as a device of the app's own (the
         // demo's is a second pretend host). Remote folds are not kept across restarts.
         IFleetLink? link = null;
+        DemoFleetLink? demoFleet = null;
         Machine Remote(FleetHost h) =>
             Build(h.Id, new HostConnection(ct => link!.OpenAsync(h.Id, ct), ui, AppLog.Write) { RetryDelay = TimeSpan.FromSeconds(options.Demo ? 0.5 : 5), RefusedRetryDelay = Fleet.RefusedRetryDelay }, new FoldStore(null), () => null, link!.Blobs, link);
         if (options.Demo)
         {
             remoteDemo = DemoHost.Start(version, remote: true);
-            link = new DemoFleetLink(remoteDemo);
+            demoFleet = new DemoFleetLink(remoteDemo);
+            link = demoFleet;
             fleet = new Fleet(link, main, ui, Remote);
             fleet.Start();
         }
@@ -192,6 +199,23 @@ public partial class App : Application
         var launch = new LaunchViewModel(main, ui);
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
+        var feedbackMain = main;
+        var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
+        FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
+        {
+            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery); }
+            var selected = feedbackMain.Selected;
+            var sessionHost = selected is null ? null : feedbackMain.MachineOf(feedbackMain.KeyOf(selected).Split('\n', 2)[0])?.Host;
+            var sources = new AppFeedbackSources(
+                () => AppFeedbackSources.Describe(version, prefs.Prereleases ? "prerelease" : "stable",
+                    feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
+                appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
+                (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct));
+            return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
+        }
+        window.CreateFeedbackDialog = () => CreateFeedbackDialog();
+        if (options.SelfTest is null && !options.Demo) { window.OfferRecovery(Program.Marker?.Previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability); }
         // The panes' widths as their dividers were left, beside them too (#297); the self-test's are its own.
         window.Sessions.Widths = new PaneWidths(options.SelfTest is null ? Path.Combine(appData, $"{options.Profile}-panes.json") : null);
         window.CloseRequested += OnWindowClosing;
@@ -215,7 +239,7 @@ public partial class App : Application
                 ? SelfTest.RunHistoryScrollPreserveAsync(window, main, demo!, options.SelfTest, finished)
                 : options.HistoryScrollBudget
                 ? SelfTest.RunHistoryScrollBudgetAsync(window, main, demo!, options.SelfTest, finished)
-                : SelfTest.RunAsync(window, main, launch, options.SelfTest, demo!, remoteDemo!, finished, options.SelfTestShard);
+                : SelfTest.RunAsync(window, main, launch, options.SelfTest, demo!, remoteDemo!, demoFleet!, finished, options.SelfTestShard);
             return;
         }
 
@@ -226,6 +250,7 @@ public partial class App : Application
         timer.Tick += (_, _) =>
         {
             main.Tick();
+            window.TryShowRecovery();
             if (link is RelayFleetLink relay)
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
@@ -298,6 +323,22 @@ public partial class App : Application
         {
             AppLog.Write($"the host did not start: {e.Message}");
         }
+    }
+
+    static async Task<HistoryResult?> ReadFeedbackHistoryAsync(HostConnection host, string id, int limit, CancellationToken ct) =>
+        await host.ReadAsync<HistoryResult>(HistoryProtocol.Op, new HistoryRequest { Id = id, Limit = limit }, ct: ct);
+
+    static async Task<byte[]?> PickFeedbackScreenshotAsync()
+    {
+        var picker = new Windows.Storage.Pickers.FileOpenPicker();
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, MainWindow.CurrentHandle);
+        picker.FileTypeFilter.Add(".png");
+        if (await picker.PickSingleFileAsync() is not { } file) { return null; }
+        using var stream = await file.OpenStreamForReadAsync();
+        var bytes = new byte[FeedbackLimits.MaxScreenshotBytes + 1];
+        var length = await stream.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false);
+        if (length > FeedbackLimits.MaxScreenshotBytes) { throw new InvalidDataException("Screenshot too large"); }
+        return bytes[..length];
     }
 
     // The installed app's first run: start at sign-in, both the host and the app, which is what

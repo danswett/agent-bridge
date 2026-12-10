@@ -12,6 +12,7 @@ public interface IUpdater
     // Null when this copy was not installed by Velopack (a build folder): no updates then.
     string? InstalledVersion { get; }
     Task<string?> CheckAsync();
+    Task<string?> CheckAsync(bool pressed) => CheckAsync();
     // When the feed itself was last asked, where a check may be answered from the machine's
     // shared copy of it (#530): null when every check asks the feed.
     DateTimeOffset? DiscoveredAt => null;
@@ -95,6 +96,10 @@ public sealed partial class SettingsViewModel : Observable
         clock = time ?? TimeProvider.System;
         this.host = host;
         ScriptCredentials = new ScriptCredentialsModel(host);
+        SendHistory = new SendHistoryModel(new AgentBridge.Host.Core.Usage.CommandRunner(new Dictionary<string, string>
+        {
+            ["AGENT_BRIDGE_PROFILE_ROOT"] = manager.Layout.DataRoot,
+        }), manager.Layout);
         this.manager = manager;
         this.updater = updater;
         this.appAtSignIn = appAtSignIn;
@@ -137,6 +142,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Settings > Script credentials (see ScriptCredentialsModel); the page reads it, the host decides.
     public ScriptCredentialsModel ScriptCredentials { get; private set; } = null!;
+    // Settings > Agent send history (see SendHistoryModel); read from the host beside the app, so it works with the host stopped too.
+    public SendHistoryModel SendHistory { get; }
 
     public string HostState => host.State switch
     {
@@ -170,7 +177,8 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!HostRunning || !host.Can(HostOps.AgentReadinessCapability) || Status?.Agents is not { } report) { return []; }
             AgentReadinessRow[] rows = [.. report.Agents.Select(a => new AgentReadinessRow(a, CanManageAgents, CanInstallAgents, agentNotes.GetValueOrDefault(a.Id),
-                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents))];
+                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents,
+                mcpSetup: host.Can(HostOps.AgentMcpSetupCapability) && AgentMessagingSamePerson))];
             // Never on a host that is read-only or beside agent-ha-bridge: the row's own words say why
             // there (Review migration, Read-only), and the card would offer what can't be done.
             var mayOffer = Status?.ReadOnly is null && Status?.AgentHaBridge is null;
@@ -345,6 +353,7 @@ public sealed partial class SettingsViewModel : Observable
     }
 
     public bool CanChangeFleetLaunchRule => HostRunning && host.Can(HostOps.Capability) && !Busy && Status?.Settings.FleetLaunchRule is "on" or "off";
+    internal Task FleetLaunchNamesSave { get; private set; } = Task.CompletedTask;
     public bool FleetLaunchNamesEnabled
     {
         get => (Status?.Settings.FleetLaunchRule ?? "on") == "on";
@@ -352,7 +361,7 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!CanChangeFleetLaunchRule || FleetLaunchNamesEnabled == value) { return; }
             var rule = value ? "on" : "off";
-            _ = RunAsync(async () =>
+            FleetLaunchNamesSave = RunAsync(async () =>
             {
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(FleetLaunchRule: rule));
                 if (saved.Settings.FleetLaunchRule != rule) { throw new InvalidOperationException("The host did not save the fleet launch name rule."); }
@@ -374,6 +383,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Asked before turning messaging off, which cuts every agent's messages at once; null where nothing can ask (tests).
     public Func<Task<bool>>? ConfirmAgentMessagingOff { get; set; }
+    public Func<Task<bool>>? ConfirmAgentMessagingOn { get; set; }
+    public string AgentMessagingMcpNotice => AgentWords.McpNotice(Status?.McpRegistration);
     public bool AgentMessagingSamePerson
     {
         get => Status?.Settings.AgentMessagingScope == "same-person";
@@ -383,12 +394,14 @@ public sealed partial class SettingsViewModel : Observable
             var scope = value ? "same-person" : "off";
             _ = RunAsync(async () =>
             {
+                var registerMcp = value && host.Can(HostOps.AgentMcpSetupCapability) && ConfirmAgentMessagingOn is not null;
+                if (registerMcp && !await ConfirmAgentMessagingOn!()) { Raise(nameof(AgentMessagingSamePerson)); return; }
                 if (!value && ConfirmAgentMessagingOff is { } confirm && !await confirm())
                 {
                     Raise(nameof(AgentMessagingSamePerson));
                     return;
                 }
-                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope));
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: registerMcp));
                 if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
             });
@@ -974,7 +987,7 @@ public sealed partial class SettingsViewModel : Observable
         await host.RefreshStatusAsync();
     });
 
-    public Task SetUpAgentAsync(string agent, bool remove = false) => RunAsync(async () =>
+    public Task SetUpAgentAsync(string agent, bool remove = false, bool mcpConsent = false) => RunAsync(async () =>
     {
         var verb = Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb;
         // A press refused before the host is asked still ends on its own row, not only in the page's
@@ -991,6 +1004,9 @@ public sealed partial class SettingsViewModel : Observable
         }
         // Agency's removal takes Copilot CLI's hooks, whose card it is that must not come back.
         var offered = AgentReadinessRow.HooksOf(agent);
+        var registerMcp = mcpConsent && !remove && offered == "copilot" && AgentMessagingSamePerson;
+        if (registerMcp && !host.Can(HostOps.AgentMcpSetupCapability))
+            throw new InvalidOperationException("Update the app and restart the host before setting up the messaging MCP server.");
         var version = Agents.FirstOrDefault(a => a.Id == offered)?.Version;
         var gone = hostsGone;
         Note(agent, new(remove ? "Removing…" : verb == "Repair" ? "Repairing…" : "Setting up…", Tone.Progress));
@@ -998,7 +1014,7 @@ public sealed partial class SettingsViewModel : Observable
         try
         {
             result = await host.CallAsync<AgentSetupResult>(HostOps.AgentsSetup,
-                new AgentSetupRequest(agent, remove ? "remove" : "install"), SetupTimeout);
+                new AgentSetupRequest(agent, remove ? "remove" : "install", RegisterMcp: registerMcp), SetupTimeout);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -1130,7 +1146,7 @@ public sealed partial class SettingsViewModel : Observable
         var at = sourceAt;
         // GitHub limiting or unreachable is a wait, said as the status with when the next check
         // is (#530), not an error to act on; after a release ready, it follows that offer.
-        try { updateVersion = await updater.CheckAsync(); }
+        try { updateVersion = await updater.CheckAsync(pressed: true); }
         catch (ReleaseDiscoveryException e) { UpdateStatus = e.Message; discoveryNote = e.Message; return; }
         UpdateStatus = updateVersion is not { } v ? UpToDate
             : updater.Ready == v ? Ready(v)

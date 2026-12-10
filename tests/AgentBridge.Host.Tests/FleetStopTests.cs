@@ -11,7 +11,7 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
 
-public sealed class FleetStopTests : IDisposable
+public sealed partial class FleetStopTests : IDisposable
 {
     readonly Fixture f = new();
     readonly P256KeyPair key = P256KeyPair.Generate();
@@ -662,6 +662,36 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal(1, injector.Calls);
     }
     [Fact]
+    public async Task Fleet_end_batch_from_the_cli_uses_the_authenticated_pipe_and_existing_stop_gate()
+    {
+        Own();
+        using var output = new StringWriter();
+        Assert.Equal(0, await FleetEndCommands.RunAsync(["fleet", "end", "--request", Guid.NewGuid().ToString(),
+            "--grant", grant.Id.ToString(), "--session-id", id, "--json"], "unused", output, new StringWriter(), "fixture", Pipe()));
+        var result = Assert.Single(JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("results").EnumerateArray());
+        Assert.Equal("ended", result.GetProperty("outcome").GetString());
+        Assert.Equal(1, injector.Calls);
+    }
+    [Theory]
+    [InlineData("extra")]
+    [InlineData("duplicate")]
+    [InlineData("missing")]
+    [InlineData("alias")]
+    public async Task Fleet_end_batch_rejects_malformed_envelopes_without_stopping(string fault)
+    {
+        Own();
+        var json = JsonSerializer.Serialize(new AgentBridge.Host.FleetEndBatchRequest(Guid.NewGuid(), grant.Id, [id]), ProtocolJson.Options);
+        json = fault switch
+        {
+            "extra" => json[..^1] + ",\"extra\":true}",
+            "duplicate" => json[..^1] + ",\"grant\":\"" + grant.Id + "\"}",
+            "missing" => json.Replace("\"grant\":", "\"Grant\":"),
+            _ => json.Replace($"\"{id}\"", $"\"{id}\",\"{id.Replace("-", "")[..16]}\"")
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Pipe()("fleet.end.batch", JsonSerializer.Deserialize<JsonElement>(json)));
+        Assert.Equal(0, injector.Calls);
+    }
+    [Fact]
     public async Task Fleet_end_without_a_grant_for_the_caller_is_refused_and_types_nothing()
     {
         Own();
@@ -680,10 +710,13 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal(0, injector.Calls);
     }
     [Theory]
-    [InlineData("script")]
-    [InlineData("none")]
-    [InlineData("person")]
-    public async Task Fleet_end_from_a_script_a_caller_without_a_credential_or_a_person_client_is_refused_at_the_pipe(string who)
+    [InlineData("script", false)]
+    [InlineData("none", false)]
+    [InlineData("person", false)]
+    [InlineData("script", true)]
+    [InlineData("none", true)]
+    [InlineData("person", true)]
+    public async Task Fleet_end_from_a_script_a_caller_without_a_credential_or_a_person_client_is_refused_at_the_pipe(string who, bool batch)
     {
         Own();
         var channel = new Chan();
@@ -691,8 +724,9 @@ public sealed class FleetStopTests : IDisposable
         var handle = LocalApi.Handler(sessions, null!, new FixedCallerGuard(new Caller(who == "person" ? CallerKind.App : CallerKind.Agent, "fixture")),
             credentials: credentials, fleetStop: Open());
         if (who == "person") { credentials.Accept(channel, caller); }
-        var body = JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), grant.Id, id), ProtocolJson.Options);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, FleetStopCommands.Op, body));
+        var body = batch ? JsonSerializer.SerializeToElement(new AgentBridge.Host.FleetEndBatchRequest(Guid.NewGuid(), grant.Id, [id]), ProtocolJson.Options)
+            : JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), grant.Id, id), ProtocolJson.Options);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, batch ? "fleet.end.batch" : FleetStopCommands.Op, body));
         Assert.Equal(0, injector.Calls);
     }
     Func<string, object?, Task<JsonElement>> Pipe(AgentCredential? who = null)
@@ -978,6 +1012,22 @@ public sealed class FleetStopTests : IDisposable
         Assert.Equal(("ended", null), (receipt.Outcome, receipt.Reason));
         Assert.Equal(1, injector.Calls);
         Assert.Equal(1, pendingReads); // one git result per request, not one for prepare and another at dispatch
+    }
+    // #6392: with restrictions off a nested launch-scoped agent ends a recorded fleet worker as a launch gives it one; "on" refuses it again.
+    [Theory]
+    [InlineData("off", "ended", null)]
+    [InlineData("on", "refused", "policy")]
+    [InlineData("on at dispatch", "refused", "policy")]
+    public async Task A_nested_agent_ends_a_recorded_worker_only_while_restrictions_are_off(string restrictions, string outcome, string? reason)
+    {
+        void On() => File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), File.ReadAllText(Path.Combine(Folder, HostSettings.FileName)).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
+        var checks = 0; // the first worker check is at prepare; "on at dispatch" turns restrictions on after it
+        if (restrictions == "on") { On(); }
+        var token = credentials.Mint(Guid.NewGuid().ToString(), "agent-launch", 101, started, AgentProtocol.ScopeReadReplyLaunch, depth: 1, ["ancestor"]);
+        var nested = credentials.Check(token, new([new PeerProcess(101, started, "agent.exe")], true)).Accepted!;
+        var receipt = await Provenance((_, process) => { if (checks++ == 0 && restrictions == "on at dispatch") { On(); } return process is { Id: 700 }; }).HandleAsync(nested,
+            JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id), ProtocolJson.Options));
+        Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
     [Fact]
     public async Task A_session_a_person_started_or_with_no_launch_record_is_refused_without_typing()

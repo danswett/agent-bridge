@@ -36,9 +36,9 @@ public static class Program
         {
             return HookReadinessWithBusyThreadPool();
         }
-        if (args is ["unpushed-work-deadline-child", var work])
+        if (args is ["unpushed-work-deadline-child"])
         {
-            return UnpushedWorkWithBusyThreadPool(work);
+            return global::UnpushedWorkDeadlineTests.WithBusyThreadPool();
         }
         if (args is ["unpushed-work-filter-child", var pipeName])
         {
@@ -62,47 +62,6 @@ public static class Program
         using var key = AgentSignKey.OpenOrCreate(args[1], true);
         Console.Out.WriteLine(Convert.ToHexString(key.PublicPoint));
         return 0;
-    }
-
-    static int UnpushedWorkWithBusyThreadPool(string work)
-    {
-        if (!ThreadPool.SetMinThreads(1, 1) || !ThreadPool.SetMaxThreads(1, 1))
-        {
-            Console.Error.WriteLine("Could not constrain the child thread pool.");
-            return 1;
-        }
-        using var entered = new ManualResetEventSlim();
-        using var release = new ManualResetEventSlim();
-        using var finished = new ManualResetEventSlim();
-        ThreadPool.QueueUserWorkItem(_ =>
-        {
-            entered.Set();
-            try { release.Wait(); }
-            finally { finished.Set(); }
-        });
-        try
-        {
-            if (!entered.Wait(TimeSpan.FromSeconds(5))) { return 1; }
-            var expired = false;
-            var pending = UnpushedWork.Pending(work, null, deadlineExpired: () => expired = true);
-            if (!pending || !expired || finished.IsSet)
-            {
-                Console.Error.WriteLine("The git deadline did not refuse while the pool worker was held.");
-                return 1;
-            }
-            try
-            {
-                using var git = System.Diagnostics.Process.GetProcessById(UnpushedWork.LastPid);
-                if (!git.WaitForExit(5000)) { return 1; }
-            }
-            catch (ArgumentException) { }
-            return 0;
-        }
-        finally
-        {
-            release.Set();
-            if (!finished.Wait(TimeSpan.FromSeconds(5))) { throw new TimeoutException("The child worker did not stop."); }
-        }
     }
 
     static int HookReadinessWithBusyThreadPool()

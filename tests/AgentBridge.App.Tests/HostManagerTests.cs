@@ -1,6 +1,7 @@
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using AgentBridge.App.Core;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -340,7 +341,7 @@ public sealed class HostManagerTests : IAsyncLifetime
     public async Task Restarting_waits_for_the_stopped_hosts_task_run_to_end_rather_than_running_the_task_into_it()
     {
         manager.SetStartAtSignIn(true);
-        host.On(HostOps.Stop, d => { _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.StopsWhenAsked();
         host.Start();
         tasks.OnRun = () => host.Start();
         // hostw outlives the host it waited for by a few looks (#280).
@@ -353,12 +354,81 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_planned_stop_targets_only_the_host_pipe_recorded_launcher_and_profile_task(bool endLauncher)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var stopping = 0;
+        var probes = 0;
+        DateTimeOffset? launcherWait = null;
+        DateTimeOffset? killedAt = null;
+        var otherTask = LogonTaskXml.TaskName("other", "S-1-5-21-1-2-3-1001");
+        var m = new HostManager(manager.Layout, tasks, processes, async ct =>
+        {
+            if (endLauncher)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                throw new IOException("launcher between host runs");
+            }
+            var channel = await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            // Keep the fake host alive through normal post-stop liveness probes, without a sleep.
+            if (Volatile.Read(ref stopping) != 0 && ++probes == 3) { await host.StopAsync(); }
+            return channel;
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            StartTimeout = TimeSpan.FromSeconds(5), StopTimeout = TimeSpan.FromSeconds(endLauncher ? 1 : 5),
+            Poll = TimeSpan.FromMilliseconds(10), Time = endLauncher ? clock : TimeProvider.System,
+            PackageHosts = () => [700],
+        };
+        Hermetic(m);
+        processes.Alive.Add(700);
+        tasks.Register(otherTask, LogonTaskXml.Build(@"PC\dana", m.Layout.LauncherExe,
+            ["serve", "--profile", "other"], "Other profile"));
+        tasks.StillRunningLooks = int.MaxValue;
+        Assert.True(processes.IsRunning(700));
+        Assert.True(tasks.IsRunning(otherTask));
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
+        if (endLauncher)
+        {
+            m.SetStartAtSignIn(true);
+            tasks.StillRunningWhile = () => { launcherWait ??= clock.GetUtcNow(); return true; };
+            processes.OnKill = pid => { if (pid == 77) { killedAt = clock.GetUtcNow(); } };
+            Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+            processes.Alive.Add(77);
+            processes.Others.Add((77, Make.T0.UtcTicks));
+        }
+        else
+        {
+            host.On(HostOps.Stop, _ => { Interlocked.Exchange(ref stopping, 1); return new { stopping = true }; });
+            host.Start();
+        }
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await m.StopAsync(deadline.Token);
+
+        Assert.Equal(endLauncher ? [77] : Array.Empty<int>(), processes.Killed);
+        Assert.Equal(endLauncher ? [LogonTaskXml.TaskName("test", "S-1-5-21-1-2-3-1001")] : Array.Empty<string>(), tasks.Ended);
+        Assert.True(processes.IsRunning(700));
+        Assert.True(tasks.IsRunning(otherTask));
+        if (endLauncher)
+        {
+            Assert.NotNull(launcherWait);
+            Assert.NotNull(killedAt);
+            Assert.True(killedAt - launcherWait >= m.StartTimeout);
+        }
+        else { Assert.Equal(3, probes); }
+        Assert.All(host.Received, r => Assert.Contains(r.Op, new[] { Ops.Hello, HostOps.Status, HostOps.ProbeHold, HostOps.Stop }));
+        Assert.Equal(endLauncher ? 0 : 1, host.Received.Count(r => r.Op == HostOps.Stop));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_update_that_fails_to_apply_starts_the_host_again_once_its_task_run_has_ended()
     {
         manager.SetStartAtSignIn(true);
-        host.On(HostOps.Stop, d => { _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.StopsWhenAsked();
         host.Start();
         tasks.OnRun = () => host.Start();
         tasks.StillRunningLooks = 3;
@@ -368,6 +438,335 @@ public sealed class HostManagerTests : IAsyncLifetime
         Assert.Equal("the package is damaged", failed.Message);
         Assert.Empty(tasks.Ignored);
         Assert.True(await manager.IsRunningAsync());
+    }
+
+    sealed class PendingUsage(Task release) : IUsageCollector
+    {
+        public AgentKind Agent => AgentKind.Codex;
+        public Task<AgentUsage?> CollectAsync(CancellationToken cancellationToken = default) => Task.FromResult<AgentUsage?>(null);
+        public Task StoppingAsync() => release;
+    }
+
+    HostManager RecoveryManager(IProcesses old, FakeTimeProvider clock, Func<bool> pipeDown, Func<LocalEndpoint>? endpoint = null)
+    {
+        var m = new HostManager(manager.Layout, tasks, old, ct =>
+        {
+            if (pipeDown()) { throw new IOException("the old host's pipe is closed"); }
+            return LocalClient.ConnectAsync(endpoint?.Invoke() ?? host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        Hermetic(m);
+        return m;
+    }
+
+    void RestartFakeHost(ref int replacements, ref int pipeDown, TaskCompletionSource? recovered = null)
+    {
+        Interlocked.Increment(ref replacements);
+        host.Status = host.Status with { ProcessId = 4343 };
+        host.Start();
+        Volatile.Write(ref pipeDown, 0);
+        recovered?.TrySetResult();
+    }
+
+    sealed class DrainingProcesses(Func<int, bool> alive, FakeTimeProvider clock, Action start, Func<int, DateTimeOffset?>? started = null, Task? pauseClock = null) : IProcesses
+    {
+        int killed;
+        public int Killed => Volatile.Read(ref killed);
+        public int Start(string path, IReadOnlyList<string> arguments) { start(); return 99; }
+        public bool IsRunning(int pid)
+        {
+            if (pauseClock?.IsCompleted != true) { clock.Advance(TimeSpan.FromSeconds(1)); }
+            return alive(pid);
+        }
+        public DateTimeOffset? StartedAt(int pid) => started is null ? Make.T0 : started(pid);
+        public bool Adopt(int pid, long startedTicks) => pid == 77 && startedTicks == Make.T0.UtcTicks && alive(pid);
+        public void Kill(int pid) => Interlocked.Increment(ref killed);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Failed_update_recovers_after_an_old_hosts_probe_drain_outlasts_stop_and_start_budgets(bool logonTask, bool markerDisappears)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var probe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var sessions = new SessionSource(new SessionSourceOptions { CopilotHome = app, ClaudeHome = app, CodexHome = app });
+        var monitor = new UsageMonitor([new PendingUsage(probe.Task)], sessions,
+            new UsageOptions { CopilotHome = app, ClaudeHome = app, CodexHome = app }, clock);
+        Task? drain = null;
+        int pipeDown = 0, replacements = 0;
+        var old = new DrainingProcesses(pid => pid is 4242 or 77 && Volatile.Read(ref drain) is not { IsCompleted: true }, clock,
+            () => RestartFakeHost(ref replacements, ref pipeDown));
+        var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
+        if (markerDisappears) { m.ReadRecoveryMarker = path => { File.Delete(path); return File.ReadAllText(path); }; }
+        using var launcherFiles = new AgentBridge.HostLauncher.LauncherFiles(m.Layout.ProfileFolder, _ => { });
+        Assert.True(launcherFiles.HoldRecord(77, Make.T0.UtcDateTime));
+        if (logonTask) { m.SetStartAtSignIn(true); }
+        tasks.StillRunningWhile = () => old.IsRunning(77);
+        tasks.OnRun = () => RestartFakeHost(ref replacements, ref pipeDown);
+        host.StopsWhenAsked(_ =>
+        {
+            Volatile.Write(ref drain, monitor.DisposeAsync().AsTask());
+            Volatile.Write(ref pipeDown, 1);
+        });
+        host.Start();
+        var applied = false;
+        try
+        {
+            var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true)).WaitAsync(TimeSpan.FromSeconds(15));
+            var returnedAt = clock.GetUtcNow();
+            clock.Advance(TimeSpan.FromSeconds(90));
+            Assert.NotNull(drain);
+            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.True(await m.IsRunningAsync(), "an answering replacement must follow the old host's delayed clean exit");
+            Assert.Equal(4343, host.Status.ProcessId);
+            Assert.IsType<HostBusyException>(error);
+            Assert.False(applied);
+            Assert.Equal(1, replacements);
+            Assert.Empty(tasks.Ignored);
+            Assert.Equal(0, old.Killed);
+            Assert.False(probe.Task.IsCompleted);
+            Assert.True(returnedAt - Make.T0 >= TimeSpan.FromSeconds(90));
+        }
+        finally
+        {
+            probe.TrySetResult();
+            if (drain is not null) { await drain; }
+            else { await monitor.DisposeAsync(); }
+        }
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, false, true, true)]
+    public async Task Update_recovery_tracks_the_original_process_and_yields_to_a_later_Stop(bool startKnown, bool reusePid, bool stuck = false, bool retryQuit = false)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        TaskCompletionSource waiting = Signal(), recovered = Signal(), retryQueued = Signal(), retryRelease = Signal();
+        int pipeDown = 0, reused = 0, departed = 0, replacements = 0;
+        Task? exiting = null;
+        var old = new DrainingProcesses(pid =>
+        {
+            if (pid != 4242 || Volatile.Read(ref departed) == 1) { return false; }
+            if (clock.GetUtcNow() - Make.T0 >= TimeSpan.FromSeconds(25)) { waiting.TrySetResult(); }
+            return true;
+        }, clock, () => RestartFakeHost(ref replacements, ref pipeDown, recovered),
+            _ => startKnown ? Make.T0.AddSeconds(Volatile.Read(ref reused)) : null, waiting.Task);
+        var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
+        host.StopsWhenAsked(_ => Volatile.Write(ref pipeDown, 1));
+        host.Start();
+        var applied = false;
+        var update = m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true);
+        try
+        {
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(update.IsCompleted);
+            if (reusePid) { Volatile.Write(ref reused, 1); }
+            else if (!stuck) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            else { clock.Advance(m.RecoveryReportTimeout); }
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            if (stuck)
+            {
+                Assert.IsType<InvalidOperationException>(error);
+                Assert.Equal(0, replacements);
+                Assert.True(File.Exists(StopMarker));
+                Assert.False(m.UpdateUnderWay);
+                if (retryQuit)
+                {
+                    m.StopQueued = () => { retryQueued.TrySetResult(); retryRelease.Task.GetAwaiter().GetResult(); };
+                    var retry = m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: true);
+                    await retryQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    var quitLog = new List<string>();
+                    exiting = Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add));
+                    await Wait.UntilAsync(() => !m.UpdateUnderWay && m.CheckInstallationFilesAsync(null, new(clock)).IsCanceled, "Quit to cancel the retry's waits");
+                    retryRelease.TrySetResult();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retry.WaitAsync(TimeSpan.FromSeconds(5)));
+                    Volatile.Write(ref departed, 1);
+                    await exiting;
+                    Assert.True(await m.IsRunningAsync(), "Quit must recover this retry, not await an older canceled restart");
+                    Assert.Empty(quitLog);
+                }
+                Volatile.Write(ref departed, 1);
+                await recovered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            if (reusePid) { Assert.IsType<HostBusyException>(error); }
+            if (!stuck && !reusePid)
+            {
+                Assert.Contains("a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message);
+                Assert.True(File.Exists(StopMarker));
+            }
+            Assert.Equal(stuck || reusePid, await m.IsRunningAsync());
+            Assert.Equal(stuck || reusePid ? 4343 : 4242, host.Status.ProcessId);
+            Assert.Equal(stuck || reusePid ? 1 : 0, replacements);
+            Assert.False(applied);
+            Assert.Equal(0, old.Killed);
+        }
+        finally
+        {
+            m.StopQueued = null;
+            retryRelease.TrySetResult();
+            await (exiting ?? m.StopAsync()).WaitAsync(TimeSpan.FromSeconds(5));
+            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(true, true, true, false)]
+    [InlineData(false, true, true, true)]
+    [InlineData(false, true, true, false, true)]
+    [InlineData(true, false, false, false, false, true)]
+    public async Task Update_recovery_preserves_a_later_Stop(bool logonTask, bool oldDeparts, bool beforeRecovery, bool quitting, bool lostReply = false, bool foregroundExpired = false)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        TaskCompletionSource waiting = Signal(), release = Signal();
+        int pipeDown = 0, departed = 0, replacements = 0;
+        var old = new DrainingProcesses(pid =>
+        {
+            if (pid != 4242 || Volatile.Read(ref departed) == 1 || beforeRecovery && Volatile.Read(ref pipeDown) == 1) { return false; }
+            if (clock.GetUtcNow() - Make.T0 >= TimeSpan.FromSeconds(25)) { waiting.TrySetResult(); }
+            return true;
+        }, clock, () => RestartFakeHost(ref replacements, ref pipeDown), pauseClock: waiting.Task);
+        var m = RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
+        if (beforeRecovery && !lostReply) { m.ReadRecoveryMarker = path => { File.Delete(path); return File.ReadAllText(path); }; }
+        var other = beforeRecovery && !lostReply ? m : RecoveryManager(old, clock, () => Volatile.Read(ref pipeDown) == 1);
+        if (logonTask) { m.SetStartAtSignIn(true); }
+        tasks.OnRun = () => RestartFakeHost(ref replacements, ref pipeDown);
+        host.StopsWhenAsked(_ => Volatile.Write(ref pipeDown, 1));
+        string? overlappedMarker = null;
+        if (lostReply)
+        {
+            host.OnAsync(HostOps.Stop, async _ =>
+            {
+                Volatile.Write(ref pipeDown, 1);
+                await other.StopAsync();
+                overlappedMarker = File.ReadAllText(StopMarker);
+                await host.StopAsync();
+                return new { stopping = true };
+            });
+        }
+        host.Start();
+        var applied = false;
+        var checks = 0;
+        var update = m.StopAndApplyAsync(() => { }, () => applied = true, _ =>
+        {
+            if (beforeRecovery && Interlocked.Increment(ref checks) == 2)
+            {
+                waiting.TrySetResult();
+                release.Task.GetAwaiter().GetResult();
+                return "a process holds the installation files";
+            }
+            return null;
+        }, waitForFiles: false, abandonUsageProbes: true);
+        try
+        {
+            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(update.IsCompleted);
+            if (foregroundExpired)
+            {
+                clock.Advance(m.RecoveryReportTimeout);
+                await Assert.ThrowsAsync<InvalidOperationException>(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            if (!lostReply) { await other.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            var laterMarker = lostReply ? Assert.IsType<string>(overlappedMarker) : File.ReadAllText(StopMarker);
+            if (oldDeparts) { Volatile.Write(ref departed, 1); }
+            var quitLog = new List<string>();
+            if (quitting) { await Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add)); }
+            release.TrySetResult();
+
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Assert.True(File.Exists(StopMarker), "recovery must preserve the later Stop");
+            Assert.Equal(laterMarker, File.ReadAllText(StopMarker));
+            if (quitting) { Assert.Single(quitLog); }
+            else { Assert.Contains(foregroundExpired ? "recovery is still waiting" : "a stop was asked for", Assert.IsType<InvalidOperationException>(error).Message); }
+            Assert.Equal(0, replacements);
+            Assert.Empty(tasks.Ran);
+            Assert.False(applied);
+            Assert.Equal(0, old.Killed);
+        }
+        finally
+        {
+            release.TrySetResult();
+            Volatile.Write(ref departed, 1);
+            if (!quitting) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Failed_update_recovery_leaves_an_answering_host_alone_when_it_refused_the_stop()
+    {
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException("a delivery is active"));
+        host.Start();
+
+        var error = await Assert.ThrowsAsync<HostRefusedException>(() =>
+            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true));
+
+        Assert.Contains("a delivery is active", error.Message);
+        Assert.True(await manager.IsRunningAsync());
+        Assert.False(File.Exists(StopMarker));
+        Assert.Empty(processes.Started);
+        Assert.Empty(processes.Killed);
+        Assert.Empty(tasks.Ran);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Update_recovery_does_not_wait_for_a_refusing_replacement_after_the_first_host_accepted_its_stop()
+    {
+        await using var replacement = new FakeHost();
+        replacement.Status = replacement.Status with { ProcessId = 4343 };
+        replacement.On(HostOps.Stop, _ => throw new InvalidOperationException("a delivery is active"));
+        replacement.Start();
+        var clock = new FakeTimeProvider(Make.T0);
+        int oldStopped = 0, useReplacement = 0, starts = 0;
+        var old = new DrainingProcesses(pid => pid == 4343 || pid == 4242 && Volatile.Read(ref oldStopped) == 0,
+            clock, () => Interlocked.Increment(ref starts));
+        var m = RecoveryManager(old, clock, () => false, () => Volatile.Read(ref useReplacement) == 1 ? replacement.Endpoint : host.Endpoint);
+        m.SetStartAtSignIn(true);
+        tasks.StillRunningWhile = () =>
+        {
+            if (Volatile.Read(ref oldStopped) == 1) { Volatile.Write(ref useReplacement, 1); }
+            return true;
+        };
+        host.StopsWhenAsked(_ => Volatile.Write(ref oldStopped, 1));
+        host.Start();
+        var applied = false;
+        var update = m.StopAndApplyAsync(() => { }, () => applied = true, abandonUsageProbes: true);
+        try
+        {
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            Assert.Contains("a delivery is active", Assert.IsType<HostRefusedException>(error).Message);
+            Assert.Single(host.Sent(HostOps.Stop));
+            Assert.Single(replacement.Sent(HostOps.Stop));
+            Assert.True(await m.IsRunningAsync());
+            Assert.False(m.UpdateUnderWay);
+            Assert.False(applied);
+            Assert.Equal(0, starts);
+            Assert.Equal(0, old.Killed);
+            Assert.Empty(tasks.Ended);
+        }
+        finally
+        {
+            if (!update.IsCompleted) { await Record.ExceptionAsync(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5))); }
+            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
     }
 
     [Fact]
@@ -461,13 +860,24 @@ public sealed class HostManagerTests : IAsyncLifetime
         // on the app's write still open, which only this tells apart from a clean pass.
         var launcherLog = new List<string>();
         using var launcherFiles = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, launcherLog.Add);
+        var markerWritten = Signal();
+        var m = new HostManager(manager.Layout, tasks, processes, _ => throw new IOException("not listening"),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Log = line => { if (line.Contains("written without its lock", StringComparison.Ordinal)) { markerWritten.TrySetResult(); } },
+        };
+        Hermetic(m);
         Task? stop = null;
         BetweenReadAndDelete(launcherFiles, () =>
         {
-            stop = Task.Run(() => manager.StopAsync());
-            // Until the Stop has written its marker, or for a second: one that waits for the
-            // launcher to finish is still waiting then.
-            SpinWait.SpinUntil(() => File.GetLastWriteTimeUtc(StopMarker) >= startedUtc, TimeSpan.FromSeconds(1));
+            using var competing = HostLauncherContract.LockStopMarker(manager.Layout.ProfileFolder, TimeSpan.Zero);
+            Assert.Null(competing);
+            stop = Task.Run(() => m.StopAsync());
+            // The fallback log follows the write: let the launcher delete that new marker,
+            // then the stop must restore it after acquiring the released lock.
+            markerWritten.Task.WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
+            Assert.True(File.Exists(StopMarker));
+            File.SetLastWriteTimeUtc(StopMarker, startedUtc.AddMinutes(1));
         });
 
         launcherFiles.ClearStoppedBefore(startedUtc);
@@ -544,7 +954,7 @@ public sealed class HostManagerTests : IAsyncLifetime
         manager.SetStartAtSignIn(true);
         var stopped = false;
         var started = false;
-        host.On(HostOps.Stop, d => { stopped = true; _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.StopsWhenAsked(_ => stopped = true);
         // The launcher's run lasts until its host ends; the host it was starting opens its pipe the
         // next time anyone looks, and does whether or not the stop waited for it.
         tasks.StillRunningWhile = () =>
@@ -566,7 +976,7 @@ public sealed class HostManagerTests : IAsyncLifetime
     public async Task A_host_is_asked_to_stop_only_once_the_stop_marker_is_there_so_a_crash_while_stopping_is_not_restarted()
     {
         var markedFirst = false;
-        host.On(HostOps.Stop, d => { markedFirst = File.Exists(StopMarker); _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.StopsWhenAsked(_ => markedFirst = File.Exists(StopMarker));
         host.Start();
 
         await manager.StopAsync();
@@ -646,53 +1056,98 @@ public sealed class HostManagerTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task A_stop_given_up_on_a_usage_probe_still_finishing_leaves_no_stop_marker_so_a_crash_is_still_restarted()
     {
-        var quick = new HostManager(manager.Layout, tasks, processes,
-            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        {
-            StartTimeout = TimeSpan.FromSeconds(5),
-            StopTimeout = TimeSpan.FromSeconds(1),
-            Poll = TimeSpan.FromMilliseconds(50),
-            ProbeWait = TimeSpan.FromMilliseconds(300),
-            ProbePoll = TimeSpan.FromMilliseconds(50),
-            PackageHosts = () => [],
-        };
+        var clock = new FakeTimeProvider(Make.T0);
+        var quick = QuickProbes(probeWait: TimeSpan.FromMilliseconds(300), clock: clock);
         Hermetic(quick);
         quick.SetStartAtSignIn(true);
-        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
+        host.On(HostOps.ProbeHold, _ => { clock.Advance(quick.ProbeWait); return Finishing; });
         host.Start();
 
-        await Assert.ThrowsAsync<HostBusyException>(() => quick.StopAsync());
+        await Assert.ThrowsAsync<HostBusyException>(() => Within(quick.StopAsync(), TimeSpan.FromSeconds(30)));
 
         Assert.False(File.Exists(StopMarker));
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.True(await quick.IsRunningAsync());
     }
 
-    HostManager QuickProbes(TimeSpan? probeWait = null, TimeSpan? callTimeout = null) => new(manager.Layout, tasks, processes,
-        ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+    HostManager QuickProbes(TimeSpan? probeWait = null, TimeSpan? callTimeout = null, FakeTimeProvider? clock = null, TimeProvider? callClock = null, TimeSpan? probePoll = null) => new(manager.Layout, tasks, processes,
+        async ct =>
+        {
+            var ch = await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(5), ct);
+            if (callClock is not null)
+            {
+                typeof(LocalChannel).GetProperty("Time", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                    .SetValue(ch, callClock);
+            }
+            return ch;
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
     {
         StartTimeout = TimeSpan.FromSeconds(5),
         StopTimeout = TimeSpan.FromSeconds(1),
         Poll = TimeSpan.FromMilliseconds(50),
         ProbeWait = probeWait ?? TimeSpan.FromSeconds(5),
-        ProbePoll = TimeSpan.FromMilliseconds(50),
+        ProbePoll = probePoll ?? TimeSpan.FromMilliseconds(50),
         ProbeCallTimeout = callTimeout ?? TimeSpan.FromSeconds(10),
         PackageHosts = () => [],
+        Time = clock ?? new FakeTimeProvider(Make.T0),
     };
 
     static ProbeHoldResult Finishing => new(true, "Codex's app-server is still finishing");
+    static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    sealed class ProbeGate
+    {
+        public readonly TaskCompletionSource Waiting = Signal();
+        readonly TaskCompletionSource done = Signal();
+        int calls;
+        public async Task<object?> Answer()
+        {
+            if (Interlocked.Increment(ref calls) == 1) { return Finishing; }
+            Waiting.TrySetResult();
+            // Held until Finish, which every test using it calls in its finally: a wall-clock 30 s
+            // here could have the host answer the held probe with an error on a slow runner,
+            // racing the tests' own 30 s bounds.
+            await done.Task;
+            return new ProbeHoldResult(false, null);
+        }
+        public void Finish() => done.TrySetResult();
+    }
+
+    // Task.WaitAsync arms no timeout for a reply already in, as the first hold's quick answer often
+    // was on a slow runner, so waiting for a second timer to be made waited 30 s for one that never
+    // came (main red, windows 4/4). Nor is a timer not yet let go a call still out: the wait is
+    // completed before its timer is disposed. So a call is out while the wait its timer guards,
+    // which Task.WaitAsync hands the timer as its state, has not completed.
+    sealed class ProbeCallClock(TimeSpan timeout) : FakeTimeProvider(Make.T0)
+    {
+        readonly List<Task> calls = [];
+        TaskCompletionSource? armed;
+        // Once the hold that never answers is in, the one before it has returned, so a call out is it.
+        public Task CallOutArmed()
+        {
+            lock (calls) { return calls.Exists(c => !c.IsCompleted) ? Task.CompletedTask : (armed ??= Signal()).Task; }
+        }
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == timeout)
+            {
+                var call = state as Task ?? throw new InvalidOperationException("Task.WaitAsync no longer hands its timer the wait it guards");
+                lock (calls) { calls.Add(call); armed?.TrySetResult(); }
+            }
+            return timer;
+        }
+    }
 
     // A stop that never comes back is a failure of its own, not a test that hangs.
     static async Task<T> Within<T>(Task<T> work, TimeSpan limit)
     {
-        Assert.Same(work, await Task.WhenAny(work, Task.Delay(limit)));
-        return await work;
+        return await work.WaitAsync(limit);
     }
 
     static async Task Within(Task work, TimeSpan limit)
     {
-        Assert.Same(work, await Task.WhenAny(work, Task.Delay(limit)));
-        await work;
+        await work.WaitAsync(limit);
     }
 
     [Fact]
@@ -700,18 +1155,22 @@ public sealed class HostManagerTests : IAsyncLifetime
     public async Task A_settings_stop_waiting_on_a_usage_probe_is_given_up_when_the_app_quits_and_leaves_no_marker()
     {
         var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5));
-        var waiting = new TaskCompletionSource();
-        host.On(HostOps.ProbeHold, _ => { waiting.TrySetResult(); return Finishing; });
+        var probe = new ProbeGate();
+        host.OnAsync(HostOps.ProbeHold, _ => probe.Answer());
         host.Start();
 
         var stop = m.StopAsync();
-        await waiting.Task;
-        m.Quit(TimeSpan.FromSeconds(1), _ => { });
+        try
+        {
+            await probe.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            m.Quit(TimeSpan.FromSeconds(1), _ => { });
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Within(stop, TimeSpan.FromSeconds(10)));
-        Assert.False(File.Exists(StopMarker));
-        Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.True(await m.IsRunningAsync());
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Within(stop, TimeSpan.FromSeconds(10)));
+            Assert.False(File.Exists(StopMarker));
+            Assert.Empty(host.Sent(HostOps.Stop));
+            Assert.True(await m.IsRunningAsync());
+        }
+        finally { probe.Finish(); }
     }
 
     [Fact]
@@ -720,15 +1179,26 @@ public sealed class HostManagerTests : IAsyncLifetime
     {
         // The first host stops at once; its launcher (the logon task) starts another, which is
         // still finishing a usage probe. The caller (Velopack's hook) allows 300 ms, not ProbeWait.
-        var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5));
+        var clock = new FakeTimeProvider(Make.T0);
+        var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5), clock: clock);
         m.SetStartAtSignIn(true);
         var stopped = 0;
-        host.On(HostOps.ProbeHold, _ => Volatile.Read(ref stopped) > 0 ? Finishing : new ProbeHoldResult(false, null));
-        host.On(HostOps.Stop, d => { Interlocked.Increment(ref stopped); _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            if (Volatile.Read(ref stopped) == 0) { return new ProbeHoldResult(false, null); }
+            clock.Advance(TimeSpan.FromMilliseconds(300));
+            return Finishing;
+        });
+        var hostStopped = Signal();
+        host.StopsWhenAsked(_ => { }, () =>
+        {
+            Interlocked.Increment(ref stopped);
+            hostStopped.TrySetResult();
+        });
         var restarted = false;
         tasks.StillRunningWhile = () =>
         {
-            if (Volatile.Read(ref stopped) > 0 && !restarted) { restarted = true; host.Start(); }
+            if (hostStopped.Task.IsCompletedSuccessfully && !restarted) { restarted = true; host.Start(); }
             return true;
         };
         host.Start();
@@ -747,28 +1217,36 @@ public sealed class HostManagerTests : IAsyncLifetime
         var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5));
         m.SetStartAtSignIn(true);
         var stopped = 0;
-        var waiting = new TaskCompletionSource();
-        host.On(HostOps.ProbeHold, _ =>
+        var probe = new ProbeGate();
+        host.OnAsync(HostOps.ProbeHold, _ =>
         {
-            if (Volatile.Read(ref stopped) == 0) { return new ProbeHoldResult(false, null); }
-            waiting.TrySetResult();
-            return Finishing;
+            return Volatile.Read(ref stopped) == 0
+                ? Task.FromResult<object?>(new ProbeHoldResult(false, null)) : probe.Answer();
         });
-        host.On(HostOps.Stop, d => { Interlocked.Increment(ref stopped); _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        var hostStopped = Signal();
+        host.StopsWhenAsked(_ => { }, () =>
+        {
+            Interlocked.Increment(ref stopped);
+            hostStopped.TrySetResult();
+        });
         var restarted = false;
         tasks.StillRunningWhile = () =>
         {
-            if (Volatile.Read(ref stopped) > 0 && !restarted) { restarted = true; host.Start(); }
+            if (hostStopped.Task.IsCompletedSuccessfully && !restarted) { restarted = true; host.Start(); }
             return true;
         };
         host.Start();
 
         var stop = m.StopAsync();
-        await Within(waiting.Task, TimeSpan.FromSeconds(30));
-        m.Quit(TimeSpan.FromSeconds(1), _ => { });
+        try
+        {
+            await Within(probe.Waiting.Task, TimeSpan.FromSeconds(30));
+            m.Quit(TimeSpan.FromSeconds(1), _ => { });
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Within(stop, TimeSpan.FromSeconds(10)));
-        Assert.Single(host.Sent(HostOps.Stop));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Within(stop, TimeSpan.FromSeconds(10)));
+            Assert.Single(host.Sent(HostOps.Stop));
+        }
+        finally { probe.Finish(); }
     }
 
     [Theory]
@@ -832,18 +1310,29 @@ public sealed class HostManagerTests : IAsyncLifetime
     public async Task Two_stops_waiting_on_the_same_usage_probe_both_end_with_the_host_stopped_and_the_marker_kept()
     {
         var m = QuickProbes();
-        var asked = 0;
-        host.On(HostOps.ProbeHold, _ => Interlocked.Increment(ref asked) > 6 ? new ProbeHoldResult(false, null) : Finishing);
-        host.On(HostOps.Stop, d => { _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        var probe = new ProbeGate();
+        host.OnAsync(HostOps.ProbeHold, _ => probe.Answer());
+        host.StopsWhenAsked();
         host.Start();
 
         var first = m.StopAsync();
-        var second = m.StopAsync();
-        await Within(Task.WhenAll(first, second), TimeSpan.FromSeconds(30));
+        try
+        {
+            await probe.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            var secondQueued = Signal();
+            m.StopQueued = () => secondQueued.TrySetResult();
+            var second = m.StopAsync();
+            await secondQueued.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.False(File.Exists(StopMarker));
+            Assert.Empty(host.Sent(HostOps.Stop));
+            probe.Finish();
+            await Within(Task.WhenAll(first, second), TimeSpan.FromSeconds(30));
 
-        Assert.True(File.Exists(StopMarker));
-        Assert.Single(host.Sent(HostOps.Stop));
-        Assert.False(await m.IsRunningAsync());
+            Assert.True(File.Exists(StopMarker));
+            Assert.Single(host.Sent(HostOps.Stop));
+            Assert.False(await m.IsRunningAsync());
+        }
+        finally { probe.Finish(); }
     }
 
     [Theory]
@@ -854,34 +1343,29 @@ public sealed class HostManagerTests : IAsyncLifetime
     [InlineData(true)]
     public async Task A_host_that_stops_answering_while_a_stop_waits_for_its_usage_probe_is_said_to_be_running_not_ended(bool pipeGone)
     {
-        // A 5-minute ProbeWait cannot elapse before the 500 ms call times out, whatever the runner.
-        var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5), callTimeout: TimeSpan.FromMilliseconds(500));
+        var timeout = TimeSpan.FromMilliseconds(500);
+        var clock = new ProbeCallClock(timeout);
+        // No wall-clock pause between the two holds: the second is asked as soon as the first answers.
+        var m = QuickProbes(probeWait: TimeSpan.FromMinutes(5), callTimeout: timeout, callClock: clock, probePoll: TimeSpan.Zero);
         processes.Alive.Add(4242);
-        var asked = 0;
-        // Held until the test ends rather than for a fixed time: on a loaded runner the call's
-        // timer can fire late, after a fixed sleep had already let the answer through, and the
-        // stop then went on asking until its wait ran out ("nothing was stopped: ... after 5 s").
-        using var release = new ManualResetEventSlim();
-        host.On(HostOps.ProbeHold, d =>
-        {
-            if (Interlocked.Increment(ref asked) == 2)
-            {
-                if (pipeGone) { _ = Task.Run(host.StopAsync); }
-                else { release.Wait(TimeSpan.FromSeconds(60)); }
-            }
-            return Finishing;
-        });
+        var probe = new ProbeGate();
+        host.OnAsync(HostOps.ProbeHold, _ => probe.Answer());
         host.Start();
 
+        var stop = m.StopAsync();
         try
         {
-            var e = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync());
+            await probe.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await clock.CallOutArmed().WaitAsync(TimeSpan.FromSeconds(30));
+            if (pipeGone) { await Within(host.StopAsync(), TimeSpan.FromSeconds(30)); }
+            else { clock.Advance(timeout); }
+            var e = await Assert.ThrowsAsync<HostBusyException>(() => Within(stop, TimeSpan.FromSeconds(30)));
 
             Assert.StartsWith("the host could not say whether a usage probe it started is still finishing, so nothing was stopped", e.Message, StringComparison.Ordinal);
             Assert.False(File.Exists(StopMarker));
             Assert.Empty(host.Sent(HostOps.Stop));
         }
-        finally { release.Set(); }
+        finally { probe.Finish(); }
     }
 
     [Fact]
@@ -889,21 +1373,24 @@ public sealed class HostManagerTests : IAsyncLifetime
     public async Task No_stop_marker_is_there_while_a_stop_waits_for_the_hosts_usage_probe_only_once_it_is_done()
     {
         var m = QuickProbes();
-        var asked = 0;
-        var markedWhileBusy = false;
-        host.On(HostOps.ProbeHold, _ =>
-        {
-            markedWhileBusy |= File.Exists(StopMarker);
-            return ++asked < 4 ? new ProbeHoldResult(true, "Codex's app-server is still finishing") : new ProbeHoldResult(false, null);
-        });
+        var probe = new ProbeGate();
+        host.OnAsync(HostOps.ProbeHold, _ => probe.Answer());
         var markedAtStop = false;
-        host.On(HostOps.Stop, d => { markedAtStop = File.Exists(StopMarker); _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.StopsWhenAsked(_ => markedAtStop = File.Exists(StopMarker));
         host.Start();
 
-        await m.StopAsync();
+        var stop = m.StopAsync();
+        try
+        {
+            await probe.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.False(File.Exists(StopMarker));
+            Assert.Empty(host.Sent(HostOps.Stop));
+            probe.Finish();
+            await Within(stop, TimeSpan.FromSeconds(30));
 
-        Assert.False(markedWhileBusy);
-        Assert.True(markedAtStop);
+            Assert.True(markedAtStop);
+        }
+        finally { probe.Finish(); }
     }
 
     [Fact]
@@ -914,9 +1401,9 @@ public sealed class HostManagerTests : IAsyncLifetime
         m.SetStartAtSignIn(true);
         var asked = 0;
         var markedAtCrash = false;
-        host.On(HostOps.ProbeHold, d =>
+        host.OnAsync(HostOps.ProbeHold, async d =>
         {
-            if (++asked == 2) { markedAtCrash = File.Exists(StopMarker); _ = Task.Run(host.StopAsync); }
+            if (++asked == 2) { markedAtCrash = File.Exists(StopMarker); await host.StopAsync(); }
             return new ProbeHoldResult(true, "Codex's app-server is still finishing");
         });
         host.Start();
@@ -937,7 +1424,7 @@ public sealed class HostManagerTests : IAsyncLifetime
     public async Task Starting_after_a_stop_clears_the_stop_marker_and_the_host_runs()
     {
         manager.SetStartAtSignIn(true);
-        host.On(HostOps.Stop, d => { _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.StopsWhenAsked();
         host.Start();
         tasks.OnRun = () => host.Start();
 
@@ -972,6 +1459,210 @@ public sealed class HostManagerTests : IAsyncLifetime
 
         Assert.Contains("its logon task's last run had not ended", failed.Message);
         Assert.Empty(tasks.Ran);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_task_run_that_never_ends_names_the_launcher_and_task_state(bool recordedProcesses)
+    {
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var m = new HostManager(manager.Layout, tasks, processes, _ => throw new IOException("not listening"),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StartTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => recordedProcesses ? [4242] : [],
+        };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+        tasks.StillRunningLooks = int.MaxValue;
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
+        if (recordedProcesses)
+        {
+            Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+            processes.Others.Add((77, Make.T0.UtcTicks));
+            processes.Alive.UnionWith([4242, 77]);
+        }
+
+        var failed = await Assert.ThrowsAsync<TimeoutException>(() => m.StartAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("its logon task's last run had not ended after 2 s", failed.Message);
+        Assert.Contains(recordedProcesses ? "host pid 4242 alive True" : "host pid unknown alive unknown", failed.Message);
+        Assert.Contains(recordedProcesses ? "launcher pid 77 alive True" : "launcher pid unknown alive unknown", failed.Message);
+        Assert.Contains("task running True", failed.Message);
+        Assert.Matches(@"elapsed wait [1-9]\d*(?:\.\d+)? s", failed.Message);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Empty(tasks.Ran);
+        Assert.Empty(tasks.Ended);
+        Assert.Empty(processes.Started);
+        Assert.Empty(processes.Killed);
+    }
+
+    sealed class UnreadableTaskState(ILogonTasks inner, Exception failure) : ILogonTasks
+    {
+        public bool Exists(string name) => inner.Exists(name);
+        public void Register(string name, string xml) => inner.Register(name, xml);
+        public void Delete(string name) => inner.Delete(name);
+        public void Run(string name) => inner.Run(name);
+        public bool IsRunning(string name) => throw failure;
+        public void Stop(string name) => inner.Stop(name);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true, null)]
+    [InlineData(false, null)]
+    [InlineData(true, nameof(InvalidOperationException))]
+    [InlineData(true, nameof(System.Runtime.InteropServices.COMException))]
+    [InlineData(true, nameof(InvalidCastException))]
+    [InlineData(true, nameof(MissingMethodException))]
+    public async Task A_host_that_will_not_exit_names_the_launcher_and_task_state_in_the_busy_error(bool pipeOpen, string? taskFailure)
+    {
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var stopping = false;
+        Exception? inspectionError = taskFailure switch
+        {
+            nameof(InvalidOperationException) => new InvalidOperationException("private scheduler detail"),
+            nameof(System.Runtime.InteropServices.COMException) => new System.Runtime.InteropServices.COMException("private RPC detail"),
+            nameof(InvalidCastException) => new InvalidCastException("private scheduler cast detail"),
+            nameof(MissingMethodException) => new MissingMethodException("private scheduler member detail"),
+            _ => null,
+        };
+        var m = new HostManager(manager.Layout, inspectionError is null ? tasks : new UnreadableTaskState(tasks, inspectionError), processes, ct =>
+        {
+            if (stopping && !pipeOpen) { throw new IOException("pipe closed"); }
+            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+        tasks.StillRunningLooks = int.MaxValue;
+        using var record = new AgentBridge.HostLauncher.LauncherFiles(manager.Layout.ProfileFolder, _ => { });
+        Assert.True(record.HoldRecord(77, Make.T0.UtcDateTime));
+        processes.Others.Add((77, Make.T0.UtcTicks));
+        processes.Alive.UnionWith([4242, 77]);
+        host.On(HostOps.Stop, _ => { stopping = true; return new { stopping = true }; });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.StartsWith("the host (pid 4242) did not exit after stopping", failed.Message, StringComparison.Ordinal);
+        Assert.Contains("host pid 4242 alive True", failed.Message);
+        Assert.Contains("launcher pid 77 alive True", failed.Message);
+        Assert.Contains(taskFailure is null ? "task running True" : $"task running unknown ({taskFailure})", failed.Message);
+        Assert.DoesNotContain("private", failed.Message, StringComparison.Ordinal);
+        Assert.Matches(@"elapsed wait [1-9]\d*(?:\.\d+)? s", failed.Message);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(tasks.Ended);
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(unchecked((int)0x800706BA), false)]
+    [InlineData(unchecked((int)0x80070005), false)]
+    [InlineData(unchecked((int)0x800706BA), true)]
+    public async Task A_task_scheduler_lookup_failure_is_unknown_in_the_busy_error(int error, bool stateFailure)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var folder = stateFailure ? new ObservedTaskFolder(stateError: error) : new ObservedTaskFolder(lookupError: error);
+        var scheduler = new WindowsLogonTasks(folder);
+        var m = new HostManager(manager.Layout, scheduler, processes,
+            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        processes.Alive.Add(4242);
+        host.On(HostOps.Stop, _ => new { stopping = true });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("task running unknown (COMException)", failed.Message);
+        Assert.DoesNotContain("private", failed.Message, StringComparison.Ordinal);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+        if (!stateFailure)
+        {
+            Assert.False(scheduler.Exists(m.TaskName));
+            Assert.False(scheduler.IsRunning(m.TaskName));
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unknown_scheduler_state_is_unknown_in_the_busy_error_without_changing_lifecycle_checks()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };
+        var logged = new List<string>();
+        var scheduler = new WindowsLogonTasks(new ObservedTaskFolder(state: 0));
+        var m = new HostManager(manager.Layout, scheduler, processes,
+            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            Time = clock, StopTimeout = TimeSpan.FromSeconds(2), Poll = TimeSpan.FromMilliseconds(1),
+            Log = logged.Add, PackageHosts = () => [],
+        };
+        Hermetic(m);
+        processes.Alive.Add(4242);
+        host.On(HostOps.Stop, _ => new { stopping = true });
+        host.Start();
+
+        var failed = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync().WaitAsync(TimeSpan.FromSeconds(30)));
+
+        Assert.Contains("task running unknown (InvalidOperationException)", failed.Message);
+        Assert.Equal(failed.Message, Assert.Single(logged));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+        Assert.True(File.Exists(StopMarker));
+        Assert.False(scheduler.IsRunning(m.TaskName));
+        Assert.True(scheduler.Exists(m.TaskName));
+    }
+
+    public sealed class ObservedTaskFolder(int? lookupError = null, int state = 4, int? stateError = null)
+    {
+        public ObservedTask GetTask(string name) => lookupError is { } error
+            ? throw new System.Runtime.InteropServices.COMException("private scheduler lookup detail", error)
+            : new ObservedTask(state, stateError);
+    }
+
+    public sealed class ObservedTask(int state, int? error)
+    {
+        public int State => error is { } failure
+            ? throw new System.Runtime.InteropServices.COMException("private scheduler state detail", failure)
+            : state;
+    }
+
+    [Theory]
+    [InlineData(unchecked((int)0x80070002), 4, false)]
+    [InlineData(null, 3, false)]
+    [InlineData(null, 4, true)]
+    public void Task_diagnostics_distinguish_a_missing_or_ready_task_from_a_running_task(int? error, int state, bool running)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        ILogonTasks scheduler = new WindowsLogonTasks(new ObservedTaskFolder(error, state));
+
+        Assert.Equal(running, scheduler.ObserveRunning("test"));
+        Assert.Equal(running, scheduler.IsRunning("test"));
+        Assert.Equal(error is null, scheduler.Exists("test"));
     }
 
     [Fact]
@@ -1345,11 +2036,10 @@ public sealed class HostManagerTests : IAsyncLifetime
     // cannot cancel and only its stop marker tells of.
     [InlineData(false, false)]
     [InlineData(true, false)]
-    // A runner so slow that the Stop comes after the Start's 2 s on the wall clock: the Start's deadline is on the clock the test
-    // freezes, so it still gives way to the Stop, and says so, rather than timing out (#3434).
+    // A pipe look held until Stop, instead of a guessed delay on a slow runner (#3434).
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task A_stop_while_starting_waits_on_a_launcher_an_earlier_run_of_the_app_started_is_not_undone_by_a_fresh_launcher(bool fromElsewhere, bool slowRunner)
+    public async Task A_stop_while_starting_waits_on_a_launcher_an_earlier_run_of_the_app_started_is_not_undone_by_a_fresh_launcher(bool fromElsewhere, bool heldLook)
     {
         // Frozen, as in the update tests: the Start's 2 s and the Stop's 1 s are about the Stop reaching the launcher, not about the
         // runner's speed.
@@ -1360,9 +2050,15 @@ public sealed class HostManagerTests : IAsyncLifetime
         // (#478 review: a fresh launcher started then cleared the marker as older than itself, and
         // started the host after Stop had said it was stopped).
         var looks = 0;
-        HostManager Manager() => new(manager.Layout, tasks, processes, _ =>
+        var waiting = Signal();
+        var resume = Signal();
+        HostManager Manager() => new(manager.Layout, tasks, processes, async ct =>
         {
-            Interlocked.Increment(ref looks);
+            if (Interlocked.Increment(ref looks) == 3)
+            {
+                waiting.TrySetResult();
+                if (heldLook) { await resume.Task.WaitAsync(ct); }
+            }
             lock (processes) { if (File.Exists(StopMarker)) { processes.Alive.Remove(77); } }
             throw new IOException("not listening");
         }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
@@ -1390,9 +2086,9 @@ public sealed class HostManagerTests : IAsyncLifetime
 
         // Asked for first, as at launch, and waiting on that launcher before the Stop.
         var start = m.StartAsync();
-        await Wait.UntilAsync(() => Volatile.Read(ref looks) >= 3, "Start to wait on the launcher", TimeSpan.FromSeconds(30));
-        if (slowRunner) { await Task.Delay(TimeSpan.FromSeconds(2.5)); }
-        await (fromElsewhere ? Manager() : m).StopAsync();
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        try { await (fromElsewhere ? Manager() : m).StopAsync().WaitAsync(TimeSpan.FromSeconds(30)); }
+        finally { resume.TrySetResult(); }
         Volatile.Write(ref stopped, true);
 
         var ended = await Record.ExceptionAsync(() => start.WaitAsync(TimeSpan.FromSeconds(10)));
@@ -1483,17 +2179,19 @@ public sealed class HostManagerTests : IAsyncLifetime
         var launcherStartedUtc = DateTime.MinValue;
         processes.OnStart = () =>
         {
+            using var competing = HostLauncherContract.LockStopMarker(manager.Layout.ProfileFolder, TimeSpan.Zero);
+            Assert.Null(competing);
+            var stopAttempted = Signal();
+            launcherStartedUtc = Make.T0.UtcDateTime;
             otherStop = Task.Run(() =>
             {
+                stopAttempted.TrySetResult();
                 using var held = HostLauncherContract.LockStopMarker(manager.Layout.ProfileFolder, TimeSpan.FromSeconds(10));
+                Assert.NotNull(held);
                 File.WriteAllText(StopMarker, "");
+                File.SetLastWriteTimeUtc(StopMarker, Make.T0.AddMinutes(1).UtcDateTime);
             });
-            otherStop.Wait(TimeSpan.FromMilliseconds(300));
-            // A file's time is the clock's last tick (about 16 ms) but DateTime.UtcNow is precise,
-            // so the launcher's start is put well clear of a marker written either side of it.
-            Thread.Sleep(50);
-            launcherStartedUtc = DateTime.UtcNow;
-            Thread.Sleep(50);
+            stopAttempted.Task.WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
         };
 
         await Record.ExceptionAsync(() => m.StartAsync());
@@ -1587,7 +2285,7 @@ public sealed class HostManagerTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task Stopping_a_host_that_goes_kills_nothing()
     {
-        host.On(HostOps.Stop, d => { _ = Task.Run(host.StopAsync); return new { stopping = true }; });
+        host.StopsWhenAsked();
         host.Start();
 
         await manager.StopAsync();

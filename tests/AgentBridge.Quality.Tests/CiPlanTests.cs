@@ -641,10 +641,11 @@ public class CiPlanTests
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var workflow = (YamlDotNet.RepresentationModel.YamlMappingNode)stream.Documents[0].RootNode;
         var jobs = (YamlDotNet.RepresentationModel.YamlMappingNode)workflow["jobs"];
-        var gate = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["quality-gate"];
-        var needs = (YamlDotNet.RepresentationModel.YamlSequenceNode)gate["needs"];
+        var needs = new[] { "quality-gate", "app-gate" }
+            .SelectMany(id => ((YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs[id])["needs"])
+                .Children.Select(n => n.ToString())).Distinct();
         Assert.Equal(new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
-            "app-installer", "light" }.Order(), needs.Children.Select(n => n.ToString()).Order());
+            "app-installer", "light" }.Order(), needs.Order());
         var installer = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["app-installer"];
         var installerNeeds = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(installer["needs"]);
         Assert.Equal(new[] { "plan", "app" },

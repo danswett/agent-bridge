@@ -16,6 +16,20 @@ public sealed partial class FleetPublisherTests
     readonly FakeTimeProvider time = new(DateTimeOffset.UtcNow);
     readonly Source source = new();
     readonly List<JsonElement> sent = [];
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true), InlineData(true, true)]
+    public async Task Lane_errors_are_closed_and_negotiated_not_idle(bool admitted, bool fieldObservedAt)
+    {
+        source.Sessions = [NewSession(1) with { Status = SessionStatus.Errored,
+            QueueDeferral = new("composerNotEmpty", time.GetUtcNow(), time.GetUtcNow(), 0, false) { LaneError = "foreign-draft" } }];
+        var publication = new FleetPublication(source, "machine", share: true, time: time);
+        await publication.PollAsync(Put, relaySupportsLaneErrors: admitted, relaySupportsFieldObservedAt: fieldObservedAt);
+        var item = Published(sent[^1])[0];
+        Assert.Equal(admitted ? "errored" : "waiting", item.GetProperty("state").GetString());
+        Assert.Equal(admitted, item.TryGetProperty("error", out var error));
+        Assert.Equal(fieldObservedAt, RosterFieldObservedAt.Read(item) is not null);
+        if (admitted) { Assert.True(LaneErrors.Valid(error)); Assert.NotNull(SessionEvidence.Read(item)); }
+        Assert.False(LaneErrors.Valid(JsonSerializer.SerializeToElement(new { kind = "not-responding", code = "lane-parked", reason = "prompt text" })));
+    }
     [Theory]
     [InlineData(0, 16384)]
     [InlineData(65536, 65536)]
@@ -94,10 +108,17 @@ public sealed partial class FleetPublisherTests
         Assert.Empty(Assert.Single(sent).GetProperty("sessions").EnumerateArray());
         Assert.Equal("sharing-off", off.Status.Result);
         var on = new FleetPublication(source, "machine", share: true, time: time);
-        Assert.False(await on.PollAsync(Put));
-        Assert.Equal("discovery-held", on.Status.Result);
-        source.Held = null;
         Assert.True(await on.PollAsync(Put));
+        Assert.Equal("discovery-held", on.Status.Result);
+        Assert.Empty(sent[^1].GetProperty("sessions").EnumerateArray());
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        source.BeforeSnapshot = () => source.Held = null;
+        Assert.True(await on.PollAsync(Put, force: true));
+        Assert.Equal("discovery-held", on.Status.Result);
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        source.BeforeSnapshot = null;
+        Assert.True(await on.PollAsync(Put));
+        Assert.Equal("published", on.Status.Result);
         Assert.Equal(source.Sessions.Count, sent[^1].GetProperty("sessions").GetArrayLength());
     }
 
@@ -335,7 +356,8 @@ public sealed partial class FleetPublisherTests
         source.Sessions.RemoveAt(0);
         time.Advance(TimeSpan.FromMilliseconds(500));
         source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Copilot]);
-        Assert.False(await publisher.PublishAsync(Put));
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
         source.Held = null;
         await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync((_, _) => throw new IOException("put failed")));
         Assert.True(await publisher.PublishAsync(Put));
@@ -358,8 +380,10 @@ public sealed partial class FleetPublisherTests
         source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Copilot]);
         source.Sessions.Clear();
         time.Advance(TimeSpan.FromSeconds(20));
-        Assert.False(await publisher.PublishAsync(Put));
-        Assert.Single(sent);
+        Assert.True(await publisher.PublishAsync(Put));
+        Assert.Empty(sent[^1].GetProperty("sessions").EnumerateArray());
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.False(sent[^1].TryGetProperty("total", out _));
         Assert.True(await publisher.PublishAsync(Put, share: false));
         Assert.Empty(sent[^1].GetProperty("sessions").EnumerateArray());
         Assert.False(sent[^1].GetProperty("truncated").GetBoolean());
@@ -394,6 +418,35 @@ public sealed partial class FleetPublisherTests
         var expired = Assert.Single(await new Roster(registry).ReadAsync(default));
         Assert.False(expired.Online);
         Assert.Empty(expired.Sessions);
+    }
+
+    [Fact]
+    public async Task A_hold_on_one_agent_keeps_the_heartbeat_health_and_healthy_rows_and_marks_the_record_partial()
+    {
+        var registry = new SessionRegistry(time);
+        var claude = NewSession(4) with { Agent = AgentKind.Claude };
+        source.Sessions.Add(claude);
+        source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Claude]);
+        var publisher = new FleetPublisher(source, "machine", time: time, health: at => new MachineHealth(new HealthObservation("1.2.3", at), null));
+        async Task Relay(JsonElement record, CancellationToken ct)
+        {
+            await Put(record, ct);
+            Assert.Null(registry.Put("account", "machine", record));
+        }
+        Assert.True(await publisher.PublishAsync(Relay, relaySupportsHealth: true));
+        time.Advance(TimeSpan.FromSeconds(61));
+        source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working, StatusSince = time.GetUtcNow() };
+        Assert.True(await publisher.PublishAsync(Relay, relaySupportsHealth: true));
+        var machine = Assert.Single(await new Roster(registry).ReadAsync(default));
+        Assert.True(machine.Online);
+        Assert.True(machine.Truncated);
+        Assert.Equal(3, machine.Sessions.Count);
+        var record = sent[^1];
+        Assert.True(record.GetProperty("truncated").GetBoolean());
+        Assert.False(record.TryGetProperty("total", out _));
+        Assert.Equal("1.2.3", record.GetProperty("health").GetProperty("hostVersion").GetProperty("value").GetString());
+        Assert.DoesNotContain(Published(record), s => s.GetProperty("node").GetString() == HaContract.NodeId(claude.Id));
+        Assert.Equal("working", Published(record)[0].GetProperty("state").GetString());
     }
 
     [Fact, Trait("Category", "Network")]

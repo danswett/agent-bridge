@@ -8,6 +8,10 @@ namespace AgentBridge.Protocol;
 public static class RegistryStreamProtocol
 {
     public const string RelayCapability = "registryStreamV1";
+    public const string MetadataCapability = "rosterMetadataV1";
+    // The relay admits signed page sets (page/pages) and shows a machine's set only whole, at one revision.
+    public const string PagesCapability = "registryPagesV1";
+    public const string DisplayRoleCapability = "rosterMetadataDisplayRoleV1";
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;
     public const int MaxFrameBytes = 128 * 1024;

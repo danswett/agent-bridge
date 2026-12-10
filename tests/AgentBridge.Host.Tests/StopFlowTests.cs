@@ -59,7 +59,7 @@ public sealed class StopFlowTests : IAsyncLifetime
             CodexRegistrationRoots = o.CodexRegistrationRoots,
             UseFileSystemWatcher = false,
             CoalesceInterval = TimeSpan.Zero,
-        }, f.Processes, TimeProvider.System);
+        }, f.Processes, new FakeTimeProvider(Fixture.T0));
         await source.RefreshAsync();
         relay = await TestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
@@ -918,6 +918,7 @@ public sealed class StopFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_working_session_takes_a_second_press_with_the_token_the_first_returned_and_the_first_press_does_nothing()
     {
+        source.QueueDeferral = _ => new("composer-unverified", f.Time.GetUtcNow(), f.Time.GetUtcNow(), 0, true) { LaneError = "composer-unverified" };
         await WorkingAsync();
         var ch = await OpenAsync();
 
@@ -926,7 +927,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(("confirm", "this session is still working; the confirmation lapses in 10 s", 10), (first.Outcome_, first.Reason, first.Seconds));
         Assert.Matches("^[A-Za-z0-9_-]{22}$", first.Confirm);
         Assert.Empty(injector.Plans);
-        Assert.Equal(SessionStatus.Working, source.Get(Id)!.Status);
+        Assert.Equal((SessionStatus.Errored, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
 
         // A second press without the token is another first press.
         Assert.Equal("confirm", (await StopAsync(ch)).Outcome_);
@@ -1005,6 +1006,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         await HostWait.UntilAsync(() => injector.Plans.Count == 1, "the reply to start typing", Patience);
         var stopping = StopAsync(ch);
         await HostWait.UntilAsync(() => Volatile.Read(ref control.Opens) == 2, "the stop to wait for the typing turn", Patience);
+        source.QueueDeferral = _ => new("composer-unverified", f.Time.GetUtcNow(), f.Time.GetUtcNow(), 0, true) { LaneError = "composer-unverified" };
         await WorkingAsync();
         release.SetResult();
 
@@ -1012,7 +1014,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(("confirm", "the session is no longer idle; this session is still working; the confirmation lapses in 10 s"), Pair(result));
         Assert.DoesNotContain(injector.Plans, p => p.Pid == Pid);
         Assert.Empty(control.Terminated);
-        Assert.Equal(SessionStatus.Working, source.Get(Id)!.Status);
+        Assert.Equal((SessionStatus.Errored, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
         // And its token is good for the second press.
         Assert.Equal("ended", (await StopAsync(ch, result.Confirm)).Outcome_);
     }

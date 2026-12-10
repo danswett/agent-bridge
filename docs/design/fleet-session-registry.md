@@ -1,5 +1,9 @@
 # Fleet session registry and name lookup
 
+**Pending split implementation:** Registry recovery, incremental reduction and
+authoritative exact-ID lookup changes below are staged from
+[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
+
 Status: design note (slice 3a of the Home Assistant retirement epic, #1396);
 partially implemented, as recorded below.
 Revised after Engineering and Trust review (PR #1422). Feeds #1400 (roster fields), #1412 (agent
@@ -31,6 +35,15 @@ Design update, November 12, 2026 (Pacific), #2360: Engineering approved
 This is documentation only, not an implementation or deployment claim. The four follow-on
 workstreams below do not enable routing; #1776 remains the independent verification gate.
 
+Windows App enrollment, #2519 / S-N1 Part B: local person cards now offer an
+explicit public fleet label in Details, with the relay disclosure before Save.
+The draft starts blank, never from session content. The existing `session.rename`
+result supplies the visible duplicate warning only after success; missing or
+unrecognized status from an older host is explicitly unknown. Remote, read-only,
+unknown-agent and stale cards cannot save. No routing or caller authority changes.
+Host CLI completion is separate; the PWA half remains follow-up and requires its
+own approved enrollment authority, not a new remote rename path here.
+
 Source baseline for #2360: `d51108263f399fa1dc4bf81d38b30cf31ff2232e`.
 Runtime evidence follows; the PR #1422 plan is historical, not shipped reader/client behavior.
 
@@ -38,12 +51,15 @@ Host implementation, November 16, 2026 (Pacific), #2518 / S-N2a:
 `FleetPublisher` uses only discovery's `ISessionSource.ProcessOf` binding for optional
 `startedAt`, floors to UTC whole seconds and omits unknown starts. A host restart
 re-observes the still-live process; a replacement process supplies its own start.
-The completed signed record is byte-fitted within 16 KiB, retaining recent state
+The publisher fits entries before signing, reserving 105 bytes for the P-256
+signature field (at most 96 base64url characters plus 9 JSON bytes). It signs the
+final bounded record once and checks its serialized size against the connection's
+negotiated record budget (16 KiB for a legacy relay), retaining recent state
 changes and marking omissions with `truncated`/`total`. S-N2b's strict relay
 allow-list/total semantics and S-N2c's vectors must precede deployment of this
 publisher. This slice changes neither verification nor selection.
 
-Own-account messaging exception (owner, Nov 20, 2026, 21:22 PT): [AP5-lite](../protocol/agent-lite.md) local `fleet.find`/`fleet.list` uses fresh present-host rows marked `trust: "own-account"` while messaging is on, even without a verified roster. `found.session.trust` and list-row `trust` authorize messaging routing only, never launches, stop, phone approval or remote manage. Off or kill refuses routing as `off`; presence and registry must stay bound to one current connection snapshot whose account still matches the host's current identity account, or the read refuses `notSameAccount`. The actual send still requires own account and matching channel key. Statements below forbidding unsigned routing describe the roster-governed path and future replacement selection, not this temporary exception.
+Own-account messaging exception (owner, Nov 20, 2026, 21:22 PT): [AP5-lite](../protocol/agent-lite.md) local `fleet.find`/`fleet.list` uses fresh present-host rows marked `trust: "own-account"` while messaging is on, even without a verified roster. `found.session.trust` and list-row `trust` authorize messaging routing only, never launches, stop, phone approval or remote manage. Off or kill refuses routing as `off`; presence and registry must stay bound to one current connection snapshot whose account still matches the host's current identity account, or the read refuses `notSameAccount`, naming both accounts by their last four characters and the `agent-bridge whoami`/`agent-bridge sign-in` fix. A reconnect to the same account is read once more, wholly from the new connection; no connection, or a second reconnect, refuses `notConnected`, except a second reconnect for another account, which refuses `notSameAccount` (#5897). The actual send still requires own account and matching channel key. Statements below forbidding unsigned routing describe the roster-governed path and future replacement selection, not this temporary exception.
 
 Reader core, slice RC (#2462, part of #1776): `FleetRegistryReader` (`src/AgentBridge.Host/Fleet/FleetRegistryReader.cs`)
 holds registry state from `registry-get` replies and `registry-changed` frames (order rule, 60 s `at` rule, purge on
@@ -97,8 +113,10 @@ an unsigned record is only a display hint, like presence is today: clients may s
 it labelled "unverified"; outside the own-account messaging exception, name lookup never returns "found"
 or routes a message from it. When #1776's signing and trusted readers land, a forged
 or altered record is rejected. Even then the relay can still read the list, hold it back, or show
-a copy up to 60 seconds old. The list is kept in relay memory only: never in the stored roster,
-never in logs, never in metrics.
+a copy up to 60 seconds old. The list is held in relay memory; Azure backends also
+checkpoint it in a separate registry blob, not the machine roster. Recovered rows
+remain stale until host confirmation and retain their original receipt deadline
+across restarts. Session payloads never enter logs or metrics.
 
 **Names are not trusted text.** Enrollment is person-only, but a same-user process can tamper
 with host state; caller classification is a safety rail, not proof of identity. A name is
@@ -179,7 +197,9 @@ All members are required unless noted.
   allow-list before its publisher. Optional `sessionRole` (`one-shot` or `lead`, #4745, [roster.md](../protocol/roster.md))
   is allowed too, only toward a relay that advertises `rosterSessionRole`. Optional `displayRole`
   (`lead`, `builder`, `reviewer`, `helper`) is separately negotiated with `rosterDisplayRole`;
-  see [roster.md](../protocol/roster.md). These additions do not allow arbitrary fields. No `cwd`,
+  see [roster.md](../protocol/roster.md). A1 evidence (`attention`, `openAsks`, `observedAt`) is separately
+  negotiated with `rosterEvidence`, from existing host state only (see "Host-side evidence producer").
+  Accepted optional evidence shapes do not authorize the declined composer capture. These additions do not allow arbitrary fields. No `cwd`,
   `repository`, `branch`, `model`, `question`, `title`, summaries, counts of tokens, or anything
   from a prompt or a folder.
 * **name** (optional). Present only when the session has a name that came from an allowed source
@@ -191,7 +211,9 @@ All members are required unless noted.
   starts at 1 in each epoch and rises by one per snapshot. Neither needs to be stored across a
   restart (see "Freshness and replay").
 * **truncated and total.** `truncated: true` when the host has more usable live session IDs than it may
-  publish; `total` is then the usable count. Invalid IDs are skipped and counted in host status.
+  publish, or discovery is held for an agent kind. Held rows are omitted; `total` is absent during
+  a hold because the usable count is unknown. Otherwise `total` is the usable count for count/byte
+  truncation. Invalid IDs are skipped and counted in host status.
   See "Size and paging".
 * **sig.** Optional in `v: 1`. Absent until #1776 implements registry signing; see "Signing".
 * **machine online.** Not in the host's record: the relay adds it from its own socket knowledge
@@ -229,7 +251,7 @@ socket (`RelayHub.cs:261-264`). So no frame may ever be built from "all machines
   open and the old record stays in place. (A frame above 65,561 bytes still closes the socket,
   as today, but a conforming host never builds one.)
 * **More than 64 usable sessions.** The host publishes the 64 with the most recent state change, sets
-  `truncated: true` and `total` to the usable count; planned byte fitting may publish fewer
+  `truncated: true` and, unless discovery is held, `total` to the usable count; planned byte fitting may publish fewer
   (59 in the estimate above), also marked truncated. Both fields are signed once signing exists. Nothing is
   silently dropped: see "Names and lookup" for how `fleet.find` reports an incomplete list.
   Hitting the cap is logged on the host as a count, never a name.
@@ -279,7 +301,7 @@ wired to `fleet.list`. Signature checks are still to come (#1776).
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,
   fixed 75 ms window that never slides. Observers drain during put I/O; in-flight changes recheck the newest
-  view with both discovery-held guards. Unchanged content heartbeats every 20 s; backoff survives reconnects
+  view; agents held before or after the snapshot are omitted and the record is marked truncated. Unchanged content heartbeats every 20 s; backoff survives reconnects
   and retries quiet sources. State is host-process memory; observers dispose on disconnect/cancel, with existing
   node-offline semantics. Timing starts at source observation, not filesystem discovery or live network latency.
 * The relay marks a machine's held session record offline when its host socket closes, and sets `online: false`
@@ -346,6 +368,56 @@ advertising `registryStreamV1` must be deployed before host activation. Without 
 `fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
 refuse with `unsupported`; there is no per-query registry-get fallback.
 
+## Incremental roster reducer (#6440)
+
+Phase 1 of [6308](https://github.com/danswett/agent-bridge/issues/6308), implementing
+[6440](https://github.com/danswett/agent-bridge/issues/6440). A
+registry or presence change used to parse every row, reserialize every frame and
+rebuild the machine index. The ENG290 baseline recorded in
+[6440](https://github.com/danswett/agent-bridge/issues/6440) is 599 ms mean
+(1,249 ms maximum) at 5,000 rows × 100 columns, not a p99 measurement.
+The staged publication design touches only the rows that changed:
+
+- **Per-row memo.** Refresh keeps the last `FleetMachine` per registry row with its
+  frame. A row whose frame bytes and presence fields (name, live, lastSeen) are
+  unchanged reuses that machine. Within a changed row, a session whose bytes match
+  the same index of the last parse keeps its `FleetSession`. If every session is
+  reused, the list instance is kept, so its cached `FleetSessionIndex` is too. The
+  memo is held under the cache lock. It is cleared when the relay or registry goes
+  away, and kept (still byte-checked) across a refused publication. Membership is
+  checked before the memo. Health is read lazily, so memoized rows stay current.
+- **No reserialize.** A registry row is read in place with a small header (machine,
+  name, online, lastSeen, stale) instead of `Frame()` re-encoding the record. Recovered
+  stale rows retain sessions but no live, messaging, launch or health authority. Presence-only
+  rows still use `Frame()`.
+- **Incremental machine index.** `FleetMachineIndex` takes the previous
+  publication's index. If the machine ids match in order and both old and new
+  session lists are immutable, only machines whose list reference changed are
+  re-indexed. Otherwise the index is rebuilt. Truncated online machines still join
+  every lookup, so the unknown-id refusal is unchanged.
+- **Cached live ids.** `FleetSessionIndex.LiveIds` is computed once per immutable
+  session list.
+
+Tests: `RosterReducerTests` (red-first p99 target, row/session reuse, presence and
+freshness) and an index-equivalence test in `FleetFindTests.Indexed`. The timing
+benchmark is skipped in ordinary local and CI runs. Only on an approved Azure
+performance worker dedicated to this measurement, set the process-only opt-in
+`AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK=1` and select
+`FullyQualifiedName~RosterReducerTests.A_single_field_update_at_5000_rows_and_100_columns_reads_back_under_100_ms_at_p99`
+with `dotnet test tests/AgentBridge.Host.Tests --filter <selector>`. Never set the
+opt-in globally, on an owner machine or on shared CI runners. Its non-parallel
+xunit collection prevents same-process contention, not contention from other
+processes. Deterministic reuse, presence, freshness and index-equivalence tests
+remain in the default suite.
+
+Separate historical measurements carried from [PR 6467](https://github.com/danswett/agent-bridge/pull/6467),
+not the ENG290 baseline above, not rerun or claimed as new consolidation-head performance evidence:
+
+| 5,000 × 100, one-field update | p50 | p95 | p99 | bytes/op |
+|---|---|---|---|---|
+| Before (VM6) | 258 ms | 344 ms | 352 ms | ~101 MB |
+| After (VM6) | 10 ms | 25 ms | 31 ms | 2.3 MB |
+
 ## Native local roster projection
 
 Preparatory slice for [4951](https://github.com/danswett/agent-bridge/issues/4951)
@@ -356,6 +428,14 @@ deadline and host-stop cancellation. A reader ignoring cancellation blocks
 further reads until it completes; its late result is never published.
 Each tick is one attempt, without immediate retries. This job can only replace
 an idempotent local projection; it is not a retry engine for uncertain effects.
+Missed minute slots are counted against the startup monotonic timestamp and
+audited in the host log on the next wake, without catching up skipped work.
+Delayed or coalesced timer notifications run at most once per minute slot;
+the accounting stays aligned to startup rather than drifting after a late wake.
+Slot attribution allows one second for timer-clock quantization, so a slightly
+early notification is not dropped or later reported as a missed wake.
+This is in-process scheduling evidence, not an off-host observer: it cannot
+report a stopped host or prove that a legacy task is safe to retire.
 
 The current host's account/membership-fenced registry supplies the rows, without
 network reads or PowerShell. A same-folder flushed temporary file atomically
@@ -483,7 +563,7 @@ resolved machine/node, never a node ID typed by a person.
 -> { "result": "notFound",   "fleetScope": "<account id>" }
 ```
 
-**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. Unknown, stale or offline IDs now produce a loud `refused:` reason naming the ID, not the legacy `notFound`/`offline` responses above. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. In the staged exact-ID contract, a fresh, complete trusted registry with no live match reports `notFound`, including an ended ID; missing/stale registry or uncertain session evidence refuses with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the protocol](../protocol/agent-operations.md#fleetfind) and its pending-implementation notice. Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 
 Every `session` and candidate holds typed fields only; **the session name is never echoed back**.
 Where a reply includes a machine object, session or candidate, it may also carry `machineName`
@@ -511,8 +591,9 @@ not today's roster-verified behavior. Own-account messaging uses the distinct tr
    the target machine/channel ([roster scale](roster-scale.md)).
 4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
    absence is unknown. A machine pin restricts this check too.
-5. Otherwise refuse the unknown, stale or offline ID explicitly; legacy `offline`/`notFound`
-   below are historical name-selector responses, not current ID lookup results.
+5. In the staged contract, otherwise return `notFound` only for authoritative absence
+   from a fresh, complete trusted registry; uncertain evidence refuses as above.
+   The legacy `offline` branch below remains a historical name-selector response.
 
 * **Name-only is not identity proof.** A verified same-account machine can claim another
   session's name while the original is offline. Removing the first pin does not solve
@@ -660,14 +741,15 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Item | Before | After | Mitigation |
 |---|---|---|---|
 | Machine names, last seen | Relay sees | Same | Unchanged |
-| Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not stored, not logged |
+| Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not logged; held in memory and, with the azure backend, in the registry snapshot blob (#6420; [at-rest controls #6406](https://github.com/danswett/agent-bridge/issues/6406)) |
 | Session state and since | Never | Relay sees | Coarse enum only |
 | Session role (`sessionRole`, #4745) | Never | Relay sees, only when recorded | `one-shot` or `lead`; absent means unknown |
 | Process startedAt (#2360, planned) | Never | Relay sees | Optional process time only; signed before ranking |
-| Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not stored, not logged |
+| Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not logged; held in memory and, with the azure backend, in the registry snapshot blob (#6420; [at-rest controls #6406](https://github.com/danswett/agent-bridge/issues/6406)) |
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |
+| Attention kind, open-ask count, observed time (owner decision A1) | Never | Relay sees, and agents with read scope through `fleet.list` | Closed shapes from existing state only; no question text, composer length or keyed hash; negotiated with `rosterEvidence` |
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
-| Storage | Machine blob, 30 s writes | Registry is **not** in the blob | Memory only; lost on relay restart, rebuilt from host heartbeats within 20 s |
+| Storage | Machine blob, 30 s writes | Registry is **not** in the machine blob | Memory, with an azure-backend snapshot blob a restarted relay rehydrates as stale rows until each host puts again ([roster.md](../protocol/roster.md#session-registry-each-machines-sessions), #6420) |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
 
 ## Per client change
@@ -715,7 +797,7 @@ need their own approval; the owner decides S7 after Quality attests the evidence
 
 Stuck-prompt evidence needs no new field here. `fleet.list` already returns `attention`, `openAsks`, `unsentLength`, `unsentHash`,
 `observedAt` and `lastReplyAt` ([agent-operations.md](../protocol/agent-operations.md)); the fleet tools' relay roster projection
-(`Get-FleetRoster`) now carries them, so the stuck-prompt shadow reads them with HA off. The read scope is unchanged and an `approval`
+(`Get-FleetRoster`) carries them when a host publishes them (A1 now produces `attention`, `openAsks` and `observedAt` toward a compatible relay; see "Host-side evidence producer"), so the stuck-prompt shadow can read them with HA off. The read scope is unchanged and an `approval`
 attention is passed through unmapped, so a reader refuses it rather than guessing.
 
 Issues to resize when this note is accepted: #1400 splits into 2a and 2b (both L/M, was one L);
@@ -802,11 +884,136 @@ Hosted failing-first red proof/output; no live changes; wrapper #605 separate. Q
 7. **Name-only lookup** (#2151, fleet #171/#433). Supersedes the first-machine-pin
    recommendation; a unique verified live name may be found within authenticated account scope.
 
+## Host-side evidence producer (owner decision: A1 + B1 + C0)
+
+**Status: owner decision recorded; the A1 producer is implemented.** `FleetPublisher` now produces `attention`, `openAsks` and `observedAt`
+only when the relay advertises `rosterEvidence`; see the current [wire contract](../protocol/roster.md#session-registry-each-machines-sessions).
+That is source evidence, not proof of deployment or live acceptance. The dated planning notes below retain the Nov 23 starting point and
+the declined alternative; they grant no new capture, planner, tap or runtime change.
+
+On Nov 23, 2026 (about 08:25 PT, relayed by the Engineering Lead) the owner chose, for
+the stuck-prompt evidence of slipgates-fleet [#1191](https://github.com/danswett/slipgates-fleet/pull/1191), **A1 + B1 + C0**:
+
+* **A1:** fields from state the host already holds only (Option A below: `attention`, `openAsks`, `observedAt`). No new capture.
+* **B1:** a host-derived notice: when the host sees a trust or sign-in wait, it raises the notice to the owner itself, through the notice
+  machinery it already has (a needs-you item or a push kind), under the owner's own device filters. No new agent operation and no new credential.
+* **C0:** no planner. Nothing plans or sends a tap; Claude permission prompts stay answer-at-machine.
+
+Option B below (A1b: the background composer read, the per-host HMAC key and a `lastReplyAt` source) was **not chosen**: nothing in this section
+authorizes new capture, and it stays only as the record of what was declined. Part of [#1396](https://github.com/danswett/agent-bridge/issues/1396);
+found by row 28 of the HA parity list. Further implementation follows the tests-first rule in separately scoped slices.
+
+**The gap at the Nov 23 decision.** The relay allow-list and `fleet.list` already accepted the optional evidence members (`SessionEvidence`: `stale`,
+`attention`, `openAsks`, `unsentLength`, `unsentHash`, `observedAt`, `lastReplyAt`, `provenance`, `senderVerified`, `owner`, `pr`,
+`finished`; [agent-operations.md](../protocol/agent-operations.md#fleetlist)). At that point `FleetPublisher` produced only `owner`, `pr` and
+`finished`, so the other members were absent and the stuck-prompt shadow read them as `missing-evidence`. A1 now fills only the three fields
+named above. Absent still means unknown, never defaulted. Evidence does not establish signing or trust: unsigned records remain forgeable
+by the relay, and a reader treats them as unverified (see "Signing"; `hostSign` is #1776). When records are signed and verified, the whole
+record, evidence included, is covered.
+
+### What the shadow needs (so that A can work)
+
+The shadow requires, on every row: `attention`, `openAsks` and `observedAt` no older than 60 s, and it treats `stale` as an unavailable
+session. Hence these rules, which apply to A and B:
+
+* **`observedAt` is part of A.** It is the time the host last evaluated the row's evidence (no new capture). Without it nothing passes.
+* **Heartbeat: the existing one.** `FleetPublisher` already republishes every 20 s even when nothing changed (`FleetPublisher.cs`, the
+  identical-content check). Each such republish must recompute `observedAt` (not reuse a cached value), so an unchanged, long-waiting prompt
+  stays inside the shadow's 60 s bound with no new heartbeat. `observedAt` stays out of the identical-content comparison, or every read
+  would make the content differ and defeat the 20 s suppression (a publish every 2 s).
+* **No `stale` from the host.** A host `stale` (the not-responding threshold) would make the shadow skip exactly the prompt that has waited
+  longest. The host does not publish `stale`; the reader's own derivation for an offline machine is unchanged.
+* **Attention vocabulary.** The host's pending question is a `QuestionKind` of `Form` or `Approval` (`Sessions.cs`); `permission` and `trust` are
+  not `QuestionKind` values, so each needs a stated mapping (below). The shadow accepts
+  `none`, `trust`, `permission`, `question` and `unknown` and refuses `approval` as invalid evidence. This note picks one resolution: the
+  shadow gains `approval` as an owner-tap kind (a small fleet change in its own repository); there is no lossy mapping of approval to
+  permission. Until that lands, an `approval` row is refused by the shadow, which is the safe direction.
+* **Trust and permission mappings are not inferred.** `FolderTrustAnswers` was the candidate source for trust, and an approval's nature
+  for permission. The current A1 producer maps forms and pending subagent asks to `question`, approvals and other attention waits to
+  `unknown`, and nothing pending to `none`. Any further mapping needs a reviewed source in existing host state. C0 forbids a planner or tap
+  regardless of whether a trust mapping is added.
+
+### Option A (= A1 in #1191): fields from state the host already holds (no new capture)
+
+| Field | Source | Notes |
+|---|---|---|
+| `attention {kind}` | existing pending question, subagent ask or attention state; forms and pending asks map to `question`, approvals and other waits to `unknown`, nothing pending to `none` | Trust and permission mappings need a reviewed source; never guessed. |
+| `openAsks` | a pending question's `Question.Waiting` count, at least 1; otherwise a `WaitingOn` subagent wait counts as 1, and no pending source counts as 0 | A current count, not history; no other subagent rollup. |
+| `observedAt` | the host's evaluation time for the row | Recomputed at each republish (the existing 20 s heartbeat); kept out of the identical-content check. |
+
+What Option A enables: observing pending asks without reading their text. The shadow's `owner-tap-needed` class also depends on its accepted
+attention vocabulary; an `unknown` kind does not prove a trust or approval wait. What A does not enable: composer cases (see B), a planner or
+a tap. Cost: about 100 bytes per session (about 60 without `observedAt`, which is the
+figure #1191 quotes); no new capture; no key; no screen read.
+
+**What A leaks.** To the relay, and to agents with read scope through `fleet.list`: that a session is waiting on the person, the kind of wait, the
+count of pending asks, and the time the host last looked. No question text, prompt, path or token.
+
+### Option B (= A1b in #1191): NOT CHOSEN. A plus a background composer read, a per-host HMAC key and a `lastReplyAt` source (new capture)
+
+Adds `unsentLength`, `unsentHash` and `provenance {source: host-observed, unsentHash}` (the two hashes must match); `observedAt` is
+already in A.
+
+* **New capture.** The host reads the composer text only during a send today (`ClaudeComposer`, `CodexComposer`, `CopilotInputBoxReader`). B
+  adds a background read per session, at most once per proposed 5 s and only while the session is waiting or idle, with the same read-only
+  screen read the send path uses (no focus change, no typing). The text never leaves the host: only its length and a keyed hash do.
+* **New key.** `unsentHash` is HMAC-SHA256 under a dedicated per-host key, created and kept by the host, never a plain SHA-256 and never the
+  answer-ledger key. Readers cannot compute or reverse it; equality across two observations shows "unchanged", nothing more.
+* **Key custody, rotation, theft.** Custody is an owner decision. Proposal: the key is created by the host, kept where only the host's own account
+  can read it, never sent to the relay, never logged; it rotates at each host restart, which costs one "changed" observation. A stolen key lets
+  whoever also holds the hashes (the relay, or an agent with read scope) guess short unsent text offline, so a theft means rotating the key and
+  treating recent hashes as exposed.
+* **What the read sees.** The screen read the send path uses (`ReadScreenAsync`) returns the whole screen and the composer is then found in it, so
+  a background read would see everything on screen (prompts, paths, output), in host memory. Only the composer-derived length and keyed hash may
+  leave that step: the rest is discarded at once, never stored, logged or published, and a test must show it. A suggested-prompt placeholder can
+  look like unsent text (`LiteDeliver.ComposerEmptyAsync` has to tell them apart for a send), so the background read applies the same rule or
+  it would report unsent input that the person never typed.
+* **What B leaks to the relay and to agents with read scope:** that a session has unsent text, its length, and whether it changed between
+  observations.
+* **Who may consume it.** `unsentHash` feeds the `unsent-composer` class, which the fleet's clear and replace actions (built, dormant) act on.
+  This proposal grants no consumer: those actions stay dormant until the owner enables them separately, and the only consumer named here is
+  the read-only shadow. Enabling a consumer that changes a composer is its own owner decision.
+* **Still not enough for the shadow.** The shadow also needs `lastReplyAt` for composer cases, and the host has no truthful source for it
+  yet (candidates: `Session.UpdatedAt` or the transcript's last reply, both unverified). B without a `lastReplyAt` source keeps composer
+  cases at `missing-evidence`. It needs its own small design step.
+
+### Never produced in either option (no source; absent, never inferred)
+
+`stale` (above), `senderVerified` (must not be inferred from the driver principal), `provenance.sendMarker`, and `lastReplyAt` until a source
+is agreed.
+
+### Limits that hold for both
+
+* **Size.** The Nov 23 budget was 16 KiB per record; the current producer uses the relay's negotiated record budget
+  ([roster.md](../protocol/roster.md)). A costs about 100 bytes (60 without `observedAt`) and B about 300 bytes (250 without) per session.
+  The existing truncation rule applies (drop the least recent, set `truncated`).
+* **Publishing.** The current producer suppresses identical content for less than 20 s and refreshes `observedAt` on each republish.
+  Call scheduling belongs to the connection owner; this decision introduces no new heartbeat or debounce.
+* **Read gate: unchanged.** `fleet.list` needs an agent credential with a completed `agent.hello` and `read` scope, returns only the
+  caller's own account, and is audited. The relay still refuses a record that carries prompt, question, path or token text.
+* **Older relays.** A relay without these members refuses the whole record. The implemented `rosterEvidence` capability gates A1 emission;
+  without it the host omits the three fields.
+* **Acceptance cases for the producer:** a host producer test per field (including omission toward an older relay), the heartbeat
+  (an unchanged attention row republishes within 20 s with a fresh `observedAt`, and `observedAt` alone never triggers a publish), the legacy
+  and negotiated byte budgets, and the relay round trip. B would additionally require a test that no composer text appears in the record,
+  log or metrics; it remains declined.
+
+### Decision (owner, Nov 23, 2026)
+
+1. **A1 only**: the host publishes `attention`, `openAsks` and `observedAt` from existing state, with the existing 20 s republish keeping
+   `observedAt` fresh. The trust mapping and the `approval` kind are confirmed in review when the build is planned.
+2. **B1**: the host raises the trust or sign-in notice itself. Text is built by the host and holds no session content.
+3. **C0**: no planner and no tap.
+4. **Declined:** A1b (composer read, HMAC key, `lastReplyAt`), and so the questions about its cadence, key custody and consumers do not arise.
+
+At the decision, the evidence capability flag and fleet-side acceptance of `approval` were implementation questions, not new owner choices.
+The former is now `rosterEvidence`; the current A1 producer emits no `approval` kind and never guesses a trust or permission mapping.
+
 ## What Trust should review
 
 * The allow-list and its pinning test (host and relay both), including that a prompt and a folder
   name can never become a name.
-* That the registry is memory-only and absent from the blob, logs and metrics.
+* That the registry is absent from the machine blob, logs and metrics (its own snapshot blob aside, #6420).
 * Same-account fan-out, host-only put, and refusal of cross-account requests.
 * The name rules, the "untrusted display text" marking, that `fleet.find`'s exact-ID branch never
   echoes a session name (display-role discovery exposes names only with `include: "content"`), and
@@ -824,3 +1031,14 @@ The messaging cut-over (#728), the audit log (#1401), script credentials (#1402,
 pairing of non-person clients (S6), roster v2 and `hostSign` (#1776) and the client protocol as a
 whole (#1406, `docs/design/client-protocol.md`). This note must fit that frame: the registry is a
 few ordinary frames and two ordinary ops, with the same auth for every caller.
+
+## Native roster projection lifecycle
+
+The [native local roster projection](#native-local-roster-projection) shares one
+scheduled loop across concurrent starts. Shutdown closes cycle admission, cancels
+the loop and waits for admitted cycle cleanup before releasing cancellation state;
+repeated shutdown calls share that completion. Starts and cycles after shutdown
+are logged as refused without creating another wake source or read.
+An uncooperative roster reader is still abandoned at the cancellable wait, not
+joined during shutdown or retried while pending. This does not activate the job
+or retire any installed task.

@@ -142,6 +142,15 @@ public sealed partial class LaunchFlowTests
         Assert.Contains("relaySupportsSessionRole: relay.Capabilities.Contains(SessionRoles.RelayCapability)", program);
     }
 
+    // Audit item 5: the host publishes its lane-stopped health, and only to a relay that validates it.
+    [Fact]
+    public void The_host_wires_lane_delivery_stops_into_health_only_for_a_relay_that_takes_them()
+    {
+        var program = RepositoryText("src", "AgentBridge.Host", "Program.cs");
+        Assert.Contains("LaneDelivery = laneComposition?.DeliveryStopped is { } stop ? new(stop.Reason, stop.Since, now) : null", program);
+        Assert.Contains("relaySupportsLaneDelivery: relay.Capabilities.Contains(MachineHealth.LaneDeliveryCapability)", program);
+    }
+
     [Fact]
     public void The_design_binds_a_listed_id_to_the_caller_condition_only() =>
         Assert.Contains("or the person lists the id explicitly, a listing that satisfies the caller condition only and overrides no other.",

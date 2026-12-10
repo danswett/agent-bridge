@@ -29,17 +29,44 @@ internal sealed class ReplyExpectations : IDisposable
     Dictionary<Guid, Entry> entries;
     bool disposed;
 
-    internal ReplyExpectations(string profileFolder, TimeProvider time)
+    // #6430: a reply wait is one agent turn; a marker still unanswered after a day is abandoned (its addressee ended, or the
+    // answer came on an unattributed path). Expiring it frees the bounded file; markers younger than this are never evicted.
+    internal static readonly TimeSpan DefaultTtl = TimeSpan.FromDays(1);
+    readonly TimeSpan ttl;
+    readonly int maxBytes;
+
+    internal ReplyExpectations(string profileFolder, TimeProvider time, TimeSpan? ttl = null, int maxBytes = MaxBytes)
     {
         this.time = time;
+        this.ttl = ttl ?? DefaultTtl;
+        this.maxBytes = Math.Min(maxBytes, MaxBytes);
         var folder = PrivateFolder.Ensure(Path.Combine(profileFolder, "reply-expectations"),
             "the reply marker folder", "no reply marker is accepted or cleared");
         path = Path.Combine(folder, "markers.json");
         var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
         ownership = new FileStream(path + ".lock", options);
-        try { entries = Read(); }
+        try
+        {
+            // The exclusive lock proves no other writer is mid-commit, so any temp file left here is from a crash.
+            foreach (var temp in Directory.EnumerateFiles(folder, "markers.json.*.tmp"))
+            {
+                var name = Path.GetFileName(temp);
+                var guid = name.Length == "markers.json.".Length + 32 + ".tmp".Length ? name["markers.json.".Length..^".tmp".Length] : "";
+                if (name.StartsWith("markers.json.", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.Ordinal) &&
+                    guid.All(char.IsAsciiHexDigitLower) && Guid.TryParseExact(guid, "N", out _)) { File.Delete(temp); }
+            }
+            entries = Read();
+            var live = Live();
+            if (live.Count != entries.Count) { Commit(live); }
+        }
         catch { ownership.Dispose(); throw; }
+    }
+
+    Dictionary<Guid, Entry> Live()
+    {
+        var now = time.GetUtcNow();
+        return entries.Where(e => now - e.Value.Marker.At < ttl).ToDictionary();
     }
 
     internal ReplyMarker Expect(string account, string sender, SessionProcess incarnation, string machine, string addressee)
@@ -49,7 +76,8 @@ internal sealed class ReplyExpectations : IDisposable
             Ready();
             var marker = new ReplyMarker(Guid.NewGuid(), account, sender, incarnation, machine, addressee, time.GetUtcNow());
             if (!Valid(marker)) { throw new ArgumentException("A reply marker requires complete account, session and process bindings."); }
-            var next = new Dictionary<Guid, Entry>(entries) { [marker.Correlation] = new(marker, []) };
+            var next = Live();
+            next[marker.Correlation] = new(marker, []);
             Commit(next);
             return marker;
         }
@@ -95,6 +123,21 @@ internal sealed class ReplyExpectations : IDisposable
             Ready();
             if (status != SessionStatus.Working || Match(correlation, evidence) is not { } entry ||
                 !entry.Delivered.Contains(evidence.Request)) { return false; }
+            var next = new Dictionary<Guid, Entry>(entries);
+            next.Remove(correlation);
+            Commit(next);
+            return true;
+        }
+    }
+
+    // A send proven not to have left withdraws its own fresh marker (S12b); once delivery evidence exists only Observe or a
+    // person stop clears it.
+    internal bool NotSent(Guid correlation)
+    {
+        lock (gate)
+        {
+            Ready();
+            if (!entries.TryGetValue(correlation, out var entry) || entry.Delivered.Length != 0) { return false; }
             var next = new Dictionary<Guid, Entry>(entries);
             next.Remove(correlation);
             Commit(next);
@@ -151,7 +194,7 @@ internal sealed class ReplyExpectations : IDisposable
     void Commit(Dictionary<Guid, Entry> next)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new Snapshot(1, [.. next.Values]), Json);
-        if (bytes.Length > MaxBytes) { throw new IOException("Reply marker state is full; existing markers are retained."); }
+        if (bytes.Length > maxBytes) { throw new IOException("Reply marker state is full; existing markers are retained."); }
         var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {

@@ -13,7 +13,7 @@ public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, strin
 public sealed record FleetStopReceipt(Guid Request, Guid Grant, long Generation, string Outcome, string? Reason,
     string? SessionId = null, GrantUsage? Usage = null, GrantCaps? Caps = null);
 
-public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
+public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, SessionService sessions, ISessionSource source, StopService stops,
     Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null)
 {
@@ -88,12 +88,15 @@ public sealed class FleetStopCommands(string folder, P256KeyPair key, Func<strin
             { input = null; return Refused("bad-argument"); }
             // No grant: the session is ended on the host's own launch record alone (#2741), by its exact id.
             var byRecord = input.Grant == Guid.Empty;
-            var subject = caller.Remote is { } remote ? RemoteSubject(remote) : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!);
+            var subject = caller.Remote is { } remote ? RemoteSubject(remote)
+                : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!, byRecord && HostSettings.RestrictionsOff(folder));
             if (caller.Remote is not null && byRecord) { return Refused("scope"); }
             string? Machine()
             {
                 var (settings, problem) = HostSettings.Load(folder);
                 if (problem is not null || settings.SectionProblems.Any() || caller.Credential is { } live && !credentials.IsLive(live)) { return "policy"; }
+                // The restrictions-off opening for a nested caller is rechecked at dispatch, so turning restrictions on refuses one already admitted.
+                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return "policy"; }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
             var (rows, complete) = GateAuditProjection.Load(folder);

@@ -7,6 +7,12 @@ the 21:40 amendment permits bounded lead succession, and the
 scopes it to stable seats within a role class. This document enables nothing.
 Runtime and UI wiring must land before the feature is described as available.
 
+The [dated owner record](../owner-decisions.md#dec-1-2026) retains the original
+decision and both successor-seat amendments. The
+[legacy grant retirement boundary](fleet-grants.md#retirement-when-role-permission-is-live)
+keeps per-process enforcement until replacement admission is live and tested;
+shared grants needed by other callers are not retired as a side effect.
+
 ## Machine-policy admission foundation (December 4 amendment)
 
 For the config-first cut, the receiving machine's default-off
@@ -35,6 +41,24 @@ needs the current digest, not the retired file. No new trust, key or ACL is adde
 This prerequisite supplies no accounting store or ingress. Role permission stays
 default-off; local, CLI and same-account remote activation remain gated on this
 rebind plus durable accounting, replay fencing and the existing dispatch gates.
+
+### Durable accounting core prerequisite
+
+`FleetRoleAccounting`, the first slice of [5586](https://github.com/danswett/agent-bridge/issues/5586), is an inert
+receiver-owned store under an exclusive file lock. Each flushed staged snapshot is committed by digest in launch
+history, whose head its first snapshot anchors, then promoted; restart recovers an audited staged update, refuses
+missing, changed or unanchored state, and the first-grant rebind keeps the digest. Accounting also refuses adopted
+(unproven) history, launch history without its head, any duplicate or gap in the combined gate sequence above the
+retained floor, and an append that leaves either stream unverified, so restoring one stream alone cannot refund a confirmed
+launch. A coordinated restore of the store, launch history and its head to an earlier commit is not detected (rows
+carry no gate sequence); binding commits to independently retained rollback evidence must land before activation. Pending and
+started launches hold live capacity, confirmed targets keep hourly spend after exit, and only proven no-start refunds
+both. Caller and payload bindings fence replay. Backwards time refuses; refusals record the clock at most once a minute
+and exact replays write nothing. Subjects are hashed. The 4096-request/4-MiB store keeps 256 bytes per pending launch
+for its transition and refuses when full rather than drop bindings; audited compaction with an ingress replay horizon,
+covering the 16-MiB launch history, must land before activation (resetting is not recovery). The trusted adapter must
+still add authorization, `GateLaunchAudit`, dispatch rechecks and exact no-start/exit evidence before any ingress; no
+flag, grant, key, ACL, seat or succession policy changes.
 
 ## Contract
 
@@ -114,6 +138,25 @@ A worker's depth or requested role alone never establishes coordinator authority
 Today's `RoleFor` still strips coordinator roles from agent launches, so actual
 depth-one successor inheritance remains unavailable until its separate slice.
 
+## Home Assistant fleet-route refusal
+
+The HA connector re-reads `agents.fleetRoleLaunch.enabled` for each launch, at
+admission and again just before dispatch, so a request queued behind discovery or
+another start cannot outlive a policy change. When
+enabled, it refuses explicit builder/reviewer roles, configured lead roles,
+known `sessionRole` markers and resumes with any retained fleet/role provenance
+(an ordinary resume never erases an earlier fleet marker),
+before either the audited launcher or its legacy no-audit fallback. The result
+is `refused`, code `ha-fleet-launch-disabled`, with a note directing the caller
+to the native route. Names, prompts and display-only roles are not identity.
+Unreadable or malformed policy refuses identifiable fleet requests with
+`ha-fleet-launch-policy-unavailable` and logs the policy problem. While either
+refusal applies, a resume whose fleet provenance cannot be read is refused with
+`ha-fleet-launch-provenance-unavailable`. Each note Home Assistant shows ends
+with its code. Valid disabled
+policy and non-fleet HA requests retain their existing launch behavior.
+This restriction grants no native authority and enables no native ingress.
+
 ## Fleet-wide state and succession
 
 One switch in the app or phone revokes launch, end and successor authority.
@@ -122,6 +165,25 @@ proof of fleet-wide revocation. The runtime cutover requires an authenticated
 account-scoped policy/version read at dispatch; an offline or stale read refuses.
 Policy writes must require person authority, not merely a same-account host key.
 Do not silently enable a fallback when policy storage is unavailable.
+
+### Account policy record and dispatch fence
+
+[5686](https://github.com/danswett/agent-bridge/issues/5686) adds `FleetRoleAccountPolicy`: the account,
+a positive version, the Chief class, the policy and its signer. An active rostered person device signs it under
+its own framing label, with the person-command signer checks (no host, probation, held or host-key-colliding
+signer, presence proof). `FleetRoleAuthorization.ReadAccount` refuses a missing, older than 30 seconds,
+future-confirmed, foreign-account, malformed or unsigned read, and any version below the highest this host run
+has verified. The fence binds that version to a digest of the authenticated signed body (not the signature).
+Conflicting bodies at the same version latch that version refused, including replays of either body;
+only a strictly higher verified version clears the conflict.
+`Dispatch` is the effect fence: it rereads after any queue and refuses a kill, a local or host
+off switch, or any version other than the admitted one, then audits `fleet.role.dispatch` with that version.
+It rechecks both the caller's lead class and a successor's target class against the current local/account
+role sets; removing only the target class locally also refuses an already queued successor.
+The future adapter must also reread the local policy and host switch after the queue at this fence;
+passing their admission snapshots to `Dispatch` is not a dispatch-time check.
+Still separate work: the relay-backed account store and its durable version mark, the app/phone setting,
+and the adapter that wires admission and dispatch. Nothing is activated or exposed to ingress.
 
 Successor requests name the predecessor's exact session and stable seat ID,
 matching its recorded class and seat. Chief-seat successors may be launched by
@@ -166,12 +228,35 @@ ordinary base-branch dependency explicitly. No builder arms or merges a PR.
 8. Cutover documentation: dated owner decision, superseded per-process grant
    guidance, protocol/UI/accounting limits and deployment ordering.
 
-A foundation landing does not retire enforcement. Per-process documentation is
-historical only once the replacement admission is wired and tested; until then
-the current host may still refuse a no-grant request. Never remove the old guard
-before the replacement gate is reachable from every affected ingress.
+A foundation landing does not retire enforcement. The per-process contract
+remains an implementation/compatibility reference until replacement admission
+is wired and tested; the current host may still refuse a no-grant request.
+Retirement applies only to the migrated native role path. Never remove an old
+guard before the replacement gate is reachable from every affected ingress,
+or remove a shared grant path that another caller still needs.
 
 ## Placement and verification
+
+### Batch-end fanout foundation
+
+[5585](https://github.com/danswett/agent-bridge/issues/5585) adds internal,
+transport-independent orchestration for the bounded batch described in
+[5511](https://github.com/danswett/agent-bridge/issues/5511). It snapshots 1-200
+distinct 16-hex session IDs with exact lowercase receiving device IDs, dispatches one
+subrequest per machine concurrently, and returns per-machine results plus
+per-session results in original request order. Each subrequest retains the batch
+request ID and its ordered session subset; durable replay belongs to the receiver.
+Offline or untrusted peers refuse only their subset. Lost, cancelled or malformed
+replies leave that subset unproved; no automatic retry or free-text peer error is
+returned. Receipts must bind the exact request, machine and complete session set.
+
+This foundation activates no CLI, pipe or relay ingress and grants no authority.
+The protocol contract in [5582](https://github.com/danswett/agent-bridge/issues/5582)
+and receiving-host gate in [5583](https://github.com/danswett/agent-bridge/issues/5583)
+remain prerequisites for integration. The future authenticated adapter must resolve
+the session-to-device mapping, bind the recorded caller into the signed own-peer
+transport and invoke the receiving machine's unchanged per-session stop gate.
+No sender-side policy judgment replaces receiver authorization or replay fencing.
 
 Receiver admission runs on every receiving host, not a designated VM. A departing
 receiver launches/ends nothing; durable reservations are not transferred or reset.
@@ -182,3 +267,43 @@ Unknown/unavailable records fail closed. No process credential is inherited.
 Use focused unit tests and fake clocks, launchers, process observations and channels.
 No live launches, test agent sessions, load tests, host configuration, deployment,
 credential repair or kill-switch changes are part of this assignment.
+
+## Receiving-host batch-end foundation
+
+[5583](https://github.com/danswett/agent-bridge/issues/5583) stages
+`FleetStopCommands.HandleBatchAsync`: 1-200 distinct session IDs, ordered results,
+and one existing single-end admission/dispatch gate per target. Busy, person/lead
+protected, unknown or unproved targets cannot authorize another target. A refusal
+does not abort the remaining sessions. Existing grant/launch-record authority,
+idle/process/provenance, exclusion, kill-switch and audit checks remain unchanged;
+this is not activation of the role-end admission described above.
+
+An anchored, attributed audit intent binds the request ID to the ordered payload, exact live
+caller credential and grant generation before dispatch. Single-end caller eligibility, grant
+validity/subject and the kill-switch gate reservation and every replay; grantless batches take
+canonical IDs only, and an ID and its short alias count as one duplicate target. Restart/retry
+returns recorded results, including refusals; a changed payload/principal refuses. Interrupted
+results stay `unproved` and never dispatch on retry; a result-write failure leaves later targets
+unproved and unstopped. Batch bindings never age out or archive; at 4096 batches or an unwritable
+audit, new work is refused rather than discarding replay evidence, pinning the audit prefix (an
+intentional storage tradeoff). Batch rows (any `action` letter case) without their agents head
+read as incomplete and are never adopted. First-grant rotation refuses a profile containing batch
+bindings until a separate authenticated batch-history rebind lands; it must not reset those IDs.
+
+The internal `FleetStopCommands.HandleBatchRequestAsync` adapter now uses the merged
+[5582 contract](https://github.com/danswett/agent-bridge/issues/5582) for target
+validation and closed per-session results. Its case-sensitive input is
+`{ version: 1, request, grant, sessions, target? }`, at most 16 KiB, with no unknown
+or duplicate fields. It validates before reserving, then uses the durable receiver
+above. Output contains the request, ordered protocol results and a separate nullable
+batch-refusal reason (including `caller` and `journal-full`); only per-session
+refusals have a reason in the protocol result. Uncertainty diagnostics remain in
+the durable audit, and replay uses the same projection without redispatch.
+
+The adapter remains internal and unwired: exposing the permanent journal to
+untrusted callers needs an admission/quota design, and the first-grant history
+rebind prerequisite above remains. This change adds no pipe operation or authority.
+[5584 CLI](https://github.com/danswett/agent-bridge/issues/5584) and
+[5585 remote routing](https://github.com/danswett/agent-bridge/issues/5585)
+remain separate integration work. No CLI flag, remote admission, role permission,
+configuration change or live-machine activation is included.

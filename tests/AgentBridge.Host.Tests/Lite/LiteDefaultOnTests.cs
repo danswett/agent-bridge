@@ -40,10 +40,12 @@ public sealed class LiteDefaultOnTests : IDisposable
         public async Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct) { Opened++; return Last = await reply(request, ct); }
     }
 
-    // A refusal made before the envelope is read names no request, so the sender cannot match it; what b said is the ack.
-    static async Task<(string, string?)> RefusedEarly(AgentLiteSender sender, Link link)
+    // An off refusal needs no verified request id; a newer kill epoch takes priority at the sender.
+    static async Task<(string, string?)> RefusedEarly(AgentLiteSender sender, Link link,
+        LiteKind kind = LiteKind.Refused, string code = LiteReceiver.Off)
     {
-        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.BadAck), Kinded(await Send(sender)));
+        Assert.Equal((kind, code), Kinded(await Send(sender)));
+        Assert.Equal("", link.Last!.Request);
         return (link.Last!.Status, link.Last.Code);
     }
 
@@ -102,7 +104,11 @@ public sealed class LiteDefaultOnTests : IDisposable
         if (kill) { new LiteKill(folder).Kill(); }
         else { Assert.Equal(0, Config(folder, "set", "agentMessaging.remote", "off")); }
         var (sender, link, deliver) = Pair();
-        Assert.Equal(("refused", LiteReceiver.Off), await RefusedEarly(sender, link));
+        Assert.Equal(("refused", LiteReceiver.Off), await RefusedEarly(sender, link,
+            kill ? LiteKind.Unconfirmed : LiteKind.Refused, kill ? AgentLiteSender.ModeSwitchedOff : LiteReceiver.Off));
+        Assert.Equal(!kill, new LiteKill(Folder("a")).On);
+        Assert.Equal(kill ? (LiteKind.Off, "off") : (LiteKind.Refused, LiteReceiver.Off), Kinded(await Send(sender)));
+        Assert.Equal(kill ? 1 : 2, link.Opened);
         Assert.Equal(0, deliver.Calls);
     }
 
@@ -183,7 +189,7 @@ public sealed class LiteDefaultOnTests : IDisposable
         Assert.Equal(0, link.Opened);
 
         var (unsigned, unsignedLink, deliver) = Pair(receiverAccount: "");
-        Assert.Equal(("refused", LiteReceiver.NotSameAccount), await RefusedEarly(unsigned, unsignedLink));
+        Assert.Equal(("refused", LiteReceiver.NotSameAccount), await RefusedEarly(unsigned, unsignedLink, LiteKind.Unconfirmed, AgentLiteSender.BadAck));
         Assert.Equal(0, deliver.Calls);
 
         var b = new LiteKill(Folder("b"));

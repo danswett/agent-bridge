@@ -40,6 +40,9 @@ public sealed record AgentPolicy
     // The role names that count as coordinators for resume (#4318), set only by the person; empty means resume is off.
     public IReadOnlyList<string> ResumeRoles { get; init; } = [];
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
+    // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
+    // The own-account boundary and the kill switches never depend on it. A bad value is "on".
+    public bool Restrictions { get; init; }
 
     // "prefix" or "none"; the design forces the prefix for cross-account, so prefix is the default.
     public string Label { get; init; } = "prefix";
@@ -58,6 +61,7 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Bool(p.Value, "agents.enabled", problems) }; break;
+                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "on", problems) == "on" }; break;
                 case "fleetRoleLaunch":
                     policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
                     break;
@@ -252,7 +256,7 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: the agents policy is off until this is fixed; agent.send and Home Assistant launches do not read it and carry on");
+        problems.Add("agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy");
         return (Off, problems);
     }
 

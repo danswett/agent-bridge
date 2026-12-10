@@ -33,6 +33,8 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
     readonly TimeSpan timeout;
     readonly IReadOnlyList<string> privateNames;
 
+    internal Func<byte[]> NewBundleId { get; init; } = () => RandomNumberGenerator.GetBytes(16);
+
     public FeedbackBundleSource(IFeedbackSources sources, Func<DateTimeOffset>? now = null, TimeSpan? timeout = null, IReadOnlyList<string>? privateNames = null)
     {
         this.privateNames = privateNames ?? [System.Environment.UserName, System.Environment.MachineName];
@@ -71,7 +73,7 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
     {
         var items = new List<FeedbackItem>();
         var createdAt = now();
-        var bundleId = RandomNumberGenerator.GetBytes(16);
+        var bundleId = CreateBundleId();
 
         progress?.Report(FeedbackGatherStage.Versions);
         FeedbackEnvironment env;
@@ -240,6 +242,17 @@ public sealed class FeedbackBundleSource : IFeedbackBundleSource
         progress?.Report(FeedbackGatherStage.Done);
         if (buffer.Length > FeedbackLimits.MaxBundleBytes) { return new FeedbackGatherResult.Refused(FeedbackRefusalReason.BundleTooLarge); }
         return new FeedbackGatherResult.Ready(new FeedbackBundle(buffer.ToArray(), bundleId, createdAt, items));
+    }
+
+    byte[] CreateBundleId()
+    {
+        // Random base64url can spell a credential marker and fail the whole-bundle secret check.
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            var id = NewBundleId();
+            if (!FeedbackRedactor.ContainsSecret(Base64Url(id))) { return id; }
+        }
+        throw new InvalidOperationException("Could not create a feedback bundle identifier.");
     }
 
     // A source that fails leaves its item out; the reason is not recorded since it could carry content.

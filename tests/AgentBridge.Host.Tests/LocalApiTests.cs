@@ -171,8 +171,9 @@ public sealed class LocalApiTests : IAsyncLifetime
         var changed = new List<string>();
         var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
         var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")),
-            credentials: credentials, priority: (op, _, _) => { changed.Add(op); return new object(); });
-        foreach (var op in new[] { "priority.issue", "priority.revoke" })
+            credentials: credentials, priority: (op, _, _) => { changed.Add(op); return new object(); },
+            inbox: _ => { changed.Add("inbox"); return new object(); });
+        foreach (var op in new[] { "priority.issue", "priority.revoke", MailboxPersonCommands.Op })
         {
             await using var local = PriorityChannel(ancestry);
             if (reason is "credential" or "revoked")
@@ -181,7 +182,7 @@ public sealed class LocalApiTests : IAsyncLifetime
                 credentials.Accept(local, credentials.Check(token, ancestry).Accepted!);
                 if (reason == "revoked") { Assert.True(credentials.Revoke("fixture", "fixture")); Assert.Null(credentials.Of(local)); }
             }
-            if (reason == "script") { credentials.Accept(local, credentials.MintScript("priority-fixture").Credential); }
+            if (reason == "script") { credentials.Accept(local, credentials.MintScript(op == MailboxPersonCommands.Op ? "inbox-fixture" : "priority-fixture").Credential); }
             var before = credentials.Count;
             IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(
@@ -485,6 +486,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     {
         var ch = await ConnectAsync();
         Assert.Contains(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.Contains(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         var result = await ch.CallAsync<AgentSetupResult>(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install"));
 
@@ -503,6 +505,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         callers.Current = new FixedCallerGuard(new Caller(kind, "test caller"));
         var ch = await ConnectAsync();
         Assert.DoesNotContain(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         await Assert.ThrowsAsync<HostErrorException>(() =>
             ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install")));

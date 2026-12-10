@@ -11,7 +11,7 @@ public class CiSpeedTests
         string status = "completed", string day = "23") => new(id, status, conclusion, T(created, day), T(started, day), T(updated, day));
     static Job J(string name, string created, string started, string? completed, string day = "23") =>
         new(name, T(created, day), T(started, day), completed is null ? null : T(completed, day));
-    static Run[] Runs =>
+    internal static Run[] Runs =>
     [
         R(1, "10:00", "10:02", "10:40"),
         R(2, "11:00", "11:00", "11:20", "failure"),
@@ -19,7 +19,7 @@ public class CiSpeedTests
         R(4, "13:00", "13:00", "13:03", null, "in_progress"),
         R(5, "09:00", "09:00", "09:30", day: "24")
     ];
-    static Dictionary<long, IReadOnlyList<Job>> Jobs => new()
+    internal static Dictionary<long, IReadOnlyList<Job>> Jobs => new()
     {
         [1] = [J("product (ubuntu-latest)", "10:02", "10:05", "10:25"),
             J("product (windows-latest)", "10:02", "10:03", "10:30"),

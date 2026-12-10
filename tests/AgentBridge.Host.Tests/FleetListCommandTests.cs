@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 using Xunit;
 
 public sealed class FleetListCommandTests
@@ -30,7 +31,7 @@ public sealed class FleetListCommandTests
             var page = body.GetProperty("page");
             if (pages++ == 0) { Assert.False(page.TryGetProperty("cursor", out _)); }
             else { Assert.Equal("next", page.GetProperty("cursor").GetString()); }
-            return Task.FromResult(Page(pages == 1 ? [Session(A, name: null)] : [], [Machine(A), Machine(B)], pages - 1, 2, 1));
+            return Task.FromResult(Page([Session(A, name: null)], [Machine(A), Machine(B)], pages - 1, 2, 2));
         });
         Assert.Equal(0, code); Assert.Empty(error.ToString());
         Assert.Equal(new[] { "hello", "agent.hello", "fleet.list", "fleet.list" }, calls);
@@ -40,7 +41,7 @@ public sealed class FleetListCommandTests
             var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
             Assert.Equal(2, lines.Length);
             using var first = JsonDocument.Parse(lines[0]); using var second = JsonDocument.Parse(lines[1]);
-            Assert.Single(first.RootElement.GetProperty("sessions").EnumerateArray());
+            Assert.Equal(2, first.RootElement.GetProperty("sessions").GetArrayLength());
             Assert.Empty(second.RootElement.GetProperty("sessions").EnumerateArray());
         }
     }
@@ -87,13 +88,21 @@ public sealed class FleetListCommandTests
         {
             Assert.Contains(op, new[] { "hello", "agent.hello", "fleet.list" });
             return Task.FromResult(op == "fleet.list"
-                ? Page(pages++ == 0 ? [Session(A), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
+                ? Page(pages++ == 0 ? [Session(A, state: "errored"), Session(A, state: "dead"), Session(A, stale: true), Session(A, online: false), Session(A, name: null)] : [Session(B)],
                     [Machine(A), Machine(B)], pages - 1, 2, 6) : Json(new { }));
         });
         Assert.Equal(expected, code);
-        var lines = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
-        Assert.Equal(matches, lines.Length);
-        foreach (var line in lines) { using var document = JsonDocument.Parse(line); Assert.Equal(name, document.RootElement.GetProperty("name").GetString()); }
+        using var document = JsonDocument.Parse(output.ToString());
+        var result = document.RootElement;
+        Assert.Equal(expected switch { 0 => "found", 3 => "notFound", _ => "ambiguous" }, result.GetProperty("result").GetString());
+        var candidates = expected switch
+        {
+            0 => new[] { result.GetProperty("session") },
+            4 => result.GetProperty("candidates").EnumerateArray().ToArray(),
+            _ => []
+        };
+        Assert.Equal(matches, candidates.Length);
+        foreach (var candidate in candidates) { Assert.Equal(name, candidate.GetProperty("name").GetString()); }
         if (expected == 4) { Assert.Contains(A, output.ToString()); Assert.Contains(B, output.ToString()); Assert.Contains("ambiguous", error.ToString()); }
     }
 
@@ -106,6 +115,97 @@ public sealed class FleetListCommandTests
             (op, _) => Task.FromResult(op == "fleet.list" ? Page([Session(A)], [Machine(A, complete: changed)],
                 pages++, changed ? 2 : 1, changed ? 2 : 1, changed && pages == 2 ? "other" : "fixture") : Json(new { })));
         Assert.Equal(expected, code); Assert.Empty(output.ToString()); Assert.NotEmpty(error.ToString());
+    }
+
+    [Theory, Trait("Category", "Network")]
+    [InlineData("0.1.10000.0", true)]
+    [InlineData("0.1.10000.0", true, true, true)]
+    [InlineData("0.1.10000.0", true, false, true)]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("invalid", true)]
+    [InlineData(42, true)]
+    [InlineData("999999999999.0.0", true)]
+    [InlineData(null, false)]
+    public async Task Listing_uses_the_connected_fake_hosts_build_through_the_real_hello_adapter(object? version, bool json, bool sourceDev = false, bool releaseCli = false)
+    {
+        using var f = new Fixture();
+        Directory.CreateDirectory(Path.Combine(f.Root, "default"));
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var known = version is "0.1.10000.0";
+        var machine = new Dictionary<string, object> { ["id"] = A, ["dev"] = sourceDev };
+        if (version is not null) { machine["hostVersion"] = version; }
+        await using var server = LocalServer.Start(LocalEndpoint.For(Path.Combine(f.Root, "default")), (_, op, _) =>
+            Task.FromResult<object?>(op switch
+            {
+                Ops.Hello => new { protocol = ProtocolJson.Version, machine },
+                "fleet.list" => Page([], [new { machine = B, state = "online", complete = true,
+                    health = new { hostVersion = new { value = "0.1.9999.0", observedAt = DateTimeOffset.UtcNow } } }]),
+                _ => new { }
+            }));
+        Assert.Equal(0, await FleetListCommands.RunAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"], f.Root, output, error,
+            endpoint => LocalClient.ConnectAsync(endpoint), "fixture-token", localMinimum: releaseCli ? "0.1.0" : null));
+        var dev = sourceDev || !releaseCli && AgentBridge.Host.Fleet.FleetHostBuild.LocalDev;
+        var minimum = dev ? "unknown" : known ? "0.1.10000.0" : AgentBridge.Host.Fleet.FleetHostBuild.LocalVersion;
+        if (json)
+        {
+            using var row = JsonDocument.Parse(output.ToString());
+            Assert.Equal(dev ? "unknown" : known ? "outdated" : "compatible", row.RootElement.GetProperty("buildStatus").GetString());
+            Assert.Equal(minimum, row.RootElement.GetProperty("minimumHostVersion").GetString());
+        }
+        else { Assert.Contains("minimum=" + minimum, output.ToString()); Assert.Contains(B, output.ToString()); }
+        if (dev) { Assert.Contains("release build baseline unknown", error.ToString()); }
+        else if (known) { Assert.Empty(error.ToString()); }
+        if (!known) { Assert.Contains("source host build unknown", error.ToString()); Assert.Contains(minimum, error.ToString()); }
+        if (dev || !known) { Assert.Contains($"host={A}; observed={(version is string { Length: > 0 } ? version : "unknown")}; minimum={minimum}", error.ToString()); }
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Listing_marks_old_current_and_unknown_host_builds_in_text_and_json(bool dev)
+    {
+        foreach (var json in new[] { false, true })
+        {
+            using var output = new StringWriter(); using var error = new StringWriter();
+            var now = DateTimeOffset.UtcNow;
+            object Row(string id, string? version) => new
+            {
+                machine = id,
+                machineName = "fake-host",
+                state = "online",
+                complete = true,
+                health = version is null ? null : new { hostVersion = new { value = version, observedAt = now } }
+            };
+            var code = await FleetListCommands.ExecuteAsync(json ? ["fleet", "list", "--json"] : ["fleet", "list"],
+                output, error, "fixture-token", (op, _) => Task.FromResult(op switch
+                {
+                    "hello" => Json(new { machine = new { id = A, hostVersion = "0.1.10000.0", dev } }),
+                    "fleet.list" => Page([], [Row(A, "0.1.9999.0"), Row(B, "0.1.10000.0"), Row(new string('c', 32), null)]),
+                    _ => Json(new { })
+                }), localMinimum: "0.1.0");
+            Assert.Equal(0, code);
+            if (dev) { Assert.Contains($"release build baseline unknown (development source host or CLI); host={A}; observed=0.1.10000.0; minimum=unknown", error.ToString()); }
+            else { Assert.Empty(error.ToString()); }
+            if (json)
+            {
+                var rows = output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries).Select(line => JsonDocument.Parse(line)).ToArray();
+                try
+                {
+                    Assert.Equal(dev ? "unknown" : "outdated", rows[0].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal("0.1.9999.0", rows[0].RootElement.GetProperty("hostVersion").GetString());
+                    Assert.Equal(dev ? "unknown" : "0.1.10000.0", rows[0].RootElement.GetProperty("minimumHostVersion").GetString());
+                    Assert.Equal(dev ? "unknown" : "compatible", rows[1].RootElement.GetProperty("buildStatus").GetString());
+                    Assert.Equal("unknown", rows[2].RootElement.GetProperty("buildStatus").GetString());
+                }
+                finally { foreach (var row in rows) { row.Dispose(); } }
+            }
+            else
+            {
+                Assert.Contains("0.1.9999.0\t" + (dev ? "unknown" : "outdated"), output.ToString());
+                Assert.Contains("0.1.10000.0\t" + (dev ? "unknown" : "compatible"), output.ToString());
+                Assert.Contains("unknown\tunknown", output.ToString());
+                Assert.Contains("minimum=" + (dev ? "unknown" : "0.1.10000.0"), output.ToString());
+            }
+        }
     }
 
     [Fact]

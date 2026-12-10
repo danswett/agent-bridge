@@ -11,20 +11,36 @@ internal sealed record LiteFleetConnection(string Account, IReadOnlyList<Presenc
 internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILiteMode mode, Func<string?> identityAccount, object accountGate) : IScopedFleetRoster
 {
     public const string Trust = "own-account";
+    // No usable relay connection (a reconnect, a host update or no sign-in): never evidence of another account (#5897).
+    public const string NotConnected = "notConnected";
 
     public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await ReadScopedAsync(ct)).Machines;
 
     public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => ReadScopedAsync(null, null, ct);
     public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(id, machine, ct);
 
+    // #5897: host updates and relay redeploys reconnect hosts, and a lookup caught across the reconnect was refused as notSameAccount,
+    // blocking same-person launches. A replacement connection of the same account is read once more, wholly from that connection;
+    // a second replacement, or any account difference (including from the first attempt's account), still refuses, and nothing read
+    // from the old connection is used.
     async Task<FleetRosterSnapshot> ReadScopedAsync(string? id, string? machine, CancellationToken ct)
     {
+        try { return await ReadOnceAsync(id, machine, null, ct); }
+        catch (ConnectionReplaced replaced) { return await ReadOnceAsync(id, machine, replaced.Account, ct); }
+    }
+
+    async Task<FleetRosterSnapshot> ReadOnceAsync(string? id, string? machine, string? pinned, CancellationToken ct)
+    {
         CheckOn();
-        var captured = connection() ?? throw new InvalidOperationException("refused: notSameAccount: no signed-in relay connection");
-        CheckAccount(captured);
+        var mayRetry = pinned is null;
+        var captured = connection() ?? throw new InvalidOperationException($"refused: {NotConnected}: this host has no relay connection right now"
+            + $" (signed in as {Redact(identityAccount())}); nothing was sent. Retry after it reconnects; if `agent-bridge whoami` shows it"
+            + " is not signed in, the person runs `agent-bridge sign-in` at this machine");
+        if (!mayRetry && captured.Account != pinned) { throw Mismatch(pinned, captured.Account, "its relay reconnected for"); }
+        CheckAccount(captured, mayRetry);
         FleetRosterSnapshot snapshot;
         try { snapshot = await (id is not null && captured.ReadForIdAsync is { } find ? find(id, machine, ct) : captured.ReadAsync(ct)); }
-        finally { CheckOn(); CheckAccount(captured); }
+        finally { CheckOn(); CheckAccount(captured, mayRetry); }
         var hosts = captured.Presence.Where(p => p.Kind == "host").Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
         var machines = snapshot.Machines.Select(m => m with
         {
@@ -35,26 +51,54 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         lock (accountGate)
         {
             CheckOn();
-            CheckAccount(captured, final: true);
-            if (snapshot.FleetScope != captured.Account)
-            {
-                throw new InvalidOperationException("refused: notSameAccount: the fleet connection changed account during lookup");
-            }
+            CheckAccount(captured, mayRetry, final: true);
+            if (snapshot.FleetScope != captured.Account) { throw Mismatch(captured.Account, snapshot.FleetScope, "its fleet registry answered for"); }
             return snapshot with
             {
-                Completion = build => snapshot.CompleteRead(() => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } }),
+                // The registry snapshot's own completion guard refuses a sign-in change without naming accounts, so this host's account check
+                // runs first, under the same gate held through that guard, and the person gets notSameAccount with both accounts and the fix.
+                Completion = build =>
+                {
+                    lock (accountGate)
+                    {
+                        CheckOn();
+                        CheckAccount(captured, final: true);
+                        return snapshot.CompleteRead(() => { lock (accountGate) { CheckOn(); CheckAccount(captured, final: true); var result = build(); CheckOn(); CheckAccount(captured, final: true); return result; } });
+                    }
+                },
                 Machines = machines,
             };
         }
     }
 
-    void CheckAccount(LiteFleetConnection captured, bool final = false)
+    // Current() is sampled before the identity read and, on the final check, again after it, so a switch between them cannot pass.
+    // A missing or differing account claim always fails closed; only a same-account replacement may be read again, once.
+    void CheckAccount(LiteFleetConnection captured, bool mayRetry = false, bool final = false)
     {
-        if (string.IsNullOrWhiteSpace(captured.Account) || !captured.Current() || identityAccount() != captured.Account || final && !captured.Current())
+        var current = captured.Current();
+        var identity = identityAccount();
+        if (string.IsNullOrWhiteSpace(captured.Account) || string.IsNullOrWhiteSpace(identity) || identity != captured.Account)
+        { throw Mismatch(identity, captured.Account, "its relay connection is for"); }
+        if (!current || final && !captured.Current())
         {
-            throw new InvalidOperationException("refused: notSameAccount: the host account or fleet connection changed during lookup");
+            if (mayRetry) { throw new ConnectionReplaced(captured.Account); }
+            // A retry's connection replaced again by another account is an account difference, not a reconnect: name it.
+            if (connection() is { } replacement && replacement.Account != captured.Account)
+            { throw Mismatch(identity, replacement.Account, "its relay reconnected for"); }
+            throw new InvalidOperationException($"refused: {NotConnected}: this host's relay connection (same account, {Redact(identity)})"
+                + " changed again during lookup; nothing was sent. Retry once the host stays connected");
         }
     }
+
+    static InvalidOperationException Mismatch(string? host, string? other, string relation) => new(
+        $"refused: notSameAccount: this host is signed in as {Redact(host)} but {relation} {Redact(other)}; nothing was sent."
+        + " To fix, the person runs `agent-bridge whoami` on each host and `agent-bridge sign-in` at the one that differs, so every host uses one account");
+
+    // Account ids are shown only by their last four characters.
+    static string Redact(string? account) => string.IsNullOrWhiteSpace(account) ? "(not signed in)"
+        : "account ..." + (account.Length > 4 ? account[^4..] : "");
+
+    sealed class ConnectionReplaced(string account) : Exception { public string Account { get; } = account; }
 
     void CheckOn()
     {

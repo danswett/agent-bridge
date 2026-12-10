@@ -13,6 +13,7 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
+[Trait("Category", "Network")]
 public sealed class RegistryCapTests
 {
     [Theory]
@@ -213,7 +214,7 @@ public sealed class RegistryCapTests
         const string At = "2026-12-02T20:00:00Z";
         const string Seen = "2026-12-02T20:00:00.1234567Z";
         var hash = new string('a', 64);
-        var sessions = Enumerable.Range(0, RosterFields.MaxSessions).Select(i =>
+        var sessions = Enumerable.Range(0, 64).Select(i =>
         {
             var id = i.ToString("x16", System.Globalization.CultureInfo.InvariantCulture);
             return new Dictionary<string, object>

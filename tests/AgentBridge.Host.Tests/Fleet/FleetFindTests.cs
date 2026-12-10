@@ -89,12 +89,13 @@ public sealed partial class FleetFindTests : IDisposable
     {
         public Action? Reading;
         public Func<Task>? BeforeRead;
+        public Func<Func<object>, object>? Completion;
         public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult(reader.Read([frame]));
         public async Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
         {
             if (BeforeRead is not null) { await BeforeRead(); }
             Reading?.Invoke();
-            return new FleetRosterSnapshot(account, reader.Read([frame]));
+            return new FleetRosterSnapshot(account, reader.Read([frame])) { Completion = Completion };
         }
     }
 
@@ -196,7 +197,7 @@ public sealed partial class FleetFindTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var live = M("a", true, null) with { MessagingTrust = LiteFleetRoster.Trust,
-            Sessions = [new(Node, "Renamed", "idle", Started, SessionId: Uuid),
+            Sessions = [new(Node, "Renamed", "errored", Started, SessionId: Uuid),
                 new("agent_bridge_fedcba0987654321", "Old name", "idle", Started)] };
         using var output = new StringWriter();
         using var error = new StringWriter();
@@ -292,10 +293,11 @@ public sealed partial class FleetFindTests : IDisposable
     }
 
     [Theory, InlineData(true), InlineData(false)]
-    public async Task A_same_account_connection_switch_after_the_final_lease_sample_refuses_find_and_list(bool find)
+    public async Task A_same_account_connection_switch_after_the_final_lease_sample_reads_again_from_the_new_connection(bool find)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var checks = 0;
+        var reads = 0;
         var gate = new object();
         var link = new LiteLink();
         string? IdentityAccount()
@@ -303,12 +305,13 @@ public sealed partial class FleetFindTests : IDisposable
             if (++checks == 3) { Assert.True(Monitor.IsEntered(gate)); link.Connection = new(); }
             return "account-a";
         }
-        var own = LiteRoster(new FrameRoster(new RelayFleetRoster(), LiteFrame()), new LiteKill(root), link, IdentityAccount, gate);
+        var own = LiteRoster(new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => reads++ }, new LiteKill(root), link, IdentityAccount, gate);
         var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
-        var pending = find ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
-            : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }));
-        Assert.Contains("refused: notSameAccount", (await Assert.ThrowsAsync<InvalidOperationException>(() => pending)).Message);
-        Assert.Equal(3, checks);
+        var result = JsonSerializer.SerializeToElement(await (find ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
+            : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }))), Web);
+        if (find) { Assert.Equal("found", result.GetProperty("result").GetString()); }
+        Assert.Equal(2, reads);
+        Assert.True(checks > 3);
     }
 
     [Theory]
@@ -367,16 +370,18 @@ public sealed partial class FleetFindTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Replacing_the_connection_with_the_same_account_during_the_registry_read_refuses_find_and_list(bool find)
+    public async Task Replacing_the_same_account_connection_during_every_registry_read_refuses_find_and_list_after_one_retry(bool find)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var link = new LiteLink();
-        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => link.Connection = new() };
+        var reads = 0;
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => { reads++; link.Connection = new(); } };
         var own = LiteRoster(frames, new LiteKill(root), link);
         var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
         var pending = find ? op.FindAsync(Hello(AgentProtocol.ScopeRead), Body(new { sessionId = Node }))
             : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }));
-        Assert.Contains("refused: notSameAccount", (await Assert.ThrowsAsync<InvalidOperationException>(() => pending)).Message);
+        Assert.Contains("refused: notConnected", (await Assert.ThrowsAsync<InvalidOperationException>(() => pending)).Message);
+        Assert.Equal(2, reads);
     }
 
     [Theory]
@@ -830,13 +835,17 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Equal(own.Id, machine.GetProperty("machine").GetString());
         Assert.Equal("own-host", machine.GetProperty("machineName").GetString());
         Assert.Equal(Started, machine.GetProperty("lastSeen").GetDateTimeOffset());
+        var counts = machine.GetProperty("sessionsByState");
+        Assert.Equal(["ending", "errored", "idle", "unknown", "waiting", "working"], counts.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(1, counts.EnumerateObject().Sum(p => p.Value.GetInt32()));
         Assert.Equal(own.Id, Assert.Single(reply.GetProperty("sessions").EnumerateArray()).GetProperty("machine").GetString());
         Assert.DoesNotContain(other.Id, reply.GetRawText());
         Assert.DoesNotContain("other-host", reply.GetRawText());
         Assert.NotEqual(own.Relay.AccountId, other.Relay.AccountId);
         Assert.Equal(["machines", "sessions"], reply.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
         Assert.All(reply.GetProperty("machines").EnumerateArray(), m =>
-            Assert.Equal(["complete", "lastSeen", "machine", "machineName", "state"], m.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
+            Assert.Equal(["complete", "lastSeen", "machine", "machineName", "sessionsByState", "state"], m.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));
         Assert.All(reply.GetProperty("sessions").EnumerateArray(), s =>
             Assert.Equal(["machine", "machineName", "machineOnline", "node", "secondsInState", "since", "state"],
                 s.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)));

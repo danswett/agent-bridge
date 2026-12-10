@@ -145,7 +145,8 @@ It stays on HOLD until trusted own-lane enforcement exists.
 - Coordinator roles come from the person-set `agents.resume.roles` list (empty = resume off); the host has no other
   source of a role today (see above).
 - Sessions only a person launched stay out of reach (R10: "refused for person-launched-only").
-- The MCP wrapper (`resume_agent_session`) follows with the .NET server port; it is a thin wrapper over `fleet.resume`.
+- The MCP wrapper `resume_agent_session` and agent CLI `fleet resume` are thin doors over `fleet.resume`
+  ([wire arguments and unchanged HOLD](../protocol/local-pipe.md#fleetresume-4318)); neither enables resume policy.
 
 ## Where it runs, what happens when the node leaves, where state lives
 

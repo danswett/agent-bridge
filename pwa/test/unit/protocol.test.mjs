@@ -3,8 +3,94 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readSession, readHello, readBackground, readQuestion, readAnswerResult } from '../../js/protocol.js';
+import * as protocol from '../../js/protocol.js';
+import { HostClient } from '../../js/host-client.js';
+import { DemoHost } from '../../js/demo.js';
+import { needsYou } from '../../js/needs-you.js';
+import { sessionName } from '../../js/update.js';
+import { signInBanners } from '../../js/ui/sign-in-view.js';
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
+
+test('readTitleResult accepts a string or null displayTitle and rejects a missing id', () => {
+  for (const displayTitle of ['Phone plan', null]) {
+    assert.deepEqual(protocol.readTitleResult({ id: 's', displayTitle }), { id: 's', displayTitle });
+  }
+  for (const raw of [null, [], {}, { displayTitle: 'Name' }, { id: '' }, { id: 's' }, { id: 's', displayTitle: 7 }, { id: 's', displayTitle: 'bad\nname' }]) {
+    assert.equal(protocol.readTitleResult(raw), null);
+  }
+});
+
+test('displayName prefers displayTitle then title then Untitled session', () => {
+  assert.equal(protocol.displayName({ displayTitle: 'Phone plan', title: 'Agent title' }), 'Phone plan');
+  assert.equal(protocol.displayName({ displayTitle: null, title: 'Agent title' }), 'Agent title');
+  assert.equal(protocol.displayName({ displayTitle: '', title: '' }), 'Untitled session');
+});
+
+test('host display titles reach question entries, sign-in banners and update confirmations', () => {
+  const session = readSession({ id: 's', title: 'Agent title', displayTitle: 'Phone plan', agent: 'copilot',
+    question: { id: 'q', message: 'Choose' }, attention: { kind: 'signInNeeded', agent: 'copilot', signIn: 'phone' } });
+  assert.equal(needsYou([{ hostId: 'm', session }])[0].title, 'Phone plan');
+  assert.equal(signInBanners([{ hostId: 'm', sessions: [session] }])[0].sessions[0].title, 'Phone plan');
+  assert.equal(sessionName(session), 'Phone plan');
+});
+
+test('setTitle sends session.title with the id and text and rejects a reply for another id', async () => {
+  const sent = [], replies = [{ id: 's', displayTitle: 'Phone plan' }, { id: 's', displayTitle: null }, { id: 'other', displayTitle: 'Wrong' }, { id: 's' }];
+  const transport = { send(m) { sent.push(m); queueMicrotask(() => this.onmessage({ re: m.id, ok: true, result: replies.shift() })); } };
+  const client = new HostClient(transport);
+  try {
+    assert.deepEqual(await client.setTitle('s', 'Phone plan'), { id: 's', displayTitle: 'Phone plan' });
+    assert.deepEqual(await client.setTitle('s', ''), { id: 's', displayTitle: null });
+    await assert.rejects(client.setTitle('s', 'Wrong'), /result this app cannot read/);
+    await assert.rejects(client.setTitle('s', 'Missing title'), /result this app cannot read/);
+    assert.deepEqual(sent.map(({ op, data }) => ({ op, data })), [
+      { op: 'session.title', data: { id: 's', title: 'Phone plan' } },
+      { op: 'session.title', data: { id: 's', title: '' } },
+      { op: 'session.title', data: { id: 's', title: 'Wrong' } },
+      { op: 'session.title', data: { id: 's', title: 'Missing title' } },
+    ]);
+  } finally { client.close(); }
+});
+
+for (const title of ['\nName', 'Name\t', ` ${'x'.repeat(120)} `]) {
+  test(`the demo refuses a raw session title invalid before trimming: ${JSON.stringify(title)}`, () => {
+    const session = { id: 's', title: 'Agent title', displayTitle: 'Kept name', updatedAt: '2026-01-01T00:00:00Z' };
+    const host = new DemoHost({ sessions: [session] }), frames = [];
+    host.receive({ deliver: (frame) => frames.push(frame) }, { id: 'rename', op: 'session.title', data: { id: 's', title } });
+    assert.equal(frames[0].ok, false);
+    assert.match(frames[0].error, /1 to 120 plain-text characters/);
+    assert.equal(host.sessions.get('s'), session);
+    assert.equal(host.revision, 1);
+  });
+}
+
+test('the demo trims valid session names, accepts the limit and clears blank input', () => {
+  const host = new DemoHost({ sessions: [{ id: 's', title: 'Agent title', updatedAt: '2026-01-01T00:00:00Z' }] });
+  for (const [title, displayTitle] of [[' Name ', 'Name'], ['x'.repeat(120), 'x'.repeat(120)], ['', null], [' \n\t '.repeat(40), null]]) {
+    const previous = host.sessions.get('s'), frames = [];
+    const transport = { subscribed: true, deliver: (frame) => frames.push(frame) };
+    host.transports.add(transport);
+    host.receive(transport, { id: 'rename', op: 'session.title', data: { id: 's', title } });
+    host.transports.delete(transport);
+    assert.deepEqual(frames.find((frame) => frame.re === 'rename'), { re: 'rename', ok: true, result: { id: 's', displayTitle } });
+    const updated = host.sessions.get('s');
+    assert.equal(updated.displayTitle, displayTitle);
+    assert.equal(updated.title, 'Agent title');
+    assert.ok(Date.parse(updated.updatedAt) > Date.parse(previous.updatedAt));
+    assert.equal(frames.find((frame) => frame.ev === 'session.upsert').data.displayTitle, displayTitle);
+  }
+});
+
+test('session display titles keep plain multilingual text and discard cleared or invalid overrides', () => {
+  for (const displayTitle of ['A shared title', '\u00e9\u4e2d', 'x'.repeat(120)]) {
+    assert.equal(readSession({ id: 's', displayTitle }).displayTitle, displayTitle);
+  }
+  for (const displayTitle of [null, 7, '', ' ', 'x'.repeat(121), 'bad\nname', 'bad\u200bname']) {
+    const session = readSession({ id: 's', title: 'Agent title', displayTitle });
+    assert.equal(session.displayTitle ?? session.title, 'Agent title');
+  }
+});
 
 test('the demo fixture is the protocol\'s worked example, unchanged', () => {
   const fixture = readFileSync(here('../../fixtures/sessions-list.json'), 'utf8').replace(/\r\n/g, '\n');

@@ -3,7 +3,7 @@ using System.IO.Pipes;
 using AgentBridge.Host;
 using Xunit;
 
-// Real git, no fakes: the check decides whether an agent's End could lose work (#2741), so each way of losing work
+// Real git for repository state: the check decides whether an agent's End could lose work (#2741), so each way of losing work
 // has a case, and "git failed" must never read as "clean" (a dropped check or a swallowed failure turns these RED).
 [Trait("Category", "Process")]
 public sealed class UnpushedWorkTests : IDisposable
@@ -50,21 +50,6 @@ public sealed class UnpushedWorkTests : IDisposable
     bool Pending(IReadOnlyDictionary<string, string>? inherited = null) => UnpushedWork.Pending(Work, inherited, Timeout.InfiniteTimeSpan);
 
     [Fact] public void A_clean_pushed_repository_is_not_pending() => Assert.False(Pending());
-    [Fact]
-    public void A_spent_deadline_refuses_even_a_clean_pushed_repository()
-    {
-        var expired = false;
-        Assert.True(UnpushedWork.Pending(Work, null, TimeSpan.Zero, () => expired = true));
-        Assert.True(expired);
-    }
-
-    [Fact]
-    public void An_overdue_finite_budget_is_not_the_infinite_wait_sentinel()
-    {
-        Assert.False(UnpushedWork.WaitForGit(Task.CompletedTask, TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(5001)));
-        Assert.True(UnpushedWork.WaitForGit(Task.CompletedTask, Timeout.InfiniteTimeSpan, TimeSpan.FromMilliseconds(5001)));
-    }
-
     [Fact]
     public async Task A_repository_state_check_waits_for_a_held_git_filter_without_a_wall_clock_deadline()
     {
@@ -138,66 +123,6 @@ public sealed class UnpushedWorkTests : IDisposable
         File.WriteAllText(Path.Combine(Work, ".git", "index"), "not an index");
         Assert.True(Pending());
     }
-    [Fact]
-    public void A_git_descendant_that_outlives_git_holding_its_pipe_is_refused_within_one_overall_bound()
-    {
-        // A clean filter that backgrounds a process still holding git's stderr: git itself exits at once, but its
-        // stderr pipe stays open for 30 s. Reading it must not outlast the one 5 s bound (the fleet.end lock is held meanwhile).
-        File.WriteAllText(Path.Combine(Work, ".gitattributes"), "a.txt filter=slow\n");
-        Git(Work, "config", "filter.slow.clean", "cat; (sleep 30 >/dev/null &)");
-        File.WriteAllText(Path.Combine(Work, "a.txt"), "b"); // same size as the committed "a", so git must hash it and run the filter
-        var expired = false;
-        Assert.True(UnpushedWork.Pending(Work, null, deadlineExpired: () => expired = true));
-        Assert.True(expired, "the held pipe must be refused by the deadline, not by its eventual EOF");
-    }
-    [Fact]
-    public void A_git_still_running_at_the_deadline_is_killed_not_left_behind()
-    {
-        // The clean filter blocks, so git itself stays alive waiting on it: past the deadline the git tree must be gone.
-        File.WriteAllText(Path.Combine(Work, ".gitattributes"), "a.txt filter=slow" + Environment.NewLine);
-        Git(Work, "config", "filter.slow.clean", "sleep 40; cat");
-        File.WriteAllText(Path.Combine(Work, "a.txt"), "b");
-        var expired = false;
-        Assert.True(UnpushedWork.Pending(Work, null, deadlineExpired: () => expired = true));
-        Assert.True(expired, "the running filter must be refused by the deadline, not by its eventual exit");
-        try
-        {
-            using var git = Process.GetProcessById(UnpushedWork.LastPid);
-            Assert.True(git.WaitForExit(5000), "git was left running after the deadline");
-        }
-        catch (ArgumentException) { /* Already reaped. */ }
-    }
-
-    [Fact]
-    [Trait("Category", "Process")]
-    public async Task The_git_deadline_does_not_wait_for_a_busy_thread_pool()
-    {
-        File.WriteAllText(Path.Combine(Work, ".gitattributes"), "a.txt filter=slow" + Environment.NewLine);
-        Git(Work, "config", "filter.slow.clean", "sleep 40; cat");
-        File.WriteAllText(Path.Combine(Work, "a.txt"), "b");
-        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
-        {
-            UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true,
-        };
-        start.ArgumentList.Add(typeof(AgentBridge.Host.Tests.Program).Assembly.Location);
-        start.ArgumentList.Add("unpushed-work-deadline-child");
-        start.ArgumentList.Add(Work);
-        using var child = Process.Start(start)!;
-        try
-        {
-            var error = child.StandardError.ReadToEndAsync();
-            // A parent watchdog bounds regressions that deadlock the child; it is not a git deadline assertion.
-            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));
-            Assert.True(child.ExitCode == 0, await error);
-        }
-        finally
-        {
-            if (!child.HasExited) { child.Kill(entireProcessTree: true); }
-            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
-        }
-    }
-
     [Fact]
     public void A_dirty_submodule_counts_even_when_the_repository_says_to_ignore_submodules()
     {

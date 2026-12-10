@@ -8,6 +8,7 @@ using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using Xunit.Abstractions;
 using static RosterSloMeasurements;
+using Miss = AgentBridge.Host.Fleet.RosterReadMiss;
 
 public sealed class RosterSloTests(ITestOutputHelper output)
 {

@@ -7,17 +7,24 @@ import { checkRosterSignature, verify } from './roster/p256.js';
 import { isUtc } from './roster/entry.js';
 import { instant, instantOfMs, compareInstants } from './roster/commands.js';
 
-const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'sig'];
-const sessionFields = ['id', 'node', 'name', 'state', 'since'];
+const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'page', 'pages', 'sig'];
+const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt', 'error', 'model', 'contextUse'];
+const laneError = (v) => members(v, ['kind', 'code', 'reason']) && Object.keys(v).length === 3
+  && v.kind === 'not-responding' && v.code === 'lane-parked' && ['composer-unverified', 'foreign-draft'].includes(v.reason);
 const hex16 = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
 const members = (v, allowed) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every((k) => allowed.includes(k));
-const canonical = (n, root = false) => {
+const contextUse = (v) => members(v, ['windowTokens', 'usedTokens', 'percent', 'coverage']) && Object.keys(v).length === 4
+  && Number.isInteger(v.windowTokens) && v.windowTokens >= 0 && Number.isInteger(v.usedTokens) && v.usedTokens >= 0
+  && Number.isFinite(v.percent) && v.percent >= 0 && v.percent <= 100 && ['complete', 'partial', 'unknown'].includes(v.coverage);
+const canonical = (n, root = false, path = []) => {
   if (n.t === 'object') return `{${n.members.filter(([k]) => !root || k !== 'sig').sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-    .map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
-  if (n.t === 'array') return `[${n.items.map((v) => canonical(v)).join(',')}]`;
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonical(v, false, [...path, k])}`).join(',')}}`;
+  if (n.t === 'array') return `[${n.items.map((v) => canonical(v, false, [...path, null])).join(',')}]`;
   if (n.t === 'number') {
-    if (!/^-?(0|[1-9]\d*)$/.test(n.raw) || BigInt(n.raw) < -(1n << 63n) || BigInt(n.raw) >= 1n << 63n) throw new RangeError('registry integer');
-    return BigInt(n.raw).toString();
+    if (/^-?(0|[1-9]\d*)$/.test(n.raw) && BigInt(n.raw) >= -(1n << 63n) && BigInt(n.raw) < 1n << 63n) return BigInt(n.raw).toString();
+    if (path.length === 4 && path[0] === 'sessions' && path[1] === null && path[2] === 'contextUse' && path[3] === 'percent'
+      && Number.isFinite(Number(n.raw)) && Number(n.raw) >= 0 && Number(n.raw) <= 100) return n.raw;
+    throw new RangeError('registry integer');
   }
   return n.t === 'string' ? JSON.stringify(n.v) : n.t;
 };
@@ -26,11 +33,17 @@ export const registrySignedBytes = (record) => frame(utf8('agent-bridge fleet re
 function schema(r, machine) {
   return members(r, recordFields) && r.v === 1 && r.machine === machine && hex16(r.epoch)
     && typeof r.seq === 'number' && r.seq >= 1 && typeof r.at === 'string' && isUtc(r.at) && typeof r.truncated === 'boolean'
-    && (r.total === undefined || (r.truncated && Number.isInteger(r.total) && r.total > 64 && r.total <= 2147483647))
-    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions) && r.sessions.length <= 64
+    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions)
+    && ((!Object.hasOwn(r, 'page') && !Object.hasOwn(r, 'pages')) || (r.page === 0 && r.pages === 1))
+    && (r.total === undefined || (r.truncated && Number.isInteger(r.total) && r.total > r.sessions.length && r.total <= 2147483647))
     && r.sessions.every((s) => members(s, sessionFields) && hex16(s.id) && typeof s.node === 'string'
-      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending'].includes(s.state)
-      && typeof s.since === 'string' && isUtc(s.since) && (s.name === undefined || (typeof s.name === 'string' && /^[\x20-\x7e]{1,64}$/.test(s.name))));
+      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending', 'errored'].includes(s.state)
+      && (s.error === undefined || laneError(s.error))
+      && (s.model === undefined || (typeof s.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/.test(s.model)))
+      && (s.contextUse === undefined || contextUse(s.contextUse))
+      && typeof s.since === 'string' && isUtc(s.since)
+      && (!Object.hasOwn(s, 'startedAt') || (typeof s.startedAt === 'string' && s.startedAt.length === 20 && isUtc(s.startedAt)))
+      && (s.name === undefined || (typeof s.name === 'string' && /^[\x20-\x7e]{1,64}$/.test(s.name))));
 }
 
 // C1's reader contract, ported for the PWA. The caller supplies retained, independently pinned

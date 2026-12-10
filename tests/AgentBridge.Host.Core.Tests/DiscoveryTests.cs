@@ -480,7 +480,7 @@ public class DiscoveryTests
         Assert.Empty(source.Snapshot());
     }
 
-    [Fact]
+    [Fact(Skip = "quarantined: Restart Manager misses the held process within 30 s; https://github.com/danswett/agent-bridge/issues/6614")]
     [Trait("Category", "Process")]
     public async Task Windows_names_the_process_that_has_a_file_open_and_nobody_once_it_is_closed()
     {
@@ -494,6 +494,19 @@ public class DiscoveryTests
             Assert.Contains(Environment.ProcessId, await FileHolderWait.UntilAsync(
                 () => inspector.FileHolders(path), Environment.ProcessId, held: true));
         }
+
+        Assert.DoesNotContain(Environment.ProcessId, await FileHolderWait.UntilAsync(
+            () => inspector.FileHolders(path), Environment.ProcessId, held: false));
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public async Task Windows_names_nobody_for_a_file_that_is_closed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var f = new Fixture();
+        var path = f.CodexLock(A);
+        var inspector = new SystemProcessInspector();
 
         Assert.DoesNotContain(Environment.ProcessId, await FileHolderWait.UntilAsync(
             () => inspector.FileHolders(path), Environment.ProcessId, held: false));

@@ -49,6 +49,17 @@ function Get-FailedTests([string]$Log) {
     , [string[]]@($names)
 }
 
+# Why a failed or timed-out job's log keeps the run red, or $null. A never-retried contract failure must be
+# ruled out, so an unreadable log, or a contract line the parser cannot read, refuses (#4791).
+function Get-ContractHold([string]$Log, [string]$Job) {
+    $plain = $Log -replace '\x1b\[[0-9;]*[A-Za-z]', ''
+    if ($plain.Contains([char]27)) { return "job '$Job' ended with an unreadable log; a never-retried contract failure cannot be ruled out" }
+    $held = @(Get-FailedTests $plain | Where-Object { $_ -match $script:NeverRerun }) | Select-Object -First 1
+    if ($held) { return "'$held' (job '$Job') is a never-retried contract test" }
+    if ($plain -match '(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$') { return "job '$Job' has an unparsed typed-delivery contract failure line" }
+    $null
+}
+
 # The open flake issue that names the test, or $null. The name must stand alone in the issue's
 # title or body: Class.Method.Other and file:430 are not Class.Method and file:43.
 function Find-FlakyIssue([string]$Test, $Issues) {
@@ -62,7 +73,8 @@ function Find-FlakyIssue([string]$Test, $Issues) {
 
 # $FailedByJob maps a failed job's name to the tests its log shows failed. Re-run only when
 # there is at least one failed job, every one has at least one failed test, and every failed
-# test has a flake issue.
+# test has a flake issue. The typed-delivery contract stays red even with one (#4791).
+$script:NeverRerun = '(^|[.+])TypedDeliveryContract(Guard)?Tests\.[^.]+$'
 function Get-RerunDecision($FailedByJob, $Issues) {
     $matched = [System.Collections.Generic.List[object]]::new()
     $why = $null
@@ -71,6 +83,8 @@ function Get-RerunDecision($FailedByJob, $Issues) {
         $tests = @($FailedByJob[$job])
         if ($tests.Count -eq 0) { $why = "job '$job' failed with no failed test in its log"; continue }
         foreach ($test in $tests) {
+            # The typed-delivery contract stays red even with a flake issue (#4791).
+            if ($test -match $script:NeverRerun) { $why = "'$test' (job '$job') is a never-retried contract test"; continue }
             $issue = Find-FlakyIssue $test $Issues
             if ($null -eq $issue) { $why = "'$test' (job '$job') has no open flake issue"; continue }
             $matched.Add([pscustomobject]@{ Job = $job; Test = $test; Issue = [int]$issue.number })
@@ -82,6 +96,18 @@ function Get-RerunDecision($FailedByJob, $Issues) {
 function Get-Pacific([datetime]$Utc) {
     try { [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId($Utc, 'America/Los_Angeles').ToString('yyyy-MM-dd HH:mm') + ' PT' }
     catch { $Utc.ToString('yyyy-MM-dd HH:mm') + ' UTC' }
+}
+
+function Get-CiGateEchoes([string[]]$Names, [StringComparer]$Comparer = [StringComparer]::Ordinal) {
+    $gates = [Collections.Generic.HashSet[string]]::new($Comparer)
+    $qualityInputs = [Collections.Generic.HashSet[string]]::new([string[]]@('plan', 'runner-pool', 'product', 'product-complete', 'ha-integration', 'light'), $Comparer)
+    $appInputs = [Collections.Generic.HashSet[string]]::new([string[]]@('plan', 'app', 'app-installer'), $Comparer)
+    foreach ($name in $Names) {
+        $family = ($name -split ' \(', 2)[0]
+        if ($qualityInputs.Contains($family)) { [void]$gates.Add('quality-gate') }
+        if ($appInputs.Contains($family)) { [void]$gates.Add('app-gate') }
+    }
+    return ,$gates
 }
 
 function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$DryRun) {
@@ -104,15 +130,23 @@ function Invoke-RerunKnownFlakes([long]$RunId, [string]$Repository, [switch]$Dry
     if (@($timeouts | Where-Object { 'windows-latest' -notin $_.labels -and 'windows-11-arm' -notin $_.labels }).Count -gt 0) {
         return [pscustomobject]@{ Rerun = $false; Reason = 'a non-Windows job timed out'; Matched = @() }
     }
-    $gateJobs = @('quality-gate')
+    $gateJobs = Get-CiGateEchoes @($jobs | Where-Object { $_.conclusion -in @('failure', 'timed_out') } |
+        ForEach-Object { $_.name }) ([StringComparer]::OrdinalIgnoreCase)
     # Completeness can fail independently: ignore it only beside a red product leg, still checked below.
     if (@($jobs | Where-Object { $_.name -match '^product(?: \(|$)' -and $_.conclusion -in @('failure', 'timed_out') }).Count) {
-        $gateJobs += 'product-complete'
+        [void]$gateJobs.Add('product-complete')
     }
     $failedByJob = [ordered]@{}
     foreach ($job in @($jobs | Where-Object { $_.conclusion -eq 'failure' -and $_.name -notin $gateJobs })) {
         $log = (Invoke-Gh api "repos/$Repository/actions/jobs/$($job.id)/logs" --allow-escape-sequences) -join "`n"
+        $held = Get-ContractHold $log $job.name
+        if ($held) { return [pscustomobject]@{ Rerun = $false; Reason = $held; Matched = @() } }
         $failedByJob[$job.name] = Get-FailedTests $log
+    }
+    foreach ($job in $timeouts) {
+        $log = (Invoke-Gh api "repos/$Repository/actions/jobs/$($job.id)/logs" --allow-escape-sequences) -join "`n"
+        $held = Get-ContractHold $log $job.name
+        if ($held) { return [pscustomobject]@{ Rerun = $false; Reason = $held; Matched = @() } }
     }
     $issues = Invoke-Gh issue list --repo $Repository --label flaky --state open --limit 200 --json 'number,title,body,author' | ConvertFrom-Json
     $decision = if ($timeouts.Count -gt 0 -and $failedByJob.Count -eq 0) {

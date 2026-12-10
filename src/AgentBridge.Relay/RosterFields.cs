@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 
 namespace AgentBridge.Relay;
 
@@ -25,15 +26,15 @@ public static class RosterFields
     // Envelope room around a record in a registry or registry-changed frame: ids, a 64-character
     // device name and the watermark.
     public const int FrameReserve = 1024;
-    public const int MaxSessions = 64;
+    // A memory bound on one machine's page set (32 x 96 KiB), not a row ceiling: rows per page are bounded only by bytes.
+    public const int MaxPages = 32;
     public const int MaxNameLength = 64;
     // A host that has not published for this long is shown offline, whatever its socket says:
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", .. SessionEvidence.Members];
-    static readonly HashSet<string> States = ["working", "waiting", "idle", "ending"];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages"];
+    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "claim", "metadata", "fieldObservedAt", "model", "contextUse", .. SessionEvidence.Members, .. RosterScreenProof.Members];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)
@@ -60,8 +61,13 @@ public static class RosterFields
         var truncated = record.GetProperty("truncated");
         if (truncated.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
         if (seen.Contains("sig") && (!Is(record.GetProperty("sig"), JsonValueKind.String) || record.GetProperty("sig").GetString() is not { Length: > 0 and <= 256 } sig || !sig.All(IsBase64Url))) { return "bad-record"; }
+        // Page and set size sit inside the signed record, so a reader can prove which revision's set a page belongs to.
+        if (seen.Contains("page") != seen.Contains("pages")) { return "bad-record"; }
+        if (seen.Contains("pages") && (!Int(record.GetProperty("page"), out var page) || !Int(record.GetProperty("pages"), out var pages)
+            || page < 0 || page >= pages)) { return "bad-record"; }
+        if (PageOf(record).Pages > MaxPages) { return "too-large"; }
         var sessions = record.GetProperty("sessions");
-        if (sessions.ValueKind != JsonValueKind.Array || sessions.GetArrayLength() > MaxSessions) { return "bad-record"; }
+        if (sessions.ValueKind != JsonValueKind.Array) { return "bad-record"; }
         if (seen.Contains("total") && (!truncated.GetBoolean() || !Int(record.GetProperty("total"), out var total) || total <= sessions.GetArrayLength())) { return "bad-record"; }
         foreach (var s in sessions.EnumerateArray())
         {
@@ -77,6 +83,8 @@ public static class RosterFields
         foreach (var p in s.EnumerateObject())
         {
             if (!SessionMembers.Contains(p.Name) || !seen.Add(p.Name)) { return false; }
+            // The metadata budget reserves the canonical key width, not an escaped spelling.
+            if (p.NameEquals("metadata") && !p.ToString().StartsWith("\"metadata\"", StringComparison.Ordinal)) { return false; }
         }
         if (!seen.IsSupersetOf(["id", "node", "state", "since"])) { return false; }
         if (!Is(s.GetProperty("id"), JsonValueKind.String) || !IsHex16(s.GetProperty("id").GetString()!)) { return false; }
@@ -88,15 +96,29 @@ public static class RosterFields
             || SessionRoles.Known(s.GetProperty("sessionRole").GetString()) is null)) { return false; }
         if (seen.Contains("displayRole") && (s.GetProperty("displayRole").ValueKind != JsonValueKind.String
             || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
-        if (!Is(s.GetProperty("state"), JsonValueKind.String) || !States.Contains(s.GetProperty("state").GetString()!)) { return false; }
+        if (!Is(s.GetProperty("state"), JsonValueKind.String) || !RegistrySessionStates.IsKnown(s.GetProperty("state").GetString())) { return false; }
         if (!TryTime(s.GetProperty("since"), out _)) { return false; }
-        try { _ = SessionEvidence.Read(s); }
+        try
+        {
+            if (!RosterModelContext.Valid(s)) { return false; }
+            _ = SessionEvidence.Read(s);
+            _ = RosterFieldObservedAt.Read(s);
+            _ = RosterScreenProof.Read(s);
+            if (seen.Contains("metadata")) { _ = RosterRoleMetadata.Read(s.GetProperty("metadata")); }
+            // Inside the guard: GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
+            if (s.TryGetProperty("claim", out var claim) && (claim.ValueKind != JsonValueKind.String
+                || !LaunchClaims.Valid(claim.GetString()))) { return false; }
+        }
         catch (InvalidDataException) { return false; }
         catch (InvalidOperationException) { return false; }
         // Printable ASCII only: a name is display text from an untrusted source.
         return !seen.Contains("name") || (Is(s.GetProperty("name"), JsonValueKind.String)
             && s.GetProperty("name").GetString() is { Length: > 0 and <= MaxNameLength } name && name.All(c => c is >= ' ' and <= '~'));
     }
+
+    // A record without page members is a whole one-page set, as every record was before page sets.
+    public static (int Page, int Pages) PageOf(JsonElement record) =>
+        record.TryGetProperty("pages", out var pages) ? (record.GetProperty("page").GetInt32(), pages.GetInt32()) : (0, 1);
 
     static bool Int(JsonElement e, out int n) { n = 0; return e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out n); }
     static bool Is(JsonElement e, JsonValueKind kind) => e.ValueKind == kind;
@@ -115,55 +137,120 @@ public static class RosterFields
 // from its next snapshot, so the relay's restart or a machine's leaving leaves no session behind.
 public sealed class SessionRegistry(TimeProvider time)
 {
-    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string Json, bool Announced = false);
+    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string[] Pages, bool Truncated, bool Announced = false, bool Erased = false);
+    // A page set still arriving: never read, and abandoned for any newer revision.
+    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string?[] Pages, bool Truncated, bool Erased = false);
+    static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
+    readonly Dictionary<(string Account, string Machine), Staged> staged = new();
 
-    // Null when kept, else why not: too-large, bad-record, or stale (not newer than what is held).
-    public string? Put(string account, string machine, JsonElement record)
+    void EraseExpiredStaging((string Account, string Machine) key, DateTimeOffset now)
     {
+        if (staged.TryGetValue(key, out var s) && !s.Erased && now - s.ReceivedAt > RosterFields.HeartbeatWindow)
+        {
+            staged[key] = s with { Pages = new string?[s.Pages.Length], Erased = true };
+        }
+    }
+
+    void EraseExpiredStaging(DateTimeOffset now, string? account = null)
+    {
+        lock (staged)
+        {
+            foreach (var key in staged.Keys.Where(k => account is null || k.Account == account).ToArray()) { EraseExpiredStaging(key, now); }
+        }
+    }
+
+    // Within an epoch a record must rise; a new epoch (a restarted host) must be later.
+    static bool Newer(string epoch, long seq, DateTimeOffset at, string oldEpoch, long oldSeq, DateTimeOffset oldAt) =>
+        epoch == oldEpoch ? seq > oldSeq : at > oldAt;
+
+    public string? Put(string account, string machine, JsonElement record) => Put(account, machine, record, out _);
+
+    // Null when kept, else why not: too-large, bad-record, stale (not newer than what is held or arriving), or
+    // conflict (a page that disagrees with its revision's set). Committed is how many pages this put made
+    // visible: 0 while a set is still arriving, so a reader never sees part of a set or two revisions mixed.
+    public string? Put(string account, string machine, JsonElement record, out int committed)
+    {
+        committed = 0;
         var json = record.GetRawText();
         if (Encoding.UTF8.GetByteCount(json) > RosterFields.MaxRecordBytes) { return "too-large"; }
         if (RosterFields.Check(record, machine, out var epoch, out var seq, out var at) is { } why) { return why; }
+        var (page, pages) = RosterFields.PageOf(record);
+        var truncated = record.GetProperty("truncated").GetBoolean();
         var key = (account, machine);
-        while (true)
+        // Staging and commit share one short lock, so a page cannot join a set that a newer revision replaced.
+        lock (staged)
         {
-            var next = new Held(epoch, seq, at, time.GetUtcNow(), json);
-            if (!held.TryGetValue(key, out var old))
+            var now = time.GetUtcNow();
+            EraseExpiredStaging(key, now);
+            if (held.TryGetValue(key, out var old) && !Newer(epoch, seq, at, old.Epoch, old.Seq, old.At)) { return "stale"; }
+            string[] set = [json];
+            // A whole record cannot share a revision with a set still arriving.
+            if (staged.TryGetValue(key, out var arriving))
             {
-                if (held.TryAdd(key, next)) { return null; }
-                continue;
+                if (pages == 1 && arriving.Epoch == epoch && arriving.Seq == seq) { return "conflict"; }
+                if (!Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
+                    && (arriving.Erased || arriving.Epoch != epoch || arriving.Seq != seq)) { return "stale"; }
             }
-            // Within an epoch a record must rise; a new epoch (a restarted host) must be later.
-            if (old.Epoch == epoch ? seq <= old.Seq : at <= old.At) { return "stale"; }
-            if (held.TryUpdate(key, next, old)) { return null; }
+            if (pages > 1)
+            {
+                var s = arriving is null || Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
+                    ? new Staged(epoch, seq, at, now, new string?[pages], false) : arriving;
+                if (s.At != at || s.Pages.Length != pages || s.Pages[page] is { } prior && prior != json) { return "conflict"; }
+                s.Pages[page] = json;
+                staged[key] = s = s with { Truncated = s.Truncated || truncated };
+                if (s.Pages.Contains(null)) { return null; }
+                (set, truncated) = ([.. s.Pages.OfType<string>()], s.Truncated);
+            }
+            // An arriving set at or below the committed revision can never become visible.
+            if (staged.TryGetValue(key, out var pending) && !Newer(pending.Epoch, pending.Seq, pending.At, epoch, seq, at)) { staged.Remove(key); }
+            // A newer put replaces a concurrently expired or announced entry and rearms it.
+            held[key] = new Held(epoch, seq, at, time.GetUtcNow(), set, truncated);
+            committed = set.Length;
+            return null;
         }
     }
 
     // True when subscribers still think the machine is online: one already announced offline (a quiet
     // minute) is not announced again.
-    public bool Drop(string account, string machine) => held.TryRemove((account, machine), out var old) && !old.Announced;
+    public bool Drop(string account, string machine)
+    {
+        lock (staged) { staged.Remove((account, machine)); }
+        return held.TryRemove((account, machine), out var old) && !old.Announced;
+    }
 
-    // Machines whose record has gone a minute without a new snapshot and was not yet announced. Read
-    // only: the caller marks each under its own account's gate, where a newer put wins.
+    // Machines whose record has gone a minute without a new snapshot and was not yet announced.
+    // The caller marks each under its own account's gate, where a newer put wins.
     public List<(string Account, string Machine)> Expired()
     {
         var now = time.GetUtcNow();
-        return [.. held.Where(h => !h.Value.Announced && now - h.Value.ReceivedAt > RosterFields.HeartbeatWindow).Select(h => h.Key)];
+        EraseExpiredStaging(now);
+        return [.. held.Where(h => !h.Value.Announced && (h.Value.Erased || now - h.Value.ReceivedAt > RosterFields.HeartbeatWindow)).Select(h => h.Key)];
     }
 
     // True once, when the entry is still the quiet one and is now marked announced. A later put replaces it and rearms.
     public bool MarkExpired(string account, string machine)
     {
         var key = (account, machine);
-        return held.TryGetValue(key, out var h) && !h.Announced && time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow
-            && held.TryUpdate(key, h with { Announced = true }, h);
+        lock (staged) { EraseExpiredStaging(key, time.GetUtcNow()); }
+        return held.TryGetValue(key, out var h) && !h.Announced && (h.Erased || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow)
+            && held.TryUpdate(key, h with { Announced = true, Erased = true, Pages = [ExpiredJson(h)] }, h);
     }
     // The account's held machines. Fresh is false once a host has gone a minute without a new
     // snapshot: its sessions are then withheld and it reads as offline, whatever its socket says.
     public List<(string Machine, string Json, DateTimeOffset LastSeen, bool Fresh)> Read(string account)
     {
         var now = time.GetUtcNow();
+        EraseExpiredStaging(now, account);
         return [.. held.Where(h => h.Key.Account == account)
-            .Select(h => (h.Key.Machine, h.Value.Json, h.Value.ReceivedAt, now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow))];
+            .SelectMany(h =>
+            {
+                var fresh = !h.Value.Erased && now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow;
+                // Keep only completeness and ordering metadata after expiry, never session payloads.
+                var pages = fresh ? h.Value.Pages : [ExpiredJson(h.Value)];
+                if (!fresh && !h.Value.Erased) { held.TryUpdate(h.Key, h.Value with { Pages = pages, Erased = true }, h.Value); }
+                // A committed set reads as one entry per page, all of one revision.
+                return pages.Select(json => (h.Key.Machine, json, h.Value.ReceivedAt, fresh));
+            })];
     }
 }

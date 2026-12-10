@@ -268,6 +268,90 @@ public sealed class DeliveryJournalTests : IDisposable
         Assert.Equal(3, new FileInfo(key).Length);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_drop_requires_a_matching_durable_enqueue(bool enqueued)
+    {
+        var lines = new List<byte[]>();
+        using var journal = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail);
+        if (enqueued) { journal.Write("s", Header, "secret words", DeliveryState.Enqueued); }
+        var count = lines.Count;
+        var offered = enqueued ? Header with { From = "agent:other" } : Header;
+        Assert.Throws<InvalidOperationException>(() => journal.Write("s", offered, "secret words", DeliveryState.Dropped));
+        Assert.Equal(count, lines.Count);
+        Assert.Equal(enqueued ? DeliveryState.Enqueued : (DeliveryState?)null, journal.State("s", Header.Id));
+        if (!enqueued) { return; }
+        Assert.Throws<InvalidOperationException>(() => journal.Write("s", Header, "changed body", DeliveryState.Dropped));
+        Assert.Equal(count, lines.Count);
+        Assert.Equal(DeliveryState.Dropped, journal.Write("s", Header, "secret words", DeliveryState.Dropped));
+    }
+
+    [Theory]
+    [InlineData(DeliveryState.Handoff, DeliveryState.Dropped)]
+    [InlineData(DeliveryState.Delivered, DeliveryState.Typed)]
+    [InlineData(DeliveryState.Delivered, DeliveryState.Unconfirmed)]
+    [InlineData(DeliveryState.Acked, DeliveryState.Dropped)]
+    [InlineData(DeliveryState.Acked, DeliveryState.Typed)]
+    [InlineData(DeliveryState.Dropped, DeliveryState.Delivered)]
+    [InlineData(DeliveryState.Dropped, DeliveryState.Enqueued)]
+    public void Legacy_terminal_history_cannot_regress_or_begin_a_delivery_cycle(DeliveryState prior, DeliveryState next)
+    {
+        var lines = new List<byte[]>();
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", Header, "", DeliveryState.Enqueued);
+            if (prior == DeliveryState.Dropped) { writer.Write("s", Header, "", prior); }
+            else
+            {
+                writer.Write("s", Header, "", DeliveryState.Handoff);
+                if (prior is DeliveryState.Delivered or DeliveryState.Acked)
+                { writer.Write("s", Header, "", DeliveryState.Delivered); }
+                if (prior == DeliveryState.Acked) { writer.Write("s", Header, "", prior); }
+            }
+        }
+        var records = lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!
+            with { TerminalHmac = null }).ToArray();
+        var appended = new List<byte[]>();
+        using var replay = new DeliveryJournal(new byte[32], appended.Add, _ => { }, records);
+        var before = replay.State("s", Header.Id);
+        Assert.Throws<InvalidOperationException>(() => replay.Write("s", Header, "", next));
+        Assert.Equal(before, replay.State("s", Header.Id));
+        Assert.Empty(appended);
+        Assert.Throws<InvalidOperationException>(() => replay.ReserveHandoff("s", Header, "", 'q'));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_missing_key_beside_existing_journal_evidence_fails_closed_without_replacement(bool malformed)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var diagnostics = Path.Combine(folder, "diagnostics.jsonl");
+        using (var journal = new DeliveryJournal(diagnostics, _ => { }))
+        { journal.Write("s", Header, "secret words", DeliveryState.Enqueued); }
+        var file = Path.Combine(folder, "delivery.jsonl");
+        if (malformed) { File.WriteAllText(file, "{partial\n"); }
+        var evidence = File.ReadAllBytes(file);
+        var key = Path.Combine(folder, "delivery.key");
+        File.Delete(key);
+        var error = Assert.Throws<InvalidDataException>(() => new DeliveryJournal(diagnostics, Assert.Fail));
+        Assert.Contains("reason=missingKey", error.Message);
+        Assert.False(File.Exists(key));
+        Assert.Equal(evidence, File.ReadAllBytes(file));
+    }
+
+    [Fact]
+    public void An_empty_journal_can_create_a_new_key()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "delivery.jsonl"), "");
+        using var journal = new DeliveryJournal(Path.Combine(folder, "diagnostics.jsonl"), Assert.Fail);
+        Assert.Equal(DeliveryState.Enqueued, journal.Write("s", Header, "secret words", DeliveryState.Enqueued));
+        Assert.True(File.Exists(Path.Combine(folder, "delivery.key")));
+    }
+
     [Fact]
     public void An_incomplete_disk_record_refuses_enqueue_without_appending_over_it()
     {
@@ -277,5 +361,73 @@ public sealed class DeliveryJournalTests : IDisposable
         File.WriteAllText(file, "{partial");
         Assert.Throws<InvalidDataException>(() => journal.Write("s", Header, "secret words", DeliveryState.Enqueued));
         Assert.Equal("{partial", File.ReadAllText(file));
+    }
+
+    // #6403: an append cut by power loss or a full disk was never acknowledged, so reopening drops only it and keeps
+    // every complete record; a cut terminal after a handoff leaves the delivery unconfirmed, never dropped or delivered.
+    [Theory]
+    [InlineData("half")]
+    [InlineData("unterminated")]
+    [InlineData("zeros")]
+    [InlineData("carriage-return")]
+    public void A_torn_final_append_is_dropped_on_reopen_and_every_complete_record_is_kept(string tail)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var diagnostics = Path.Combine(folder, "diagnostics.jsonl");
+        var file = Path.Combine(folder, "delivery.jsonl");
+        using (var journal = new DeliveryJournal(diagnostics, _ => { }))
+        {
+            journal.Write("s", Header with { Seq = null }, "secret words", DeliveryState.Enqueued);
+            journal.Write("s", Header, "secret words", DeliveryState.Handoff);
+        }
+        var complete = File.ReadAllBytes(file);
+        var handoff = File.ReadAllLines(file)[^1].Replace("\"handoff\"", "\"delivered\"", StringComparison.Ordinal);
+        var torn = tail switch
+        {
+            "half" => Encoding.UTF8.GetBytes(handoff[..(handoff.Length / 2)]),
+            "unterminated" => Encoding.UTF8.GetBytes(handoff),
+            "carriage-return" => Encoding.UTF8.GetBytes("{partial\rmore"),
+            _ => new byte[512],
+        };
+        File.WriteAllBytes(file, [.. complete, .. torn]);
+        var log = new List<string>();
+        using (var reopened = new DeliveryJournal(diagnostics, log.Add))
+        {
+            Assert.Equal(DeliveryState.Unconfirmed, reopened.State("s", Header.Id));
+            Assert.Equal(complete, File.ReadAllBytes(file));
+            Assert.Contains(log, l => l.Contains($"torn tail dropped (bytes={torn.Length})", StringComparison.Ordinal));
+            Assert.Equal(DeliveryState.Enqueued, reopened.Write("s", Header with { Id = "next", Seq = null }, "more words", DeliveryState.Enqueued));
+        }
+        var reopenLog = new List<string>();
+        using var again = new DeliveryJournal(diagnostics, reopenLog.Add);
+        Assert.NotNull(again.State("s", "next"));
+        Assert.Equal(3, File.ReadAllLines(file).Length);
+        Assert.DoesNotContain(reopenLog, l => l.Contains("torn tail", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("interior")]
+    [InlineData("interior-and-torn")]
+    [InlineData("oversized")]
+    [InlineData("replay-refused-and-torn")]
+    public void Damage_that_is_not_one_cut_record_still_refuses_and_changes_nothing(string damage)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var diagnostics = Path.Combine(folder, "diagnostics.jsonl");
+        var file = Path.Combine(folder, "delivery.jsonl");
+        using (var journal = new DeliveryJournal(diagnostics, _ => { }))
+        { journal.Write("s", Header, "secret words", DeliveryState.Enqueued); }
+        var line = File.ReadAllText(file);
+        File.WriteAllText(file, damage switch
+        {
+            "interior" => "{partial\n" + line,
+            "interior-and-torn" => "{partial\n" + line + "{\"torn\":",
+            // Every line parses, but replay refuses the record: the tail must still be there for review.
+            "replay-refused-and-torn" => line.Replace("\"enqueued\"", "\"bogus\"", StringComparison.Ordinal) + "{\"torn\":",
+            _ => line + new string('x', 64 * 1024 + 1),
+        });
+        var evidence = File.ReadAllBytes(file);
+        Assert.ThrowsAny<Exception>(() => new DeliveryJournal(diagnostics, _ => { }));
+        Assert.Equal(evidence, File.ReadAllBytes(file));
     }
 }

@@ -13,16 +13,22 @@ namespace AgentBridge.Host.Lite;
 // step cannot make an old snapshot fresh. Unknown never admits a delivery.
 internal sealed class LaneScreens
 {
-    public static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan MaxAge = RosterScreenProof.MaxAge;
+    // Unchanged readings wake the fleet row at most this often; the pump re-reads at most 2 s apart while mail waits.
+    static readonly TimeSpan ObservedEvery = TimeSpan.FromSeconds(1);
 
     readonly Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read;
     readonly TimeProvider time;
     readonly TimeSpan maxAge;
     readonly ConcurrentDictionary<string, Snapshot> snapshots = new(StringComparer.Ordinal);
 
-    sealed record Snapshot(bool? Idle, bool? Empty, long At);
+    sealed record Snapshot(bool? Idle, bool? Empty, long At, long Signaled, DateTimeOffset Seen, SessionProcess? Process);
+    internal Func<string, AgentKind> Adapter { get; init; } = _ => AgentKind.Copilot;
+    internal Func<string, SessionProcess?> Process { get; init; } = _ => null;
 
     public Func<string, string?> TargetFailure { get; init; } = _ => null;
+    // Raised after a read whose reading changed, or whose last wake is a second old, so the fleet row keeps fresh proof.
+    public event Action? Observed;
 
     public LaneScreens(Func<string, CancellationToken, Task<(bool? Idle, bool? Empty)>> read, TimeProvider time, TimeSpan? maxAge = null)
     {
@@ -54,7 +60,7 @@ internal sealed class LaneScreens
                 await ReadAsync(source, injector, session, cancellation);
             diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
             return (value.Idle, value.Empty);
-        }, time) { TargetFailure = Failure };
+        }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, Process = source.ProcessOf, TargetFailure = Failure };
     }
 
     // The snapshot is dated when its read began, so it is never younger than what it saw. A read that fails
@@ -62,10 +68,15 @@ internal sealed class LaneScreens
     public async Task RefreshAsync(string session, CancellationToken cancellationToken = default)
     {
         var at = time.GetTimestamp();
+        var seen = time.GetUtcNow();
+        var process = Process(session);
         (bool? Idle, bool? Empty) value;
         try { value = await read(session, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { value = (null, null); }
-        snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at), (_, old) => old.At > at ? old : new Snapshot(value.Idle, value.Empty, at));
+        if (Process(session) != process) { value = (null, null); }
+        var stored = snapshots.AddOrUpdate(session, new Snapshot(value.Idle, value.Empty, at, at, seen, process), (_, old) => old.At > at ? old
+            : new Snapshot(value.Idle, value.Empty, at, old.Process == process && (old.Idle, old.Empty) == value && time.GetElapsedTime(old.Signaled, at) < ObservedEvery ? old.Signaled : at, seen, process));
+        if (stored.At == at && stored.Signaled == at) { Observed?.Invoke(); }
     }
 
     public (bool? Idle, bool? Empty) Get(string session)
@@ -75,6 +86,15 @@ internal sealed class LaneScreens
         return age >= TimeSpan.Zero && age <= maxAge ? (snapshot.Idle, snapshot.Empty) : (null, null);
     }
 
+    // What Get answers, dated by the wall time its read began (kept, never redated by a later clock step); null when Get would answer unknown.
+    public RosterScreenProof? Proof(string session, SessionProcess? process)
+    {
+        if (process is not { Id: > 0, StartedAt: not null } || !snapshots.TryGetValue(session, out var snapshot)
+            || snapshot.Process != process || Process(session) != process || snapshot is { Idle: null, Empty: null }) { return null; }
+        var age = time.GetElapsedTime(snapshot.At);
+        return age >= TimeSpan.Zero && age <= maxAge ? new(snapshot.Idle, snapshot.Empty, snapshot.Seen) : null;
+    }
+
     static async Task<(bool? Idle, bool? Empty, string Footer)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken)
     {
         if (source.GetForDelivery(session) is not { } found || source.ProcessOf(session) is not { } process) { return (null, null, "unknown"); }
@@ -82,14 +102,17 @@ internal sealed class LaneScreens
         try { screen = await injector.ReadScreenAsync(process.Id, cancellationToken); }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
         if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
-        var read = SubmitGuard.ReadCopilot(rows);
-        var readings = read.Readings(found);
-        return (readings.Idle, readings.Empty, read.Footer);
+        var readings = Map(found, rows);
+        return (readings.Idle, readings.Empty, found.Agent == AgentKind.Copilot ? CopilotFooter(rows) : "unknown");
     }
+
+    // #6307: an idle box with an unknown footer names which row kept it from reading as Copilot's own.
+    internal static string CopilotFooter(IReadOnlyList<string> rows) => SubmitGuard.ReadCopilot(rows) is var screen
+        && screen.State is { Main: false } state ? $"unknown anchor={CopilotInputBoxReader.Unanchored(rows, state)}" : screen.Footer;
 
     // Unsafe/unreadable is unknown, never evidence of a person's draft.
     internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
     {
-        return SubmitGuard.ReadCopilot(rows).Readings(session);
+        return SubmitGuard.Read(session, rows);
     }
 }

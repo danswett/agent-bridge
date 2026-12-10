@@ -13,6 +13,7 @@ import { parseStrict } from '../../js/roster/strict-json.js';
 const vectors = JSON.parse(readFileSync(new URL('../../../docs/protocol/vectors/roster-state.json', import.meta.url)));
 const scenario = vectors.scenarios.find((s) => s.name === 'host-sign');
 const oracle = JSON.parse(readFileSync(new URL('../../../docs/protocol/vectors/fleet-registry-signing.json', import.meta.url)));
+const fields = JSON.parse(readFileSync(new URL('../../../docs/protocol/vectors/registry-fields.json', import.meta.url)));
 const canonical = (v) => JSON.stringify(v, (_, x) => x && !Array.isArray(x) && typeof x === 'object'
   ? Object.fromEntries(Object.keys(x).filter((k) => k !== 'sig').sort().map((k) => [k, x[k]])) : x);
 
@@ -26,8 +27,8 @@ async function setup() {
   let now = Date.parse('2026-11-12T18:00:00Z');
   const options = { account: vectors.account, generation: vectors.generation, roster: () => roster, now: () => now };
   const reader = new FleetRegistryReader(options);
-  const make = (changes = {}, signer = key) => {
-    const record = { ...structuredClone(oracle.record), machine: scenario.devices.H, ...changes };
+  const make = (changes = {}, signer = key, base = oracle.record) => {
+    const record = { ...structuredClone(base), machine: scenario.devices.H, ...changes };
     delete record.sig;
     record.sig = base64Url(fromRaw(sign('sha256', frame(utf8(oracle.context), utf8(canonical(record))), { key: signer, dsaEncoding: 'ieee-p1363' })));
     return { machine: record.machine, online: true, record };
@@ -47,6 +48,29 @@ test('only an active host add in the pinned account and generation verifies a re
   assert.deepEqual(await s.read(s.make(), new FleetRegistryReader(s.options)), []);
 });
 
+test('a signed byte-bounded record preserves more than sixty-four session rows', async () => {
+  const s = await setup();
+  const sessions = Array.from({ length: 65 }, (_, i) => ({ id: i.toString(16).padStart(16, '0'),
+    node: `agent_bridge_${i.toString(16).padStart(16, '0')}`, state: 'idle', since: oracle.record.at }));
+  const offered = s.make({ sessions, truncated: false, total: undefined });
+  assert.ok(utf8(JSON.stringify(offered.record)).length < 16384);
+  const accepted = await s.read(offered);
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(accepted[0].sessions, sessions);
+  const oversized = s.make({ sessions: [...sessions, ...sessions, ...sessions], truncated: false, total: undefined, seq: 3 });
+  assert.ok(utf8(JSON.stringify(oversized.record)).length > 16384);
+  assert.ok(utf8(JSON.stringify(oversized)).length <= 24576);
+  assert.deepEqual(await s.read(oversized), []);
+});
+
+test('signed singleton page metadata preserves rows and cannot be stripped', async () => {
+  const s = await setup();
+  const offered = s.make({ page: 0, pages: 1 });
+  const stripped = { ...offered, record: { ...offered.record, page: undefined, pages: undefined } };
+  assert.deepEqual(await s.read(stripped), []);
+  assert.deepEqual((await s.read(offered))[0]?.sessions, offered.record.sessions);
+});
+
 test('signed native launch metadata preserves session rows without granting or exposing launch choices', async () => {
   const s = await setup();
   const offered = s.make({ launch: { v: 1, launchRequest: true,
@@ -60,6 +84,15 @@ test('signed native launch metadata preserves session rows without granting or e
   assert.deepEqual(await s.read(offered), []);
 });
 
+test('lane parking errors are signed closed metadata, never prompt text or idle', async () => {
+  const s = await setup();
+  const error = { kind: 'not-responding', code: 'lane-parked', reason: 'foreign-draft' };
+  const parked = { ...oracle.record.sessions[0], state: 'errored', error, startedAt: '2026-11-17T18:00:00Z' };
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...parked, error: { ...error, text: 'draft' } }] })), []);
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...parked, error: { ...error, reason: 'draft' } }] })), []);
+  assert.equal((await s.read(s.make({ sessions: [parked] })))[0].sessions[0].state, 'errored');
+});
+
 test('tampering, missing signatures, wrong keys and malformed signed schemas are dropped', async () => {
   const s = await setup();
   const bad = s.make(); bad.record.sessions[0].node = 'agent_bridge_0000000000000002';
@@ -69,6 +102,9 @@ test('tampering, missing signatures, wrong keys and malformed signed schemas are
     s.make({}, wrongKey),
     ...oracle.refusedSignatures.map((sig) => ({ ...s.make(), record: { ...s.make().record, sig } })),
     s.make({ extra: 'not allowed' }), s.make({ at: [oracle.record.at] }),
+    ...[{ page: 0 }, { pages: 1 }, { page: null, pages: 1 }, { page: '0', pages: 1 },
+      { page: 0, pages: '1' }, { page: 0, pages: 0 }, { page: -1, pages: 1 },
+      { page: 1, pages: 1 }, { page: 0, pages: 2 }].map((metadata) => s.make(metadata)),
     s.make({ sessions: [{ ...oracle.record.sessions[0], state: 'unknown' }] })]) {
     assert.deepEqual(await s.read(f), []);
   }
@@ -101,6 +137,56 @@ test('authority changing during WebCrypto verification discards the in-flight re
 test('canonical signing bytes match the existing C1 shared oracle', () => {
   for (const record of [oracle.record, oracle.equivalent]) {
     assert.equal(Buffer.from(registrySignedBytes(parseStrict(utf8(JSON.stringify(record)), 'record'))).toString('hex'), oracle.signedHex);
+  }
+});
+
+test('model and context share native signing bytes and retain signed session rows', async (t) => {
+  for (const vector of oracle.modelContext) {
+    await t.test(vector.json, async () => {
+      const node = parseStrict(utf8(vector.json), 'record');
+      assert.deepEqual(registrySignedBytes(node), frame(utf8(oracle.context), utf8(vector.canonical)));
+      const s = await setup();
+      const row = { ...oracle.record.sessions[0], ...JSON.parse(vector.json).sessions[0] };
+      let text = canonical(s.make({ sessions: [row] }).record);
+      // Retain the oracle's numeric tokens rather than JSON.stringify's rounded values.
+      for (const [, name, raw] of vector.canonical.matchAll(/"(percent|windowTokens|usedTokens)":([^,}]+)/g)) {
+        text = text.replace(new RegExp(`"${name}":[^,}]+`), `"${name}":${raw}`);
+      }
+      const sig = base64Url(fromRaw(sign('sha256', frame(utf8(oracle.context), utf8(text)), { key: s.key, dsaEncoding: 'ieee-p1363' })));
+      const bytes = utf8(`{"machine":"${scenario.devices.H}","record":${text.slice(0, -1)},"sig":"${sig}"}}`);
+      assert.deepEqual(await s.reader.read([utf8(new TextDecoder().decode(bytes).replace('"working"', '"idle"'))]), []);
+      assert.deepEqual((await s.reader.read([bytes]))[0]?.sessions, [row]);
+    });
+  }
+});
+
+test('model and context fields remain bounded closed metadata', async () => {
+  const s = await setup();
+  const usage = { windowTokens: 200000, usedTokens: 50000, percent: 25.5, coverage: 'partial' };
+  for (const fields of [{ model: '' }, { model: 'x'.repeat(65) }, { model: 'bad model' }, { model: 'x\n' }, { model: 1 },
+    { contextUse: null }, { contextUse: { ...usage, extra: 1 } }, { contextUse: { ...usage, coverage: 'future' } },
+    ...['windowTokens', 'usedTokens', 'percent'].flatMap((key) => [{ contextUse: { ...usage, [key]: -1 } },
+      { contextUse: Object.fromEntries(Object.entries(usage).filter(([k]) => k !== key)) }]),
+    { contextUse: { ...usage, windowTokens: 1.5 } }, { contextUse: { ...usage, percent: 100.5 } }]) {
+    assert.deepEqual(await s.read(s.make({ sessions: [{ ...oracle.record.sessions[0], ...fields }] })), []);
+  }
+  for (const json of ['{"seq":25.5}', '{"sessions[].contextUse.percent":25.5}',
+    '{"sessions":{"[]":{"contextUse":{"percent":25.5}}}}',
+    '{"sessions":[{"contextUse":{"windowTokens":9223372036854775808}}]}',
+    ...['-0.5', '100.5', '1e400'].map((percent) => `{"sessions":[{"contextUse":{"percent":${percent}}}]}`)]) {
+    assert.throws(() => registrySignedBytes(parseStrict(utf8(json), 'record')), RangeError);
+  }
+});
+
+test('shared registry fields agree on optional process starts and count-relative totals', async () => {
+  for (const vector of fields.validation) {
+    const s = await setup();
+    const record = structuredClone(fields.record);
+    Object.assign(record, vector.record);
+    if (vector.session) Object.assign(record.sessions[0], vector.session);
+    const result = await s.read(s.make({ at: oracle.record.at }, s.key, record));
+    assert.equal(result.length, vector.error ? 0 : 1, vector.name);
+    if (!vector.error) assert.deepEqual(result[0].sessions, record.sessions, vector.name);
   }
 });
 

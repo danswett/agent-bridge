@@ -1,0 +1,21 @@
+namespace AgentBridge.Host.Delivery;
+
+internal enum DoorbellKeys { Submitted, Interrupted, Uncertain, NotTyped }
+
+// #6335: the one composer guard, the only code that decides to put words into a session's box. It sits beside the reply,
+// answer and launch paths so they type through it (slices 3-5) instead of keeping their own idle, empty-box and one-row rules.
+// The console side. SubmitOwnPrefix is PR #5527's proof: the same request's recorded typed text, its native write
+// evidence and an exact composer prefix. Matching the [ab:inbox shape is never proof, since anyone can type it.
+internal interface IDoorbellComposer
+{
+    bool CanType(string session, string text) => true;
+    // #6412: false when a fresh read shows the text plus cursor cannot fit the composer's one row; null when unknown.
+    bool? Fits(string session, string text) => null;
+    // #5968: re-reads the console fresh and runs `paste` (the caller's full fence) right before paste. Before Enter it proves a fresh
+    // read holds exactly its own complete text in the composer (never an Empty screen), then runs `enter` (cancellation, uncertainty,
+    // target identity). NotTyped: no key landed; a refusal after any key is Interrupted or Uncertain. The caller holds the session's
+    // claim and the typing slot.
+    DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter);
+    // #5984: `enter` runs after the fresh own-prefix proof read, right before Enter; false refuses it with no key.
+    bool? SubmitOwnPrefix(string session, string text, Func<bool> enter);
+}

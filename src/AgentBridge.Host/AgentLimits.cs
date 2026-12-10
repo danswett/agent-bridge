@@ -19,7 +19,9 @@ public sealed class AgentLimits
     const int MaxKeys = 1024;
 
     readonly Func<DateTimeOffset> clock;
-    readonly int perPair, perTarget, launchesPerOrigin, launchesPerMachine, readsPerOrigin;
+    readonly int perPair, launchesPerOrigin, launchesPerMachine, readsPerOrigin;
+    // Null keeps no per-target windows at all: a pair-only limiter (#5412) pays no target bookkeeping.
+    readonly int? perTarget;
     readonly object gate = new();
     readonly Dictionary<(string, string), Window> pairs = [];
     readonly Dictionary<string, Window> targets = [], originLaunches = [], reads = [];
@@ -35,14 +37,14 @@ public sealed class AgentLimits
     public AgentLimits(
         Func<DateTimeOffset>? clock = null,
         int messagesPerPairPerMinute = 6,
-        int messagesPerTargetPerMinute = 12,
+        int? messagesPerTargetPerMinute = 12,
         int launchesPerOriginPerHour = 3,
         int launchesPerMachinePerHour = 10,
         int readsPerOriginPerMinute = 60)
     {
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
         perPair = Positive(messagesPerPairPerMinute);
-        perTarget = Positive(messagesPerTargetPerMinute);
+        perTarget = messagesPerTargetPerMinute is { } target ? Positive(target) : null;
         launchesPerOrigin = Positive(launchesPerOriginPerHour);
         launchesPerMachine = Positive(launchesPerMachinePerHour);
         readsPerOrigin = Positive(readsPerOriginPerMinute);
@@ -56,15 +58,17 @@ public sealed class AgentLimits
         {
             var now = clock();
             var pair = Get(pairs, (origin, target), Minute, now);
-            var tgt = Get(targets, target, Minute, now);
-            if (pair is null || tgt is null) { return Refuse(60); }
-            var wait = Math.Max(pair.WaitFor(now, perPair), tgt.WaitFor(now, perTarget));
+            var tgt = perTarget is null ? null : Get(targets, target, Minute, now);
+            if (pair is null || perTarget is not null && tgt is null) { return Refuse(60); }
+            var wait = Math.Max(pair.WaitFor(now, perPair), tgt?.WaitFor(now, perTarget!.Value) ?? 0);
             if (wait > 0) { return Refuse(wait); }
             pair.Hit(now);
-            tgt.Hit(now);
+            tgt?.Hit(now);
             return AgentLimitVerdict.Admit;
         }
     }
+
+    internal int TrackedTargets { get { lock (gate) { return targets.Count; } } }
 
     public AgentLimitVerdict CheckLaunch(string origin)
     {

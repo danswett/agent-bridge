@@ -125,11 +125,12 @@ static class TestReport
         output.WriteLine();
         return 0;
     }
-    static IEnumerable<string> Watchdog(List<XDocument> runs, string results)
+    internal static IEnumerable<string> Watchdog(List<XDocument> runs, string results, string console = "")
     {
         var pattern = new Regex(@"\AData collector 'Blame' message: The specified inactivity time of (?<time>[0-9]+(?:\.[0-9]+)? (?:minute|second)s?) has elapsed", RegexOptions.IgnoreCase);
         var kills = runs.Select(run => (Run: run, Match: Elements(run, "RunInfo").SelectMany(x => Elements(x, "Text")).Select(x => pattern.Match(x.Value)).FirstOrDefault(x => x.Success))).Where(x => x.Match is not null).ToArray();
-        if (kills.Length == 0) yield break;
+        var printed = console.Split('\n').Select(line => pattern.Match(line.TrimEnd('\r'))).Where(m => m.Success).ToArray();
+        if (kills.Length == 0 && printed.Length == 0) yield break;
         var stopped = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var copies in Files(results, "*").Where(x => Regex.IsMatch(Path.GetFileName(x), @"\ASequence_.*\.xml\z", RegexOptions.IgnoreCase)).GroupBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase))
             foreach (var file in copies)
@@ -142,6 +143,13 @@ static class TestReport
                 if (names.Length > 0) stopped[copies.Key!] = $"{names[0]} [{Project(Attr(tests[0], "Source"))}]" + (names.Length > 1 ? "; also unfinished: " + string.Join(", ", names.Skip(1).Take(5)) + (names.Length > 6 ? $" and {names.Length - 6} more" : "") : "");
                 break;
             }
+        if (kills.Length == 0)
+        {
+            var says = $"killed by the inactivity watchdog after {printed[0].Groups["time"].Value}: last test running:";
+            if (stopped.Count == 0) yield return $"{says} unknown (no blame sequence log names an unfinished test)";
+            foreach (var name in stopped.Values)
+                yield return $"{says} {name} (not paired: no results file shows which host the watchdog killed)";
+        }
         foreach (var (run, match) in kills)
         {
             var says = $"killed by the inactivity watchdog after {match!.Groups["time"].Value}: last test running:";
@@ -150,6 +158,8 @@ static class TestReport
             var project = Project(Attr(Elements(run, "TestMethod").FirstOrDefault(), "codeBase"));
             if (logs.Length == 0) yield return $"{says} unknown{(project.Length > 0 ? $" [{project}]" : "")} (the killed host's results file lists no readable sequence log with an unfinished test)";
         }
+        if (kills.Length > 0 && printed.Length > kills.Length)
+            yield return $"killed by the inactivity watchdog: unknown ({printed.Length - kills.Length} more in the console log than in readable results files)";
     }
     static string Project(string path) => Regex.Replace(path.Split('\\', '/')[^1], @"\.dll\z", "", RegexOptions.IgnoreCase);
 }

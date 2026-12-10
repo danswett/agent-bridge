@@ -113,15 +113,21 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }
         if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : [], fleet is not null) is { } invalid)
         { throw Refusal(invalid); }
+        var ungranted = fleet?.Ungranted == true;
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
-        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && grant is not null
-            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
+        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && (ungranted || grant is not null
+            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal))))
             .Select(w => w.Label).ToArray();
         // A remote subject has no local credential: its source host attested scope/depth, and the grant gate checks the workspace.
-        if (caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
+        // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
+        if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
-        { throw Refusal("the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)"); }
+        if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
+            : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
+        {
+            throw Refusal(ungranted ? "the launch must name an agent and an isolated launch workspace (launch.workspaces)"
+                : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
+        }
 
         var key = Key(principal, request.Request);
         var gate = credentials.LaunchGate;
@@ -203,8 +209,10 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         var asked = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("request", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
         if (!Guid.TryParseExact(asked, "D", out var id)) { throw new ArgumentException($"{StatusOp} needs the launch's request id, a UUID"); }
         var request = id.ToString("D");
-        var record = store.Get(Key(credentials.PrincipalOf(caller), request))
-            ?? throw new InvalidOperationException($"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
+        var key = Key(credentials.PrincipalOf(caller), request);
+        var record = store.Get(key) ?? throw new InvalidOperationException(store.Expired(key)
+            ? $"refused: requestUsed: launch request {request} of this caller has expired; its outcome is no longer kept and it is not launched again"
+            : $"refused: no launch request {request} of this caller is kept; outcomes are kept {LaunchRequestStore.Retention.TotalMinutes:0} minutes");
         return new(request, record.State.ToString().ToLowerInvariant(), record.Session, record.Code, record.QueuedAt, record.ChangedAt,
             record.Finished ? record.ChangedAt + LaunchRequestStore.Retention : null);
     }

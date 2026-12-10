@@ -101,6 +101,53 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
     Task Connected() => Wait.UntilAsync(() => settings.HostRunning && connection.Status is not null, "the connection");
 
+    [Theory]
+    [InlineData("", "Agent title", "Agent title")]
+    [InlineData(" \t", "Agent title", "Agent title")]
+    [InlineData(null, "", "Untitled session")]
+    [InlineData(" ", " \t", "Untitled session")]
+    [InlineData("Display title", "Agent title", "Display title")]
+    public async Task Send_history_uses_the_same_whitespace_aware_titles_as_session_cards(string? display, string title, string expected)
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("history-title") with { DisplayTitle = display, Title = title });
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "history-title"), "the history session");
+        Assert.Equal(expected, main.Sessions.Single(c => c.Id == "history-title").Title);
+        Assert.Equal($"{expected} on Test PC", settings.SendHistory.NameFor("host-id/history-title"));
+    }
+
+    [Fact]
+    public async Task Send_history_keeps_local_session_and_script_names_when_the_host_disconnects()
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("history-local") with { Title = "Local builder" });
+        await Wait.UntilAsync(() => main.Sessions.Any(c => c.Id == "history-local"), "the local history session");
+        Assert.Equal("Local builder on Test PC", settings.SendHistory.NameFor("host-id/history-local"));
+        await host.StopAsync();
+        await Wait.UntilAsync(() => !settings.HostRunning, "the disconnected host");
+        Assert.Null(connection.Hello);
+        Assert.Equal("host-id", main.LocalMachineId);
+        Assert.Contains("Local builder on ", settings.SendHistory.NameFor("agent:host-id/history-local"));
+        Assert.DoesNotContain("unknown machine", settings.SendHistory.NameFor("script:host-id/dispatcher"));
+    }
+
+    [Fact]
+    public async Task Send_history_names_machines_retained_only_in_the_offline_roster()
+    {
+        await Connected();
+        var main = new MainViewModel(connection, new CardContext { Deliveries = new Deliveries(connection, ui), Folds = new FoldStore(null), Capabilities = () => connection.Capabilities, Host = connection }, new UsageViewModel(), settings);
+        main.OfflineMachines.Add(new(new("offline-id", "Offline build PC", "host", Make.T0), (_, _) => Task.FromResult<string?>(null), TimeProvider.System));
+        main.OfflineMachines.Add(new(new("host-id", "Stale name", "host", Make.T0), (_, _) => Task.FromResult<string?>(null), TimeProvider.System));
+        Assert.DoesNotContain(main.AllMachines, m => m.Key == "offline-id");
+        Assert.Equal("Session no longer in roster on Offline build PC", settings.SendHistory.NameFor("offline-id/ended-session"));
+        Assert.Equal("Script dispatcher on Offline build PC", settings.SendHistory.NameFor("script:offline-id/dispatcher"));
+        Assert.Equal("Script dispatcher on Test PC", settings.SendHistory.NameFor("script:host-id/dispatcher"));
+        main.OfflineMachines.Clear();
+        Assert.Equal("Script dispatcher on an unknown machine", settings.SendHistory.NameFor("script:offline-id/dispatcher"));
+    }
+
     [Fact]
     public async Task The_reply_Return_choice_is_local_persisted_and_updates_existing_cards_at_once()
     {
@@ -192,6 +239,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(Guid.TryParseExact(sent.Request, "D", out _));
         Assert.Equal(("agency", "approved", "work"), (sent.Agent, sent.Workspace, sent.Profile));
         await Wait.UntilAsync(() => settings.Verifications.Count == 1, "current verification report");
+        Assert.Equal("1 Running", settings.VerificationSummary);
         Assert.True(Assert.Single(settings.Verifications).CanStopObserving);
         Assert.False(settings.CanRunVerification);
         Assert.DoesNotContain(host.Received, r => r.Op == LaunchProtocol.Launch);
@@ -246,9 +294,11 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await host.SendAsync(HostOps.StatusEvent, host.Status);
         await Wait.UntilAsync(() => settings.Verifications.Count == 1, "host verification");
         Assert.Contains("Verified", Assert.Single(settings.Verifications).State, StringComparison.Ordinal);
+        Assert.Equal("1 Verified", settings.VerificationSummary);
         await host.StopAsync();
         await Wait.UntilAsync(() => !settings.HostRunning, "disconnected");
         Assert.Empty(settings.Verifications);
+        Assert.Equal("No current-host results", settings.VerificationSummary);
         host.Start();
         connection.RetryNow();
         await Connected();
@@ -2137,29 +2187,46 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task The_fleet_name_toggle_saves_through_the_host_and_refreshes_without_a_restart_or_status_event()
     {
         host.Status = host.Status with { Settings = new HostSettingsView(true, FleetLaunchRule: "on") };
+        var saveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         host.OnAsync(HostOps.Settings, async data =>
         {
-            await FakeHost.Until(release.Task);
+            saveStarted.TrySetResult();
+            await release.Task;
             host.Status = host.Status with { Settings = host.Status.Settings with { FleetLaunchRule = data.GetProperty("fleetLaunchRule").GetString() } };
             return new SettingsResult(host.Status.Settings, RestartRequired: false);
         });
         await ConnectedWith(host.Status);
-        await Wait.UntilAsync(() => settings.CanChangeFleetLaunchRule, "the fleet name control");
+        Assert.True(settings.CanChangeFleetLaunchRule);
         Assert.True(settings.FleetLaunchNamesEnabled);
         var disabled = false;
         settings.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(SettingsViewModel.CanChangeFleetLaunchRule)) { disabled |= !settings.CanChangeFleetLaunchRule; } };
 
-        settings.FleetLaunchNamesEnabled = false;
-        await Wait.UntilAsync(() => host.Sent(HostOps.Settings).Count == 1, "the fleet name save");
-        Assert.True(disabled);
-        Assert.False(settings.CanChangeFleetLaunchRule);
-        Assert.Equal("off", host.Sent(HostOps.Settings)[0].GetProperty("fleetLaunchRule").GetString());
-        release.SetResult();
+        try
+        {
+            settings.FleetLaunchNamesEnabled = false;
+            await saveStarted.Task.WaitAsync(FakeHost.Patience * Wait.Watchdog);
+            Assert.True(disabled);
+            Assert.True(settings.Busy);
+            Assert.False(settings.FleetLaunchNamesSave.IsCompleted);
+            Assert.False(settings.CanChangeFleetLaunchRule);
+            Assert.True(settings.FleetLaunchNamesEnabled);
+            Assert.Equal("off", Assert.Single(host.Sent(HostOps.Settings)).GetProperty("fleetLaunchRule").GetString());
+        }
+        finally { release.TrySetResult(); }
 
-        await Wait.UntilAsync(() => !settings.Busy && !settings.FleetLaunchNamesEnabled, "the saved rule read back");
+        await settings.FleetLaunchNamesSave;
+        Assert.Null(settings.Error);
+        Assert.False(settings.Busy);
+        Assert.False(settings.FleetLaunchNamesEnabled);
+        Assert.True(settings.CanChangeFleetLaunchRule);
         settings.FleetLaunchNamesEnabled = true;
-        await Wait.UntilAsync(() => !settings.Busy && settings.FleetLaunchNamesEnabled, "the rule turned back on");
+        await settings.FleetLaunchNamesSave;
+        Assert.Null(settings.Error);
+        Assert.False(settings.Busy);
+        Assert.True(settings.FleetLaunchNamesEnabled);
+        Assert.True(settings.CanChangeFleetLaunchRule);
+        Assert.Equal(2, host.Sent(HostOps.Settings).Count);
         Assert.Equal("on", host.Sent(HostOps.Settings)[1].GetProperty("fleetLaunchRule").GetString());
         Assert.False(settings.RestartRequired);
         Assert.Empty(host.Sent(HostOps.Restart));

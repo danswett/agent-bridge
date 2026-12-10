@@ -26,8 +26,12 @@ public static class ProtocolVectors
     // sends a client under "Malformed records", any other by ProtocolJson.Options.
     public static object Read(string direction, string file, Type type, JsonNode json) =>
         IsJournal(type) ? JournalRead(type, json)
+        : type == typeof(RelayMessageReceipt) ? json.Deserialize<ReceiptVector>(ProtocolJson.Options)!
         : ReadLeniently(direction, file) ? Received.Read(JsonSerializer.SerializeToElement(json), type)
         : json.Deserialize(type, file == "diagnostics.json" ? StrictDiagnostics : ProtocolJson.Options)!;
+
+    // The abstract local result has no wire discriminator; only the vector replay needs a concrete carrier.
+    sealed record ReceiptVector(RelayMessageCorrelation Correlation) : RelayMessageReceipt(Correlation);
 
     // As the Windows app reads a snapshot (MachineDiagnosisViewModel): every field without a
     // default required, and null only where the record allows it.
@@ -133,7 +137,7 @@ public static class ProtocolVectors
         History(catalog.File("history.json", "v1-history.md", "A session's earlier turns, a page at a time, for the conversation pane."));
         Diagnostics(catalog.File("diagnostics.json", "v1-diagnostics.md", "Diagnosing a machine from a person's device: its health and its content-free journal (#737)."));
         AgentPrincipals(catalog.File("agent-principals.json", "local-pipe.md#agent-principals-agenthello", "An agent session opening its local pipe connection as itself (Windows, local pipe only)."));
-        DeliveryRecords(catalog.File("delivery.json", "../message-delivery.md", "Local delivery envelope helpers, not channel requests or sender authority."));
+        DeliveryRecords(catalog.File("delivery.json", "../message-delivery.md", "Local delivery envelope and typed relay result helpers, not channel requests or sender authority."));
         foreach (var d in KnownDifferences.All) { catalog.Differs(d); }
         return catalog.Build();
     }
@@ -150,6 +154,19 @@ public static class ProtocolVectors
             .Valid("verified-delivery", new(body, header))
             .Valid("unverified-console", new("console"))
             .Valid("length-mismatch", new("console", LengthMismatch: true));
+        var correlation = new RelayMessageCorrelation("12345", MachineId, Guid.Parse(Request), SessionId);
+        f.Record<RelayMessageCorrelation>("local").Valid("bound-operation", correlation);
+        f.Record<RelayMessageReceipt>("local").Valid("bound-operation", new ReceiptVector(correlation));
+        f.Record<RelayMessageQueued>("local").Valid("queued", new(correlation));
+        f.Record<RelayMessageAtHost>("local").Valid("delivered-to-host", new(correlation));
+        f.Record<RelayMessageAtSession>("local").Valid("delivered-to-session", new(correlation));
+        f.Record<RelayMessageFailed>("local").Valid("failed", new(correlation, "target-ended"));
+        f.Record<RelayMessageUnknown>("local")
+            .Valid("unknown", new(correlation, null))
+            .Valid("future-state", new(correlation, "future-state"));
+        f.Record<RelayMessageExpiredRetention>("local").Valid("expired-retention", new(correlation));
+        f.Record<RelayMessageUnavailable>("local").Valid("unavailable", new(correlation));
+        f.Record<RelayMessageRefused>("local").Valid("refused", new(correlation, "unsupported"));
     }
 
     static void MachineLoadRecords(VectorFileBuilder f)
@@ -284,17 +301,17 @@ public static class ProtocolVectors
     // its result, and the check applies it to the session (held from the event at seq) and must give
     // the result exactly. The recorded sequences are in session-patches.json.
     static readonly Subagent Third = new() { Id = "agent-3", Kind = SubagentKind.Background, Name = "Check the docs", Status = SubagentStatus.Working, StartedAt = T1, CurrentTool = Running with { Id = "call_9" }, Shells = 0 };
-    static readonly Session Working = FullSession.WithoutHistory() with { Status = SessionStatus.Working, Question = null, Subagents = [Delegate, Nested, Third] };
+    static readonly Session Working = FullSession.WithoutHistory() with { DisplayTitle = "Shared title", Status = SessionStatus.Working, Question = null, Subagents = [Delegate, Nested, Third] };
 
     static void Patches(VectorFileBuilder f)
     {
         var ended = Working with
         {
-            Status = SessionStatus.Idle, StatusSince = T1.AddSeconds(30), UpdatedAt = T1.AddSeconds(30),
+            DisplayTitle = null, Status = SessionStatus.Idle, StatusSince = T1.AddSeconds(30), UpdatedAt = T1.AddSeconds(30),
             Activity = Working.Activity with { CurrentTool = null, TurnCount = 5, Response = Working.Activity.Response + " The docs build too." },
             Subagents = [Third, Delegate with { Status = SubagentStatus.Ended, Outcome = SubagentOutcome.Done, EndedAt = T1.AddSeconds(30), CurrentTool = null, Shells = 0 }],
         };
-        var asked = Working with { Status = SessionStatus.Waiting, StatusSince = T1.AddSeconds(5), UpdatedAt = T1.AddSeconds(5), Question = Approval };
+        var asked = Working with { DisplayTitle = "Another title", Status = SessionStatus.Waiting, StatusSince = T1.AddSeconds(5), UpdatedAt = T1.AddSeconds(5), Question = Approval };
         var added = Working with { UpdatedAt = T1.AddSeconds(9), Subagents = [.. Working.Subagents!, new Subagent { Id = "agent-4", Kind = SubagentKind.Task, Parent = "agent-3", Status = SubagentStatus.Working, StartedAt = T1.AddSeconds(9) }] };
 
         var retuned = Working with { Effort = "xhigh", UpdatedAt = T1.AddSeconds(12) };
@@ -333,6 +350,11 @@ public static class ProtocolVectors
 
     static void Sessions(VectorFileBuilder f)
     {
+        f.Record<RosterFieldObservedAt>(HostToHost).Valid("all-fields", new(T0, T1, T0, T1));
+        f.Record<RosterScreenProof>(HostToHost)
+            .Valid("idle-ready", new(true, true, T0))
+            .Valid("busy-unknown-composer", new(false, null, T0))
+            .Valid("unknown-idle-draft", new(null, false, T0));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
@@ -347,8 +369,11 @@ public static class ProtocolVectors
             .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"));
         f.Record<HealthObservation>(HostToHost)
             .Valid("host-version", new("0.1.200", T0));
+        f.Record<LaneDeliveryStop>(HostToHost)
+            .Valid("journal", new("journal", T0.AddMinutes(-5), T0));
         f.Record<MachineHealth>(HostToHost)
-            .Valid("full", new(new("0.1.200", T0), new("pending", T0)));
+            .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
+            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));
         f.Record<HelloResult>(Host)
             .Valid("full", new HelloResult(1, Machine, [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsReply, Capabilities.SessionsStop, Capabilities.Push, Capabilities.SessionsAttach, Capabilities.SessionsAttachBlob, Capabilities.SessionsApprove, LaunchProtocol.Capability, UsageProtocol.Capability, UpdateProtocol.Capability]))
             .Valid("read-only", new HelloResult(1, new MachineInfo(MachineId, "DEV-LINUX", "linux", "0.1.200"), [Capabilities.SessionsRead]))
@@ -452,9 +477,13 @@ public static class ProtocolVectors
             .Valid("unreadable", new SignInDevices(SignInDeviceStates.Unreadable, []));
         var transcriptObservation = new TranscriptObservation(T1, "file-size", MachineId);
         f.Record<TranscriptObservation>(Host).Valid("file-metadata", transcriptObservation);
+        f.Record<ContextWindowUse>("local")
+            .Valid("measured-partial", new ContextWindowUse(long.MaxValue, 1, 25.5, "partial"))
+            .Valid("unknown-coverage", new ContextWindowUse(0, 0, 0, "unknown"));
         f.Record<Session>(Host)
-            .Valid("full", FullSession)
+            .Valid("full", FullSession with { DisplayTitle = "Shared title" })
             .Valid("minimal", MinimalSession)
+            .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })

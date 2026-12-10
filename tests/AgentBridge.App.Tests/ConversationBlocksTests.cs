@@ -429,6 +429,18 @@ public sealed class ConversationKeyboardTests
     }
 
     [Fact]
+    public void Tab_and_shift_tab_reach_an_unrealised_table_even_without_links_so_it_can_scroll()
+    {
+        var blocks = Blocks("Before.\n\n| Label | Description |\n|---|---|\n| Result | The whole sentence must remain reachable. |\n\nAfter.");
+
+        Assert.IsType<MdTable>(blocks[1].Block);
+        Assert.True(blocks[1].Focusable);
+        Assert.Equal(1, ConversationKeyboard.Passed(blocks, -1, blocks.Count, true, _ => false));
+        Assert.Equal(1, ConversationKeyboard.Passed(blocks, blocks.Count, -1, false, _ => false));
+        Assert.Null(ConversationKeyboard.Passed(blocks, -1, blocks.Count, true, _ => true));
+    }
+
+    [Fact]
     public void Tab_past_an_unrealised_block_with_a_link_is_sent_to_that_block_first()
     {
         var blocks = Blocks("[a](https://a.b)\n\nPlain.\n\n[c](https://a.b)\n\n[d](https://a.b)");

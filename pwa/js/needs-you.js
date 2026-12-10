@@ -12,7 +12,8 @@
 import { answerability, tapToAnswer } from './answers.js';
 import { parseMarkdown } from './markdown.js';
 import { delegateTitle } from './attribution.js';
-import { hasHidden, hasRightToLeft, reveal, unescapeShown } from './hidden-text.js';
+import { displayName } from './protocol.js';
+import { hasHidden, hasRightToLeft, reveal, unescapeShown, hasPowerShellLookAlikes } from './hidden-text.js';
 
 export { reveal };
 
@@ -151,6 +152,8 @@ export function wholePrompt(q) {
   if (hasHidden(raw) || hasRightToLeft(raw)) { return false; }
   // A host sends them as escapes (\u202E, #220), so their escapes count as them.
   if (unescapeShown(raw) !== raw) { return false; }
+  // A flagged look-alike must be read with its card's warning.
+  if (hasPowerShellLookAlikes(raw)) { return false; }
   // Every line ending the renderer breaks on is counted: a bare CR is a line too.
   const m = raw.trim().replace(/\r\n?/g, '\n');
   return m.length > 0 && m.length <= PROMPT_MAX.chars && m.split('\n').length <= PROMPT_MAX.lines
@@ -210,7 +213,7 @@ export function needsYou(entries, { capabilities = () => [], nameOf = () => '', 
       questionId: q.id,
       question: q,
       kind: q.kind,
-      title: s.title || 'Untitled session',
+      title: displayName(s),
       machine: labelled ? machine : '',
       sortName: machine,
       agent: AGENT_NAME[s.agent] ?? AGENT_NAME.unknown,

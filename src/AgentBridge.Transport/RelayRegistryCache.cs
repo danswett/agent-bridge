@@ -38,18 +38,22 @@ public sealed class RelayRegistryCache
         Volatile.Write(ref snapshot, null);
     }
 
-    public bool CompleteBaseline(long lease, IReadOnlyList<JsonElement> frames)
+    public bool CompleteBaseline(long lease, IReadOnlyList<JsonElement> frames) =>
+        CompleteBaseline(lease, frames, out _);
+
+    internal bool CompleteBaseline(long lease, IReadOnlyList<JsonElement> frames, out bool interrupted)
     {
         bool valid;
         lock (gate)
         {
-            if (!pending || this.lease != lease) { return false; }
+            interrupted = false;
+            if (!pending || this.lease != lease) { interrupted = true; return false; }
             valid = ReadBaseline(frames, out var next, out var generation, out var revision);
             if (valid)
             {
                 foreach (var change in buffered)
                 {
-                    if (!Apply(next, change, generation, ref revision)) { valid = false; break; }
+                    if (!Apply(next, change, generation, ref revision)) { interrupted = true; valid = false; break; }
                 }
             }
             if (!valid) { Clear(); }

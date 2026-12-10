@@ -26,8 +26,9 @@ public sealed partial class SettingsView : UserControl
         {
             if (viewModel is not null) { viewModel.UpdateStatusAnnounced -= AnnounceUpdate; viewModel.PropertyChanged -= OnViewModelChanged; }
             viewModel = value;
-            if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; }
+            if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; viewModel.ConfirmAgentMessagingOn = ConfirmMessagingOn; }
             ScriptsSection.Attach(viewModel);
+            SendHistorySection.Attach(viewModel);
             Bindings.Update();
         }
     }
@@ -50,6 +51,7 @@ public sealed partial class SettingsView : UserControl
     {
         viewModel?.RefreshLog();
         ScriptsSection.Opened();
+        SendHistorySection.Opened();
         AnnounceOffers();
     }
 
@@ -134,6 +136,13 @@ public sealed partial class SettingsView : UserControl
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
+    async Task<bool> ConfirmMessagingOn() => await new ContentDialog
+    {
+        XamlRoot = XamlRoot, Title = "Turn on messaging between your agents?",
+        Content = AgentWords.McpConsent, PrimaryButtonText = "Turn on and register MCP",
+        CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+    }.ShowAsync() == ContentDialogResult.Primary;
+
     async void OnRunVerification(object sender, RoutedEventArgs e)
     {
         if (viewModel is not { CanRunVerification: true } v) { return; }
@@ -184,20 +193,22 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { CanManageAgents: true } v || sender is not Button { Tag: string id }
             || v.Agents.FirstOrDefault(a => a.Id == id) is not { } row) { return; }
+        var mcpConsent = !remove && AgentReadinessRow.HooksOf(id) == "copilot" && v.AgentMessagingSamePerson;
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
             Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
             Content = remove
-                ? "Remove only this installation's hook registrations and owned guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
-                : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically.",
+                ? "Remove only this installation's hooks, owned MCP registration and guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
+                : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically."
+                    + (mcpConsent ? " " + AgentWords.McpConsent : ""),
             PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) { return; }
         announcements.Begin(id);
-        var pending = v.SetUpAgentAsync(id, remove);
+        var pending = v.SetUpAgentAsync(id, remove, mcpConsent);
         Announce(id, StatusOf(v, id));
         await pending;
         Announce(id, StatusOf(v, id));

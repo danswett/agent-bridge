@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Text.Json;
 using AgentBridge.Host.Core.Usage;
 
 namespace AgentBridge.Host.Core.DevBox;
@@ -39,7 +40,9 @@ public sealed class DevCenterHttp(TimeSpan timeout) : IDevCenterHttp, IDisposabl
 // to do, when there is none.
 public interface IDevCenterToken
 {
-    Task<string> GetAsync(CancellationToken cancellationToken = default);
+    Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default);
+    Task<string> GetAsync(DevBoxIdentity identity, Action<string> step, CancellationToken cancellationToken = default) =>
+        GetAsync(identity, cancellationToken);
 }
 
 public sealed class DevBoxException(string message) : Exception(message);
@@ -52,16 +55,103 @@ public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : ID
 {
     public const string Resource = "https://devcenter.azure.com";
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(90);
+    public const int SubscriptionCap = 5;
 
-    public async Task<string> GetAsync(CancellationToken cancellationToken = default)
+    public Task<string> GetAsync(DevBoxIdentity identity, CancellationToken cancellationToken = default) =>
+        GetAsync(identity, _ => { }, cancellationToken);
+
+    public async Task<string> GetAsync(DevBoxIdentity identity, Action<string> step, CancellationToken cancellationToken = default)
     {
         var az = findAz() ?? throw new DevBoxException("the Azure CLI (az) was not found; install it and run 'az login' as this user");
-        var result = await runner.RunAsync(az, ["account", "get-access-token", "--resource", Resource, "--query", "accessToken", "-o", "tsv"], Timeout, cancellationToken);
-        if (!result.Ran) { throw new DevBoxException($"the Azure CLI ({az}) could not be started"); }
-        if (result.TimedOut) { throw new DevBoxException($"the Azure CLI did not answer within {Timeout.TotalSeconds:F0} s"); }
-        var token = result.ExitCode == 0 ? result.Output.Trim() : "";
-        if (token.Length == 0) { throw new DevBoxException("No Dev Center token. Run 'az login' as this user."); }
-        return token;
+        if (string.IsNullOrWhiteSpace(identity.TenantId) || string.IsNullOrWhiteSpace(identity.UserObjectId))
+        { throw new DevBoxException("the Dev Box identity does not name its tenant and owning user; no token was requested"); }
+        var found = new List<string>();
+        var mismatch = false;
+        // One call by the owning tenant: the default account's token can come from another directory.
+        var token = await Run(["account", "get-access-token", "--tenant", identity.TenantId,
+            "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
+        if (Matches("tenant token", token)) { return token; }
+        var accounts = await Run(["account", "list", "--all", "-o", "json"]);
+        if (accounts.Length == 0) { throw Failure("account list failed"); }
+        try
+        {
+            using var doc = JsonDocument.Parse(accounts);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) { throw new JsonException(); }
+            var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var account in doc.RootElement.EnumerateArray())
+            {
+                if (!string.Equals(Text(account, "tenantId"), identity.TenantId, StringComparison.OrdinalIgnoreCase)
+                    || (account.TryGetProperty("isDefault", out var isDefault) && isDefault.ValueKind == JsonValueKind.True)
+                    || Text(account, "id") is not { Length: > 0 } subscription || !tried.Add(subscription)) { continue; }
+                if (tried.Count > SubscriptionCap) { throw Failure($"subscription token search reached cap {SubscriptionCap}"); }
+                // --tenant alone still uses the default account's username. A subscription selects
+                // both account and tenant; az refuses --subscription together with --tenant.
+                token = await Run(["account", "get-access-token", "--subscription", subscription,
+                    "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
+                if (Matches("subscription token", token)) { return token; }
+            }
+        }
+        catch (JsonException) { throw Failure("account list could not be read; no Dev Center call was made"); }
+        throw Failure("no matching tenant or subscription token");
+
+        DevBoxException Failure(string reason) => new($"{reason}; expected tenant={Id(identity.TenantId)} oid={Id(identity.UserObjectId)}; " +
+            $"found {Found()}. A different user's or directory's oid cannot match the owner" +
+            (mismatch ? "; the signed-in oid can never match the owner, so no token was sent" : "") +
+            ". Run 'az login' as this user in the owning tenant.");
+
+        // Ids, exit codes and classes only: never token bytes or az's own text.
+        string Found() => found.Count == 0 ? "no Azure CLI answer yet" : string.Join("; ", found);
+
+        bool Matches(string stage, string candidate)
+        {
+            if (candidate.Length == 0) { return false; }
+            var owns = Owns(candidate, identity, out var tenant, out var user);
+            if (owns) { return true; }
+            mismatch |= tenant is not null || user is not null;
+            found.Add(tenant is null && user is null ? $"{stage} exit=0 class=parse-error"
+                : $"{stage} exit=0 class=tenant-mismatch tenant={Id(tenant)} oid={Id(user)}");
+            return false;
+        }
+
+        async Task<string> Run(IReadOnlyList<string> args)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var stage = args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "tenant token";
+            step($"Azure CLI {stage}; expected tenant={Id(identity.TenantId)} oid={Id(identity.UserObjectId)}; found {Found()}");
+            var result = await runner.RunAsync(az, args, Timeout, cancellationToken).WaitAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!result.Ran) { found.Add($"{stage} class=not-started"); throw Failure($"Azure CLI {stage} could not be started"); }
+            if (result.TimedOut) { found.Add($"{stage} class=timeout"); throw Failure($"Azure CLI {stage} did not answer within {Timeout.TotalSeconds:F0} s"); }
+            // The runner keeps stdout only, so a failed call is classed by its exit code.
+            if (result.ExitCode != 0) { found.Add($"{stage} exit={result.ExitCode} class=az-error"); return ""; }
+            var output = result.Output.Trim();
+            if (output.Length == 0) { found.Add($"{stage} exit=0 class=no-token"); }
+            return output;
+        }
+    }
+
+    static string? Text(JsonElement value, string name) =>
+        value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
+
+    // Routing check only, not signature validation: Dev Center authenticates the token. Never
+    // send a token for another signed-in user, and never include token bytes in an error.
+    static string Id(string? value) => Guid.TryParse(value, out var id) ? id.ToString() : "unavailable";
+
+    static bool Owns(string token, DevBoxIdentity identity, out string? tenant, out string? user)
+    {
+        tenant = user = null;
+        var parts = token.Split('.');
+        if (parts.Length != 3) { return false; }
+        try
+        {
+            var payload = parts[1].Replace('-', '+').Replace('_', '/');
+            using var claims = JsonDocument.Parse(Convert.FromBase64String(payload.PadRight((payload.Length + 3) / 4 * 4, '=')));
+            tenant = Text(claims.RootElement, "tid");
+            user = Text(claims.RootElement, "oid");
+            return string.Equals(tenant, identity.TenantId, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(user, identity.UserObjectId, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is FormatException or JsonException) { return false; }
     }
 
     // az on PATH (this process's, then the user's and the machine's, read afresh: a host started

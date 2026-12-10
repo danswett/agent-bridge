@@ -11,7 +11,9 @@ namespace AgentBridge.Host.Delivery.Launch;
 public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = null, Action<string>? log = null)
 {
     readonly TimeProvider time = time ?? TimeProvider.System;
-    readonly SemaphoreSlim gate = new(1, 1);
+    // A resume scan must not hold launch.options' profile lookup behind its 20 s wait.
+    readonly SemaphoreSlim profilesGate = new(1, 1), sessionsGate = new(1, 1);
+    static readonly TimeSpan ScanTimeout = TimeSpan.FromSeconds(20);
     readonly Action<string> log = log ?? (_ => { });
     // The newest-started scan that worked, and whether a background scan must run again.
     readonly object scanLock = new();
@@ -29,7 +31,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // Every profile Agency lists, or null when it could not be asked. Kept 10 minutes.
     public async Task<IReadOnlyList<string>?> ProfilesAsync(string agency, CancellationToken ct = default)
     {
-        await gate.WaitAsync(ct);
+        await profilesGate.WaitAsync(ct);
         try
         {
             if (profiles is { } p && p.Exe == agency && time.GetUtcNow() - p.At < TimeSpan.FromMinutes(10)) { return p.Names; }
@@ -43,7 +45,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             profiles = (agency, names is null ? time.GetUtcNow() - TimeSpan.FromMinutes(9) : time.GetUtcNow(), names);
             return names;
         }
-        finally { gate.Release(); }
+        finally { profilesGate.Release(); }
     }
 
     // Agency's resumable sessions (`agency hub list-local-sessions --json`, can_resume only):
@@ -53,7 +55,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // worked, and then the next ask scans again. Which of these are running is the caller's to check.
     public async Task<IReadOnlyList<ResumeEntry>> SessionsAsync(string agency, CancellationToken ct = default)
     {
-        await gate.WaitAsync(ct);
+        await sessionsGate.WaitAsync(ct);
         try
         {
             if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; }
@@ -62,7 +64,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             asked = (agency, time.GetUtcNow());
             return entries;
         }
-        finally { gate.Release(); }
+        finally { sessionsGate.Release(); }
     }
 
     IReadOnlyList<ResumeEntry>? Held(string agency)
@@ -119,7 +121,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     {
         var scan = Interlocked.Increment(ref nextScan);
         var started = time.GetTimestamp();
-        var r = await runner.RunAsync(agency, ["hub", "list-local-sessions", "--json"], TimeSpan.FromSeconds(20), ct);
+        var r = await runner.RunAsync(agency, ["hub", "list-local-sessions", "--json"], ScanTimeout, ct);
         var ms = (long)time.GetElapsedTime(started).TotalMilliseconds;
         IReadOnlyList<ResumeEntry>? entries = null;
         var failure = r.TimedOut ? "timed out" : "failed";
@@ -128,7 +130,8 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
             try { entries = ParseSessions(r.Output); }
             catch (JsonException) { failure = "returned invalid data"; }
         }
-        log($"launch.options: sessions scan {(entries is not null ? $"found {entries.Count}" : failure)} in {ms} ms (limit 20000 ms)");
+        var cached = r.TimedOut ? $"cached {Held(agency)?.Count.ToString(CultureInfo.InvariantCulture) ?? "unknown"} sessions, " : "";
+        log($"launch.options: sessions scan {(entries is not null ? $"found {entries.Count}" : failure)} in {ms} ms ({cached}limit {ScanTimeout.TotalMilliseconds:0} ms)");
         if (entries is not null)
         {
             lock (scanLock)
