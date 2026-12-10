@@ -87,6 +87,39 @@ public sealed class McpServerTests
         Assert.Empty(conn.Ops);
     }
 
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, null)]
+    [InlineData(true, "agent:test/1")]
+    public async Task Every_shared_contract_legacy_reply_call_is_unknown_without_contacting_the_host(bool connected, string? principal)
+    {
+        var path = Path.Combine(AgentPipeLaunchTests.RepositoryRoot(), "mcp", "test", "contract", "cases.json");
+        var cases = JsonNode.Parse(File.ReadAllText(path))!["cases"]!.AsArray();
+        var calls = cases.SelectMany(c => c!["steps"]?.AsArray() ?? [])
+            .Where(s => (string?)s!["tool"] == "reply_to_agent_session")
+            .Select((s, i) => Call(i + 1, "reply_to_agent_session",
+                s!["args"]!.ToJsonString().Replace("\"$long\"", JsonSerializer.Serialize(new string('x', 17000)))))
+            .ToArray();
+        Assert.NotEmpty(calls);
+        var conn = new Conn(principal, "sessions.read", "sessions.reply");
+        var connections = 0;
+        var replies = await RunAsync(() =>
+        {
+            connections++;
+            return Task.FromResult<IMcpConnection?>(connected ? conn : null);
+        }, calls);
+        Assert.Equal(calls.Length, replies.Count);
+        Assert.All(replies, reply =>
+        {
+            var result = reply["result"]!;
+            Assert.True((bool?)result["isError"]);
+            Assert.Equal("Unknown tool reply_to_agent_session.", (string?)result["content"]![0]!["text"]);
+            Assert.Null(result["structuredContent"]);
+        });
+        Assert.Equal(0, connections);
+        Assert.Empty(conn.Ops);
+    }
+
     [Fact]
     public async Task A_call_returns_the_result_as_text_and_structured_content_and_a_launch_is_readable_afterwards()
     {
