@@ -326,10 +326,13 @@ public sealed class AgentLiteDeliveryTests
     // Rows above keep the viewport realistic: a lane send reads the composer budget from the screen's height (#5876).
     static string[] BackgroundScreen(string footer) => [.. Enumerable.Repeat("", 40), new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
 
+    // #6307: a turn waiting for background work is still a running turn (it resumes when that work ends, redrawing the box
+    // mid-paste), so an agent's send is held, nothing typed, and delivered whole, once, after the turn ends.
     [Theory]
-    [InlineData(1, 0, "Waiting for background agents")]
-    [InlineData(0, 1, "Waiting for background commands")]
-    public async Task A_pending_background_wait_hands_off_once_but_generating_with_the_same_background_work_does_not(int agents, int shells, string label)
+    [InlineData(1, 0, "Waiting for background agents", SessionStatus.Working)]
+    [InlineData(0, 1, "Waiting for background commands", SessionStatus.Working)]
+    [InlineData(1, 0, "Waiting for background agents", SessionStatus.Idle)]
+    public async Task An_agent_send_during_a_background_wait_is_held_and_delivered_once_at_turn_end(int agents, int shells, string label, SessionStatus status)
     {
         var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(agents, shells),
             Rows = BackgroundScreen("Working ctrl+c interrupt") };
@@ -340,26 +343,31 @@ public sealed class AgentLiteDeliveryTests
         var scheduler = lane.Resolve().Scheduler!;
         await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        f.Status = status; f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
         Assert.Empty(f.Typed);
-        f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        f.Status = SessionStatus.Idle; f.Background = Background.Of(0, 0); f.Rows = EmptyBox;
         await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
         Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
-        Assert.Single(f.Typed);
+        Assert.False(Assert.Single(f.Typed).AllowBackgroundWait);
     }
 
-    [Fact]
-    public async Task A_background_wait_with_the_lane_off_uses_the_same_narrow_readiness_test()
+    [Theory]
+    [InlineData(SessionStatus.Working, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Idle, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Working, 0, 1, "Waiting for background commands")]
+    [InlineData(SessionStatus.Idle, 0, 1, "Waiting for background commands")]
+    public async Task A_background_wait_with_the_lane_off_refuses_an_agent_send_as_busy(SessionStatus status, int agents, int shells, string label)
     {
-        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(1, 0),
-            Rows = BackgroundScreen("Waiting for background agents ctrl+c stop agents") };
+        var f = new Fixture { Status = status, Background = Background.Of(agents, shells),
+            Rows = BackgroundScreen(label + " ctrl+c stop agents") };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false);
-        Assert.True((await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Typed);
-        f.Rows = BackgroundScreen("Working ctrl+c interrupt");
-        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("next"), "next", default)).Code);
-        Assert.True(Assert.Single(f.Typed).AllowBackgroundWait);
+        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Code);
+        Assert.Empty(f.Typed);
     }
 
     [Theory]
@@ -387,17 +395,19 @@ public sealed class AgentLiteDeliveryTests
     [InlineData(SessionStatus.Idle, "draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "narrow", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "unreadable", LiteCodes.ComposerNotEmpty)]
-    [InlineData(SessionStatus.Idle, "turn", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Idle, "turn", LiteCodes.Busy)]
+    [InlineData(SessionStatus.Idle, "idle-draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Working, "draft", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "narrow", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "unreadable", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "turn", LiteCodes.Busy)]
-    public async Task A_legacy_Copilot_screen_refusal_keeps_its_status_based_wire_code(SessionStatus status, string screen, string code)
+    public async Task A_legacy_Copilot_screen_refusal_distinguishes_a_busy_turn_from_a_draft_or_unknown_screen(SessionStatus status, string screen, string code)
     {
         var width = screen == "narrow" ? 79 : 96;
         var f = new Fixture { Status = status, Background = Background.Of(1, 0),
             Rows = screen == "unreadable" ? [] : [new('\u2500', width),
-                screen == "draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width), "Working ctrl+c interrupt"] };
+                screen is "draft" or "idle-draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width),
+                screen == "idle-draft" ? "Interactive \u00B7 @ files \u00B7 # issues" : "Working ctrl+c interrupt"] };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false, realScreens: true);
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);

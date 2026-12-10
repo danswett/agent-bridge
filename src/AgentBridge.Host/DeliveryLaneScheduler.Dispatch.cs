@@ -60,7 +60,7 @@ internal sealed partial class DeliveryLaneScheduler
         List<LaneNotice> notices = [];
         try { lock (sync)
         {
-            if (journal.Find(request) is { } prior)
+            if (journal.Find(request, target) is { } prior)
             {
                 if (!SameSender(prior, target, sender) || !journal.MatchesOffer(prior, body))
                 { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
@@ -106,7 +106,7 @@ internal sealed partial class DeliveryLaneScheduler
             // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
             // #5865: filed mail is never typed; only an agent's urgent request, which a grant may keep typed, stays bounded.
             // The one route decision: sizing and filing never see different proof.
-            var choice = durable is not null ? Mailbox?.Choose(durable) : null;
+            var choice = durable is { Owner: null } ? Mailbox?.Choose(durable) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
             if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
             if (!filed && composerFit is { } fits && !fits(verifiedPrincipal is null
@@ -176,7 +176,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
-            var found = journal.Find(request);
+            var found = journal.Find(request, target);
             // #5865: a message routed straight to the mailbox has no typed record; its mailbox entry binds target and sender.
             // #5979 F3: an authentic acceptance whose outcome is held or unproven waits, never refuses.
             if (found is null && journal.MailboxOwns(request))
@@ -279,7 +279,14 @@ internal sealed partial class DeliveryLaneScheduler
     void RemovePayload(Guid id)
     {
         try { QueueStore?.Remove(id); unremovedPayloads.Remove(id); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unremovedPayloads.Add(id); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { unremovedPayloads.Add(id); journal.PayloadRemovalFailed(e); }
+    }
+
+    // #6428: once Delivered is durable the journal answers Query and retries, so the protected body is no longer needed.
+    void Collect(string id)
+    {
+        if (!journal.Uncertain && Guid.TryParse(id, out var uuid)) { recoverable.Remove(uuid); RemovePayload(uuid); }
     }
 
     async Task<LaneResult> DispatchNextAsync(string session, CancellationToken cancellation)
@@ -380,6 +387,27 @@ internal sealed partial class DeliveryLaneScheduler
         }
         finally { foreach (var n in notices) { notice(n); } }
         List<(Item Item, DeliveryHeader Header)> handedOff = [];
+        var typedMarked = 0;
+        // #6414: a durable Typed record precedes any key, so a crash before it proves no key went (the keys-marked handoff
+        // returns to pending on replay) and a crash after it stays unconfirmed. A marker that is not durable stops all keys.
+        void KeysGoing()
+        {
+            lock (sync)
+            {
+                for (; typedMarked < handedOff.Count; typedMarked++)
+                {
+                    var member = handedOff[typedMarked];
+                    DeliveryState state;
+                    try { state = journal.Write(session, member.Header, member.Item.Body, DeliveryState.Typed); }
+                    catch (InvalidOperationException) { state = DeliveryState.Unconfirmed; }
+                    if (state != DeliveryState.Typed || journal.Uncertain)
+                    {
+                        uncertain = true; gate.MarkJournalUncertain();
+                        throw new InvalidOperationException($"Target {session}: the typed marker is not durable; no key may go.");
+                    }
+                }
+            }
+        }
         var tooLarge = false;
         string? summary = null;
         KeyValuePair<(string Session, string From), (int Ttl, int Replaced)>[]? counted = null;
@@ -414,7 +442,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     foreach (var member in batch)
                     {
-                        var header = journal.ReserveHandoff(session, member.Header, member.Body, member.Header.Priority == "urgent" ? 'u' : 'q');
+                        var header = journal.ReserveHandoff(session, member.Header, member.Body, member.Header.Priority == "urgent" ? 'u' : 'q', marked: true);
                         handedOff.Add((member, header));
                     }
                 }
@@ -434,9 +462,9 @@ internal sealed partial class DeliveryLaneScheduler
             var result = await (authority.Dispatch ?? Dispatch!)(new ReplyRequest { Id = session, Request = attempt.ToString("D"), Sender = authority.Sender,
                 Text = authority.Principal is null ? item.Body : string.Join("  ", batch.Select(member => member.Body)),
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
-                RequireEmptyBox = true, AllowBackgroundWait = agent == AgentKind.Copilot, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
+                RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
-                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary,
+                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
                     inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));
@@ -457,6 +485,7 @@ internal sealed partial class DeliveryLaneScheduler
                     if (journal.Write(session, member.Header, member.Item.Body, state,
                             reason: !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed) != DeliveryState.Delivered)
                     { unconfirmed.Add(member.Header); }
+                    else { Collect(member.Header.Id); }
                 }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
             }

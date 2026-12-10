@@ -8,8 +8,11 @@ The serving host's opt-in `RosterSnapshotJob` keeps its 30-second cycle budget.
 Cancellation still interrupts an awaited read, including one that ignores its token.
 Timer callback delivery alone cannot enforce expiry: after suspension or delayed
 callback dispatch, a read may finish before the cancellation callback executes.
-The job therefore checks monotonic elapsed time after the read and again inside
-the account/membership completion fence, immediately before starting publication.
+The job therefore checks monotonic elapsed time after admission and inside the
+queued worker before invoking the roster reader, as well as after the read and
+inside the account/membership completion fence, immediately before publication.
+Admission and worker-queue delays consume the same cycle budget: an already
+expired cycle never starts a roster read, even if its timer callback is delayed.
 At 30 seconds or later it refuses the result, preserves the previous snapshot,
 cleans up any temporary file and logs `refused (TimeoutException)`. It does not
 replay the attempt. Existing cancellation and uncertain-write handling remain.
@@ -21,7 +24,8 @@ apply the existing freshness rule and off-host observation remains independent.
 Restart starts a fresh cycle, not a replay of retained work.
 
 Fake-clock tests advance monotonic time without firing timers, exercising expiry
-both before projection and at the completion fence, plus successful publication
-just below the deadline. They do not suspend a machine or touch live registrations.
+after admission, at worker dispatch, before projection and at the completion
+fence, plus successful reads and publication just below the deadline. They do not
+suspend a machine or touch live registrations.
 Consumer migration, task/launcher retirement, durable-state disposition, generic
 ownership/revocation and product-only disposable-Azure-VM acceptance remain separate.

@@ -46,8 +46,14 @@ Named `$uuid:<name>` expectations require the same UUID in the tool output and p
 payload within that step; bindings reset before the next step.
 `test/contract.test.mjs` runs the file against any stdio server command (`SLIPGATES_MCP_COMMAND`, a JSON array; default: this Node server) with a fake host on `AGENT_BRIDGE_PIPE`.
 The default Node run requires each exact tool list, including its eight-tool full surface.
-Custom-command runs require the same shared tools and permit only the .NET
-`send_to_agent_session` extension, only for an accepted agent principal; missing shared
-tools, other extras and unattributed send access still fail. This does not establish
+Custom-command runs use the .NET expectations: `reply_to_agent_session` is absent even
+with `sessions.reply`, and every legacy reply call must return an unknown-tool error,
+no structured success and zero host operations. The default Node run retains its legacy
+reply listings and call expectations until its separate retirement slice.
+The JSON's `tools` and `expect` fields state the retired-tool contract directly;
+`nodeTools` and `nodeExpect` preserve only the legacy Node differences.
+Custom-command runs otherwise require the same shared tools and permit only the .NET
+`send_to_agent_session` extension, only for an accepted agent principal; missing other
+shared tools, other extras and unattributed send access still fail. This does not establish
 .NET runtime parity. The fake host accepts `agent.hello` only with the runner's synthetic
 contract token, so dropping or changing the forwarded credential fails the contract.

@@ -101,7 +101,9 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             TargetFailure = _ => failure,
             Mailbox = mail,
             Dispatch = (request, _) => { if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Stale)); }
-                typed.Add(request.HandoffText!()); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
+                var text = request.HandoffText!();
+                request.KeysGoing?.Invoke();
+                typed.Add(text); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); },
         };
         return new(journal, lane, lines, blobs, ringer, gate, store, mail);
     }
@@ -806,6 +808,36 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         rig.Mail!.Authorized(S); Assert.False(rig.Mail.Readable(id, () => true)); // judged for its fence pruning; no unread mail rings nothing (#6417)
         time.Advance(TimeSpan.FromDays(8)); rig.Store.Trim();
         rig.Mail.Authorized(S); Assert.Equal(!fails, rig.Mail.Readable(id, () => true));
+    }
+
+    // #6192: an offer's retained revocation latch is probed by concurrent reads; a stalled read that saw none never clears what another saw.
+    [Fact]
+    public void A_revocation_one_read_saw_stays_latched_when_a_racing_read_that_saw_none_finishes_last()
+    {
+        var rig = Open(); var (id, revoked, stalled) = (Guid.NewGuid(), false, -1);
+        using var entered = new ManualResetEventSlim(); using var release = new ManualResetEventSlim();
+        bool Probe()
+        {
+            var seen = Volatile.Read(ref revoked);
+            if (Environment.CurrentManagedThreadId == stalled) { entered.Set(); if (!release.Wait(TimeSpan.FromSeconds(10))) { throw new TimeoutException(); } }
+            return seen;
+        }
+        var sender = new DeliverySender("peer", Owner: false);
+        var item = new DeliveryQueueItem(id, S, S, sender, "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(id, S, sender, "private words", () => true, Probe, durable: item).State);
+        Exception? failed = null;
+        var reader = new Thread(() => { try { rig.Mail!.Readable(id, () => true); } catch (Exception e) { failed = e; } });
+        stalled = reader.ManagedThreadId; reader.Start();
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            Volatile.Write(ref revoked, true);
+            Assert.False(rig.Mail!.Readable(id, () => true));
+            Volatile.Write(ref revoked, false);
+        }
+        finally { release.Set(); Assert.True(reader.Join(TimeSpan.FromSeconds(10))); }
+        Assert.Null(failed);
+        Assert.False(rig.Mail.Readable(id, () => true));
     }
 
     // #6350 review: a read probes revocation before currency, so a revocation seen while the fence is not current stays latched.
