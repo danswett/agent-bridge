@@ -103,6 +103,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         try
         {
             var reply = await link.RequestAsync(device, account, FleetRemoteLaunch.Op, request, flight.Token);
+            if (input.WatchUntil is not null && (!credentials.IsLive(caller) || link.Account != account))
+            { return Refuse("policy"); }
             var receipt = FleetLaunchCommands.ReadReceipt(reply);
             // The peer's receipt is rebuilt from fixed fields only (outcome, canonical session id, permissions, counters, a fixed reason code): no free-text
             // reason, no peer cwd or trust question is passed through. Anything that does not fit is not a result this host can show.

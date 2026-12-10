@@ -1506,7 +1506,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     {
         public int Calls;
         public string Self => self;
-        public string Account => "123";
+        public string Account { get; set; } = "123";
         public IReadOnlyList<PresenceEntry> Presence => presence;
         public Func<JsonElement, CancellationToken, Task<JsonElement>>? ServeCt;
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
@@ -1542,6 +1542,25 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
     FleetLaunchInput SenderInput(GrantDocument grant, string? target = null) => new(1, Guid.Parse(request), grant.Id, "SG Builder 266", "App",
         "claude", Target: target ?? new string('a', 32), Model: "small", Effort: "medium", Context: "default", Permissions: "ask", Prompt: "hello");
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_remote_grantless_watch_rechecks_its_credential_and_account_after_waiting(bool changeAccount)
+    {
+        using var key = P256KeyPair.Generate();
+        var sender = OpenSender(key);
+        var input = SenderInput(sender.Grant) with { Grant = Guid.Empty, WatchUntil = DateTimeOffset.UtcNow.AddMinutes(10) };
+        sender.Link.ServeCt = (_, _) =>
+        {
+            if (changeAccount) { sender.Link.Account = "456"; } else { sender.Pipe.Credentials.Revoke(sender.Caller.Session, "test"); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null,
+                new(LaunchOutcome.Started) { Session = Guid.NewGuid().ToString("D") }, input, null), ProtocolJson.Options));
+        };
+        var receipt = await sender.Sender.SendAsync(sender.Caller, input, CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "policy"), (receipt.Result.Outcome, receipt.Reason));
+        Assert.Equal(1, sender.Link.Calls);
+    }
 
     [Fact]
     public async Task A_remote_grantless_watch_cancels_the_relay_request_when_its_CLI_channel_closes()
