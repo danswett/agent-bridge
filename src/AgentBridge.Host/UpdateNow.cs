@@ -71,8 +71,7 @@ public sealed class UpdateBusyView
 }
 
 // How an Update now's departure ended (UpdateService.DepartAsync): committed (the host is fenced
-// until it exits, and the app stops it and installs), waiting (an unconfirmed machine became busy:
-// Code is the waiting code, and the download is kept for the next quiet moment), or
+// until it exits, and the app stops it and installs), waiting (older hosts' session-activity hold), or
 // refused (Code is why, and the host serves on).
 public enum UpdateDepartureOutcome { Committed, Waiting, Refused }
 
@@ -276,16 +275,19 @@ sealed class UpdateNowRecord
         }
     }
 
-    // The press's answer, once it has one, with its signed command if it was accepted. A failed
-    // write keeps the answer here; the press stays recorded either way, so it is never acted on again.
-    public void Answer(string request, string outcome, string? code, string? reason, SignedCommand? command = null)
+    // Acceptance must reach disk before the app is asked. Other answers stay in memory on a
+    // failed write; the original press is already recorded, so it is never acted on twice.
+    public bool Answer(string request, string outcome, string? code, string? reason, SignedCommand? command = null)
     {
         lock (sync)
         {
             var i = entries.FindIndex(e => e.Request == request);
-            if (i < 0) { return; }
-            entries[i] = entries[i] with { Outcome = outcome, Code = code, Reason = reason, Command = command ?? entries[i].Command };
-            Write();
+            if (i < 0) { return false; }
+            var was = entries[i];
+            entries[i] = was with { Outcome = outcome, Code = code, Reason = reason, Command = command ?? was.Command };
+            if (Write()) { return true; }
+            if (outcome == "accepted") { entries[i] = was; }
+            return false;
         }
     }
 
