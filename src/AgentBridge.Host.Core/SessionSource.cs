@@ -1523,11 +1523,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
+        // A parked lane is delivery evidence, not proof that the session failed (#6566).
         shown = shown with { QueueDeferral = deferral };
-        // #6566: a session with a live turn never shows errored; the stop path still reads the park from QueueDeferral.
-        if (deferral?.LaneError is { } laneError && shown.Status is not (SessionStatus.Ending or SessionStatus.Working) && shown.Attention is null && shown.Question is null)
-            shown = shown with { Status = SessionStatus.Errored, StatusSince = deferral.Since,
-                Attention = new() { Kind = AttentionKind.Error, Since = deferral.Since, Code = "lane-parked", Reason = laneError, Message = $"Lane parked: {laneError}; clear the input box at the machine" } };
         tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)

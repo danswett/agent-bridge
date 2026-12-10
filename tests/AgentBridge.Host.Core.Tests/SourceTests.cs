@@ -31,22 +31,48 @@ public class SourceTests
         Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).QueueDeferral);
     }
 
-    // #6566: a lane park overlays errored only once no turn is live; while one is, the session reads working and keeps the park.
-    [Fact]
-    public async Task A_working_session_with_a_parked_lane_shows_working_until_its_turn_ends()
+    [Theory]
+    [InlineData("composer-unverified")]
+    [InlineData("foreign-draft")]
+    public async Task A_parked_lane_does_not_make_a_working_or_successfully_completed_turn_errored(string reason)
     {
         using var f = new Fixture();
         var events = f.CopilotSession(Id, 100);
         Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
         f.Processes.Run(AgentKind.Copilot, 100);
         await using var source = f.Source();
-        var deferral = new QueueDeferral("composer-unverified", f.Time.GetUtcNow(), f.Time.GetUtcNow(), 0, true) { LaneError = "composer-unverified" };
+        var deferral = new QueueDeferral(reason, f.Time.GetUtcNow(), f.Time.GetUtcNow(), 0, true) { LaneError = reason };
         source.QueueDeferral = _ => deferral;
         await source.RefreshAsync();
         Assert.Equal((SessionStatus.Working, null, deferral), (source.Get(Id)!.Status, source.Get(Id)!.Attention, source.Get(Id)!.QueueDeferral));
         Fixture.Append(events, Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
         f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
-        Assert.Equal((SessionStatus.Errored, "lane-parked"), (source.Get(Id)!.Status, source.Get(Id)!.Attention?.Code));
+        Assert.Equal((SessionStatus.Idle, null, deferral), (source.Get(Id)!.Status, source.Get(Id)!.Attention, source.Get(Id)!.QueueDeferral));
+        Assert.Equal(SessionStatus.Idle, Assert.Single(source.List().Sessions).Status);
+        Assert.Null(source.GetForDelivery(Id)!.QueueDeferral);
+
+        Fixture.Append(events, Copilot.Event("session.error", new { errorType = "query", message = "fatal failure" }, 5));
+        f.Time.Advance(TimeSpan.FromSeconds(1)); await source.RefreshAsync();
+        Assert.Equal((AttentionKind.Error, deferral), (source.Get(Id)!.Attention!.Kind, source.Get(Id)!.QueueDeferral));
+        await source.SetEndingAsync(Id, true);
+        Assert.Equal(SessionStatus.Ending, source.Get(Id)!.Status);
+        Assert.Equal(AttentionKind.Error, source.Get(Id)!.Attention!.Kind);
+    }
+
+    [Fact]
+    public async Task Old_lane_evidence_without_a_transcript_does_not_invent_a_session_fault()
+    {
+        using var f = new Fixture();
+        f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        var before = f.Time.GetUtcNow().AddHours(-1);
+        var deferral = new QueueDeferral("composer-unverified", before, before, 0, true) { LaneError = "composer-unverified" };
+        source.QueueDeferral = _ => deferral;
+
+        await source.RefreshAsync();
+
+        Assert.Equal((SessionStatus.Idle, null, deferral), (source.Get(Id)!.Status, source.Get(Id)!.Attention, source.Get(Id)!.QueueDeferral));
     }
 
     [Fact]
