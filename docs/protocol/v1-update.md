@@ -348,10 +348,10 @@ not the authority. Its `args`, signed with the rest:
 Anything else in `args`, or a `contentSha256`, is refused `bad-args`.
 
 The result is `UpdateCommandResult`, with one more outcome, `confirm`, and, for a press with
-`now`, a `code` beside `reason`, so a client words the outcome itself from a fixed list
-([What the person sees](#what-the-person-sees)) and never shows the host's text (#826). The
-host's `reason` is plain English, never an exception's text, for the log and older clients. How
-it ends is in `last`, as for Install, with the same `code`.
+`now`, a `code` beside `reason`. The client keeps its code summary
+([What the person sees](#what-the-person-sees)) and appends the exact machine `reason` as
+`Details: reason`, as plain text, never markup (#2869, owner Dec 1 supersedes #826's hidden
+reason policy). How it ends is in `last`, as for Install, with the same `code` and exact reason.
 
 ### What still refuses, and why
 
@@ -465,8 +465,8 @@ the code.
 
 ### What the person sees
 
-Creative's rules (#1159, comment 6711605555); the words are the clients', from codes, never the
-host's own text (#826). "Bridge", never "host".
+Code summaries follow Creative's rules (#1159, comment 6711605555), using "Bridge", not "host".
+Exact refusal details are verbatim plain text (#2869, owner Dec 1), superseding #826's omission.
 
 * **The button.** **Update now**, beside Install, the same small secondary button, only when an
   update is ready (`available`) and this device can carry it out: a person's device, on a
@@ -497,8 +497,9 @@ host's own text (#826). "Bridge", never "host".
   dialog comes back with the sessions it names now.
 * **Bad-release protection stale or unreadable** (#3307). A single press refused
   `policy-unreadable` brings the confirmation back once, quiet machine or not, with one more
-  line: "Bad-release protection could not be checked on this machine." Cancel sends nothing and
-  leaves no note; Update now there sends the press again signed `unchecked`. A second
+  line: "Bad-release protection could not be checked on this machine." Cancel sends nothing further
+  and keeps the exact refusal note. Update now there sends again signed `unchecked`; acceptance
+  clears the earlier note. A second
   `policy-unreadable`, or `halted`, is not asked again: it reads "Not updated: *reason*" (below).
   The app's own updater renews the same machine copy at each check, through the same reader and
   hourly budget. While that protection is unknown, unreadable or stale, an install nobody asked
@@ -521,7 +522,8 @@ host's own text (#826). "Bridge", never "host".
   download starts and when it finishes, never at each percent; "Restarting to update…" is
   announced once.
 * **Afterwards, on the machine row, in words:** "Updated to *v*", or "Not updated: *reason*",
-  the reason fixed by its `code` (in the press's result, or in `last`):
+  the summary fixed by its `code` (in the press's result, or in `last`), followed by
+  `Details: reason` whenever an exact nonempty machine reason is available:
 
   | `code` | Reason |
   |---|---|
@@ -656,7 +658,7 @@ then returns to Offline or Connecting after the 90 s grace. A reconnect clears i
 the machine or signing out drops its tracker. Plain Install does not start this grace.
 The Windows client keeps the last 32 Update now requests it signed per machine before
 sending, not only after an accepted reply, so a lost reply and a recreated update row still
-leave the later `last.request` outcome worded from its code, never the machine's reason text.
+leave the later `last.request` outcome with its code summary and exact machine reason.
 These records last only while that account's machine is retained, not across the client's
 own restart. The Windows button, dialog and send loop remain a separate slice.
 
@@ -919,7 +921,7 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    those have an approval waiting, and sends both numbers", "the
    confirmation's focus starts on Cancel", "Cancel sends nothing", "a confirm outcome shows the
    sessions busy now", "a machine that can't update now says why instead of the button", "a
-   refusal shows its fixed reason, never the machine's text", "a waiting approval is named and
+   refusal shows its code summary and exact machine reason as text", "a waiting approval is named and
    warned of", "a machine the bridge can't read asks first", "an update waiting for a turn says
    so from its code, never the machine's text", plus the demo's states for the
    visual check.

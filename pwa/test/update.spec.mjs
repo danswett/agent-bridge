@@ -188,16 +188,16 @@ test('a machine busier than the confirmation covered shows it again with what is
   expect(log.map((e) => e.accept)).toEqual([null, { working: 0, waiting: 1, sessions: [{ id: LAND, state: 'approval' }] }]);
 });
 
-test("a refused Update now is worded from its code, never the machine's text", async ({ page }) => {
+test('a refused Update now shows its exact reason as text beside the code summary', async ({ page }) => {
   await openDemo(page, '&updateNow=1');
   await setUpdate(page, QUIET);
-  await page.evaluate(() => window.agentBridgeDemo.scriptUpdates({ code: 'release-changed', reason: 'host words nobody sees' }));
+  await page.evaluate(() => window.agentBridgeDemo.scriptUpdates({ code: 'release-changed', reason: 'runtime.dll is held <img src=x onerror=alert(1)>' }));
   const block = updateOf(page);
 
   await block.getByRole('button', { name: NOW_LABEL }).click();
 
-  await expect(rowOf(page).getByRole('alert')).toHaveText('Not updated: the update changed. Check for updates again.');
-  await expect(page.getByText('host words nobody sees')).toHaveCount(0);
+  await expect(rowOf(page).getByRole('alert')).toHaveText('Not updated: the update changed. Check for updates again. Details: runtime.dll is held <img src=x onerror=alert(1)>');
+  await expect(rowOf(page).locator('img')).toHaveCount(0);
 });
 
 test("a machine where Update now can't be pressed says why in its place, and Install stays", async ({ page }) => {

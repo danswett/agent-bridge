@@ -69,7 +69,7 @@ public sealed class UpdateNowWordsTests
     }
 
     [Fact]
-    public void Why_an_Update_now_did_not_happen_comes_from_its_code_never_the_machines_text()
+    public void A_missing_exact_refusal_keeps_the_existing_code_summary()
     {
         Assert.Equal("Not updated: another bridge profile is running there.", UpdateNowWords.NotUpdated(UpdateCode.OtherProfile));
         Assert.Equal("Not updated: the machine refused it.", UpdateNowWords.NotUpdated("a code from later"));

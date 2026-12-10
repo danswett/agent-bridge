@@ -5,8 +5,8 @@ namespace AgentBridge.App.Core;
 
 // Update now's words in the Windows app, for another machine (#1159, docs/protocol/v1-update.md
 // "What the person sees"): the same as the PWA's (pwa/js/update.js), word for word, so a person
-// reads one product on either device. Every line comes from the machine's codes, never its own
-// text (#826): Creative's rules (6711605555) and fixed lines (#1185, 6723869235).
+// reads one product on either device. Refusals keep their code summary and show the exact
+// machine reason beside it (#2869, owner Dec 1); legacy waiting lines remain code-based.
 public static class UpdateNowWords
 {
     // An Update now waiting for a quiet moment, by its waitingCode.
@@ -88,10 +88,13 @@ public static class UpdateNowWords
         ["halted"] = "this release has been halted",
     };
 
-    // Why an Update now didn't happen, from its code, as a whole line. at: when Update now works
-    // again, for restart-cap. failed: it was attempted and didn't take. An unknown code is "the
-    // machine refused it", never what the machine wrote.
-    public static string NotUpdated(string? code, DateTimeOffset? at = null, bool failed = false)
+    public static string NotUpdated(string? code, DateTimeOffset? at = null, bool failed = false, string? reason = null)
+    {
+        var summary = NotUpdatedSummary(code, at, failed);
+        return reason is { Length: > 0 } ? $"{summary} Details: {reason}" : summary;
+    }
+
+    static string NotUpdatedSummary(string? code, DateTimeOffset? at, bool failed)
     {
         if (failed) { return "Not updated: the update didn't take."; }
         switch (code)

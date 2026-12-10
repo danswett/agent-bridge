@@ -870,7 +870,7 @@ export class DemoHost {
   #event(t, ev, data) { t.deliver({ ev, seq: ++t.seq, data }); }
 
   // The next presses' refusals, in order (their reasons); none scripted, a press is taken. An
-  // Update now's is { code, reason }: the reason is the machine's text, which no client shows.
+  // Update now's is { code, reason }: clients show a code summary and the exact reason (#2869).
   scriptUpdates(reasons) { this.#updateScript.push(...reasons); }
 
   // What the app reports, sent to every channel following it as update.state.

@@ -74,7 +74,7 @@ public sealed class AutoUpdater
         var result = await Watch.RunAsync(ct);
         if (result.End != HostWatchEnd.Failed) { return; }
         hostFailed = true;
-        log($"update: the host failed after the update: {result.Reason}");
+        log($"update: the host failed after the update: {result.Reason} (reason=host-start-failed)");
         var back = Returned;
         Remember(UpdateOutcome.Failed, result.Reason, back?.To, back?.Request, step: "host-start", from: back?.From);
     }
@@ -85,7 +85,7 @@ public sealed class AutoUpdater
     public static readonly TimeSpan IdleFor = TimeSpan.FromMinutes(2);
     // Host-only recovery still waits for a whole quiet snapshot to settle.
     public static readonly TimeSpan SettleFor = TimeSpan.FromSeconds(5);
-    // Set to Install between turns, an install that failed is not tried by itself again for a
+    // An automatic install that failed is not tried by itself again for a
     // while that doubles with each failure up to this (UpdateBackoff, kept in the preferences, as a
     // failed update restarts the app): every gap would otherwise stop the host for it again (the
     // host back from the failure is a gap). A person's Restart to update, or a device's Install,
@@ -115,8 +115,7 @@ public sealed class AutoUpdater
     public static readonly TimeSpan SayAgainAfter = TimeSpan.FromHours(1);
     // A release found or downloaded that has waited this long, kept from the person by the machine
     // or not restarted into, is told to the owner as "Needs you", in the state the devices see and
-    // in the log (#800). Set to Restart to update nothing is forced then; set to Install between
-    // turns it is the backstop, which installs over a turn running, never a question waiting.
+    // in the log (#800). A reminder only, never a backstop that triggers an install.
     public static readonly TimeSpan WaitAtMost = TimeSpan.FromHours(6);
     // The owner is told again this often while it lasts; and an update made, or a press answered,
     // this recently is left for the devices to see, never replaced by a rate-limit hold's failure.
@@ -139,8 +138,7 @@ public sealed class AutoUpdater
     readonly Action<string> log;
     readonly Func<int?, string?> othersInPackage;
     readonly TimeProvider time;
-    // The app's UI thread, where the sessions this reads change: the settle timer's tick is posted
-    // there, never run on the timer's own thread (Copilot, r4488279939).
+    // Expiry changes state on the app's UI thread, never the timer's own thread.
     readonly IUiDispatcher ui;
     // Names what holds files in the installation, or null: asked before the host is stopped
     // (HostManager.StopAndApplyAsync), so an update that cannot replace them stops nothing.
@@ -156,13 +154,12 @@ public sealed class AutoUpdater
     string? lastFailure;
     DateTimeOffset? idleSince;
     string? lastWhyNot;
+    string? lastDeferral;
+    DateTimeOffset? deferredAt;
     // When the refusal in force was last logged, and the owner last told of an update it holds.
     DateTimeOffset? saidAt;
     DateTimeOffset? neededYouAt;
-    // Set to Install between turns: the tick due once a gap has settled (SettleFor), rather than
-    // at the next minute's, which a short gap between turns would not last to.
-    readonly object settleGate = new();
-    ITimer? settle;
+    readonly object expiryGate = new();
     // When the release found or downloaded first was (a newer one taking its place keeps it, so
     // releases every half hour cannot put "Needs you" off for good), and since when the person has
     // allowed updates without a break: the machine's own refusals never restart that (#800).
@@ -185,7 +182,6 @@ public sealed class AutoUpdater
     // When the refused check came back: only a check that succeeded after that ends the hold.
     DateTimeOffset? heldAt;
     int rateLimited;
-    string? lastProbe;
     // Held by a tick, and by Restart to update from before it reads the release downloaded until
     // it has installed it or given up: neither changes what the other is working with.
     readonly SemaphoreSlim work = new(1, 1);
@@ -202,26 +198,15 @@ public sealed class AutoUpdater
     DateTimeOffset? installingAt;
     // Update now (#1159, docs/protocol/v1-update.md): the install press is one, with its terms (the
     // release shown, what was confirmed, the end of its life) and who pressed it; null for a plain
-    // Install. Why it waits (UpdateWaitingCode); since when its usage-check hold has run, kept when a
-    // new press replaces it there so the 11 minutes don't start again; and whether the host sent it
-    // back to wait for the next quiet moment.
+    // Install. A refused departure ends the press, never queues it for a quiet moment.
     UpdateNowAsk? installNow;
     string? installBy;
-    string? nowWaiting;
-    DateTimeOffset? usageHoldSince;
-    bool nowWaitsForQuiet;
-    // The host's waiting code while an Update now waits for a quiet moment, which a usage-check
-    // hold under it gives way to and returns to.
-    string? quietCode;
     ITimer? expiry;
     // The Update now the host is being asked to leave for, or has left for: it ends by the host's
     // answer and the install, never dropped expired meanwhile (the host reads its life itself, and
     // one it committed within it is carried out).
     string? departing;
 
-    // How long an Update now waits for a Codex usage check on the host to end (#238, settled Q5):
-    // HostManager.ProbeWait, the wait every install gives one.
-    public TimeSpan UsageCheckAtMost { get; init; } = TimeSpan.FromMinutes(11);
     // How long the host may take to answer host.update.depart: its lease is tried for about a
     // minute (6 x 10 s), then it announces and commits.
     public static readonly TimeSpan DepartWait = TimeSpan.FromMinutes(3);
@@ -252,11 +237,11 @@ public sealed class AutoUpdater
         this.ui = ui ?? InlineDispatcher.Instance;
         // A turn starting or a question arriving between ticks starts the idle wait again; so does a
         // snapshot read in full again (a reconnect, a gap), so idle seen before it does not count.
-        // Nothing installs while one is being read (Due), and every reconnect ends in one.
+        // Legacy idle-based installs and host recovery must not count idle time across it.
         // A session read past a field breaks the idle run too, even when one read in full follows
         // it before the next tick: the idle time before it is no evidence about the time after.
-        host.Sessions.Upserted += s => { if (Busy(s) || host.Sessions.Unsure) { idleSince = null; } else { Gap(); } };
-        host.Sessions.Synced += () => { idleSince = null; Gap(); };
+        host.Sessions.Upserted += s => { if (Busy(s) || host.Sessions.Unsure) { idleSince = null; } };
+        host.Sessions.Synced += () => idleSince = null;
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
         // before any check (offline, or the feed refusing for a while, #530), as it was when that
@@ -275,7 +260,7 @@ public sealed class AutoUpdater
         save(p with { UpdateInstallAsked = null, UpdateCheckAsked = null });
         if (new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request) is { } left)
         {
-            log("update: a press taken before the app restarted was not carried out");
+            log("update: a press taken before the app restarted was not carried out (reason=app-restarted)");
             Remember(UpdateOutcome.Refused, Restarted, null, left);
         }
     }
@@ -335,12 +320,10 @@ public sealed class AutoUpdater
             var installed = updater.InstalledVersion;
             string? request;
             bool requestNow;
-            string? nowCode;
             lock (asks)
             {
                 request = installRequest ?? checkRequest;
                 requestNow = installRequest is not null && installNow is not null;
-                nowCode = requestNow ? nowWaiting : null;
             }
             var now = fileWait is not null ? UpdatePhase.Waiting : installing ? UpdatePhase.Installing : updater.Phase;
             // A release downloaded that will install because a device asked, once the host is idle,
@@ -373,12 +356,10 @@ public sealed class AutoUpdater
                 Back = Returned,
                 // "Needs you" once the update has waited past WaitAtMost (#800), here too while the
                 // phase stays Idle: Waiting would hide the devices' Install, and say it installs.
-                Waiting = fileWait ?? (waiting ? (nowCode is not null ? NowWaits(nowCode) : WaitingFor()) : NeedsYou(time.GetUtcNow())),
+                Waiting = fileWait ?? (waiting ? WaitingFor() : NeedsYou(time.GetUtcNow())),
                 Request = request,
-                // An Update now (#1159): the press in request is one, and, while it waits, why, as
-                // a code the devices word themselves (Waiting stays for the log and older clients).
+                // Legacy waiting codes are still read by clients; this updater never requeues.
                 RequestNow = requestNow,
-                WaitingCode = waiting ? nowCode : null,
                 // Installs without being asked only when set to Install between turns (#689): the
                 // devices see which this machine does without a field of its own. The switch only
                 // downloads (#516).
@@ -388,21 +369,10 @@ public sealed class AutoUpdater
         }
     }
 
-    // An Update now waiting, for the log and older clients (newer ones word WaitingCode themselves).
-    string NowWaits(string code) => code switch
-    {
-        UpdateWaitingCode.UsageCheck => $"{lastProbe ?? "a Codex usage check is running"}; Update now goes once that is done",
-        UpdateWaitingCode.TurnRunning => "Update now waits for the current turn to finish",
-        UpdateWaitingCode.QuestionWaiting => "Update now waits for a question to be answered",
-        _ => "Update now waits until the host can tell the sessions are quiet",
-    };
-
     string WaitingFor()
     {
         var now = time.GetUtcNow();
-        // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
-        // the backstop's time while every look waited on the probe.
-        return NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
+        return NeedsYou(now) ?? lastWhyNot ?? Busyness();
     }
 
     // The update line while the backstop skips for a question waiting: Creative's words on #719
@@ -410,6 +380,8 @@ public sealed class AutoUpdater
     public const string QuestionLine = "Update ready \u00b7 waiting for a question to be answered";
     // Unasked, an install holds while bad-release protection here is stale or unreadable (#3307).
     public const string PolicyHold = "bad-release protection could not be checked on this machine; it installs once it can be";
+    const string InstallHeld = "updates are held on this machine; it waits for your press";
+    const string RetryWaiting = "update failed; trying again soon, or at Restart to update";
 
     string Busyness()
     {
@@ -419,8 +391,8 @@ public sealed class AutoUpdater
                 : "a session on this machine has a turn running or a question waiting";
         }
         var now = time.GetUtcNow();
-        if (prefs().InstallHold) { return "updates are held on this machine; it waits for your press"; }
-        if (FailedRetryAt(now) is not null) { return "update failed; trying again soon, or at Restart to update"; }
+        if (prefs().InstallHold) { return InstallHeld; }
+        if (FailedRetryAt(now) is not null) { return RetryWaiting; }
         if (PolicyUnchecked) { return PolicyHold; }
         return "a downloaded update installs immediately";
     }
@@ -459,9 +431,7 @@ public sealed class AutoUpdater
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
         if (Ready is not null)
         {
-            // A device's Install held past it by a usage probe on the host (#238) says so, not the
-            // sessions it no longer waits for.
-            if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
+            if (Asked(UpdateAskKind.Install) is not null) { return Busyness(); }
             if (AutomaticInstall) { return !prefs().InstallHold && PolicyUnchecked ? PolicyHold : null; }
             return WaitsForRestart;
         }
@@ -494,32 +464,36 @@ public sealed class AutoUpdater
         save(prefs() with { UpdateTaken = [.. taken.Append(request).TakeLast(TakenKept)] });
         if (at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
         {
-            log("update: a press that had lapsed was not carried out");
+            log("update: a press that had lapsed was not carried out (reason=expired)");
             Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired);
             return Task.CompletedTask;
         }
         if (now is { } terms && time.GetUtcNow() >= terms.Until)
         {
-            log("update: an Update now past its 15 minutes was not carried out");
+            log("update: an Update now past its 15 minutes was not carried out (reason=expired)");
             Remember(UpdateOutcome.Refused, Expired, null, request, ManageReason.Expired);
             return Task.CompletedTask;
         }
+        if (kind == UpdateAskKind.Install && (installing || Volatile.Read(ref claimed) != 0 || manager.UpdateUnderWay))
+        {
+            const string why = "an update is already being installed on this machine";
+            log($"update: asked refused: {why} (reason=busy)");
+            Remember(UpdateOutcome.Refused, why, null, request, now is null ? null : ManageReason.Busy);
+            return Task.CompletedTask;
+        }
+        string? superseded = null;
         lock (asks)
         {
             if (kind == UpdateAskKind.Install)
             {
-                // An Update now replacing one held for a usage check keeps the hold's start (set only
-                // while a hold runs), so its 11 minutes don't start again (Going, step 2), however
-                // many presses replace it; anything else starts afresh, and a press replacing one
-                // that waits for a quiet moment is tried at once (its own confirmation is fresh).
-                var hold = now is not null && installNow is not null ? usageHoldSince : null;
+                superseded = installRequest;
                 installRequest = request;
                 installVetted = null;
-                (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
-                nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
+                (installNow, installBy) = (now, now is null ? null : by);
             }
             else { checkRequest = request; }
         }
+        if (superseded is not null) { log("update: an earlier install press was replaced by a newer press (reason=superseded)"); }
         // Dropped expired at the end of its life wherever it is, a download under way included.
         if (now is not null) { Expire(now.Until); }
         Keep();
@@ -530,9 +504,8 @@ public sealed class AutoUpdater
     }
 
     // How an Update now ends that passed its life (15 minutes from its signature), its download
-    // kept and offered as before; and one a Codex usage check held past UsageCheckAtMost.
+    // kept and offered as before.
     public const string Expired = "this Update now was not carried out within 15 minutes of the press; press it again";
-    public const string UsageCheckHeld = "a Codex usage check on this machine was still running after 11 minutes, and installing would cut it off; press it again";
 
     void Changed() => StateChanged?.Invoke();
 
@@ -550,13 +523,13 @@ public sealed class AutoUpdater
             if (request == installRequest)
             {
                 now = installNow is not null;
-                (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
+                (installNow, installBy) = (null, null);
             }
             field = null;
         }
         Keep();
         log($"update: asked {outcome.ToString().ToLowerInvariant()}{(reason is null ? "" : $": {reason}")}{(now && code is not null ? $" ({code})" : "")}"
-            + (outcome == UpdateOutcome.Refused ? $" (reason={code ?? RefusalCode(reason ?? "")})" : ""));
+            + (outcome is UpdateOutcome.Refused or UpdateOutcome.Failed ? $" (reason={code ?? (outcome == UpdateOutcome.Failed ? "update-failed" : RefusalCode(reason ?? ""))})" : ""));
         Remember(outcome, reason, to, request, now ? code : null, step);
     }
 
@@ -570,7 +543,7 @@ public sealed class AutoUpdater
     }
 
     // The Update now being carried out, past its 15 minutes: dropped expired, wherever it is
-    // (downloading, held for a usage check, waiting for a quiet moment), its download kept.
+    // (downloading included), its download kept.
     bool DropExpired()
     {
         UpdateNowAsk? terms;
@@ -587,23 +560,11 @@ public sealed class AutoUpdater
     void Expire(DateTimeOffset until)
     {
         var left = until - time.GetUtcNow();
-        lock (settleGate)
+        lock (expiryGate)
         {
             expiry?.Dispose();
             expiry = time.CreateTimer(_ => ui.Post(() => DropExpired()), null,
                 left > TimeSpan.Zero ? left : TimeSpan.Zero, Timeout.InfiniteTimeSpan);
-        }
-    }
-
-    // A waiting Update now no longer held by a usage check (the check over, or the machine busy
-    // again before it was asked): why it waits is the host's again, and the next hold starts afresh.
-    void HoldOver()
-    {
-        lock (asks)
-        {
-            if (installNow is null) { return; }
-            usageHoldSince = null;
-            if (nowWaiting == UpdateWaitingCode.UsageCheck) { nowWaiting = quietCode; }
         }
     }
 
@@ -640,25 +601,33 @@ public sealed class AutoUpdater
     // its two-minute idle rule. Deliberate holds and automatic retry/policy guards still apply.
     string? GoAhead(bool asked, DateTimeOffset now)
     {
-        if (Pending is null) { return null; }
-        // An Update now goes at once, skipping IdleFor and the backstop: the person confirmed what
-        // it goes over, and the host compares that with what is busy when it acts. Sent back to
-        // wait by the host, it goes at the next quiet moment: no turn running and no question
-        // waiting over a whole snapshot, settled for SettleFor, never IdleFor or a backstop.
-        if (NowPress)
-        {
-            if (!nowWaitsForQuiet) { return "Update now was pressed on another device"; }
-            if (IdleSince(now, SettleFor)) { return "Update now was pressed on another device, and no session here has a turn running or a question waiting"; }
-            if (idleSince is not null) { Arm(now); }
-            return null;
-        }
+        if (Pending is null) { ClearDeferral(); return null; }
+        if (NowPress) { return "Update now was pressed on another device"; }
         // A device's Install keeps its own rule whatever the mode: nobody at the machine was warned,
         // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
         // Immediate automatic mode governs only what installs unasked.
-        if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
-        if (!AutomaticInstall || InstallFailedLately(now) || PolicyUnchecked || prefs().InstallHold) { return null; }
+        if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : Defer("idle-wait", Busyness()); }
+        if (!AutomaticInstall) { return Defer("manual-mode", WaitsForRestart); }
+        if (InstallFailedLately(now)) { return Defer("retry-backoff", RetryWaiting); }
+        if (PolicyUnchecked) { return Defer(UpdateCode.PolicyUnreadable, PolicyHold); }
+        if (prefs().InstallHold) { return Defer("install-hold", InstallHeld); }
         return "a downloaded update is ready for immediate install";
     }
+
+    string? Defer(string code, string why)
+    {
+        var line = $"auto-update: deferring {Pending} reason={code}: {why}";
+        var now = time.GetUtcNow();
+        if (line != lastDeferral || deferredAt is not { } at || now - at >= SayAgainAfter)
+        {
+            log(line);
+            deferredAt = now;
+        }
+        lastDeferral = line;
+        return null;
+    }
+
+    void ClearDeferral() => (lastDeferral, deferredAt) = (null, null);
 
     bool InstallFailedLately(DateTimeOffset now) => FailedRetryAt(now) is not null;
 
@@ -673,31 +642,6 @@ public sealed class AutoUpdater
         var capped = UpdateBackoff.Capped(p, now);
         if (!ReferenceEquals(capped, p)) { save(capped); }
         return UpdateBackoff.RetryAt(capped, now, Pending);
-    }
-
-    // A session went idle, or the snapshot was read again: set to Install between turns with a
-    // release ready, or with an Update now waiting for a quiet moment, a gap starts, and the tick
-    // is due once it has settled.
-    void Gap()
-    {
-        if (Pending is null || !(NowPress && nowWaitsForQuiet) || !Idle) { return; }
-        var now = time.GetUtcNow();
-        idleSince ??= now;
-        Arm(now);
-    }
-
-    void Arm(DateTimeOffset now)
-    {
-        if (idleSince is not { } since) { return; }
-        // Already settled and still not installed (refused, say): the next minute's tick looks
-        // again, rather than a tick that arms another at once.
-        var left = since + SettleFor - now;
-        if (left <= TimeSpan.Zero) { return; }
-        lock (settleGate)
-        {
-            settle?.Dispose();
-            settle = time.CreateTimer(_ => ui.Post(() => _ = TickAsync()), null, left, Timeout.InfiniteTimeSpan);
-        }
     }
 
     string? Asked(UpdateAskKind kind)
@@ -914,12 +858,7 @@ public sealed class AutoUpdater
                 why = await WhyNotNowAsync();
             }
             if (Refused(why)) { idleSince = null; Changed(); return; }
-            // Set to Restart to update nothing installs by itself (#516): only an Install a device
-            // pressed goes ahead here, and Restart to update at this machine (RestartToUpdateAsync).
-            // Set to Install between turns, a gap does, or the backstop (GoAhead).
-            // No longer going ahead (a session busy again): what holds it is that, not a probe from
-            // before (#238).
-            if (GoAhead(asked, time.GetUtcNow()) is null) { lastProbe = null; HoldOver(); Changed(); return; }
+            if (GoAhead(asked, time.GetUtcNow()) is null) { Changed(); return; }
             // Settings shares the updater: a check there, or a change of feed, may have replaced
             // the release downloaded here. Then it is found and downloaded again first.
             if (Stale()) { return; }
@@ -935,15 +874,11 @@ public sealed class AutoUpdater
             // Those took time: the press replaced or ended, or the host gone, meanwhile, counts too.
             asked = Asked(UpdateAskKind.Install) is not null;
             if (Refused(WhyNot(asked))) { return; }
-            if (GoAhead(asked, time.GetUtcNow()) is not { } because) { HoldOver(); Changed(); return; }
+            if (GoAhead(asked, time.GetUtcNow()) is not { } because) { Changed(); return; }
             // And Settings may have checked, or changed the feed, meanwhile (WhyNot itself reads the
             // feed): still the release downloaded, or nothing is stopped. Should it change even
             // while the host stops, ApplyAndRestart refuses it and the host is started again.
             if (Stale()) { return; }
-            lastProbe = null;
-            // The hold over: what is busy is compared with the confirmation again, by the host when
-            // it is asked to leave (below), before the lease.
-            HoldOver();
             // Asking took time too (up to its call timeout): the same checks again, as of now. The
             // press they are made for is the one carried out: should another replace it while they
             // are made, the tick queued for it looks again, so an Install never goes at once as an
@@ -957,9 +892,14 @@ public sealed class AutoUpdater
             because = still;
             // The person's Restart to update may have begun while those were asked: one install at
             // a time, claimed as Restart to update claims it.
-            if (installing || manager.UpdateUnderWay || Interlocked.Exchange(ref claimed, 1) == 1) { return; }
+            if (installing || manager.UpdateUnderWay || Interlocked.Exchange(ref claimed, 1) == 1)
+            {
+                Defer(ManageReason.Busy, "an update is already being installed on this machine");
+                return;
+            }
             try
             {
+                ClearDeferral();
                 // From here no check or download replaces the package: a check under way finishes first, and if it
                 // did replace it the install is not begun, as before (Stale), then the newer one is offered.
                 using var applying = await updater.ApplyingAsync();
@@ -974,7 +914,7 @@ public sealed class AutoUpdater
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             // Said once, not at every press answered with the same failure.
-            if (e.Message != lastFailure) { log($"auto-update: {e.Message}"); }
+            if (e.Message != lastFailure) { log($"auto-update: {e.Message} (reason=update-failed)"); }
             lastFailure = e.Message;
             checkedAt = time.GetUtcNow();
             Changed();
@@ -1097,15 +1037,17 @@ public sealed class AutoUpdater
         (checksHeldUntil, checksHeld) = (null, null);
         // The new source's release waits from when it is found.
         foundAt = null;
+        ClearDeferral();
         log("auto-update: the update source changed; it is checked afresh");
     }
 
     bool Stale()
     {
         if (updater.Ready == Pending) { return false; }
-        log($"auto-update: {Pending} is no longer the release downloaded; checking again");
+        log($"auto-update: {Pending} is no longer the release downloaded; checking again (reason=release-changed)");
         Pending = null;
         checkedAt = null;
+        ClearDeferral();
         return true;
     }
 
@@ -1118,7 +1060,7 @@ public sealed class AutoUpdater
         if (updater.Ready != found || found == Pending) { return; }
         Pending = found;
         hostFailed = false;
-        log($"auto-update: {found} downloaded; it waits for Restart to update");
+        log($"auto-update: {found} downloaded; {(AutomaticInstall ? "it installs immediately unless held or refused" : "it waits for Restart to update")}");
     }
 
     bool Refused(string? why)
@@ -1133,6 +1075,7 @@ public sealed class AutoUpdater
             saidAt = now;
         }
         lastWhyNot = why;
+        if (why is not null) { ClearDeferral(); }
         if (why is null) { saidAt = null; }
         if (why != HostGone) { (reattachAt, reattachWait) = (null, ReattachFirst); }
         if (why is not null && Chosen(why)) { allowedSince = null; }
@@ -1142,7 +1085,7 @@ public sealed class AutoUpdater
         if (NeedsYou(now) is { } line && (neededYouAt is not { } told || now - told >= NeedsYouAgainAfter))
         {
             neededYouAt = now;
-            log($"auto-update: {line}");
+            log($"auto-update: {line} (reason={RefusalCode(NeedsYouWhy(now) ?? "")})");
             Changed();
         }
         return why is not null;
@@ -1207,7 +1150,7 @@ public sealed class AutoUpdater
         // (Copilot, 31b83040). The shared updater now runs checks one at a time (ObservedUpdater),
         // so Settings' can no longer succeed while this one is under way.
         heldAt = time.GetUtcNow();
-        log($"auto-update: checks held until {until.ToUniversalTime():O} UTC: {failure}");
+        log($"auto-update: checks held until {until.ToUniversalTime():O} UTC: {failure} (reason=rate-limited)");
         // Cached PWAs classify a held check by this prefix, not a protocol code.
         checksHeld = "the release feed's rate limit refused the check; checking again soon";
         // Not over an outcome the devices may not have seen yet: the update just made (its first
@@ -1287,10 +1230,16 @@ public sealed class AutoUpdater
         NotInstalled or DevelopmentCopy or HostGone or SessionsUnread => ManageReason.Unavailable,
         SwitchedOff => ManageReason.Disabled,
         PolicyHold => UpdateCode.PolicyUnreadable,
+        WaitsForRestart => "manual-mode",
+        DownloadFailing => "download-failed",
+        InstallHeld => "install-hold",
+        RetryWaiting => "retry-backoff",
         _ when why.Contains("already being installed", StringComparison.Ordinal) => ManageReason.Busy,
         _ when why.StartsWith("no update has been downloaded", StringComparison.Ordinal) => "not-downloaded",
         _ when why.Contains("profile", StringComparison.Ordinal) => UpdateCode.OtherProfile,
         _ when why.StartsWith("the update downloaded", StringComparison.Ordinal) => UpdateCode.ReleaseChanged,
+        _ when why.StartsWith(UpdateBlockedException.Prefix, StringComparison.Ordinal) || why == InstallationFiles.Unknown => "files-busy",
+        _ when why.StartsWith("the sessions changed after confirmation", StringComparison.Ordinal) => ManageReason.Changed,
         _ => "install-refused",
     };
 
@@ -1357,7 +1306,7 @@ public sealed class AutoUpdater
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { pid = host.Status?.ProcessId; }
             }
             if (await Task.Run(() => othersInPackage(pid)) is not { } others) { return null; }
-            log($"auto-update: not restarting to update: {others}");
+            log($"auto-update: not restarting to update: {others} (reason=other-profile)");
             return others;
         }
     }
@@ -1458,7 +1407,7 @@ public sealed class AutoUpdater
         try
         {
             await manager.WaitForInstallationFilesAsync(preflight,
-                why => { fileWait = why == InstallationFiles.Unknown ? why : $"{UpdateBlockedException.Prefix}{why}; waiting for Windows to release the files"; Changed(); }, time, fileBudget);
+                why => { fileWait = why == InstallationFiles.Unknown ? why : $"{UpdateBlockedException.Prefix}{why}; waiting for Windows to release the files"; Defer("files-busy", fileWait); Changed(); }, time, fileBudget);
             await manager.CheckInstallationFilesAsync(preflight, fileBudget);
             return fileBudget;
         }
@@ -1494,7 +1443,6 @@ public sealed class AutoUpdater
             {
                 fileBudget ??= await WaitForFilesAsync();
                 var nonFileWork = time.GetTimestamp();
-                lastProbe = null;
                 var vetted = await VetAsync(asked, local);
                 if (vetted.Why is { } why) { throw new InstallRefusedException(why, vetted.Code); }
                 if (local && WaitingOnYou is { } warning)
@@ -1543,7 +1491,7 @@ public sealed class AutoUpdater
             Pending = null;
             checkedAt = null;
             if (seenSource == updater.Source && updater.Ready is { } now) { Downloaded(now); }
-            log($"auto-update: not installing {to}: the package ready changed {e.When}; {(Pending is { } next ? $"{next} is offered instead" : "checking again")}");
+            log($"auto-update: not installing {to}: the package ready changed {e.When}; {(Pending is { } next ? $"{next} is offered instead" : "checking again")} (reason=release-changed)");
             // The host left for an Update now's press, which can't leave again: it ends here.
             if (departed is not null) { End(UpdateOutcome.Refused, $"the release ready changed {e.When}", UpdateCode.ReleaseChanged); }
             Changed();
@@ -1555,7 +1503,7 @@ public sealed class AutoUpdater
         catch (UpdateUnderWayException e)
         {
             const string already = "an update is already being installed on this machine";
-            log($"auto-update: not installing {to}: {e.Message}");
+            log($"auto-update: not installing {to}: {e.Message} (reason=busy)");
             installing = false;
             End(UpdateOutcome.Refused, already, ManageReason.Busy);
             Changed();
@@ -1566,12 +1514,11 @@ public sealed class AutoUpdater
             installing = false;
             if (e.Hold)
             {
-                log($"auto-update: deferring {to} reason=not-quiet: the install conditions changed before handoff");
-                HoldOver(); Changed(); return NotNow;
+                Changed(); return NotNow;
             }
             if (request is null) { Refused(e.Message); }
             else { End(UpdateOutcome.Refused, e.Message, e.Code); }
-            HoldOver(); Changed(); return e.Message;
+            Changed(); return e.Message;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -1582,7 +1529,7 @@ public sealed class AutoUpdater
             if (updater.Ready != to) { Pending = null; }
             checkedAt = time.GetUtcNow();
             save(UpdateBackoff.Failed(prefs(), checkedAt.Value, to, out var retryAt));
-            log($"auto-update: installing {to} failed: {e.Message}; update failed, retrying at {retryAt.ToLocalTime():t}");
+            log($"auto-update: installing {to} failed: {e.Message}; update failed, retrying at {retryAt.ToLocalTime():t} (reason=update-failed)");
             installing = false;
             Changed();
             // Kept for the devices whether a device asked for it or the person here did: the old
@@ -1601,7 +1548,7 @@ public sealed class AutoUpdater
             if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { throw new InstallRefusedException(why, ManageReason.Unavailable); }
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
-            if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
+            if (!local && GoAhead(asked, time.GetUtcNow()) is null) { throw new InstallRefusedException(NotNow, hold: true); }
             if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException("the sessions changed after confirmation; choose Restart to update again"); }
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while validating the install"); }
         }
@@ -1612,7 +1559,7 @@ public sealed class AutoUpdater
         {
             if (departed is not null && Asked(UpdateAskKind.Install) != departed)
             {
-                log($"update: asked {outcome.ToString().ToLowerInvariant()}: {reason} ({code ?? "no code"})");
+                log($"update: asked {outcome.ToString().ToLowerInvariant()}: {reason} ({code ?? "no code"}) (reason={code ?? (outcome == UpdateOutcome.Failed ? "update-failed" : RefusalCode(reason))})");
                 Remember(outcome, reason, to, departed, code, step);
                 return;
             }
@@ -1696,7 +1643,7 @@ public sealed class AutoUpdater
         });
         if (aborted)
         {
-            log($"the update from {from}{(attempted is null ? "" : $" to {attempted}")} was not handed to the installer: the app ended first; nothing was installed");
+            log($"the update from {from}{(attempted is null ? "" : $" to {attempted}")} was not handed to the installer: the app ended first; nothing was installed (reason=app-restarted)");
             return null;
         }
         if (!took)
@@ -1709,7 +1656,7 @@ public sealed class AutoUpdater
             // Bounded like the update's own wait (#2858): a stuck scan must not hold up startup.
             try { held = new InstallationFiles.Budget(time ?? TimeProvider.System).ProbeOnceAsync(blockers, default).GetAwaiter().GetResult(); }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
-            log($"the update from {from} did not take: still {now ?? "not installed"}{(held is null ? "" : $"; {UpdateBlockedException.Prefix}{held}")}; update failed, retrying at {retryAt.ToLocalTime():t}");
+            log($"the update from {from} did not take: still {now ?? "not installed"}{(held is null ? "" : $"; {UpdateBlockedException.Prefix}{held}")}; update failed, retrying at {retryAt.ToLocalTime():t} (reason=update-failed)");
             var failed = new UpdateAnnouncement(false, from, now ?? from, attempted, open);
             if (!open && prefs().Toasts) { sink.Show(new ToastNotice("agent-bridge-updated", ToastXml.CouldNotInstall(failed.Message), Quiet: true)); }
             return failed;

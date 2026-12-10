@@ -8,8 +8,8 @@
 // Update now (#1159, v1-update.md "Update now"): Install without the app's wait for a quiet
 // machine, signed by this device. A quiet machine updates on one press; a busy one, or one whose
 // sessions the bridge can't read, asks first, listing what it would go over, and the press carries
-// what was shown (accept). Every word about it is this file's, from the machine's codes, never the
-// machine's own text (#826).
+// what was shown (accept). Refusals keep a code summary and show the exact machine reason as
+// plain text beside it (#2869, owner Dec 1); legacy waiting lines stay code-based.
 import { ago } from './ui/time.js';
 import { clockTime, plainText } from './auth-state.js';
 
@@ -207,10 +207,12 @@ function nowWaiting(s) {
   return s.requestNow ? WAITING_WORDS.unknown : null;
 }
 
-// Why an Update now didn't happen, from its code, as a whole line: "Not updated: …" (v1-update.md
-// "What the person sees", with Creative's three on #1185). at: when Update now works again, for
-// restart-cap. An unknown code is "the machine refused it", never what the machine wrote.
-export function notUpdated(why, { at = null, retryAt = null, failed = false } = {}) {
+export function notUpdated(why, { reason = null, ...options } = {}) {
+  const summary = notUpdatedSummary(why, options);
+  return typeof reason === 'string' && reason.length ? `${summary} Details: ${reason}` : summary;
+}
+
+function notUpdatedSummary(why, { at = null, retryAt = null, failed = false } = {}) {
   if (failed) { return "Not updated: the update didn't take."; }
   switch (why) {
     case 'expired': return 'Not updated: not done within 15 minutes. Press Update now again.';
@@ -289,7 +291,7 @@ export function updateLine(s, now = Date.now()) {
 
 // How the last update asked for, or installed by itself, ended; null when none has. updateNow:
 // it answered an Update now this device pressed; one with a code is an Update now's too. Those are
-// worded from the outcome and code alone.
+// worded from the outcome/code with the exact refusal beside the summary.
 export function lastLine(s, now = Date.now(), { updateNow = false } = {}) {
   const l = s?.last;
   if (!l) { return null; }
@@ -298,8 +300,8 @@ export function lastLine(s, now = Date.now(), { updateNow = false } = {}) {
     switch (l.outcome) {
       case 'updated': return `Updated to ${l.to ?? 'the new release'}.`;
       case 'current': return `Already up to date when asked ${ago(l.at, now)}.`;
-      case 'refused': return notUpdated(l.code, { at: s.updateNowAt });
-      default: return notUpdated(l.code, { failed: true });
+      case 'refused': return notUpdated(l.code, { at: s.updateNowAt, reason: l.reason });
+      default: return notUpdated(l.code, { failed: true, reason: l.reason });
     }
   }
   switch (l.outcome) {
@@ -427,7 +429,7 @@ export class UpdateControl {
       // it must not replace.
       if (result.state && this.fleet.update(id) === before) { this.fleet.noteUpdate(id, result.state); }
       if (result.outcome === 'accepted') { this.fleet.watch?.(id); } else {
-        this.#notes.set(id, result.code === 'rate-limited' ? notUpdated(result.code, { retryAt: result.retryAt }) : line(result.reason ?? 'it refused'));
+        this.#notes.set(id, result.code === 'rate-limited' ? notUpdated(result.code, { retryAt: result.retryAt, reason: result.reason }) : line(result.reason ?? 'it refused'));
       }
     } catch (e) {
       this.#notes.set(id, `It did not take it: ${sentence(e?.message ?? 'the machine could not be reached')}`);
@@ -513,10 +515,11 @@ export class UpdateControl {
       if (!current()) { return result; }
       if (result.state && this.fleet.update(id) === before) { this.fleet.noteUpdate(id, result.state); }
       if (result.outcome === 'accepted') {
+        this.#notes.delete(id);
         this.#nowRequests = [...this.#nowRequests.slice(-31), request];
         this.fleet.watch?.(id);
-      } else if (result.outcome === 'refused' && (unchecked || result.code !== 'policy-unreadable')) {
-        this.#notes.set(id, notUpdated(result.code, { at: result.state?.updateNowAt ?? this.fleet.update(id)?.updateNowAt ?? null, retryAt: result.retryAt }));
+      } else if (result.outcome === 'refused') {
+        this.#notes.set(id, notUpdated(result.code, { at: result.state?.updateNowAt ?? this.fleet.update(id)?.updateNowAt ?? null, retryAt: result.retryAt, reason: result.reason }));
       }
       return result;
     } catch (e) {

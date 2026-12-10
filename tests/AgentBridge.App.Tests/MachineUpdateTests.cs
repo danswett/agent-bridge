@@ -95,6 +95,29 @@ public sealed class MachineUpdateTests : IAsyncLifetime
         Assert.StartsWith("Up to date: 0.5.0", TestUi.Read(() => row.StatusText));
     }
 
+    [Theory]
+    [InlineData(UpdateOutcome.Refused, UpdateCode.OtherProfile, "Not updated: another bridge profile is running there.")]
+    [InlineData(UpdateOutcome.Refused, "new-code", "Not updated: the machine refused it.")]
+    [InlineData(UpdateOutcome.Refused, null, "Not updated: the machine refused it.")]
+    [InlineData(UpdateOutcome.Failed, null, "Not updated: the update didn't take.")]
+    public async Task A_signed_update_outcome_shows_the_exact_machine_refusal(UpdateOutcome outcome, string? code, string summary)
+    {
+        var machine = Build("remote-id", remote);
+        machine.NowPresses.Add("r1");
+        TestUi.Read(() => { main.Add(machine); return 0; });
+        await Wait.UntilAsync(() => main.MachineUpdates.Count == 1, "the update row");
+        var row = TestUi.Read(() => main.MachineUpdates[0]);
+        const string reason = "profile 'work' host (pid 4242) runs from this installation\n<not markup>";
+
+        await remoteHost.SendAsync(UpdateProtocol.Event, Found with
+        {
+            Last = new UpdateResult { Outcome = outcome, Code = code, Reason = reason, Request = "r1", At = Make.T0 },
+        });
+
+        await Wait.UntilAsync(() => remote.Update?.Last?.Request == "r1", "the signed-update outcome");
+        Assert.Equal($"{summary} Details: {reason}", TestUi.Read(() => row.LastText));
+    }
+
     [Fact]
     public async Task A_machine_whose_update_needs_you_says_so_in_any_phase()
     {
