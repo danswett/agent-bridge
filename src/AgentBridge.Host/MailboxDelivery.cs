@@ -84,8 +84,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
         authority[item.Request] = (current, revoked); // before filing, so live mail never looks recovered
-        code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && current()) switch
-        { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", MailboxAdmission.AuthorityChanged => "authorityChanged", _ => null };
+        try { code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && current()) switch
+            { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", MailboxAdmission.AuthorityChanged => "authorityChanged", _ => null }; }
+        catch when (!journal.Uncertain && !journal.MailboxOwns(item.Request))
+        { authority.TryRemove(item.Request, out _); throw; }
         if (code is null) { return MessageRoute.Mailbox; }
         authority.TryRemove(item.Request, out _);
         return MessageRoute.Refused;

@@ -7,7 +7,7 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
-public sealed partial class PersonReplyMailboxTests : IDisposable
+public sealed class PersonReplyMailboxTests : IDisposable
 {
     const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-person-mail-" + Guid.NewGuid().ToString("N"));
@@ -18,6 +18,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     readonly DoorbellTarget target;
     readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
     readonly List<byte[]> appended = [];
+    DeliveryGate gate = null!;
     LaneComposition lane;
     DeliveryJournal? journal;
     MailboxDelivery? mailbox;
@@ -39,7 +40,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     LaneComposition Lane()
     {
         var readers = new ProvenReaderGate(doors);
-        var gate = new DeliveryGate(time);
+        gate = new DeliveryGate(time);
         var history = appended.Select(b => JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!).ToArray();
         return new(() => new() { LaneDelivery = laneOn }, () => true, gate, replier,
             new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), folder, _ => { }, time,
@@ -68,12 +69,10 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     [Fact]
     public async Task A_persons_reply_to_a_proven_reader_is_owner_mail_and_a_repeat_is_never_typed()
     {
-        var service = Service();
-        var request = Guid.NewGuid().ToString("D");
+        var (service, request) = (Service(), Guid.NewGuid().ToString("D"));
         var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
         Assert.Equal((AnswerOutcome.Unconfirmed, (ReplyStage?)ReplyStage.Mailboxed), (first.Outcome, first.Stage));
-        Assert.Equal("owner", Assert.Single(Mail()).Class);
-        Assert.Equal("owner:phone", Mail()[0].Accepted.Header.From);
+        Assert.Collection(Mail(), mail => Assert.Equal(("owner", "owner:phone"), (mail.Class, mail.Accepted.Header.From)));
         Assert.Equal(first, await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase", attachments = new[] { new { id = Guid.NewGuid().ToString("D") } } })).Outcome);
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase", clear = Clear })).Outcome);
@@ -108,8 +107,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
     public async Task An_uncertain_mailbox_write_stays_unconfirmed_until_a_restart_and_is_delivered_once(bool tooLarge, bool landed)
     {
-        var service = Service();
-        var request = Guid.NewGuid().ToString("D");
+        var (service, request) = (Service(), Guid.NewGuid().ToString("D"));
         if (tooLarge) { fault = new InvalidDataException("Queued payload exceeds the message byte limit."); }
         (failAppend, saved) = (true, landed);
         var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" }));
@@ -142,8 +140,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     public async Task An_uncertain_retry_keeps_the_original_account_target_and_incarnation(string changed)
     {
         var targetId = S; var signedIn = "account";
-        var service = Service(() => signedIn);
-        var request = Guid.NewGuid().ToString("D");
+        var (service, request) = (Service(() => signedIn), Guid.NewGuid().ToString("D"));
         failAppend = true;
         Assert.Equal(AnswerOutcome.Unconfirmed, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = targetId, request, text = "hi" })).Outcome);
         failAppend = false;
@@ -156,8 +153,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     [Fact]
     public async Task A_shared_store_refusal_keeps_its_reason_only_for_the_matching_retry()
     {
-        var service = Service();
-        var request = Guid.NewGuid().ToString("D");
+        var (service, request) = (Service(), Guid.NewGuid().ToString("D"));
         freeDisk = 0;
         var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" }));
         Assert.Equal((AnswerOutcome.Refused, "lowDisk"), (first.Outcome, first.Reason));
@@ -170,11 +166,13 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         Assert.Empty(Mail()); Assert.Empty(replier.Typed);
     }
     [Theory, InlineData("open"), InlineData("stopped"), InlineData("uncertain"), InlineData("uncertain off"), InlineData("stopped late")]
-    [InlineData("stopped off"), InlineData("stopped attachments"), InlineData("read-only"), InlineData("g5")]
+    [InlineData("stopped off"), InlineData("stopped attachments"), InlineData("read-only"), InlineData("g5"), InlineData("quiet")]
     public async Task A_lane_that_cannot_choose_a_route_refuses_and_types_nothing(string why)
     {
         (readOnly, g5) = (why == "read-only" ? "read-only" : null, why == "g5" ? "agent-ha-bridge is running" : null);
         var service = Service();
+        using var quiet = why == "quiet" ? await gate.PrepareStopAsync(TimeSpan.FromSeconds(1)) : null;
+        if (why == "quiet") { Assert.NotNull(quiet); }
         if (why == "open") { failOpen = true; } else if (why == "stopped") { lane.ObservePump(() => false); }
         if (why.StartsWith("stopped ", StringComparison.Ordinal)) { Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); doors.Close(target); lane.ObservePump(() => false); }
         if (why.StartsWith("uncertain", StringComparison.Ordinal))
@@ -197,36 +195,40 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         g5 = "agent-ha-bridge is running"; Assert.False(mailbox.Authorized(S));
         g5 = null; Assert.True(mailbox.Authorized(S));
     }
-    [Theory, InlineData("lookup"), InlineData("pin"), InlineData("question"), InlineData("hold"), InlineData("journal"), InlineData("throw")]
+    [Theory, InlineData("lookup"), InlineData("pin"), InlineData("question"), InlineData("hold"), InlineData("journal"), InlineData("throw"), InlineData("ending")]
     public async Task Admission_stays_current_until_filing_without_latching_journal_uncertainty(string changed)
     {
-        var intent = ReplyIntent.Steer;
-        var asks = 0;
+        var (intent, asks) = (ReplyIntent.Steer, 0);
         onSave = () =>
         {
             if (changed == "pin") { intent = ReplyIntent.Unknown; }
             if (changed == "question") { sessions.Asking = new() { Id = "q", Kind = QuestionKind.Form, Message = "which?", AskedAt = time.GetUtcNow() }; }
             if (changed == "hold") { held = "starting"; }
+            if (changed == "ending") { sessions.Status = SessionStatus.Ending; }
             if (changed == "journal") { onJournalClock = () => { intent = ReplyIntent.Unknown; onJournalClock = null; }; }
         };
         var service = Service();
         var result = await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" },
             live: () => changed == "throw" && blobs.Count > 0 && asks++ == 0 ? throw new IOException("authority unavailable") : changed == "lookup" && asks++ > 0 ? ReplyIntent.Unknown : intent);
-        Assert.Equal(changed == "throw" ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, Assert.IsType<ReplyResult>(result).Outcome);
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(result).Outcome);
         Assert.Empty(Mail()); Assert.Empty(replier.Typed); Assert.Empty(blobs);
         Assert.False(journal!.Uncertain);
+        Assert.Empty((System.Collections.IEnumerable)typeof(MailboxDelivery).GetField("authority",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(mailbox!)!);
         (intent, sessions.Asking, held, onSave) = (ReplyIntent.Steer, null, null, null);
+        sessions.Status = SessionStatus.Idle;
         Assert.Equal(ReplyStage.Mailboxed, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "again" }, live: () => intent)).Stage);
         intent = ReplyIntent.Unknown; held = "starting"; sessions.Asking = new() { Id = "q", Kind = QuestionKind.Form, Message = "which?", AskedAt = time.GetUtcNow() };
         Assert.True(mailbox!.Authorized(S));
     }
     [Theory, InlineData("agent"), InlineData("off"), InlineData("unproven"), InlineData("attachments"), InlineData("slash"), InlineData("process")]
-    [InlineData("unavailable"), InlineData("clear"), InlineData("question"), InlineData("held")]
+    [InlineData("unavailable"), InlineData("clear"), InlineData("question"), InlineData("held"), InlineData("ending")]
     public async Task Anything_the_lane_would_type_keeps_todays_typed_path_and_files_nothing(string why)
     {
         var intent = why == "agent" ? ReplyIntent.Unknown : ReplyIntent.Steer;
         if (why == "off") { mode = MessageDeliverySettings.Off; } else if (why == "unproven") { doors.Close(target); }
         if (why == "process") { sessions.Process = null; }
+        if (why == "ending") { sessions.Status = SessionStatus.Ending; }
         if (why == "question") { sessions.Asking = new() { Id = "q", Kind = QuestionKind.Form, Message = "which?", AskedAt = time.GetUtcNow() }; }
         (unavailable, held) = (why == "unavailable", why == "held" ? "the session is still starting" : null);
         var request = Guid.NewGuid().ToString("D");
@@ -246,6 +248,25 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         await Reply(service, "phone", data, intent);
         Assert.Equal(2, replier.Typed.Count); Assert.Empty(Mail());
     }
+    [Theory, InlineData("pin"), InlineData("restart"), InlineData("closed")]
+    public async Task TypedDelivery_a_second_choice_typed_route_keeps_its_original_person_authority(string changed)
+    {
+        var (intent, channel) = (ReplyIntent.Steer, new Channel("phone"));
+        onDisk = () => mode = MessageDeliverySettings.Off; // The probe chose mail; the scheduler chooses again.
+        var result = Assert.IsType<ReplyResult>(await Reply(Service(), "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" }, live: () => intent, channel: channel));
+        Assert.Equal((AnswerOutcome.Unconfirmed, (ReplyStage?)null), (result.Outcome, result.Stage));
+        Assert.Empty(Mail());
+        if (changed == "restart") { lane.Dispose(); lane = Lane(); }
+        var scheduler = lane.Resolve().Scheduler!;
+        await lane.Screens.RefreshAsync(S);
+        if (changed == "pin") { intent = ReplyIntent.Unknown; } else if (changed == "closed") { channel.Open = false; intent = ReplyIntent.Unknown; }
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(S));
+        Assert.Empty(replier.Typed);
+        if (changed != "pin") { Assert.Empty(scheduler.PendingTargets()); return; }
+        intent = ReplyIntent.Steer;
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(S));
+        Assert.Single(replier.Typed);
+    }
     sealed class G5(Func<string?> reason) : IAgentHaBridgeProbe { public string? Active() => reason(); }
     sealed class Replier : ISessionReplier
     {
@@ -258,9 +279,9 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     }
     sealed class Sessions(SessionProcess? process) : ISessionSource
     {
-        public SessionProcess? Process = process; public Question? Asking;
+        public SessionProcess? Process = process; public Question? Asking; public SessionStatus Status = SessionStatus.Idle;
         public long Revision => 0; public IReadOnlyList<Session> Snapshot() => []; public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public Session? Get(string id) => id == S ? new() { Id = S, Agent = AgentKind.Copilot, Status = SessionStatus.Idle,
+        public Session? Get(string id) => id == S ? new() { Id = S, Agent = AgentKind.Copilot, Status = Status,
             StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, ProcessId = 42, Activity = new(), Question = Asking } : null;
         public SessionProcess? ProcessOf(string id) => id == S ? Process : null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException(); public SessionSubscription Subscribe() => throw new NotSupportedException();

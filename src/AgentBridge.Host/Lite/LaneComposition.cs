@@ -303,6 +303,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
     public bool Uncertain => gate.HasUncertainWorker || JournalUncertain || Built?.Uncertain == true;
+    internal IDisposable? TryEnterDelivery() => gate.TryEnterDelivery();
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
 

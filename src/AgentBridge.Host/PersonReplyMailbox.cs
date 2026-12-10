@@ -50,7 +50,7 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         if (person && !routes.ContainsKey(id) && lane.OpenMailbox is not null && (!lane.Accepting || lane.Uncertain))
         { return new(AnswerOutcome.Refused, "lane delivery cannot choose a route now; nothing was typed"); }
         if (routes.ContainsKey(id) || !plain || Replies.Check(request) is not null ||
-            source.GetForDelivery(request.Id) is not { ProcessId: { } pid, Question: null } session || held?.Invoke(session.Id) is not null ||
+            source.GetForDelivery(request.Id) is not { ProcessId: { } pid, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } session || held?.Invoke(session.Id) is not null ||
             source.ProcessOf(request.Id) is not { Id: > 0, StartedAt: not null } process || process.Id != pid ||
             account() is not { Length: > 0 } signedIn)
         { return Route(id, mailed: false); }
@@ -64,12 +64,14 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
             source.ProcessOf(request.Id) is { Id: > 0, StartedAt: not null } live && live != process;
         // The person's pin must hold until the lane has filed the reply; filed mail is then delivered on the session's authority.
         bool Current() => readOnly.Active() is null && account() == signedIn && source.ProcessOf(request.Id) == process &&
-            source.GetForDelivery(request.Id) is { ProcessId: { } still } live && still == pid &&
+            source.GetForDelivery(request.Id) is { ProcessId: { } still, Status: SessionStatus.Idle or SessionStatus.Working } live && still == pid &&
             (filed() || request.Intent == ReplyIntent.Steer && live.Question is null && held?.Invoke(request.Id) is null);
+        using var admission = lane.TryEnterDelivery();
+        if (admission is null) { return new(AnswerOutcome.Refused, "delivery is held for a lifecycle operation; nothing was typed"); }
         Route(id, mailed: true);
         DeliveryOfferStatus offered;
         try { offered = lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable, recoverTyped: false); }
-        catch (Exception e) when (Unavailable(e)) { doubted[id] = durable; return Doubted(); }
+        catch (Exception e) when (Unavailable(e) && (lane.Uncertain || lane.Mailed(id))) { doubted[id] = durable; return Doubted(); }
         return Map(offered, lane.Mailed(id), fresh: true);
     }
     ReplyResult? Route(Guid id, bool mailed)
