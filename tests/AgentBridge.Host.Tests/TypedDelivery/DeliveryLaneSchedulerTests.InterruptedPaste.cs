@@ -18,10 +18,12 @@ public sealed partial class DeliveryLaneSchedulerTests
     // and scrolls theirs out above. The visible row reads exactly ours, but Ctrl+U would delete theirs too, so no key.
     // "lapsed" (#6307): authority lapses at the first readable look itself (a question answered, a status flicker); ours stays
     // owned, so a later look still takes it back out and an owner's reply is not refused over our own leftover words.
+    // "unreadable" (#6307): idle, a row the reader does not know sits under the box (a picker, a notice) for many looks. No key
+    // then, but ours stays owned, so the first look that reads the box again takes ours out and frees the lane.
     [Theory]
     [InlineData("background"), InlineData("busy"), InlineData("turn"), InlineData("typed"), InlineData("idle"), InlineData("narrow"), InlineData("refused")]
     [InlineData("wrapped"), InlineData("incident"), InlineData("authority"), InlineData("question"), InlineData("uncertain"), InlineData("sent"), InlineData("spaced")]
-    [InlineData("capped"), InlineData("lapsed")]
+    [InlineData("capped"), InlineData("unreadable"), InlineData("lapsed")]
     public async Task An_interrupted_paste_is_removed_or_completed_and_a_persons_words_are_never_touched(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
@@ -43,9 +45,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); current = true;
         var partial = console.Text; Assert.NotEmpty(partial); Assert.Equal(wrapped, partial.Length > console.Width);
         if (mode == "spaced") { var cut = console.Width - 4; var at = cut + partial[cut..].LastIndexOf(' ', cut - 1); console.Text = partial = partial[..at] + "\n " + partial[(at + 1)..]; }
-        if (mode is not ("idle" or "incident")) { Fixture.Append(events, Copilot.TurnStart(5)); }
+        if (mode is not ("idle" or "incident" or "unreadable")) { Fixture.Append(events, Copilot.TurnStart(5)); }
         const string background = " Waiting for background agents  ctrl+c clear input \u00B7 ctrl+q enqueue";
-        console.Footer = mode is "busy" or "idle" ? null : mode == "turn" ? " Working \u00B7 esc interrupt" : background;
+        console.Footer = mode is "busy" or "idle" ? null : mode == "unreadable" ? " \u25B8 src/notes.md" : mode == "turn" ? " Working \u00B7 esc interrupt" : background;
         if (mode == "typed") { console.Text += " and my own words"; }
         if (mode == "narrow") { console.Width = 60; }
         if (mode == "capped") { console.Text = partial = new string('p', console.Width - 4) + partial; console.Height = 4; }
@@ -77,6 +79,13 @@ public sealed partial class DeliveryLaneSchedulerTests
             if (mode == "question") { return; }
             console.BeforeInject = null; current = true; worker.TrySetResult();
             console.Footer = background; await screens.RefreshAsync(id);
+        }
+        if (mode == "unreadable")
+        {
+            for (var look = 0; look < 5; look++)
+            { Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal((partial, 0, (string?)null), (console.Text, console.Submits, console.Cleared)); }
+            Assert.Contains(logs, l => l.EndsWith(" refused=unreadable", StringComparison.Ordinal));
+            console.Footer = null; await screens.RefreshAsync(id);
         }
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
         var removed = mode is not ("turn" or "typed" or "narrow" or "sent" or "spaced" or "capped");

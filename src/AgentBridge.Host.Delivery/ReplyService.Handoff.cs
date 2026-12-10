@@ -79,7 +79,7 @@ public sealed partial class ReplyService
     // The recovery Enter's ownership (owner decision 2026-12-06): the box must show exactly the typed words. One drawn row
     // only, so no hard newline can hide in a wrap, and only the renderer's glyph and one padding space may go, so typed
     // leading spaces count. A trailing space draws as nothing, so words ending in one are never owned.
-    static bool Exact(CopilotInputBoxState box, string words) => box.Lines == 1 && words.Length > 0
+    internal static bool Exact(CopilotInputBoxState box, string words) => box.Lines == 1 && words.Length > 0
         && words.IndexOfAny(['\n', '\r']) < 0 && !char.IsWhiteSpace(words[^1])
         && box.Rows[1].Text.Trim(' ') is var row && (row == "\u2503 " + words || row == "\u276F " + words);
 
@@ -154,7 +154,14 @@ public sealed partial class ReplyService
                     // An empty box: the words went, and the transcript says whether the agent took them.
                     if (screen.Box is not null) { owned = null; released = true; return Observed(recorded()); }
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
-                        Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box) { return Refuse("unreadable"); }
+                        Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box)
+                    {
+                        // #6307: a whole box over a row the reader does not know (a picker, a notice) still draws ours. Dropping
+                        // them here parked the lane for good once the row went: keep them, type nothing, and let the next look
+                        // that reads the box again check everything before taking them out.
+                        return Refuse("unreadable", keep: owned is not null
+                            && screen.State is { Main: false, Complete: true, Content.Length: > 0 } drawn && Left(drawn.Content, owned) >= 0);
+                    }
                     // #6307: a lapse seen at this look (a question since answered, a status flicker) keeps ours owned, so a later look
                     // still takes our own words back out; the clear's fence asks the authority again before any key.
                     if (!Current(false)) { return Refuse("authority", keep: true); }

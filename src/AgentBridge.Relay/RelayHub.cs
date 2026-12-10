@@ -265,7 +265,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
@@ -525,8 +525,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 else if (!m.TryGetProperty("record", out var rec)) { error = "bad-record"; }
                 else
                 {
-                    error = registry.Put(account, conn.DeviceId, rec);
-                    if (error is null) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }); }
+                    error = registry.Put(account, conn.DeviceId, rec, out var committed);
+                    // No registry-changed frame carries a whole page set yet (cut 4): subscribers are refused, never shown one page.
+                    if (committed > 0) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }, paged: committed > 1); }
                 }
             }
             // Only the outcome is logged, never the record.
@@ -559,6 +560,21 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 return (generation, revision);
             });
         }
+        var frames = RegistryFrames(parts, watermark, conn.RegistryFrameMax);
+        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
+        // Page sets fall under it too until readers can assemble them (cut 4): one machine, one frame.
+        if (frames is null)
+        {
+            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
+            return;
+        }
+        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
+        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+    }
+
+    static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax)
+    {
+        if (parts.DistinctBy(p => p["machine"]).Count() != parts.Count) { return null; }
         var frames = new List<byte[]>(parts.Count);
         for (var p = 0; p < parts.Count; p++)
         {
@@ -568,34 +584,29 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             parts[p]["revision"] = watermark.Revision;
             frames.Add(JsonSerializer.SerializeToUtf8Bytes(parts[p], RegistryJson));
         }
-        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
-        if (frames.Any(f => f.Length > conn.RegistryFrameMax))
-        {
-            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
-            return;
-        }
-        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
-        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+        return frames.Any(f => f.Length > frameMax) ? null : frames;
     }
 
     // registry-changed to the account's subscribed sockets. Callers hold the account's RegistryGate, so the
     // order frames are queued is the order the registry changed; nothing here waits on a socket.
-    void NotifyRegistry(string account, object frame)
+    void NotifyRegistry(string account, object frame, bool paged = false)
     {
         var bytes = Stream(account).Changed(frame, RegistryJson);
         if (!accounts.TryGetValue(account, out var devices)) { return; }
         foreach (var c in devices.Values)
         {
             if (!c.RegistrySubscribed || c.RegistryRefused) { continue; }
-            if (bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
+            if (!paged && bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
             else { c.RefuseRegistry(); }
         }
     }
 
     // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
-    // offered the stream while any held record could need a frame past what it takes.
-    bool RegistryFitsReader(Connection conn) => conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
-        || registry.Read(conn.Account.Id).All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve);
+    // offered the stream while any held record could need a frame past what it takes, or while any
+    // machine holds a multi-page set.
+    bool RegistryFitsReader(Connection conn) => registry.Read(conn.Account.Id) is var held && held.DistinctBy(r => r.Machine).Count() == held.Count
+        && (conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
+            || held.All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve));
 
     // One gate per account, so one account's puts never wait on another's.
     readonly ConcurrentDictionary<string, RegistryStream> registryStreams = new();
