@@ -47,6 +47,25 @@ public sealed class SessionStatusTests
     }
 
     [Fact]
+    public void Parked_delivery_is_visible_without_replacing_session_state_even_with_no_pending_messages()
+    {
+        foreach (var reason in new[] { "composer-unverified", "foreign-draft" })
+            foreach (var rule in Rules)
+            {
+                var session = ForRule(rule);
+                var before = Said(session);
+                var parked = session with
+                { QueueDeferral = new("composerNotEmpty", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, 0, true) { LaneError = reason } };
+                var shown = Said(parked);
+                Assert.Equal((before.Rule, before.Glyph, before.View, before.Tone, before.FirstFact),
+                    (shown.Rule, shown.Glyph, shown.View, shown.Tone, shown.FirstFact));
+                Assert.Equal([.. before.Facts, "Delivery lane parked; clear the input box at the machine"], shown.Facts);
+                Assert.Contains("Delivery lane parked", shown.Label(null, null));
+                Assert.Equal(shown.Text, Said(parked with { QueueDeferral = parked.QueueDeferral with { Reason = "busy", DraftBlocked = false } }).Text);
+            }
+    }
+
+    [Fact]
     public void Rule_1_the_sessions_own_question_reads_Waiting_on_you_with_the_needs_glyph_in_needs_words()
     {
         var s = Said(Session(question: Make.Free()));

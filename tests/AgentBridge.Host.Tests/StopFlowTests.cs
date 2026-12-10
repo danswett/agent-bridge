@@ -927,7 +927,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(("confirm", "this session is still working; the confirmation lapses in 10 s", 10), (first.Outcome_, first.Reason, first.Seconds));
         Assert.Matches("^[A-Za-z0-9_-]{22}$", first.Confirm);
         Assert.Empty(injector.Plans);
-        Assert.Equal((SessionStatus.Errored, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
+        Assert.Equal((SessionStatus.Working, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
 
         // A second press without the token is another first press.
         Assert.Equal("confirm", (await StopAsync(ch)).Outcome_);
@@ -1014,7 +1014,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(("confirm", "the session is no longer idle; this session is still working; the confirmation lapses in 10 s"), Pair(result));
         Assert.DoesNotContain(injector.Plans, p => p.Pid == Pid);
         Assert.Empty(control.Terminated);
-        Assert.Equal((SessionStatus.Errored, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
+        Assert.Equal((SessionStatus.Working, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
         // And its token is good for the second press.
         Assert.Equal("ended", (await StopAsync(ch, result.Confirm)).Outcome_);
     }
