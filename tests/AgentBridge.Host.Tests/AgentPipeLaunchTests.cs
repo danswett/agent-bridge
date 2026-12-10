@@ -4,6 +4,8 @@ using System.Security.Cryptography;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Host.Mcp;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
@@ -38,7 +40,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     Pipe Open(string session = "parent", string scope = AgentProtocol.ScopeReadReplyLaunch, int depth = 0,
         string launch = "person-launch", AgentCredentials? credentials = null, (LaunchRequestStore?, string?)? store = null,
-        P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, FleetPublisherTests.Source? source = null, TimeProvider? auditTime = null,
+        P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, ISessionSource? source = null, TimeProvider? auditTime = null,
         FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null)
     {
         credentials ??= new AgentCredentials(folder, "machine");
@@ -54,7 +56,6 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
             : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect));
-        launcher.RequestRegistered += agentLaunch.Registered;
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
             grantLaunch: grantOnly ? agentLaunch : null, remoteLaunch: remoteLaunch), channel, credentials, agentLaunch);
@@ -331,6 +332,151 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task An_unconfirmed_launch_no_longer_followed_finishes_its_record_and_releases_its_slot()
+    {
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var pipe = Open();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Launch(pipe, Body())).Outcome);
+
+        launcher.StopFollowingPending!();
+
+        var status = await Status(pipe, StatusBody());
+        Assert.Equal(("failed", "unconfirmed"), (status.State, status.Code));
+        Assert.NotNull(status.KeptUntil);
+        AssertNoLiveSlot(pipe);
+        launcher.RegisterPending!();
+        launcher.StopFollowingPending!();
+        Assert.Equal(status, await Status(pipe, StatusBody()));
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Launch(pipe, Body())).Outcome);
+        Assert.Equal(1, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_session_removed_before_or_after_registration_never_leaves_a_live_slot(bool before)
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Launch(pipe, Body())).Outcome);
+
+        if (before) { source.Remove(); }
+        launcher.RegisterPending!();
+        if (!before) { source.Remove(); }
+
+        Assert.Equal("launched", (await Status(pipe, StatusBody())).State);
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task A_registered_live_session_keeps_its_slot_when_following_ends()
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        await Launch(pipe, Body());
+        launcher.RegisterPending!();
+
+        launcher.StopFollowingPending!();
+
+        Assert.Equal("launched", (await Status(pipe, StatusBody())).State);
+        Assert.True(pipe.Credentials.LaunchGate.SessionEnded(source.Session.Id));
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task An_observed_but_unready_session_finishes_unconfirmed_without_freeing_its_live_slot()
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.ObservedSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        await Launch(pipe, Body());
+
+        launcher.StopFollowingPending!();
+
+        Assert.True(pipe.Credentials.LaunchGate.ObserveSession(source.Session.Id, null, false));
+        var status = await Status(pipe, StatusBody());
+        Assert.Equal(("failed", "unconfirmed"), (status.State, status.Code));
+        source.Remove();
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task Absent_discovery_under_a_hold_does_not_release_a_registered_sessions_slot()
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        await Launch(pipe, Body());
+        source.Remove();
+        source.Held = new("unavailable", [source.Session.Agent]);
+
+        launcher.RegisterPending!();
+
+        Assert.True(pipe.Credentials.LaunchGate.SessionEnded(source.Session.Id));
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task Ending_following_preserves_the_uncertain_grants_durable_charge()
+    {
+        using var key = P256KeyPair.Generate();
+        launcher.LateRegistration = true;
+        var (pipe, grant, store) = Granted(key);
+        var body = GrantBody(grant);
+        var input = body.Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, body)).Result.Outcome);
+
+        launcher.StopFollowingPending!();
+
+        var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)));
+        var kept = new GrantCounters(store).Lookup(grant.Id, input.Request, grant.Subjects[0], binding);
+        Assert.Equal(GrantLaunchOutcome.Unconfirmed, kept.Reservation!.Outcome);
+        Assert.Equal(1, kept.Usage!.Live);
+        Assert.Equal("unconfirmed", (await Status(pipe, StatusBody())).Code);
+        AssertNoLiveSlot(pipe);
+    }
+
+    static void AssertNoLiveSlot(Pipe pipe)
+    {
+        var gate = pipe.Credentials.LaunchGate;
+        // Fill every slot: even one leaked reservation makes the final admission fail.
+        for (var i = 0; i < 6; i++)
+        { Assert.True(gate.CheckLaunch($"probe-{i}", "probe", $"binding-{i}").Allowed); }
+        for (var i = 0; i < 6; i++) { Assert.True(gate.LaunchFinished($"probe-{i}", "probe")); }
+    }
+
+    sealed class LifecycleSource : ISessionSource
+    {
+        readonly FleetPublisherTests.Source inner = new();
+        public Session Session { get; } = FleetPublisherTests.NewSession(17);
+        public long Revision => inner.Revision;
+        public DiscoveryHeld? Held { get; set; }
+        public LifecycleSource() => inner.Sessions.Add(Session);
+        public event EventHandler<SessionChange>? Changed;
+        public void Remove()
+        {
+            inner.Sessions.Remove(Session);
+            Changed?.Invoke(this, new(SessionChangeKind.Removed, Session.Id, null, 1));
+        }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public SessionProcess? ProcessOf(string id) => inner.ProcessOf(id);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    [Fact]
     public async Task Launch_status_refuses_an_unknown_request_and_one_that_is_not_a_uuid()
     {
         var pipe = Open();
@@ -501,6 +647,92 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     JsonElement Ungranted(string permissions = "ask") => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request),
         Guid.Empty, "SG Builder 271", "App", "claude", Permissions: permissions, Prompt: "hello"), ProtocolJson.Options);
+
+    [Theory]
+    [InlineData(AgentProtocol.ScopeRead, false, "123", null)]
+    [InlineData(AgentProtocol.ScopeReadReply, false, "123", null)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, false, "123", null)]
+    [InlineData(AgentProtocol.ScopeRead, true, "123", "kill-switch")]
+    [InlineData(AgentProtocol.ScopeReadReply, true, "123", "kill-switch")]
+    [InlineData(AgentProtocol.ScopeRead, false, null, "policy")]
+    [InlineData(AgentProtocol.ScopeReadReply, false, null, "policy")]
+    public async Task Mcp_launch_uses_the_grantless_native_path_and_keeps_the_callers_identity_and_kill_switch(
+        string scope, bool disabled, string? signedInAccount, string? refusal)
+    {
+        account = signedInAccount;
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var parent = Guid.NewGuid().ToString("D");
+        var pipe = Open(session: parent, scope: scope, depth: 1, grantKey: key, source: source, grantOnly: true);
+        RegistrationEvidence(pipe, source);
+        if (disabled)
+        {
+            var config = Path.Combine(folder, HostSettings.FileName);
+            var settings = JsonNode.Parse(File.ReadAllText(config))!;
+            settings["launch"]!["enabled"] = false;
+            File.WriteAllText(config, settings.ToJsonString());
+        }
+        var calls = new List<(string Op, JsonElement Data)>();
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), (_, op, data) =>
+        {
+            if (op == Ops.Hello)
+            {
+                return Task.FromResult<object?>(new HelloResult(1, new("machine", "Test", "windows", "0.1.0"), ["sessions.read"]));
+            }
+            if (op == AgentProtocol.Hello)
+            {
+                return Task.FromResult<object?>(new { principal = pipe.Credentials.PrincipalOn(pipe.Channel),
+                    scope = pipe.Credentials.Of(pipe.Channel)!.Scope });
+            }
+            if (op != "inbox.register") { calls.Add((op, data.Clone())); }
+            return pipe.Handle(pipe.Channel, op, data);
+        });
+        await using var connection = await McpHost.OpenAsync(server.Endpoint, "fixture-credential");
+        var call = new { jsonrpc = "2.0", id = 1, method = "tools/call",
+            @params = new { name = "launch_agent_session", arguments = new { request, name = "MCP worker", agent = "claude",
+                workspace = "App", permissions = "Ask permission", prompt = "hello" } } };
+        var lines = new List<string>
+        {
+            """{"jsonrpc":"2.0","id":0,"method":"tools/list"}""",
+            JsonSerializer.Serialize(call),
+            JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call",
+                @params = new { name = "read_launch_result", arguments = new { request } } }),
+        };
+        if (scope != AgentProtocol.ScopeReadReplyLaunch)
+        {
+            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 3, method = "tools/call",
+                @params = new { name = "end_agent_session", arguments = new { session_id = parent } } }));
+            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 4, method = "tools/call",
+                @params = new { name = "resume_agent_session", arguments = new { version = 1, request, session = parent } } }));
+        }
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", lines) + "\n"));
+        using var output = new MemoryStream();
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(connection)).RunAsync(input, output);
+        var replies = System.Text.Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonNode.Parse(line)!).ToArray();
+        var names = replies[0]["result"]!["tools"]!.AsArray().Select(tool => (string)tool!["name"]!).ToArray();
+        Assert.Contains("launch_agent_session", names);
+        Assert.Contains("read_launch_result", names);
+        foreach (var name in new[] { "end_agent_session", "resume_agent_session", "wait_for_launch" })
+        { Assert.Equal(scope == AgentProtocol.ScopeReadReplyLaunch, names.Contains(name)); }
+        if (scope != AgentProtocol.ScopeReadReplyLaunch)
+        {
+            Assert.All(replies.Skip(3), reply => Assert.True((bool?)reply["result"]!["isError"]));
+        }
+        var result = replies[1]["result"]!;
+        Assert.Null(result["isError"]);
+        var answer = result["structuredContent"]!;
+        Assert.Equal(refusal is null ? "started" : "refused", (string?)answer["outcome"]);
+        Assert.Equal(refusal, (string?)answer["reason"]);
+        Assert.Equal(refusal is null, (bool?)answer["registered"]);
+        Assert.True(JsonNode.DeepEquals(answer, replies[2]["result"]!["structuredContent"]));
+        var sent = Assert.Single(calls);
+        Assert.Equal(LaunchProtocol.Launch, sent.Op);
+        Assert.Equal(Guid.Empty.ToString("D"), sent.Data.GetProperty("grant").GetString());
+        Assert.Equal(refusal is null ? 1 : 0, launcher.Launches);
+        Assert.DoesNotContain("home-assistant", launcher.Peers);
+        if (refusal is null) { Assert.Equal($"agent:machine/{parent}", Assert.Single(launcher.Peers)); }
+    }
 
     [Theory]
     [InlineData("\"launchesPerOriginPerHour\":3", "\"launchesPerOriginPerHour\":1")]
@@ -1966,12 +2198,13 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public LaunchConfig? FleetConfig { get; set; }
         public bool Available => true;
         public Action? BeforeDispatch, BeforePrepare;
-        public string? RegisteredSession;
+        public string? RegisteredSession, ObservedSession;
         public bool LateRegistration;
         public LaunchResult? Result;
         public Func<IDisposable>? TerminalFailure;
-        public Action? RegisterPending;
+        public Action? RegisterPending, StopFollowingPending;
         public event Action<Guid, string>? RequestRegistered;
+        public event Action<Guid, string?>? RequestFollowingEnded;
         public List<LaunchStatus> Statuses { get; } = [];
         public LaunchStatusLedger? Ledger;
         public IReadOnlyList<LaunchStatus> LaunchStatuses() => Ledger?.Read() ?? Statuses;
@@ -2024,6 +2257,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             if (LateRegistration)
             {
                 RegisterPending = Register;
+                StopFollowingPending = () => RequestFollowingEnded?.Invoke(Guid.Parse(request.Request), ObservedSession);
                 return Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed));
             }
             Register();

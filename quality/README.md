@@ -1046,7 +1046,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      generation or retry a cached verdict. The next admitted recovery reads fresh facts and
      attempts one fresh POST for a still-current head whose status needs publication.
      This is not a cancellation fence: an already submitted request can still land on its
-     original SHA. Cross-job SHA serialization, manifests, complete joins and safe cutover
+     original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
+     manifest identity over complete membership and checkpoint/run/evaluator provenance;
+     it has no production caller and does not authorize publication or completion.
+     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
      remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.

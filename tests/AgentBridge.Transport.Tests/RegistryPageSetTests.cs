@@ -111,7 +111,7 @@ public sealed class RegistryPageSetTests
         string?[] Retained()
         {
             var entry = Assert.Single(staged.Values.Cast<object>());
-            return (string?[])entry.GetType().GetProperty("Pages")!.GetValue(entry)!;
+            return [.. ((IDictionary)entry.GetType().GetProperty("Pages")!.GetValue(entry)!).Values.Cast<string?>()];
         }
         if (hasCommitted) { Assert.Null(store.Put("a", "m", Page(4, 0, 1))); }
         Assert.Null(store.Put("a", "m", Page(6, 0, 2)));
