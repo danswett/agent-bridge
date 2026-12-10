@@ -12,7 +12,8 @@ base: main
 # WHOLE is additions + deletions in the merge-base...head comparison, not commit totals.
 # Non-sensitive trial to Dec 8; Quality's decision changes only these values.
 size_cap:
-  sensitive: { soft: 400, hard: 460 }
+  # Owner Dec 10 07:1x PT (card): fix rounds on PRs already open may reach 600 WHOLE; new sensitive PRs stay at 460 by builder packet.
+  sensitive: { soft: 400, hard: 600 }
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
