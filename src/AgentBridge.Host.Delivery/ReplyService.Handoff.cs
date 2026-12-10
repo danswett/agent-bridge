@@ -154,8 +154,14 @@ public sealed partial class ReplyService
                     // An empty box: the words went, and the transcript says whether the agent took them.
                     if (screen.Box is not null) { owned = null; released = true; return Observed(recorded()); }
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
-                        Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box) { return Refuse("unreadable"); }
-                    if (!Current(false)) { return Refuse("authority"); }
+                        Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box)
+                    {
+                        // #6307: a whole box over a row the reader does not know (a picker, a notice) still draws ours. Dropping
+                        // them here parked the lane for good once the row went: keep them, type nothing, and let the next look
+                        // that reads the box again check everything before taking them out.
+                        return Refuse("unreadable", keep: owned is not null
+                            && screen.State is { Main: false, Complete: true, Content.Length: > 0 } drawn && Left(drawn.Content, owned) >= 0);
+                    }
                     if (owned is null) { return Refuse("not-owned"); }
                     // A box still drawing shows only the start of the words: they stay owned for the next look (#6110). The
                     // same start on two looks is not drawing (#6307): that prefix alone is ours and is taken back out below.
@@ -171,6 +177,8 @@ public sealed partial class ReplyService
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
+                    // A lapse may keep ours owned, but never undo a keyless observation of replacement text.
+                    if (!Current(false)) { return Refuse("authority", keep: true); }
                     var footer = box.Rows[^1].Row + 1;
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
                     if (clearOnly || text.Length < words.Length || box.Working || !Current(true))

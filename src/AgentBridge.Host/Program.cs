@@ -896,6 +896,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var service = new SessionService(source, machine, Log, answers, replies, push, attachments, stops, usageMonitor is null ? null : new UsageService(usageMonitor, Log, peerUsage), launcher, transfers)
     {
         FleetLaunchSwitch = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null } fleet && fleet.Policy.FleetLaunchEnabled,
+        RestrictionsOff = () => HostSettings.RestrictionsOff(identity.Folder),
         LoadEnabled = () => settings.LoadEnabled,
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
@@ -970,6 +971,13 @@ async Task<int> ServeAsync(HostHandover handover)
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".agent-ha-bridge"),
         ServeReadOnly, agentLocator, new BatchFileRunner(new CommandRunner(codexEnvironment), codexEnvironment)) : null;
     var agentSetup = standaloneHooks is null ? null : new AgentSetupService(standaloneHooks, ServeReadOnly, stop.Token);
+    if (agentSetup is not null)
+    {
+        // An update may refresh prior consent, never opt a new profile in.
+        try { agentSetup.MessagingMcp(AgentBridge.Host.Lite.LiteKill.IsOn(identity.Folder), ownedOnly: true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        { Log($"Owned Copilot MCP registration could not be refreshed: {e.Message}"); }
+    }
     if (agentSetup is not null) { manage.Hooks = new AgentSetupHookRepair(agentSetup, agentHomes, identity.Folder); }
     var agentProbes = new VersionCommandRunner(() => AgentEnvironment.For(agentHomes.Copilot,
         agentHomes.Claude, agentHomes.Codex, agentHomes.ClaudeConfigDirExplicit, agentLocator.ChildPath()));
@@ -1140,14 +1148,10 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
             var offered = await launcher.NewLaunchOptionsAsync(ct);
-            var inbound = current.Agents.InboundLocal.Launch;
+            var (agent, workspace) = FleetAutoLaunch.Admits(query, offered, launcher.Available, current.Agents);
             var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled
-                && grantCredentials.FleetGrant.Disk.Refusal() is null
-                && inbound?.Agents.Contains(query.Agent) == true && FleetAutoLaunch.Offers(query, offered, launcher.Available, inbound);
-            var workspace = offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true)
-                && !current.Agents.ExcludedWorkspaces.Contains(query.Workspace)
-                && inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace));
+                && grantCredentials.FleetGrant.Disk.Refusal() is null && agent;
             var device = Wire.DeviceId(identity.Key.Public);
             var report = load.Current;
             return new(device, settings.LoadEnabled && report is not null
@@ -1199,7 +1203,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
     usageMonitor?.Start();
-    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token);
+    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
+        credentials: agentCredentials, profile: profile);
     reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
     reaper.Start();
     await using var rosterSnapshotJob = new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>

@@ -151,10 +151,10 @@ public sealed class RelayRegistryCache
     static JsonElement Merge(JsonElement previous, JsonElement frame)
     {
         var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-        foreach (var key in new[] { "machine", "name", "online", "lastSeen", "record" })
+        foreach (var key in new[] { "machine", "name", "online", "lastSeen", "record", "stale" })
         {
             if (frame.TryGetProperty(key, out var value)) { fields[key] = value; }
-            else if (previous.ValueKind == JsonValueKind.Object && previous.TryGetProperty(key, out value)) { fields[key] = value; }
+            else if (key != "stale" && previous.ValueKind == JsonValueKind.Object && previous.TryGetProperty(key, out value)) { fields[key] = value; }
         }
         return JsonSerializer.SerializeToElement(fields);
     }
@@ -187,7 +187,8 @@ public sealed class RelayRegistryCache
     }
 
     static bool Metadata(JsonElement frame) =>
-        (!frame.TryGetProperty("name", out var name) || name.ValueKind is JsonValueKind.String or JsonValueKind.Null)
+        (!frame.TryGetProperty("stale", out var stale) || stale.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        && (!frame.TryGetProperty("name", out var name) || name.ValueKind is JsonValueKind.String or JsonValueKind.Null)
         && (!frame.TryGetProperty("lastSeen", out var seen) || seen.ValueKind == JsonValueKind.Null
             || seen.ValueKind == JsonValueKind.String && seen.TryGetDateTimeOffset(out _));
 

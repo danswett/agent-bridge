@@ -126,7 +126,7 @@ public class AttentionTests
         var session = await s.After(Copilot.User("Carry on with the release", 1), Copilot.TurnStart(2), Error(SignedOut, 3));
 
         Assert.Equal(SessionStatus.Idle, session.Status);
-        Assert.Equal(new Attention { Kind = AttentionKind.SignInNeeded, Since = Fixture.T0.AddSeconds(3), Agent = AgentKind.Copilot, Provider = "github", Message = "Copilot needs you to sign in again (401).", ErrorType = AgentErrorType.Authorization, LastEventAt = Fixture.T0.AddSeconds(3) }, session.Attention);
+        Assert.Equal(new Attention { Kind = AttentionKind.SignInNeeded, Since = Fixture.T0.AddSeconds(3), Agent = AgentKind.Copilot, Provider = "github", Message = "Copilot needs you to sign in again (401).", ErrorType = AgentErrorType.Authorization, LastEventAt = Fixture.T0.AddSeconds(3), Failure = new(AgentFailureCause.Auth) }, session.Attention);
     }
 
     [Fact]
@@ -430,7 +430,7 @@ public class AttentionTests
             Error(new { errorType = "session", message = "Turn error: too many requests", statusCode = 429 }, 3));
 
         Assert.Equal(SessionStatus.Idle, session.Status);
-        Assert.Equal(new Attention { Kind = AttentionKind.Error, Since = Fixture.T0.AddSeconds(3), Agent = AgentKind.Copilot, Message = "Copilot hit a rate limit (429).", ErrorClass = ErrorClass.Rate, ErrorType = AgentErrorType.Session, LastEventAt = Fixture.T0.AddSeconds(3) }, session.Attention);
+        Assert.Equal(new Attention { Kind = AttentionKind.Error, Since = Fixture.T0.AddSeconds(3), Agent = AgentKind.Copilot, Message = "Copilot hit a rate limit (429).", ErrorClass = ErrorClass.Rate, ErrorType = AgentErrorType.Session, LastEventAt = Fixture.T0.AddSeconds(3), Failure = new(AgentFailureCause.Unknown) }, session.Attention);
     }
 
     // The CLI retries a failed model call within the turn, and a hook's failure ends nothing.
