@@ -5,6 +5,7 @@ using AgentBridge.Host;
 using AgentBridge.Host.Core.DevBox;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Tests;
 using AgentBridge.Transport.Tests;
 using Xunit;
 
@@ -26,8 +27,11 @@ public sealed class ProbeCustodianTests : IDisposable
     // The real host's entry point, as the copied runtime's executable runs it.
     static ProbeLauncher Launcher() => new(() => (Dotnet, [typeof(HostSettings).Assembly.Location], null));
 
+    // The command's environment is the custodian's too, so the real host it starts gets this test's
+    // own profile root (#4520), never the machine's.
     static ProbeCommand Command(string state, IDisposable handed, string lease, TimeSpan ceiling) =>
-        new(Dotnet, [Tests, "fake-app-server", state], Path.GetDirectoryName(state)!, new Dictionary<string, string?>(), Stdio: true,
+        new(Dotnet, [Tests, "fake-app-server", state], Path.GetDirectoryName(state)!,
+            new Dictionary<string, string?> { [HostProcessIsolation.RootVariable] = Path.GetDirectoryName(state)! }, Stdio: true,
             new ProbeCustody(lease, handed, ceiling));
 
     public void Dispose()
@@ -43,6 +47,7 @@ public sealed class ProbeCustodianTests : IDisposable
     {
         var start = new ProcessStartInfo(Dotnet) { UseShellExecute = false, CreateNoWindow = true };
         foreach (var a in new[] { Tests, "probe-owner-child", Lease, State, "30000" }) { start.ArgumentList.Add(a); }
+        HostProcessIsolation.Isolate(start, root);
         var clock = Stopwatch.StartNew();
         using (var owner = Process.Start(start)!)
         {
