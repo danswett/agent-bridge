@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using AgentBridge.Host.Delivery.Control;
 using AgentBridge.Host.Delivery.Staging;
 
 namespace AgentBridge.Host;
@@ -9,10 +10,12 @@ namespace AgentBridge.Host;
 // The session lock serializes readers; ingested-only frames replay, emitted frames dedupe. Neither proves processing.
 internal sealed class InboxIngestLog : IDisposable
 {
+    internal static readonly AsyncLocal<Action<string>?> SyncDirectory = new();
     const string Empty = "No unread messages.\n\n";
     static readonly string[] Classes = ["owner", "system", "agent"];
     static readonly TimeSpan Retention = TimeSpan.FromDays(7);
     readonly string path;
+    readonly string? ancestor;
     readonly TimeProvider time;
     readonly Dictionary<string, (long At, string Class, string Frame)> ingested = new(StringComparer.Ordinal);
     readonly HashSet<string> emitted = new(StringComparer.Ordinal);
@@ -21,7 +24,10 @@ internal sealed class InboxIngestLog : IDisposable
     internal InboxIngestLog(string profile, string session, TimeProvider? time = null)
     {
         this.time = time ?? TimeProvider.System;
-        var folder = PrivateFolder.Ensure(Path.Combine(profile, "inbox-ingest"), "the inbox ingest folder", "no message is ingested or committed");
+        var folder = Path.GetFullPath(Path.Combine(profile, "inbox-ingest"));
+        ancestor = OperatingSystem.IsWindows() ? Path.GetDirectoryName(folder) : null;
+        while (ancestor is not null && !Directory.Exists(ancestor)) { ancestor = Path.GetDirectoryName(ancestor); }
+        PrivateFolder.Ensure(folder, "the inbox ingest folder", "no message is ingested or committed");
         path = Path.Combine(folder, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(session)))[..32] + ".log");
         held = Hold(path + ".lock");
         try { Load(); Sweep(folder); } catch { held.Dispose(); throw; }
@@ -81,13 +87,7 @@ internal sealed class InboxIngestLog : IDisposable
         return ((shown.Count == 0 && held.Length == 0 ? Empty : text.Append(held).ToString()) + page[(cut + 2)..], shown.Select(s => s.Key).ToArray());
     }
 
-    // Called once the emitted text was flushed, before the commit.
-    internal void MarkEmitted(IEnumerable<string> keys)
-    {
-        var records = new StringBuilder();
-        foreach (var key in keys.Where(emitted.Add)) { records.Append(Record("e", key)); }
-        Append(records.ToString());
-    }
+    internal void MarkEmitted(IEnumerable<string> keys) => Append(string.Concat(keys.Where(emitted.Add).Select(key => Record("e", key))));
 
     // The head's id, and its part for a part frame; a body never holds "[ab:" or a line break (DeliveryEnvelope.NormalizeBody).
     static string? Key(string frame)
@@ -110,6 +110,13 @@ internal sealed class InboxIngestLog : IDisposable
         using var stream = File.Exists(path) ? new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read) : PrivateFolder.CreateNew(path);
         stream.Write(Encoding.UTF8.GetBytes(records));
         stream.Flush(flushToDisk: true);
+        Publish();
+    }
+
+    void Publish()
+    {
+        for (var dir = Path.GetDirectoryName(path); dir is not null; dir = dir == ancestor ? null : Path.GetDirectoryName(dir))
+        { (SyncDirectory.Value ?? ControlJournal.SyncDirectory)(dir); }
     }
 
     void Load()
@@ -138,5 +145,6 @@ internal sealed class InboxIngestLog : IDisposable
             stream.Flush(flushToDisk: true);
         }
         File.Move(temp, path, overwrite: true);
+        Publish();
     }
 }

@@ -684,7 +684,9 @@ the page has been printed.
 **Ingest log (#6400).** The host serves a page again until its commit lands, so a lost commit would
 show the same bodies twice. Both reader doors (`inbox read` and the MCP `read_inbox`) therefore keep
 a consumer-side log at `<profile>\inbox-ingest\<hash of session>.log`. Before showing a page they
-durably sync `i` (ingested) records, including recovered ones, keyed by message id and part. After writing and
+durably sync `i` (ingested) records, including recovered ones, keyed by message id and part.
+File-name publication, new parent links and compaction replacements must also be durable; a failed
+barrier shows and commits nothing. After writing and
 flushing the output they write an `e` (emitted) record, then commit. A frame already emitted, or a
 part whose whole message was emitted, is left out of a page served again. A frame ingested but not
 emitted stays on its uncommitted page and is shown when the host serves that page again. If the

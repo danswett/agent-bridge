@@ -134,6 +134,22 @@ public sealed class McpInboxTests
     }
 
     [Fact]
+    public async Task A_failed_ingest_publication_shows_no_body_and_commits_nothing()
+    {
+        var (folder, conn, output) = (Directory.CreateTempSubdirectory().FullName, new Conn("agent:m/s1", "inbox.read"), new MemoryStream());
+        InboxIngestLog.SyncDirectory.Value = _ => throw new IOException("publication failed");
+        try
+        {
+            conn.Answer = _ => new JsonObject { ["text"] = Page.Replace("end page=", "[ab:from=user|id=m1] secret\n\nend page="), ["page"] = "p1" };
+            await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output);
+            Assert.True((bool?)JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["isError"]);
+            Assert.DoesNotContain("secret", Encoding.UTF8.GetString(output.ToArray()));
+            Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
+        }
+        finally { InboxIngestLog.SyncDirectory.Value = null; Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
     public async Task A_replay_by_page_commits_nothing_and_a_failed_commit_leaves_the_server_answering()
     {
         var conn = new Conn("agent:m/s1", "inbox.read");
