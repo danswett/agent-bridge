@@ -631,6 +631,12 @@ controls consume that same contract; this extraction does not disable or remove 
   off; every merge to main publishes one, below), or a folder or URL holding
   `releases.<channel>.json` (`releases.win.json` for x64, `releases.win-arm64.json` for Arm64) in
   `%LOCALAPPDATA%\AgentBridge\app\feed.txt` (for testing on a VM).
+  If a GitHub release download returns HTTP 618 (`jwt:expired`), the app's downloader renews
+  that same asset once with a cache-busting query, including after Velopack's lowercase fallback,
+  without selecting another release or digest.
+  The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
+  and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
+  checks still reject tampered bytes before readiness or activation.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
@@ -656,6 +662,9 @@ controls consume that same contract; this extraction does not disable or remove 
   carried as instants (`ReleaseDiscoveryException.RetryAt`, `LastSuccess`) and said in the local
   time of the process that shows them. Settings shows that
   as the update status rather than as an error, and a failure is never reported as "up to date".
+  A TLS failure identifies the GitHub release-list phase and retains its inner error for the
+  failing call. Only the fixed TLS reason and existing retry deadline survive restart, not
+  certificate or exception text; a retry never disables certificate validation.
   What the account's other devices are told the app last checked (`UpdateState.CheckedAt`) is
   when GitHub last answered, not when the shared copy was read.
   No static feed is published (no Pages copy of `releases.<channel>.json`, and every release is a
@@ -693,7 +702,10 @@ controls consume that same contract; this extraction does not disable or remove 
   would be answered from it (its channel, pre-release choice, floor and installed version may
   differ from the check that fetched it), and by its age then (`Age` at fetch plus the time
   since), so a copy taken just under the hour isn't served past it; one that fails for that
-  check sends it to GitHub.
+  check sends it to GitHub unless GitHub is held. During that hold, rejecting the kept copy
+  still permits a fresh CDN read under the normal source/grace checks. GitHub's persisted Retry-After still binds:
+  no early GitHub request, no extension from reading the hold, and a failed fresh CDN read
+  retains that deadline for the next background check. Restarts retain the same deadline.
 
   Feeds and packages still download from those GitHub URLs and are still checked against their
   checksums as before (#719). A list from the relay counts as old as the relay says (`FetchedAt`
@@ -988,7 +1000,12 @@ controls consume that same contract; this extraction does not disable or remove 
     so a session that became busy since the press is counted (and a host reconnecting, or refusing
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
     and says nothing went wrong. After Restart to update is chosen, another profile running from
-    the installation is looked for again, since the dialog may have stayed open a while. One
+    the installation is looked for again, since the dialog may have stayed open a while. A turn,
+    question or session that comes or goes after the person chose Restart to update does not undo
+    it or ask again during that install attempt. Persisting the accepted operation and reconciling
+    sessions by their full IDs at handover remain tracked in [#6481](https://github.com/danswett/agent-bridge/issues/6481). When the
+    sessions were idle and no dialog was shown, a session that becomes busy before the install
+    starts still refuses the press. One
     install at a time: a second press (the banner and Settings at once, or a device's Install) is
     refused and leaves the first alone, and a press during a background check waits for it, then
     installs only what is downloaded once it has finished. An install that fails
@@ -1068,7 +1085,12 @@ controls consume that same contract; this extraction does not disable or remove 
     Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
     skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
-    The delivery/typing stop lease and package/file checks remain. An install going
+    The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
+    because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
+    is cut; an install going ahead by itself keeps its press and starts no backoff for it (#6493),
+    and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
+    logged when the refused release changes, not once per retry. Local Restart to update and
+    an Update now whose host has already departed still report stop failures. An install going
     ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
@@ -1084,7 +1106,7 @@ controls consume that same contract; this extraction does not disable or remove 
     of one that ended while another was waited for is held in turn (another profile's) or refuses
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
-    probe, so a host already stopped for the update is started again within Quit's 25 s.
+    probe. Quit's bounded recovery attempt can time out before the host returns (see below).
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
@@ -1135,7 +1157,11 @@ controls consume that same contract; this extraction does not disable or remove 
     the app re-attaches, at once and then backing off to every 30 minutes, and logs what it did
     at most hourly. A connected link is asked for the host's status again. Otherwise, when the
     host answers on its pipe, the link's attempt under way is ended and a new one started
-    (`HostConnection.Reconnect`, which never runs two attempts at once). The updater never starts
+    (`HostConnection.Reconnect`, which never runs two attempts at once). A cancelled reattachment
+    also wakes that loop instead of leaving a hung attempt until the updater's next retry.
+    Reconnection reconciles the host's authoritative session list by full ID, including removals;
+    the list stays incomplete until the host finishes its snapshot, including a resumed one.
+    The updater never starts
     a host: whether one runs is the person's, and the app's own start's.
   * A release check the feed refuses for its rate limit (GitHub's unauthenticated 60 requests an
     hour per address, which machines behind one address share) holds the checks off. GitHub's
@@ -1177,12 +1203,16 @@ controls consume that same contract; this extraction does not disable or remove 
     offered. A release downloaded and waiting, with no install claimed, is still replaced by the
     next check's newer one, as before. The host restart onto its installed files (#4107) and the
     bounded apply retry (#4093) are unchanged.
-  * The host is never left down (`HostManager.StopAndApplyAsync`, one install at a time: a second
+  * **Failed-install recovery** (`HostManager.StopAndApplyAsync`, one install at a time: a second
     Restart to update, or a device's Install, while one installs is refused): an install that
-    fails starts it again and waits for the next check; quitting the app while the host is
-    stopping for an update, or stopped and not yet updated, waits for the stop to finish, applies
-    nothing, and starts the host on the way out; and an app killed meanwhile starts it at its next
-    start, as every start does, with the host's logon task at sign-in behind that.
+    fails attempts recovery before reporting the failure. After a possibly accepted Stop, recovery
+    waits for the original PID and start time to depart, even if its pipe closed or still answers;
+    only then does the unchanged startup budget begin. After 10 minutes the failure is reported,
+    but recovery stays pending while the app runs: late departure starts the replacement without
+    another install or Start. The old host is never ended. A later Stop cancels recovery, retaining
+    that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
+    Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
+    not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo
@@ -1908,7 +1938,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   page's choices, every setting and the whole prompt sent, resume, Codex's first prompt,
   busy, failed and Try again, a lost response sent again with the same request, no approved folder,
   profile and context, and a launch on another machine, including one whose machine leaves or drops out; and the app reaching another
-  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, the host never left down and never started by it, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle with a
+  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle (`HostManagerTests`: failed-install recovery and its Quit bound) with a
   fake task scheduler and launcher, the Markdown model and the demo host. Platform-neutral,
   so they run on Linux too.
 * CI (`app` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
