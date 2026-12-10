@@ -296,7 +296,7 @@ public sealed class HostControl
                 var prepared = options.PrepareStop is { } prepare ? await prepare() : null;
                 if (options.PrepareStop is not null && prepared is null)
                 {
-                    throw new InvalidOperationException("a delivery or typing is still in progress; the host was not stopped, try again later");
+                    throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.

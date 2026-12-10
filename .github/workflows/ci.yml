@@ -128,7 +128,7 @@ jobs:
           fi
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # Before anything from the change runs. A selector, catalog or workflow under change must not
       # choose what tests it: one bug in ChangedFiles, or a line moving quality/** into
       # no_test_paths, once let a change pass a gate that ran nothing (#487). So the paths that
@@ -492,7 +492,7 @@ jobs:
           git clean -ffdx
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # The ab-ci runners can't reach nuget.org (run 45277647321, NU1301). On a self-hosted runner only, this job's
       # restores use a config in RUNNER_TEMP (MSBuild reads RestoreConfigFile from the environment; the tool restore
       # below gets --configfile), written by the dependency-free native bootstrap (NuGetMirrorTests): the
@@ -784,7 +784,7 @@ jobs:
           path: ${{ runner.temp }}/product-results
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
@@ -843,7 +843,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Start a disposable Home Assistant and Mosquitto
         run: |
           docker network create ha
@@ -908,7 +908,7 @@ jobs:
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
       # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
       - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
@@ -1091,7 +1091,7 @@ jobs:
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         continue-on-error: true
         shell: bash
@@ -1249,7 +1249,7 @@ jobs:
       - if: env.APP_SIGNING == 'true'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         if: env.APP_SIGNING == 'true'
         continue-on-error: true
@@ -1384,7 +1384,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         continue-on-error: true
         shell: bash
@@ -1549,7 +1549,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt')) }}
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: The native receipts publisher refuses bad input and preserves exact status bodies
         # A throwaway key and fake HTTP: nothing reaches GitHub or reads the real key.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt')) }}
@@ -1579,7 +1579,7 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Restore native Quality dependencies from main's product cache
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1791,7 +1791,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Build the native waiver
         if: ${{ contains(needs.*.result, 'failure') }}
         run: dotnet build tools/AgentBridge.Quality -c Release
