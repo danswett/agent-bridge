@@ -9,7 +9,10 @@ namespace AgentBridge.Host.Delivery.Launch;
 
 // What to start: the program, its arguments, and where; Environment is added to (or replaces
 // what) the host's own environment the agent inherits. A null value removes a variable.
-public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null);
+public sealed record StartSpec(string Executable, IReadOnlyList<string> Arguments, string WorkingDirectory, IReadOnlyDictionary<string, string?>? Environment = null)
+{
+    internal Action<Started?>? CaptureStartup { get; init; }
+}
 
 internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({inner.GetType().Name})", inner);
 
@@ -22,6 +25,12 @@ internal static class ConsoleStartup
     public readonly record struct Shape(int Flags, short Show);
 
     public static Shape For(bool hidden) => new(UseShowWindow, hidden ? Hide : ShowNormal);
+
+    internal static void ResumeOwned(Action<Started?> capture, Func<Started> identity, Action resume)
+    {
+        capture(identity());
+        resume();
+    }
 
     public static ConsoleGeometry Size(short largestColumns, short largestRows, short columns, short rows)
     {
@@ -56,7 +65,10 @@ internal static class ConsoleStartup
 
 // A started process, by id and start time (which tells it from a later one given the same id),
 // or why nothing started.
-public sealed record Started(int ProcessId, DateTimeOffset StartedAt);
+public sealed record Started(int ProcessId, DateTimeOffset StartedAt)
+{
+    public string? Tree { get; init; }
+}
 
 // Starts an agent in a console window of its own on the person's desktop. The real one is
 // WindowsAgentStarter; tests use a fake, so no test ever starts an agent.
@@ -100,6 +112,15 @@ public interface IAgentStarter
 [SupportedOSPlatform("windows")]
 public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? caps = null) : IAgentStarter
 {
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, SessionJob> startupJobs = new();
+    internal IStartupTree? OpenStartup(Started identity)
+    {
+        if (identity.Tree is null) { return null; }
+        return SessionJob.OpenStartup(identity, () =>
+        {
+            if (startupJobs.TryRemove(identity.Tree, out var retained)) { retained.Dispose(); }
+        });
+    }
     public string? Unavailable()
     {
         var level = TargetGuard.IntegrityLevel(Environment.ProcessId);
@@ -119,6 +140,13 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
 
     public async Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
     {
+        var attempted = false;
+        try { return await StartCoreAsync(spec, register, creation, () => attempted = true); }
+        catch { if (!attempted) { spec.CaptureStartup?.Invoke(null); } throw; }
+    }
+
+    async Task<Started> StartCoreAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation, Action attempting)
+    {
         using var image = caps is null ? null : ConsoleStartup.Runtime(SessionConsoleImage.Prepare);
         using var pipe = SessionConsole.Server(out var name);
         var plan = ConsoleStartup.PreparedCommand(spec, name, hidden, out var problem, caps, image)
@@ -130,15 +158,41 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
         var environment = spec.Environment is { Count: > 0 } extra ? Marshal.StringToHGlobalUni(EnvironmentBlock(extra)) : 0;
         try
         {
-            if (!CreateProcessW(line.Application, command, 0, 0, false, DetachedProcess | CreateUnicodeEnvironment, environment, spec.WorkingDirectory, ref info, out var started))
+            var treeName = "AgentBridge.Startup." + Guid.NewGuid().ToString("N");
+            var job = spec.CaptureStartup is null ? null : new SessionJob(new(), treeName);
+            if (job is not null) { startupJobs[treeName] = job; }
+            var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
+            extended.Startup.Size = Marshal.SizeOf<StartupInfoEx>();
+            ProcessInformation started;
+            attempting();
+            var created = job is null
+                ? CreateProcessW(line.Application, command, 0, 0, false, DetachedProcess | CreateUnicodeEnvironment, environment, spec.WorkingDirectory, ref info, out started)
+                : CreateProcessW(line.Application, command, 0, 0, false, DetachedProcess | CreateUnicodeEnvironment | 4 | 0x80000, environment, spec.WorkingDirectory, ref extended, out started);
+            if (!created)
             {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                var error = Marshal.GetLastWin32Error();
+                if (startupJobs.TryRemove(treeName, out var unused)) { unused.Dispose(); }
+                spec.CaptureStartup?.Invoke(null);
+                throw new Win32Exception(error);
             }
             using var exited = new CancellationTokenSource();
             using var process = new ProcessWait(started.Process);
             var wait = ThreadPool.RegisterWaitForSingleObject(process, (_, _) => exited.Cancel(), null, Timeout.Infinite, true);
-            try { return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation); }
-            catch { TerminateProcess(started.Process, 1); throw; }
+            var captured = false;
+            try
+            {
+                if (job is not null)
+                {
+                    ConsoleStartup.ResumeOwned(spec.CaptureStartup!, () => Finish(started) with { Tree = treeName }, () =>
+                    {
+                        captured = true;
+                        job.PersistStartup();
+                        if (ResumeThread(started.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+                    });
+                }
+                return await SessionConsole.ExchangeAsync(pipe, plan, register, exited.Token, creation);
+            }
+            catch { TerminateProcess(started.Process, 1); if (!captured && startupJobs.TryRemove(treeName, out var failed)) { failed.Dispose(); } throw; }
             finally { using var completed = new ManualResetEvent(false); if (wait.Unregister(completed)) { completed.WaitOne(); } CloseHandle(started.Thread); CloseHandle(started.Process); }
         }
         finally { if (environment != 0) { Marshal.FreeHGlobal(environment); } }
