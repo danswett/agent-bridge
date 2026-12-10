@@ -62,7 +62,7 @@ namespace AgentBridge.App.Core;
 // Update now (#1159, docs/protocol/v1-update.md, Going): an Install whose press the host verified
 // as signed by the person, carrying what they confirmed it may go over. It is refused at once as an
 // Install is, then found, downloaded and checked; it waits for a Codex usage check to end
-// (usage-check, at most UsageCheckAtMost), but never for IdleFor or the backstop; then the host is
+// (usage-check, at most UsageCheckAtMost), but never for IdleFor; then the host is
 // asked to leave (host.update.depart), which takes #805's quiet lease and compares what is busy with
 // the confirmation. Sent back by it, the download is kept and the press waits for the next quiet
 // moment (SettleFor). It lives 15 minutes from its signature, then is dropped expired, the release
@@ -746,10 +746,10 @@ public sealed class AutoUpdater
     string? GoAhead(bool asked, DateTimeOffset now, bool admitted = false)
     {
         if (Pending is null) { return null; }
-        // An Update now goes at once, skipping IdleFor and the backstop: the person confirmed what
+        // An Update now goes at once, skipping IdleFor: the person confirmed what
         // it goes over, and the host compares that with what is busy when it acts. Sent back to
         // wait by the host, it goes at the next quiet moment: no turn running and no question
-        // waiting over a whole snapshot, settled for SettleFor, never IdleFor or a backstop.
+        // waiting over a whole snapshot, settled for SettleFor, never IdleFor.
         if (NowPress)
         {
             if (!nowWaitsForQuiet) { return "Update now was pressed on another device"; }
@@ -762,7 +762,7 @@ public sealed class AutoUpdater
         if (admitted && (!host.Sessions.Complete || host.Sessions.Unsure)) { return null; }
         if (asked && admitted) { return "another device asked for it"; }
         // A device's Install keeps its own rule whatever the mode: nobody at the machine was warned,
-        // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
+        // so the host idle for IdleFor, never just a settled gap (Copilot, r4488279902).
         // Install between turns governs only what installs unasked.
         if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
         if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
