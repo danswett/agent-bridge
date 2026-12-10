@@ -73,6 +73,7 @@ public class CiNuGetMirrorTests
     [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "plan")]
+    [InlineData("merge-rule.yml", "backstop")]
     public void Mirror_generation_bootstraps_without_packages_and_refuses_before_exporting_restore_settings(string file, string name)
     {
         var steps = Steps((YamlMappingNode)Jobs(file).Children[new YamlScalarNode(name)]);
@@ -82,7 +83,7 @@ public class CiNuGetMirrorTests
         Assert.Equal("pwsh", Scalar(mirror, "shell"));
         Assert.Null(Scalar(mirror, "continue-on-error"));
         Assert.Contains("[guid]::NewGuid()", run);
-        var buildFlags = name == "plan" ? " --disable-build-servers" : "";
+        var buildFlags = name is "plan" or "backstop" ? " --disable-build-servers" : "";
         Assert.Contains($"dotnet run --project tools/AgentBridge.QualityBootstrap -c Release{buildFlags} -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg", run);
         Assert.DoesNotContain("$env:AGENT_BRIDGE_NUGET_SOURCE", run);
         Assert.Contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }", run);
@@ -103,6 +104,7 @@ public class CiNuGetMirrorTests
     [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "app")]
     [InlineData("ci.yml", "plan")]
+    [InlineData("merge-rule.yml", "backstop")]
     [Trait("Category", "Process")]
     public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string file, string name)
     {

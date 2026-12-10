@@ -1500,6 +1500,11 @@ not silently spill control jobs back into the saturated hosted queue. SRE owns l
 this workflow change does not provision runners or enable switches.
 The runner account must resolve `gh` for main planning and Merge rule backstop API calls;
 `ab-ci-smoke.yml` now fails qualification when it is absent. SRE qualifies each reserved runner before enablement.
+The native backstop reuses planning's job-scoped NuGet/.NET/MSBuild isolation and package-free
+strict-mirror bootstrap on self-hosted runners, with `--disable-build-servers` on both build
+entrypoints. Cleanup precedes the bootstrap and build, so it cannot delete the command before
+the queue check; the read-only token is exposed only for that check. Hosted routing skips the
+self-hosted setup and keeps its normal feeds.
 Planning builds disable persistent build servers instead of shutting down all build servers under
 the runner account, so a colocated job's compiler is not stopped. The cache-policy guard accepts
 that alternative only for the reviewed planning scripts, fingerprinted together with their explicit

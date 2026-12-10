@@ -113,16 +113,29 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - name: Isolate reused main runner state
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        # Fixed settings and runner-owned temp paths only; no event or PR inputs.
+        run: | # zizmor: ignore[github-env]
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1", "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
-      - name: Clean main's backstop workspace
+      - name: Main runner NuGet mirror
+        if: runner.environment == 'self-hosted'
         shell: pwsh
-        run: |
-          git clean -ffdx
+        # Export only a generated runner-temp path after the strict bootstrap succeeds.
+        run: | # zizmor: ignore[github-env]
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       - name: Build main's backstop command
-        run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
+        run: dotnet build tools/AgentBridge.Quality -c Release --disable-build-servers --nologo -v q
       - id: queue
         shell: bash
         env:

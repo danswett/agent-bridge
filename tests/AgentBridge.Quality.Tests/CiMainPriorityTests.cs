@@ -91,16 +91,23 @@ public class CiMainPriorityTests
         Assert.Equal("max", writer["queue"].ToString());
     }
 
-    [Fact]
-    public void Reused_plan_runners_isolate_state_without_stopping_other_jobs_build_servers()
+    [Theory]
+    [InlineData("ci.yml", "plan")]
+    [InlineData("merge-rule.yml", "backstop")]
+    public void Reused_control_runners_isolate_state_without_stopping_other_jobs_build_servers(string file, string name)
     {
-        var steps = ((YamlSequenceNode)Job("ci.yml", "plan")["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var steps = ((YamlSequenceNode)Job(file, name)["steps"]).Children.Cast<YamlMappingNode>().ToList();
         var init = steps.FindIndex(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("NUGET_PACKAGES=", StringComparison.Ordinal));
         Assert.True(init >= 0);
+        Assert.Equal("runner.environment == 'self-hosted'", steps[init]["if"].ToString());
+        Assert.Equal("pwsh", steps[init]["shell"].ToString());
         foreach (var setting in new[] { "RUNNER_TEMP", "NUGET_HTTP_CACHE_PATH=", "NUGET_PLUGINS_CACHE_PATH=", "DOTNET_CLI_HOME=", "MSBUILDDISABLENODEREUSE=1",
             "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", "git clean -ffdx" })
             Assert.Contains(setting, steps[init]["run"].ToString(), StringComparison.Ordinal);
-        Assert.True(init < steps.FindIndex(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("dotnet ", StringComparison.Ordinal)));
+        var firstDotnet = steps.FindIndex(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("dotnet ", StringComparison.Ordinal));
+        Assert.True(init < firstDotnet);
+        Assert.All(steps.Where(s => s.Children.TryGetValue("run", out var run) && run.ToString().Contains("git clean", StringComparison.Ordinal)),
+            step => Assert.True(steps.IndexOf(step) < firstDotnet, "Cleanup must not delete the built native backstop."));
         Assert.DoesNotContain(steps, s => s.Children.TryGetValue("run", out var run)
             && run.ToString().Contains("dotnet build-server shutdown", StringComparison.Ordinal));
         foreach (var step in steps.Where(s => s.Children.TryGetValue("run", out var run)

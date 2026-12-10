@@ -17,6 +17,9 @@ Moving the evaluator requires enforced trusted-workflow runner access or fresh-m
 its hosted-capacity starvation remains outside this reservation.
 Each reserved runner account must have GitHub CLI `gh` on PATH for planning/backstop API calls.
 The [smoke workflow](../../.github/workflows/ab-ci-smoke.yml) requires it; SRE qualifies the runners before enablement.
+Both control jobs isolate NuGet/.NET/MSBuild state under `RUNNER_TEMP` and bootstrap the
+existing strict self-hosted mirror before building. The native backstop keeps cleanup before
+the build, disables build servers, and exposes its read-only token only to the built command.
 
 With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswett/agent-bridge/issues/5034)),
 product also checks idle capacity before admission. Never put both pool labels on one runner.
