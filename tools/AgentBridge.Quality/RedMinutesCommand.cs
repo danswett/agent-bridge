@@ -235,9 +235,13 @@ static class RedMinutesCommand
                 var got = items.EnumerateArray().Select(r => r.Clone()).ToArray();
                 if (got.Any(r => !r.TryGetProperty("head_branch", out _) || Text(r, "event") is null))
                     throw new FormatException("Run source fields are missing.");
-                fresh[path] = new(saved!.etag, JsonSerializer.Serialize(new { total_count = total, workflow_runs = got.Select(r =>
+                fresh[path] = new(saved!.etag, JsonSerializer.Serialize(new
+                {
+                    total_count = total,
+                    workflow_runs = got.Select(r =>
                     r.EnumerateObject().Where(p => p.Name is "conclusion" or "updated_at" or "head_sha" or "html_url" or "head_branch" or "event")
-                        .ToDictionary(p => p.Name, p => p.Value)) }));
+                        .ToDictionary(p => p.Name, p => p.Value))
+                }));
                 runs.AddRange(got);
                 collected += got.Length;
                 if (total != expectedTotal || got.Length > 100 || collected > total ||
