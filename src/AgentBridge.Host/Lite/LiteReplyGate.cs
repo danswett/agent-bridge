@@ -83,11 +83,21 @@ public static class LiteComposition
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
                     id => launcher.IsFleetWorker(id, source.ProcessOf(id))) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
+            WakeOnProof(adverts, pump, log);
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
         return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
+
+    // Mail filed while proven owes no ring once the last MCP pipe closes, so a drained pump keeps no timer and no event follows a
+    // re-registration. Wake after the proof is visible, off the registration and evidence locks the scheduler must not nest under.
+    internal static void WakeOnProof(InboxReaderAdverts adverts, DeliveryDispatchPump pump, Action<string> log) =>
+        adverts.Proved += session => ThreadPool.QueueUserWorkItem(s =>
+        {
+            try { pump.Wake(s); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"reader wake failed ({e.GetType().Name}); delivery is unaffected"); }
+        }, session, preferLocal: false);
 
     // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.
     static string MailboxMode(string folder, Func<MessageDeliverySettings> settings, Func<string?>? readOnly) =>

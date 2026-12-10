@@ -54,6 +54,8 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
     readonly Dictionary<string, (DoorbellTarget Target, bool Read)> proof = new(StringComparer.Ordinal);
     public event Action<InboxReaderAdvert>? Advertised;
     public event Action<DoorbellTarget>? Closed;
+    // The session, once a proof is visible to every Advertised subscriber; raised outside this lock.
+    internal event Action<string>? Proved;
 
     internal InboxReaderAdverts(ISessionSource source)
     {
@@ -100,6 +102,7 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
             proof[bound.Session] = (bound, read || old.Target == bound && old.Read);
             Advertised?.Invoke(new(bound, ProvenReaderGate.Capability, ["read"]));
         }
+        Proved?.Invoke(bound.Session);
     }
 }
 

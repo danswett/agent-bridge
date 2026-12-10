@@ -425,6 +425,8 @@ CLI read. Reads through a registered MCP pipe stay connection-scoped; they never
 read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
 CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
 kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
+proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 
 **Route once.** Each UUID's route is chosen at acceptance and journaled, for every sender class.
 The typed route is chosen

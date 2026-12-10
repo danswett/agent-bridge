@@ -145,6 +145,25 @@ public sealed partial class MailboxActivationTests
         });
     }
 
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task Re_registering_after_the_last_pipe_closed_rings_mail_the_drained_pump_left_without_a_new_offer()
+    {
+        var (lane, pump) = Open(reader: false, held: true); using var owned = lane; await using var pumping = pump;
+        var registrations = new InboxReaders(); adverts.ObserveRegistrations(registrations); LiteComposition.WakeOnProof(adverts, pump, _ => { });
+        var (pasted, closed) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        console.AfterPaste = () => pasted.TrySetResult(); registrations.Closed += _ => closed.TrySetResult();
+        var first = ReaderPipe(); registrations.Add(first, new(First, ProvenReaderGate.Capability, ["read"]));
+        await Send(lane, pump, "private words");
+        Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
+        await first.DisposeAsync(); await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        pump.Start(); await pump.WhenIdleAsync();
+        Assert.Empty(console.Sent);
+        await using var second = ReaderPipe(); registrations.Add(second, new(First, ProvenReaderGate.Capability, ["read"]));
+        await pasted.Task.WaitAsync(TimeSpan.FromSeconds(5)); await pump.WhenIdleAsync();
+        Assert.Empty(typed.Sent);
+        Assert.Equal<(string, bool)>([(Doorbell.Format(new(0, 1, 1, 1, S))!, false), ("", true)], console.Sent.Select(s => (s.Text, s.Enter)));
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)
