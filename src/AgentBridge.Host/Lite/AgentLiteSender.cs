@@ -130,6 +130,8 @@ public sealed class AgentLiteSender(
         catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
+        // The sender's own custody could not hold it (#6399): refused before anything left this host.
+        catch (LiteCustodyException e) { return Out(LiteKind.Refused, e.Code); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unconfirmed(TimedOut); }
         catch (TimeoutException) { return Unconfirmed(TimedOut); }
         catch (Exception e) when (e is not OperationCanceledException) { return Unconfirmed(ChannelLost); }
@@ -143,9 +145,10 @@ public sealed class AgentLiteSender(
         return $"refused: {code}: machine ID {JsonSerializer.Serialize(id)} {reason}";
     }
 
-    // The host's own sender; credentials are judged by the store.
+    // The host's own sender; credentials are judged by the store. Cross-machine sends go through the host's durable custody (#6399).
     public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic) =>
-        new(mode, link, c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic);
+        new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, new LiteSenderOutbox(profileFolder)) : link,
+            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic);
 
     // The agent signing key is made on first use while the mode is on (no pin or setup step), then held.
     // A damaged key file is refused, never replaced.
@@ -206,7 +209,12 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
         {
             var c = LiteChannel.Of(ch);
             if ((c.Account != account ? LiteReceiver.NotSameAccount : c.Untrusted) is { } why) { throw new LitePeerNotTrustedException($"not a present host of this account ({why})"); }
-            var response = await ch.RequestAsync(op, request, TimeSpan.FromSeconds(30), ct);
+            var until = op == FleetRemoteLaunch.Op && request.TryGetProperty("launch", out var launch)
+                && launch.TryGetProperty("watchUntil", out var watch) && watch.TryGetDateTimeOffset(out var deadline)
+                ? deadline + AgentBridge.Protocol.LaunchWatch.ReplyMargin : (DateTimeOffset?)null;
+            var responseTask = ch.RequestAsync(op, request, until is null ? TimeSpan.FromSeconds(30) : Timeout.InfiniteTimeSpan, ct);
+            var response = until is { } at
+                ? await AgentBridge.Protocol.LaunchWatch.UntilAsync(responseTask, at, TimeProvider.System, ct) : await responseTask;
             // The channel wraps a served reply as { ok, result }; the sender reads the bare result. Anything else is a lost answer.
             if (!response.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True || !response.TryGetProperty("result", out var result))
             { throw new IOException("the peer did not answer the launch"); }

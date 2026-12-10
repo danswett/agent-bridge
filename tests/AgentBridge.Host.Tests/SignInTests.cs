@@ -403,6 +403,7 @@ public sealed class SignInTests(ITestOutputHelper output)
     {
         await using var h = await Harness.CreateAsync();
         var phone = h.Phone();
+        phone.CodeSendReturn = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var observer = h.Phone("observer");
         var request = Guid.NewGuid();
         var first = h.Start(phone, request);
@@ -413,7 +414,9 @@ public sealed class SignInTests(ITestOutputHelper output)
         await h.Factory.Started.Task;
         h.Factory.Process.OutputPipe.Put(Frame(h.Time));
         await phone.Code.Task;
-        await h.Factory.Process.OutputPipe.ReadAgain.Task;
+        phone.CodeSendReturn.SetResult(1L);
+        // Seeing the code is not yet the runner accepting the completed send.
+        await h.Factory.Process.OutputPipe.ReadingNextFrame.Task;
         Assert.Empty(observer.Events);
         Assert.Equal(1, h.Service.CodesHeld);
         Assert.DoesNotContain(SyntheticCode, Json(first.Result).GetRawText(), StringComparison.Ordinal);
@@ -1219,6 +1222,7 @@ public sealed class SignInTests(ITestOutputHelper output)
         public Task Closed => closed.Task;
         public List<(string Name, JsonElement Value)> Events { get; } = [];
         public TaskCompletionSource<JsonElement> Code { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<long>? CodeSendReturn;
         public TaskCompletionSource<JsonElement> Done { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool BlockSends;
         public int PendingSends;
@@ -1231,7 +1235,7 @@ public sealed class SignInTests(ITestOutputHelper output)
             if (BlockSends) { return HoldAsync(ct); }
             var value = Json(data!);
             lock (Events) { Events.Add((name, value)); }
-            if (name == AgentSignIn.Code) { Code.TrySetResult(value); }
+            if (name == AgentSignIn.Code && Code.TrySetResult(value) && CodeSendReturn is not null) { return CodeSendReturn.Task; }
             if (name == AgentSignIn.Done) { Done.TrySetResult(value); }
             return Task.FromResult(1L);
         }
@@ -1380,9 +1384,9 @@ public sealed class SignInTests(ITestOutputHelper output)
     sealed class Pipe : Stream
     {
         readonly Channel<byte[]> queue = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
-        public TaskCompletionSource ReadAgain { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         byte[] current = [];
         int at;
+        public TaskCompletionSource ReadingNextFrame { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void Put(JsonElement value) => Put(value.GetRawText() + "\n");
         public void Put(string value) => Put(Encoding.UTF8.GetBytes(value));
         public void Put(byte[] value) => queue.Writer.TryWrite(value);
@@ -1391,7 +1395,7 @@ public sealed class SignInTests(ITestOutputHelper output)
         {
             if (at == current.Length)
             {
-                if (current.Length > 0) { ReadAgain.TrySetResult(); }
+                if (current.Length > 0) { ReadingNextFrame.TrySetResult(); }
                 if (!await queue.Reader.WaitToReadAsync(cancellationToken)) { return 0; }
                 current = await queue.Reader.ReadAsync(cancellationToken); at = 0;
             }
