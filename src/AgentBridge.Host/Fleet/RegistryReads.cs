@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace AgentBridge.Host.Fleet;
 
 // Whether the captured local view must match the latest stream and presence snapshots.
@@ -12,8 +14,19 @@ static class RegistryReads
     {
         var before = fresh.Value;
         fresh.Value = requested;
-        return new Restore(before);
+        return new Restore(() => fresh.Value = before);
     }
 
-    sealed class Restore(bool before) : IDisposable { public void Dispose() => fresh.Value = before; }
+    // One lookup's first relay account, shared by its backoff retries: a later attempt on another account is notSameAccount.
+    static readonly AsyncLocal<StrongBox<string?>?> account = new();
+    public static StrongBox<string?>? LookupAccount => account.Value;
+
+    public static IDisposable PinAccount()
+    {
+        var before = account.Value;
+        account.Value = new();
+        return new Restore(() => account.Value = before);
+    }
+
+    sealed class Restore(Action undo) : IDisposable { public void Dispose() => undo(); }
 }
