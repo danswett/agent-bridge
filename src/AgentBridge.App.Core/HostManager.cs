@@ -717,7 +717,7 @@ public sealed partial class HostManager
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
-            if (recovery.Refused && recovery.Ownership is { } refused) { WithStopMarkerLock(() => ClearInstallOwnership(refused.Id)); }
+            if (recovery.Ownership is { } aborted) { AbandonInstallOwnership(aborted.Id); }
             using var bound = new CancellationTokenSource(RecoveryReportTimeout, Time);
             Task? restart;
             lock (updating)

@@ -86,6 +86,15 @@ public sealed partial class HostManager
         File.Delete(InstallOwnershipPath);
     }
 
+    void AbandonInstallOwnership(string id)
+    {
+        try { WithStopMarkerLock(() => ClearInstallOwnership(id)); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            Log($"update: installation ownership cleanup failed: {e.Message}");
+        }
+    }
+
     InstallOwnership ObserveInstallHost(InstallOwnership owner, HelloResult hello, HostStatus status)
     {
         var next = InstallSnapshot(hello, status);

@@ -164,6 +164,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         Assert.Equal(0, applies);
         Assert.Empty(processes.Started);
         Assert.Equal("a-later-stop", File.ReadAllText(Marker));
+        Assert.False(File.Exists(Journal));
     }
 
     [Theory]
