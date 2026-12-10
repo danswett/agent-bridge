@@ -54,6 +54,44 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract, end.ToString());
     }
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_off_or_unwired_person_mailbox_preserves_the_recorded_typed_outcome_and_replay(bool wired)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true,
+            PreRead = false,
+            ConfirmTimeout = TimeSpan.FromSeconds(2),
+            PollInterval = TimeSpan.FromMilliseconds(25),
+            Time = clock,
+        })
+        { Mailbox = wired ? new(_ => false, new DisabledMailbox()) : null };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("D"), Text = Body, IntentSource = () => ReplyIntent.Steer };
+        var result = await replier.ReplyAsync(request, "person-device");
+
+        Assert.Equal((AnswerOutcome.Delivered, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
+        Assert.Equal(result, await replier.ReplyAsync(request, "person-device"));
+        // Wired binds the body to the UUID even while OFF, so changed text is refused instead of replaying Delivered.
+        Assert.Equal(wired ? AnswerOutcome.Refused : AnswerOutcome.Delivered, (await replier.ReplyAsync(request with { Text = "changed" }, "person-device")).Outcome);
+        Assert.Equal(Body, Assert.Single(console.Recorded));
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+        Assert.Empty(console.Box);
+    }
+
+    sealed class DisabledMailbox : IReplyMailboxSubmit
+    {
+        public ReplyResult? Find(ReplyRequest request, string peer) => null;
+        public ReplyResult Submit(ReplyRequest request, string peer, SessionProcess incarnation) =>
+            throw new InvalidOperationException("a disabled mailbox must not accept a typed reply");
+    }
+
     // Red cases still run their floor, and fail loudly once a fix makes them meet the full contract, so the fix must move
     // the case to Meets (where a later regression is caught) instead of leaving it asserting only the floor.
     [Theory]
@@ -234,12 +272,15 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.None, true)]
     [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, true, "\n")]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false, "\n\n")]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false, "")]
     [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false, false, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false, false, false)]
     [InlineData(AgentKind.Claude, ComposerFault.None, false, true)]
     [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false, true)]
     [InlineData(AgentKind.Claude, ComposerFault.BlankRow, false, true)]
-    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized, bool busyQueue = false, bool frame = true)
+    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized, bool busyQueue = false, bool frame = true, string? separator = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -260,17 +301,16 @@ public sealed class TypedDeliveryContractTests
             sender, new AgentChain("root", 0, null, 0, 1, []),
             new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
             EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
-
         console.Draft(ComposerConsole.Foreign);
         Assert.Equal(new LiteDelivery(false, LiteCodes.ComposerNotEmpty), await Send("drafted over", Guid.NewGuid().ToString("D")));
         Assert.True(console.Recorded.Count == 0 && console.HostTyped.Length == 0 && console.Box == ComposerConsole.Foreign, console.HostTyped);
-
         console.Draft("");
         var request = Guid.NewGuid().ToString("D");
-        var sent = await Send(oversized ? new string('x', LiteDeliver.MaxChars) : Body, request);
-        if (oversized)
+        var message = separator == "" ? " \n\t" : separator is null ? Body : string.Join(separator, Enumerable.Repeat(Body, 6)) + separator;
+        var sent = await Send(oversized ? new string('x', LiteDeliver.MaxChars) : message, request);
+        if (oversized || separator == "")
         {
-            Assert.Equal(new LiteDelivery(false, "tooLargeToVerify"), sent);
+            Assert.Equal(new LiteDelivery(false, oversized ? "tooLargeToVerify" : LiteCodes.NotReplyTarget), sent);
             Assert.True(console.HostTyped.Length == 0 && !console.Submits.Any() && console.Recorded.Count == 0 && console.Box.Length == 0, console.Box);
             return;
         }
@@ -283,7 +323,7 @@ public sealed class TypedDeliveryContractTests
             return;
         }
         Assert.True(sent.Typed, $"{sent}; box={console.Box}; recorded={string.Join(" | ", console.Recorded)}");
-        Assert.Equal(LiteDeliver.Frame(sender, request, Body), Assert.Single(console.Recorded));
+        Assert.Equal(LiteDeliver.Frame(sender, request, separator is null ? Body : string.Join(" ", Enumerable.Repeat(Body, 6))), Assert.Single(console.Recorded));
         Assert.DoesNotContain("drafted over", console.HostTyped);
     }
 
@@ -377,8 +417,8 @@ public sealed class TypedDeliveryContractTests
         Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
     }
 
-    // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
-    // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
+    // Parked is the public lane error the PWA badges, separate from session status (#6566).
+    // Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
         bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
     {
@@ -461,7 +501,7 @@ public sealed class TypedDeliveryContractTests
         return new(agent, fault, state,
             Recorded: console.Recorded.Count == 1 && console.Recorded[0].Contains(body) && !console.Box.Contains(body),
             NothingTyped: console.HostTyped.Length == 0 && state is DeliveryOfferState.Pending or DeliveryOfferState.Queued && scheduler.HasPending(id),
-            Parked: shown is { Status: SessionStatus.Errored, Attention: { Code: "lane-parked", Reason: not null } },
+            Parked: shown is { QueueDeferral.LaneError: not null },
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),

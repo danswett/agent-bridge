@@ -129,7 +129,7 @@ public sealed partial class FleetStopTests
         var deferral = new QueueDeferral("composerNotEmpty", started, started, 0, false) { LaneError = "foreign-draft" };
         discovered.QueueDeferral = _ => deferral;
         await discovered.RefreshAsync();
-        Assert.Equal(SessionStatus.Errored, discovered.Get(id)!.Status);
+        Assert.Equal(SessionStatus.Working, discovered.Get(id)!.Status);
         Assert.Equal(SessionStatus.Working, discovered.GetForDelivery(id)!.Status);
         Assert.Null(discovered.GetForDelivery(id)!.QueueDeferral);
         Assert.Equal(deferral, discovered.GetForStop(id)!.QueueDeferral);

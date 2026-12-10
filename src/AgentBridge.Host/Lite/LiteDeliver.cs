@@ -41,9 +41,7 @@ public sealed class LiteDeliver(
     internal DeliveryDispatchPump? Pump { get; init; }
     // claudeBusyQueue (docs/message-delivery.md, #3828): read afresh per send; null or throwing means off.
     internal Func<bool>? ClaudeBusyQueue { get; init; }
-    // #6176 P1: true unless the target is positively an allow-all launch (Ask, or unknown launch evidence). The legacy path then
-    // needs an empty box at preflight and in the typing slot, so a person's draft is never sent with a relayed message.
-    // Null means never; a throw means strict.
+    // Strict launches require an empty composer; null means never, a throw means strict.
     internal Func<string, bool>? EmptyComposerOnly { get; init; }
     // Memory-only status of busy-Claude sends and the depth cap; used only with ClaudeBusyQueue on.
     internal BusyQueueStore? BusyStore { get; init; }
@@ -194,8 +192,8 @@ public sealed class LiteDeliver(
         var composer = await ComposerAsync(session, pid, busyQueue, emptyBox, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
-            // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
-            return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
+            // A proven-empty busy screen is not a dirty composer; unknown/occupied idle targets still forbid HA fallback.
+            return Refused(composer is { Idle: false, Empty: true } || session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
                 composer.Idle == false ? LiteRefusalCause.State : composer.Empty == false ? LiteRefusalCause.Composer : LiteRefusalCause.Other);
         }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
@@ -203,6 +201,8 @@ public sealed class LiteDeliver(
         // makes it ambiguous now, whatever it named a moment ago.
         if (source.GetForDelivery(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
         if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy, now.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
+        var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
+        if (handoff) { safe = Escape(DeliveryEnvelope.NormalizeBody(text)); if (safe.Length == 0) { return Refused(LiteCodes.NotReplyTarget); } }
         // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
         // (never busy, which would allow the one HA fallback and so bypass the cap).
         var store = busyQueue ? BusyStore : null;
@@ -233,10 +233,7 @@ public sealed class LiteDeliver(
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
-        // Empty-box-only sends keep the guarded handoff, even under the busy queue; Enter is pinned to the verified composer.
-        var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox, RequireSoftWrap = handoff,
-            AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             HandoffText = handoff ? () => safe : null,
             StillCurrent = handoff || byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
