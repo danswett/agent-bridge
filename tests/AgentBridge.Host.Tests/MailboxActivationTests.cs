@@ -282,11 +282,12 @@ public sealed partial class MailboxActivationTests : IDisposable
         return (lane, new DeliveryDispatchPump(lane, source, _ => { }));
     }
 
-    async Task Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null)
+    async Task<Guid> Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null)
     {
         var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
         var item = new DeliveryQueueItem(request, S, S, sender, words, "account", process ?? source.Process!, time.GetUtcNow());
         Assert.Equal(DeliveryOfferState.Queued, lane.Offer(request, S, sender, words, () => true, durable: item).State); await pump.WhenIdleAsync();
+        return request;
     }
 
     [Fact]
@@ -399,12 +400,18 @@ public sealed partial class MailboxActivationTests : IDisposable
     }
 
     // #6191: a journaled pending ring keeps typing fenced though the mailbox that would settle it did not open.
+    // Audit item 6: that fence stops dispatch before any readiness verdict, so overdue status must name the ring from its record time.
     [Fact]
     public async Task A_pending_ring_fences_typed_delivery_when_the_mailbox_does_not_open()
     {
         if (!OperatingSystem.IsWindows()) { return; } var (lane, pump) = Open(reader: true, mailbox: false); using var owned = lane; await using var pumping = pump;
-        journal!.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow()));
-        await Send(lane, pump, "private words"); Assert.Empty(typed.Sent);
+        var rang = time.GetUtcNow();
+        journal!.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, rang));
+        var request = await Send(lane, pump, "private words"); Assert.Empty(typed.Sent);
+        time.Advance(TimeSpan.FromSeconds(31));
+        var status = lane.Status(request, S, new("peer"))!;
+        Assert.Equal((DeliveryOfferState.Queued, true, new DeliveryDeferral("lane-parked", rang)), (status.State, status.Overdue, status.Deferral));
+        Assert.Equal(rang, lane.ReadDeferral(S)!.Since);
     }
 
     // #6191: a failed inbox commit or sweep append latches the host's delivery gate before it returns.
