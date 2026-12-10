@@ -1090,7 +1090,8 @@ the session is idle or still working. Request `data`:
 
 **Person reply history (#6411).** New hosts additionally retain authenticated person
 reply claims for 24 hours across restarts, bound to the sender, session and body.
-A matching delivered claim returns `delivered` without typing; an acquired or
+A matching delivered claim returns `delivered` without typing (and without the original
+attachment bindings, which are not persisted); an acquired or
 uncertain claim returns `unconfirmed` without retrying keys. Reusing the UUID with
 another sender or body is refused. No reply text or cleared draft is persisted.
 See [the durable claim contract](../design/reply-deduplication.md#person-replies-6411).

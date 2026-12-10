@@ -60,6 +60,14 @@ internal sealed class OwnerReplyQueue
             source.GetForDelivery(request.Id)?.Agent != AgentKind.Copilot)) { return null; }
         if (unsupported) { return Refuse("a queued text reply cannot become a clear or attachment reply"); }
         if (known is not null) { return Result(lane.Offer(id, request.Id, sender, request.Text ?? "", () => false)); }
+        // A direct delivery leaves only a person claim; after a restart its retry must not become new lane work (#6411).
+        ReplyResult? Prior()
+        {
+            try { return (replier as ReplyService)?.History?.Find(request, authority.Peer, request.Intent == ReplyIntent.Steer); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            { return new(AnswerOutcome.Unconfirmed, $"durable reply history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }; }
+        }
+        if (Prior() is { } prior) { return prior; }
         if (source.GetForDelivery(request.Id) is not { Question: null, Status: SessionStatus.Idle or SessionStatus.Working } live ||
             source.ProcessOf(request.Id) is not { Id: > 0, StartedAt: not null } process || live.ProcessId != process.Id)
         { return Refuse("the session is not available for a queued reply"); }
@@ -75,6 +83,8 @@ internal sealed class OwnerReplyQueue
         { log($"owner reply screen unavailable ({e.GetType().Name}); no keys sent"); }
         if (screen?.Rows is { } rows && SubmitGuard.ReadCopilot(rows) is { Seen: true, Problem: not null })
         { return await replier.ReplyAsync(request, authority.Peer); }
+        // Again with no await before admission: a concurrent direct attempt may have claimed it during the screen read.
+        if (Prior() is { } claimed) { return claimed; }
         var saved = new DeliveryQueueItem(id, request.Id, request.Id, sender, DeliveryEnvelope.NormalizeBody(request.Text ?? ""),
             acceptedAccount, process, lane.Time.GetUtcNow()) { Owner = authority };
         var fence = Recovery(saved);

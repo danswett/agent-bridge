@@ -158,6 +158,9 @@ public sealed partial class ReplyService : ISessionReplier
     // that Enter would answer. The resume's transcript already exists, so the no-transcript-yet
     // check below never catches it. Set once the launcher exists (LaunchService.HeldForReply).
     public Func<string, string?>? LaunchHeld { get; set; }
+
+    public IReplyHistory? History => options.History;
+
     // Urgent steers per session (#6154); the doorbell composer shares it through QueueSubmitPolicy.Choose.
     internal SteerBudget Steers { get; }
 

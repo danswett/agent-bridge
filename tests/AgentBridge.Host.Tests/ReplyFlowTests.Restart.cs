@@ -199,7 +199,9 @@ public sealed partial class ReplyFlowTests
             "mode" => request with { Mode = ReplyMode.Queue },
             _ => request with { IntentSource = () => ReplyIntent.Unknown },
         };
-        Assert.Equal(AnswerOutcome.Refused, (await DurableReplier(key).ReplyAsync(changed, "phone")).Outcome);
+        var refused = await DurableReplier(key).ReplyAsync(changed, "phone");
+        Assert.Equal(AnswerOutcome.Refused, refused.Outcome);
+        Assert.Contains("belongs to", refused.Reason);
         Assert.Single(injector.Plans);
     }
 }

@@ -168,6 +168,48 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (failure == "draft") { Assert.Equal("person's draft", console.Text); }
     }
 
+    [Fact]
+    public async Task A_direct_person_reply_retried_after_a_restart_into_a_ready_lane_is_not_typed_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "");
+        using var key = P256KeyPair.Generate();
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
+        (LaneComposition, OwnerReplyQueue, ReplyService) Host(bool pump)
+        {
+            var ledger = new ReplyClaimLedger(Path.Combine(fixture.Root, "claims"), key, _ => { }, fixture.Time);
+            Assert.True(ledger.Initialize());
+            var gate = new DeliveryGate();
+            var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
+            { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, History = new PersonReplyHistory(ledger) });
+            var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+                LaneScreens.Create(source, console, fixture.Time), Path.Combine(fixture.Root, "lane"), _ => { }, fixture.Time);
+            if (!pump) { lane.ObservePump(() => false); }
+            return (lane, new(lane, source, replier, console, () => "account", _ => true, () => null, _ => null), replier);
+        }
+        var (first, owner, replier) = Host(pump: false);
+        using (first)
+        {
+            Assert.Null(await owner.OfferAsync(request, new("person", Local: true), () => true));
+            Assert.Equal(AnswerOutcome.Delivered, (await replier.ReplyAsync(request, "person")).Outcome);
+        }
+        // An unreadable box is the screen the lane accepts new owner work for.
+        using var screen = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "screens", "copilot-unanchored-owner.json")));
+        console.Footer = screen.RootElement.GetProperty("rows").EnumerateArray().Last().GetString();
+        var (lane, restarted, _) = Host(pump: true);
+        using (lane)
+        {
+            Assert.Equal(AnswerOutcome.Delivered, (await restarted.OfferAsync(request, new("person", Local: true), () => true))?.Outcome);
+            Assert.False(lane.HasPending(id));
+            Assert.Equal(1, console.Submits);
+        }
+    }
+
     [Theory]
     [InlineData("revoke")]
     [InlineData("expiry")]

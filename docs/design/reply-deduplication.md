@@ -119,8 +119,10 @@ their separate `AttemptLedger`; mailbox-filed replies retain their mailbox recei
 authority and are looked up there first, not retyped through this claim.
 Original attempt results retain cleared-draft escrow even after a later refusal
 or failed completion write; that draft is never persisted. Internal lane requests
-skip person history. Other ingress refuses a known person claim but otherwise
-keeps its existing behavior when person history is unavailable.
+skip person history, but the owner lane checks it before accepting an unknown UUID,
+so a directly delivered reply retried after a restart is answered from its claim.
+Other ingress refuses a known person claim but otherwise keeps its existing behavior
+when person history is unavailable.
 
 ## Durable claim contract
 
