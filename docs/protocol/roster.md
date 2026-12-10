@@ -1,5 +1,9 @@
 # Roster: the account's machines, online or not
 
+**Pending split implementation:** Registry recovery, incremental reduction and
+authoritative exact-ID lookup changes below are staged from
+[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
+
 The relay remembers each account's hosts, so a device can list a machine that is offline,
 with when it was last seen, and a person can forget one that is gone (#50; agent-ha-bridge's
 status card did both through Home Assistant). Implemented by `AgentBridge.Relay`
@@ -231,7 +235,14 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
-  record's liveness still takes precedence. Older relays can omit the flag.
+  record's liveness still takes precedence. Older relays can omit the flag. A reader opts into
+  recovered records with `registry: { stale: true }` in `hello`; the relay advertises support
+  with `registry.stale: true` in `ready`. For such readers, a record rehydrated after a relay
+  restart and not yet confirmed by its host reads `online: true` with `stale: true` (#6420),
+  for display only. Other readers receive `online: false` and `record: null` until the host
+  publishes again, even if it is already present. A missing, false, malformed or duplicate
+  stale capability never opts in. This prevents older hosts that ignore `stale` from
+  promoting unconfirmed sessions or launch metadata during a mixed-version rollout.
 * **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`,
   optionally `page, pages`; a
   session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
@@ -360,9 +371,23 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
   `startedAt` is the publishing host's bound process start, UTC whole seconds only;
   it remains absent when unknown and is preserved by host peer reads, including stale cached rows.
-* **Same account only; memory only.** Records are never logged, never in the roster blob, and
+* **Same account only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
+  With the `azure` backend the relay also keeps a snapshot (`registry/v1.json` in the roster
+  container, written at most every `FlushEvery` when changed, never while draining) of the
+  last host-confirmed records still within their quiet minute, including recovered rows
+  awaiting confirmation. Each stored row retains its original relay receipt time (`seen`);
+  flushes and repeated restarts never renew it. Legacy rows without `seen` receive one
+  recovery deadline, persisted on the first flush. A restarted relay loads it before it listens and holds
+  each row as stale: shown at once, replaced by the host's next put whatever its order, and
+  gone after 60 quiet seconds since that receipt like any record. Fleet readers retain recovered sessions as
+  offline, non-actionable history until confirmed; expiry is persisted even without subscribers.
+  Forgetting the machine drops it, and public
+  counts skip it until confirmed. A failed read starts empty, a failed write
+  retries, and neither blocks a put; memory and off backends keep the registry volatile. The
+  blob holds account ids and records at rest; at-rest controls are
+  [#6406](https://github.com/danswett/agent-bridge/issues/6406).
   On an expired read or sweep, relay memory erases session JSON but retains ordering,
   last-seen and completeness metadata; an internal `truncated`-only projection keeps public
   counts conservative. Erased records stay offline until replaced; projections never go on wire.
