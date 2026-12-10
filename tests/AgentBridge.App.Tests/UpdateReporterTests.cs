@@ -215,7 +215,7 @@ public sealed class UpdateReporterTests
             }
             else if (op is HostOps.Subscribe or HostOps.Status) { result = Status; }
             else if (op == HostOps.ProbeHold) { result = new ProbeHoldResult(false); }
-            else if (op == HostOps.UpdateRecovery) { RecoveryChecks++; result = new UpdateRecoveryResult(RecoveryCode is null, RecoveryCode); }
+            else if (op == HostOps.UpdateRecovery) { RecoveryChecks++; if (Status.UpdateRecoveryEligible is null) { throw new HostErrorException($"unknown op {op}"); } result = new UpdateRecoveryResult(RecoveryCode is null, RecoveryCode); }
             else if (op == HostOps.UpdateReport)
             {
                 Interlocked.Increment(ref attempts);

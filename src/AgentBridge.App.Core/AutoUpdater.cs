@@ -1333,6 +1333,7 @@ public sealed class AutoUpdater
         }
         if (!local && interruptedDeparture is not null && installNow is { } terms)
         {
+            if (fresh?.UpdateRecoveryEligible is null) { return (RecoveryDenied, ManageReason.Unavailable); }
             var recovery = await host.CallAsync<UpdateRecoveryResult>(HostOps.UpdateRecovery, terms, timeout: TimeSpan.FromSeconds(10));
             if (!recovery.Allowed) { return (RecoveryDenied, recovery.Code ?? ManageReason.Unavailable); }
             (recoveryStatus, recoveryBaseline) = (fresh, baseline);
@@ -1949,10 +1950,11 @@ public sealed class AutoUpdater
             if (departed is not null) { return; }
             ValidateRecoveryTerms();
             if (!local && (Asked(UpdateAskKind.Install) != request || (NowPress && !recovering))) { throw new InstallRefusedException(NotNow); }
+            var current = recovering && ReferenceEquals(host.Status, recoveryBaseline) ? recoveryStatus : host.Status;
             if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
             if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { throw new InstallRefusedException(why, ManageReason.Unavailable); }
-            if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
-            if (recovering && (ReferenceEquals(host.Status, recoveryBaseline) ? recoveryStatus : host.Status)?.UpdateRecoveryEligible != true) { throw new InstallRefusedException(RecoveryDenied, ManageReason.Unavailable); }
+            if (asked && current?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
+            if (recovering && current?.UpdateRecoveryEligible != true) { throw new InstallRefusedException(RecoveryDenied, ManageReason.Unavailable); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
             // #6481 (51 seen): a turn, question or session that came or went after the person chose

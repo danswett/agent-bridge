@@ -193,6 +193,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
 
     internal static bool InternalCancellation(Exception error) =>
         error is AggregateException { InnerExceptions.Count: > 0 } aggregate ? aggregate.InnerExceptions.All(InternalCancellation)
+        : error is InvalidOperationException { InnerException: { } inner } ? InternalCancellation(inner)
         : error is OperationCanceledException cancelled && error.InnerException is not TimeoutException
         && (error is not TaskCanceledException || cancelled.CancellationToken.IsCancellationRequested);
 
