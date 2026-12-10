@@ -1146,11 +1146,17 @@ const drawnAs = new WeakMap();
 
 // The update block inside a machine's row, under its two lines (#51, #213): what its app is
 // doing, how the last update ended, Check, Install and Update now (or why Update now can't be
-// pressed there, #1159), and a refused press's reason.
-function updateRow(updates, id, name, now) {
-  const s = updates?.state(id);
-  if (!s) { return { key: null, el: null }; }
-  const { busy, asking, note } = updates.stateOf(id);
+// pressed there, #1159), and a refused press's reason. together: Update all machines is offered
+// (#6365), so the row has no Update now of its own.
+function updateRow(updates, id, name, now, together = false, online = true) {
+  const s = online ? updates?.state(id) : null;
+  const { busy, asking, note, queued, locked, outcome } = updates?.stateOf(id, s) ?? {};
+  const feedback = [
+    outcome && outcome !== note ? h('p', { class: 'machine-update-last machine-update-all-outcome' }, `In Update all machines: ${outcome}`) : null,
+    note ? h('p', { class: 'machine-error', role: 'alert' }, note) : null,
+    queued ? h('p', { class: 'machine-update-turn' }, 'Waiting its turn in Update all machines') : null,
+  ];
+  if (!s) { return { key: [note, queued, outcome], el: note || queued || outcome ? h('div', { class: 'machine-update' }, feedback) : null }; }
   // Seen leaving for an Update now while online: its row reads so once it has gone (renderMachines).
   updates.restarting?.(id, true);
   const updateNow = updates.isUpdateNow?.(s.last?.request) ?? false;
@@ -1164,13 +1170,13 @@ function updateRow(updates, id, name, now) {
   const checking = s.phase === 'checking';
   if (checking && !s.waiting) { said = 'Checking\u2026'; }
   const last = checkFailed || (idle && s.last?.outcome === 'current') ? null : lastLine(s, now, { updateNow });
-  const check = canCheck(s) && !busy && !asking;
-  const install = canInstall(s) && !busy && !asking;
+  const check = canCheck(s) && !busy && !asking && !locked;
+  const install = canInstall(s) && !busy && !asking && !locked;
   const offerNow = updates.signs === true && canUpdateNow(s);
-  const pressNow = offerNow && !busy && !asking;
+  const pressNow = offerNow && !busy && !asking && !locked;
   const why = updates.signs === true ? updateNowReason(s) : null;
   const details = updateDetails(s, now);
-  const key = [said, last, note, busy, asking, check, install, offerNow, pressNow, why, ...details];
+  const key = [said, last, note, busy, asking, check, install, offerNow, pressNow, why, together, queued, outcome, ...details];
   const checkLabel = checking ? 'Checking\u2026' : busy ? 'Asking\u2026' : 'Check now';
   // Not disabled when it cannot be pressed: a disabled button loses focus, and the next draw
   // could not give it back. A press then does nothing (UpdateControl, and the host's own rules).
@@ -1193,13 +1199,13 @@ function updateRow(updates, id, name, now) {
         glyph(['checking', 'downloading', 'installing', 'waiting'].includes(s.phase) ? 'working'
           : s.available ? 'needs' : idle && s.checkedAt ? 'done' : 'idle'), h('span', null, said)),
       last ? h('p', { class: 'machine-update-last' }, last) : null,
+      ...feedback,
       why ? h('p', { class: 'machine-update-why' }, why) : null,
       ...details.map((text) => h('p', { class: 'machine-update-detail', id: checkFailed ? `update-check-${id}` : null }, text)),
-      note ? h('p', { class: 'machine-error', role: 'alert' }, note) : null,
       s.installer ? h('div', { class: 'machine-actions machine-update-actions' },
         !offerNow ? button('machine-update-check', checkLabel, `${checkLabel} on ${name}`, check, () => updates.press(id, 'check')) : null,
         s.available && !offerNow ? button('machine-update-install', 'Install', `Install ${s.available} on ${name}`, install, () => updates.press(id, 'install')) : null,
-        offerNow ? button('machine-update-now', 'Update now', `Update now: ${s.available} on ${name}, without waiting`, pressNow, (e) => {
+        offerNow && !together ? button('machine-update-now', 'Update now', `Update now: ${s.available} on ${name}, without waiting`, pressNow, (e) => {
           const doc = e.currentTarget.ownerDocument;
           updates.pressNow(id, { machine: name, confirm: (sheet, { signal } = {}) => openUpdateNowSheet(sheet, { doc, returnFocus: refocus(doc), signal }) });
         }) : null) : null),
@@ -1407,13 +1413,19 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     const free = bars?.memory.percent == null ? null : `${(record.memory.availableBytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB free`;
     return [d.id, bars ? { ...bars, memory: { ...bars.memory, free } } : null];
   }));
-  const rows = new Map(hosts.map((d) => [d.id, updateRow(updates, d.id, d.name, now)]));
+  // Update all machines (#6365): where two or more can take Update now, and while a run goes.
+  const together = updates?.signs === true && (updates.updatingAll === true || (updates.canUpdateAll?.(hosts.map((d) => d.id)) ?? false));
+  const allSaid = updates?.allSummary?.() ?? null;
+  let allRegion = list.parentElement?.querySelector(':scope > .machine-update-all-announce');
+  if (!allRegion && updates && list.parentElement) { allRegion = h('p', { class: 'sr-only machine-update-all-announce', 'aria-live': 'polite' }); list.after(allRegion); }
+  if (allRegion && allRegion.textContent !== (allSaid ?? '')) { allRegion.textContent = allSaid ?? ''; }
   // A machine that left for an Update now reads "Restarting to update…" for a while (#1159, until
   // #815's planned restart is negotiated), in its offline row, or in a row of its own while the
   // relay doesn't list it yet.
   const restarting = new Set([...offline.map((k) => k.id), ...(updates?.leavingIds?.() ?? [])]
     .filter((id) => id !== me && !presence.some((d) => d.id === id) && updates?.restarting?.(id, false)));
   const leftNow = [...restarting].filter((id) => !offline.some((k) => k.id === id));
+  const rows = new Map([...hosts, ...offline, ...leftNow.map((id) => ({ id }))].map((d) => [d.id, updateRow(updates, d.id, d.name, now, together, hosts.some((host) => host.id === d.id))]));
   announceUpdates(list, updates, hosts);
   const signInRows = new Map(hosts.map((d) => [d.id, signInRow(signInDevices?.(d.id))]));
   const diagnoses = new Map(hosts.map((d) => [d.id, diagnoseRow(diagnose, d.id, d.name)]));
@@ -1434,10 +1446,10 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // Drawn again only when something in it changes. It is asked to redraw on every session
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
-  const key = JSON.stringify([current, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
+  const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
     runningSessions.get(d.id).map((session) => [session.id, displayName(session)])]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
-    offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null]), !!forget, [...restarting]]);
+    offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
   const loadKey = JSON.stringify([...loads].map(([id, bars]) => [id, bars?.state, bars?.cpu, bars?.memory, measurementAge(bars)]));
   if (drawnAs.get(list) === key) {
     if (drawnMachineLoads.get(list) !== loadKey) {
@@ -1459,7 +1471,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // Every change redraws the list, so the button that had focus is replaced: Forget's first
   // press redraws it armed, and a keyboard's second press must land on the new one.
   const active = list.ownerDocument?.activeElement;
-  const had = active && list.contains(active) ? { id: active.closest('li')?.dataset.deviceId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
+  const had = active && list.contains(active) ? { id: active.closest('li')?.dataset.deviceId, cls: ['machine-forget', 'machine-button', 'machine-update-check', 'machine-update-install', 'machine-update-now', 'machine-update-all', 'machine-check-all', 'machine-diagnose', 'machine-diagnose-close', 'machine-diagnose-review', 'machine-diagnose-copy', 'machine-diagnostics', 'machine-launch', 'machine-view', 'tile-running-toggle', 'machine-running-view', 'machine'].find((c) => active.classList.contains(c)) } : null;
   const expanded = new Set([...list.querySelectorAll('.tile-running-toggle[aria-expanded="true"]')].map((el) => el.closest('li').dataset.deviceId));
   list.replaceChildren(...hosts.map((d) => {
     const selected = d.id === current || (all && hosts.length === 1);
@@ -1473,7 +1485,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     });
   }), ...leftNow.map((id) => machineRow({
     id, name: updates.nameOf?.(id) ?? 'This machine', offline: true,
-    facts: h('span', { class: 'machine-seen' }), state: RESTARTING,
+    facts: h('span', { class: 'machine-seen' }), state: RESTARTING, more: [rows.get(id).el],
   })), ...offline.map((k) => {
     const name = typeof k.name === 'string' && k.name ? k.name : 'unnamed';
     const seen = ago(k.lastSeen, now);
@@ -1483,6 +1495,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
       facts: h('span', { class: 'machine-seen' }, `Last seen ${seen || 'a while ago'}`),
       state: restarting.has(k.id) ? RESTARTING : startWords(k.start),
       more: [
+        rows.get(k.id).el,
         machineHealth(loads.get(k.id)),
         forget ? h('div', { class: 'machine-actions' }, h('button', {
           type: 'button', class: `button secondary small machine-forget${s.armed ? ' armed' : ''}`,
@@ -1497,10 +1510,26 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
         s.error ? h('p', { class: 'machine-error', role: 'alert' }, s.error) : null,
       ],
     });
-  }), ...(updating.length ? [h('li', { class: 'machine-updates', dataset: { deviceId: 'check-all' } },
-    h('button', {
+  }), ...(updating.length || allSaid ? [h('li', { class: 'machine-updates', dataset: { deviceId: 'check-all' } },
+    together ? h('button', {
+      type: 'button', class: 'button primary small machine-update-all',
+      'aria-label': updates.updatingAll ? 'Updating all machines' : 'Update all machines now, without waiting for the update window',
+      'aria-disabled': updates.updatingAll ? 'true' : null,
+      onclick: (e) => {
+        if (updates.updatingAll) { return; }
+        const doc = e.currentTarget.ownerDocument;
+        const names = new Map(hosts.map((d) => [d.id, d.name]));
+        updates.updateAll(hosts.map((d) => d.id), {
+          nameOf: (id) => names.get(id) ?? null,
+          confirm: (sheet, { signal } = {}) => openUpdateNowSheet(sheet, { doc, returnFocus: () => list.querySelector('.machine-update-all')?.focus(), signal }),
+        });
+      },
+    }, updates.updatingAll ? 'Updating all machines\u2026' : 'Update all machines') : null,
+    allSaid ? h('p', { class: 'machine-update-all-summary' }, allSaid) : null,
+    !updating.length ? null : h('button', {
       type: 'button', class: 'button secondary small machine-check-all',
-      onclick: () => updates.checkAll(updating.map((d) => d.id)),
+      'aria-disabled': updates.updatingAll ? 'true' : null,
+      onclick: () => { if (!updates.updatingAll) { updates.checkAll(updating.map((d) => d.id)); } },
     }, updating.length > 1 ? 'Check all machines for updates' : 'Check for updates'))] : []));
   if (had?.id && had.cls) {
     const row = [...list.children].find((li) => li.dataset.deviceId === had.id);

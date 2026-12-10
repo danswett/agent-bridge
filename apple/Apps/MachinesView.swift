@@ -323,7 +323,7 @@ private struct MachineUpdateView: View {
         } message: { install in
             // A Windows app from before #516 still goes ahead six hours after it found the release,
             // and its update state can't be told apart from a newer one's: the caveat stays.
-            Text("Ask \(host.name) to install \(install.version). Its app and host will restart at once, over running turns and waiting questions; an older Windows app waits for its sessions to be idle.")
+            Text("Ask \(host.name) to install \(install.version). Its app and host will restart at once, over running turns and waiting questions. Older Windows apps may wait for idle; apps from before #516 can proceed after six hours even while busy.")
         }
     }
 

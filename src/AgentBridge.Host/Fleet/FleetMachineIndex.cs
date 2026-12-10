@@ -2,25 +2,70 @@ using System.Collections.Immutable;
 
 namespace AgentBridge.Host.Fleet;
 
-// Built once with the immutable publication, never from a caller's mutable roster.
-internal sealed class FleetMachineIndex(ImmutableArray<FleetMachine> machines)
+// Built once with the immutable publication, never from a caller's mutable roster. Given the previous
+// publication's index over the same machine ids in the same order, only machines whose session list
+// changed are re-indexed (https://github.com/danswett/agent-bridge/issues/6440).
+internal sealed class FleetMachineIndex
 {
-    readonly Dictionary<string, HashSet<int>> ids = Build(machines);
-    readonly int[] incomplete = machines.Select((m, i) => (m, i)).Where(p => p.m.Online && p.m.Truncated).Select(p => p.i).ToArray();
+    readonly ImmutableArray<FleetMachine> machines;
+    readonly ImmutableDictionary<string, ImmutableArray<int>> ids;
+    readonly int[] incomplete;
 
-    static Dictionary<string, HashSet<int>> Build(ImmutableArray<FleetMachine> machines)
+    public FleetMachineIndex(ImmutableArray<FleetMachine> machines, FleetMachineIndex? previous = null)
     {
-        var ids = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+        this.machines = machines;
+        incomplete = machines.Select((m, i) => (m, i)).Where(p => p.m.Online && p.m.Truncated).Select(p => p.i).ToArray();
+        ids = previous is not null && SameMachines(previous.machines, machines) ? Update(previous, machines) : Build(machines);
+    }
+
+    static bool SameMachines(ImmutableArray<FleetMachine> before, ImmutableArray<FleetMachine> after)
+    {
+        if (before.Length != after.Length) { return false; }
+        for (var i = 0; i < after.Length; i++)
+        {
+            // A reused mutable list could have changed in place, so only immutable rows are diffed.
+            if (!string.Equals(before[i].Id, after[i].Id, StringComparison.Ordinal)
+                || before[i].Sessions is not ImmutableList<FleetSession> || after[i].Sessions is not ImmutableList<FleetSession>) { return false; }
+        }
+        return true;
+    }
+
+    static ImmutableDictionary<string, ImmutableArray<int>> Build(ImmutableArray<FleetMachine> machines)
+    {
+        var ids = ImmutableDictionary.CreateBuilder<string, ImmutableArray<int>>(StringComparer.Ordinal);
+        for (var i = 0; i < machines.Length; i++) { Add(ids, machines[i], i); }
+        return ids.ToImmutable();
+    }
+
+    static ImmutableDictionary<string, ImmutableArray<int>> Update(FleetMachineIndex previous, ImmutableArray<FleetMachine> machines)
+    {
+        var ids = previous.ids;
+        ImmutableDictionary<string, ImmutableArray<int>>.Builder? changed = null;
         for (var i = 0; i < machines.Length; i++)
         {
-            foreach (var id in FleetSessionIndex.Get(machines[i].Sessions).LiveIds) { Add(id, i); }
+            var before = previous.machines[i].Sessions;
+            if (ReferenceEquals(before, machines[i].Sessions)) { continue; }
+            changed ??= ids.ToBuilder();
+            foreach (var id in FleetSessionIndex.Get(before).LiveIds)
+            {
+                if (!changed.TryGetValue(id, out var matches)) { continue; }
+                matches = matches.Remove(i);
+                if (matches.IsEmpty) { changed.Remove(id); } else { changed[id] = matches; }
+            }
+            Add(changed, machines[i], i);
         }
-        return ids;
+        return changed?.ToImmutable() ?? ids;
+    }
 
-        void Add(string id, int machine)
+    static void Add(ImmutableDictionary<string, ImmutableArray<int>>.Builder ids, FleetMachine machine, int index)
+    {
+        foreach (var id in FleetSessionIndex.Get(machine.Sessions).LiveIds)
         {
-            if (!ids.TryGetValue(id, out var matches)) { ids[id] = matches = []; }
-            matches.Add(machine);
+            var matches = ids.TryGetValue(id, out var found) ? found : [];
+            if (matches.Contains(index)) { continue; }
+            var at = 0;
+            while (at < matches.Length && matches[at] < index) { at++; }
+            ids[id] = matches.Insert(at, index);
         }
     }
 

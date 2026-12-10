@@ -21,6 +21,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     static readonly JsonSerializerOptions RegistryJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     readonly ConcurrentDictionary<string, ConcurrentDictionary<string, Connection>> accounts = new();
     readonly SessionRegistry registry = new(options.Roster.Time);
+    internal SessionRegistry Registry => registry;
     readonly ConcurrentDictionary<string, TokenBucket> registryReads = new();
     readonly LogSampler socketLog = new(log, options.LogLinesPerMinute, options.LogTime);
     long presenceVersion;
@@ -33,7 +34,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             return Stream(account).Capture((_, _) =>
             {
-                var records = registry.Read(account);
+                // A rehydrated row no host has confirmed yet is not a current count.
+                var records = registry.Read(account).Select(r => registry.IsStale(account, r.Machine) ? r with { Fresh = false } : r).ToList();
                 var now = options.Roster.Time.GetUtcNow();
                 return (PublicFleetStats.Reduce(records, now), now);
             });
@@ -90,12 +92,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Container Apps) while new devices land on the new one, and neither half sees the other.
     public Task CloseAllAsync() => Task.WhenAll(accounts.Values.SelectMany(a => a.Values).Select(c => c.CloseAsync(CloseCodes.Restarting, "restarting")));
 
-    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame)
+    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame, bool registryStaleAware = false)
     {
         public string? Start => start;
         public bool ReleaseHint => releaseHint;
         // The largest registry frame this device said it takes in hello (RosterFields.ReaderFrameMax).
         public int RegistryFrameMax => registryFrameMax;
+        public bool RegistryStaleAware => registryStaleAware;
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
@@ -265,7 +268,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
@@ -331,7 +334,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello));
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, CancellationToken aborted)
@@ -525,8 +528,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 else if (!m.TryGetProperty("record", out var rec)) { error = "bad-record"; }
                 else
                 {
-                    error = registry.Put(account, conn.DeviceId, rec);
-                    if (error is null) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }); }
+                    error = registry.Put(account, conn.DeviceId, rec, out var committed);
+                    // No registry-changed frame carries a whole page set yet (cut 4): subscribers are refused, never shown one page.
+                    if (committed > 0) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }, paged: committed > 1); }
                 }
             }
             // Only the outcome is logged, never the record.
@@ -548,17 +552,37 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             watermark = Stream(account).Capture((generation, revision) =>
             {
+                var withheld = new HashSet<string>();
                 foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
                 {
                     var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
-                    var online = host is not null && fresh;
+                    // Legacy readers ignore stale: never give them an unconfirmed record to promote through presence.
+                    var stale = registry.IsStale(account, machine);
+                    if (stale && !conn.RegistryStaleAware && !withheld.Add(machine)) { continue; }
+                    var online = fresh && (stale ? conn.RegistryStaleAware : host is not null);
                     parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
+                    if (stale && online) { parts[^1]["stale"] = true; }
                 }
                 known = (roster.Known(account, _ => false) ?? [])
                     .Select(k => (object)new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) }).ToArray();
                 return (generation, revision);
             });
         }
+        var frames = RegistryFrames(parts, watermark, conn.RegistryFrameMax);
+        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
+        // Page sets fall under it too until readers can assemble them (cut 4): one machine, one frame.
+        if (frames is null)
+        {
+            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
+            return;
+        }
+        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
+        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+    }
+
+    static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax)
+    {
+        if (parts.DistinctBy(p => p["machine"]).Count() != parts.Count) { return null; }
         var frames = new List<byte[]>(parts.Count);
         for (var p = 0; p < parts.Count; p++)
         {
@@ -568,34 +592,30 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             parts[p]["revision"] = watermark.Revision;
             frames.Add(JsonSerializer.SerializeToUtf8Bytes(parts[p], RegistryJson));
         }
-        // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
-        if (frames.Any(f => f.Length > conn.RegistryFrameMax))
-        {
-            await conn.SendJsonAsync(new { t = "registry", id, error = RegistryStreamProtocol.UpdateNeeded });
-            return;
-        }
-        foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
-        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+        return frames.Any(f => f.Length > frameMax) ? null : frames;
     }
 
     // registry-changed to the account's subscribed sockets. Callers hold the account's RegistryGate, so the
     // order frames are queued is the order the registry changed; nothing here waits on a socket.
-    void NotifyRegistry(string account, object frame)
+    void NotifyRegistry(string account, object frame, bool paged = false)
     {
         var bytes = Stream(account).Changed(frame, RegistryJson);
         if (!accounts.TryGetValue(account, out var devices)) { return; }
         foreach (var c in devices.Values)
         {
             if (!c.RegistrySubscribed || c.RegistryRefused) { continue; }
-            if (bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
+            if (!paged && bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
             else { c.RefuseRegistry(); }
         }
     }
 
     // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
-    // offered the stream while any held record could need a frame past what it takes.
-    bool RegistryFitsReader(Connection conn) => conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
-        || registry.Read(conn.Account.Id).All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve);
+    // offered the stream while any visible record could need a frame past what it takes, or while any
+    // visible machine holds a multi-page set. Withheld recovery rows are small offline/null projections.
+    bool RegistryFitsReader(Connection conn) => registry.Read(conn.Account.Id)
+        .Where(r => conn.RegistryStaleAware || !registry.IsStale(conn.Account.Id, r.Machine)).ToList() is var held && held.DistinctBy(r => r.Machine).Count() == held.Count
+        && (conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
+            || held.All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve));
 
     // One gate per account, so one account's puts never wait on another's.
     readonly ConcurrentDictionary<string, RegistryStream> registryStreams = new();
@@ -647,7 +667,15 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             lock (devices)
             {
                 error = roster.Forget(conn.Account.Id, machine, devices.ContainsKey);
-                if (error is null) { lock (RegistryGate(conn.Account.Id)) { NotifyRegistry(conn.Account.Id, new { t = "registry-changed", machine = machine!.ToLowerInvariant(), removed = true }); } }
+                if (error is null)
+                {
+                    lock (RegistryGate(conn.Account.Id))
+                    {
+                        // A rehydrated row has no socket to drop it; forgetting the machine does.
+                        registry.Drop(conn.Account.Id, machine!.ToLowerInvariant());
+                        NotifyRegistry(conn.Account.Id, new { t = "registry-changed", machine = machine!.ToLowerInvariant(), removed = true });
+                    }
+                }
             }
         }
         log.LogInformation("forget {Conn} {Kind}: {Outcome}", conn.Tag, conn.Kind, error ?? "ok");

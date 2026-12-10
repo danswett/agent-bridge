@@ -1,5 +1,6 @@
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.App.Core;
 
@@ -15,7 +16,14 @@ public sealed class MachineUpdateViewModel : Observable
     readonly Machine machine;
     readonly TimeProvider time;
     bool busy;
+    bool nowInFlight;
+    bool nowStarted;
+    string? nowRequest;
+    bool requestNote;
     string? note;
+    UpdateState? replyState;
+    UpdateState? replyOf;
+    long replyConnection;
 
     public MachineUpdateViewModel(Machine machine, TimeProvider time)
     {
@@ -25,7 +33,8 @@ public sealed class MachineUpdateViewModel : Observable
 
     public string Key => machine.Key;
     public string Name => machine.Name;
-    UpdateState? State => machine.Host.Update;
+    bool ReplyCurrent => replyConnection == machine.Host.ConnectionNumber && ReferenceEquals(replyOf, machine.Host.Update);
+    UpdateState? State => replyState is not null && ReplyCurrent ? replyState : machine.Host.Update;
 
     // The host's own line for an update held back for a question waiting (AutoUpdater.QuestionLine).
     const string QuestionLinePrefix = "Update ready \u00b7 ";
@@ -47,7 +56,7 @@ public sealed class MachineUpdateViewModel : Observable
                 UpdatePhase.Checking => "Checking for updates\u2026",
                 UpdatePhase.Downloading => $"Downloading {s.Available ?? "the update"}{(s.Progress is { } p ? $" ({p}%)" : "")}\u2026",
                 UpdatePhase.Installing => $"Installing {s.Available ?? "the update"}: its app and host restart\u2026",
-                UpdatePhase.Waiting => $"{s.Available ?? "The update"} installs when it can: {s.Waiting ?? "a session is busy"}.",
+                UpdatePhase.Waiting => $"Update ready \u00b7 {s.Available ?? "the update"} \u00b7 {Line(s.Waiting ?? "a session is busy")}",
                 _ when s.Available is { } next => $"{next} is available (running {s.Current}).",
                 // No check has finished there yet (automatic updates off, or the first one failed):
                 // nothing newer found is not the same as nothing newer.
@@ -71,16 +80,29 @@ public sealed class MachineUpdateViewModel : Observable
         _ => $"The update failed: {Words.Sentence(l.Reason ?? "no reason given")}",
     };
     public bool HasLast => LastText is not null;
+    public string? LastAnnouncement => State?.Last is { } last && machine.NowPresses.Contains(last.Request)
+        && (!nowStarted || last.Request == nowRequest) ? LastText : null;
 
-    // What a press came to, when the machine refused it or could not be reached.
-    public string? Note => note;
-    public bool HasNote => note is not null;
+    // What the last press came to.
+    string? CannotUpdateNow => State is { Available: not null, CanUpdateNow: false, RequestNow: false } s
+        ? s.UpdateNowWhy == UpdateNowWhy.OldApp ? "Update now needs a newer app there."
+            : UpdateNowWords.Reason(s.UpdateNowWhy, s.UpdateNowAt) ?? "Update now isn't available on this machine." : null;
+    public string? Note => requestNote && !ReplyCurrent ? CannotUpdateNow : note ?? CannotUpdateNow;
+    public bool HasNote => Note is not null;
+    public string StatusAnnouncement => State switch
+    {
+        { Phase: UpdatePhase.Downloading } s => s.Progress >= 100 ? $"{Name}: Download finished." : $"{Name}: Downloading {s.Available ?? "the update"}.",
+        { Phase: UpdatePhase.Installing } => $"{Name}: {UpdateNowWords.Restarting}",
+        _ => "",
+    };
 
     bool Settled => State is { Installer: true, Phase: UpdatePhase.Idle };
     public bool CanCheck => !busy && Settled;
     public bool CanInstall => !busy && Settled && State?.Available is not null;
     public string InstallName => $"Install {State?.Available ?? "the update"} on {Name}";
     public string CheckName => $"Check {Name} for updates";
+    public string UpdateNowName => $"Update {State?.Available ?? "the update"} now on {Name}";
+    public Func<MachineUpdateNowChoice, string, SignedCommand?>? SignNow { get; init; }
 
     MachineUpdateNowPrompt? nowPrompt;
     UpdateState? nowState;
@@ -91,10 +113,11 @@ public sealed class MachineUpdateViewModel : Observable
     // next PrepareNow whatever it is, and withdrawn by CancelNow.
     (MachineUpdateNowChoice Choice, long Connection)? nowTaken;
     bool retired;
-    public bool CanUpdateNow => !retired && !busy && !machine.IsLocal && !machine.Offline
+    public bool CanUpdateNow => !nowInFlight && NowAvailable;
+    bool NowAvailable => !retired && !busy && !machine.IsLocal && !machine.Offline
         && machine.Host.State == LinkState.Connected && machine.Host.Can(UpdateProtocol.Capability)
         && State is { CanUpdateNow: true, Available: not null };
-    bool NowCurrent => CanUpdateNow && ReferenceEquals(State, nowState) && machine.Host.ConnectionNumber == nowConnection
+    bool NowCurrent => NowAvailable && ReferenceEquals(State, nowState) && machine.Host.ConnectionNumber == nowConnection
         && machine.Host.Sessions.Snapshots == nowSnapshot && machine.Current == nowWasCurrent;
 
     // Preparation only: the UI/send slice consumes a choice, never sends from this model. again: the
@@ -105,7 +128,7 @@ public sealed class MachineUpdateViewModel : Observable
         Close();
         var taken = nowTaken;
         nowTaken = null;
-        if (!CanUpdateNow) { return null; }
+        if (!NowAvailable) { return null; }
         var confirm = again is { Outcome: UpdateAck.Confirm };
         var policy = again is { Outcome: UpdateAck.Refused, Code: UpdateCode.PolicyUnreadable };
         var ours = taken is { } t && ReferenceEquals(t.Choice, of) && t.Choice.Release == State?.Available
@@ -155,25 +178,89 @@ public sealed class MachineUpdateViewModel : Observable
     public void Check() => _ = AskAsync(UpdateProtocol.Check);
     public void Install() => _ = AskAsync(UpdateProtocol.Install);
 
-    // The machine's answer: Accepted, its app takes it from there; or why not.
-    public async Task AskAsync(string op)
+    public async Task InstallNowAsync(Func<MachineUpdateNowPrompt, Task<bool>> confirm)
     {
-        if (busy) { return; }
+        if (busy || nowInFlight) { return; }
+        nowInFlight = true;
+        (nowStarted, nowRequest) = (true, null);
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(55), time);
+        requestNote = false;
+        note = null;
+        try
+        {
+            var prompt = PrepareNow();
+            Changed();
+            while (prompt is not null)
+            {
+                if (prompt.Sheet is not null && !await confirm(prompt).WaitAsync(TimeSpan.FromSeconds(40), time, budget.Token))
+                {
+                    if (prompt.Cancelled) { note = UpdateNowWords.NotSent; }
+                    return;
+                }
+                budget.Token.ThrowIfCancellationRequested();
+                var request = Guid.NewGuid().ToString();
+                if (TakeNow(prompt, confirmed: true) is not { } choice
+                    || SignNow?.Invoke(choice, request) is not { } signed)
+                { note = UpdateNowWords.NotSent; return; }
+                nowRequest = request;
+                var result = await SendAsync(UpdateProtocol.Install, new UpdateCommand { Now = signed }, budget.Token);
+                if (result is not { Outcome: UpdateAck.Confirm }) { return; }
+                prompt = PrepareNow(result, choice);
+            }
+            note = CannotUpdateNow ?? UpdateNowWords.NotSent;
+        }
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException or InvalidOperationException
+            or System.Runtime.InteropServices.COMException)
+        {
+            note = $"{Name} did not take it: {Words.Sentence(e.Message)}";
+        }
+        finally { nowInFlight = false; CancelNow(); Changed(); }
+    }
+
+    // The machine's answer: Accepted, its app takes it from there; or why not.
+    public Task AskAsync(string op) => SendAsync(op, new UpdateCommand(Guid.NewGuid().ToString()));
+
+    async Task<UpdateCommandResult?> SendAsync(string op, UpdateCommand command, CancellationToken ct = default)
+    {
+        if (busy) { return null; }
         busy = true;
+        requestNote = false;
         note = null;
         Changed();
         try
         {
-            var result = await machine.Host.ReadAsync<UpdateCommandResult>(op, new UpdateCommand(Guid.NewGuid().ToString()), TimeSpan.FromSeconds(15));
-            note = result.Outcome == UpdateAck.Accepted ? null : Line(result.Reason ?? "it refused");
+            var before = machine.Host.Update;
+            var connection = machine.Host.ConnectionNumber;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15), time);
+            using var dispatch = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+            var result = await machine.Host.ReadAsync<UpdateCommandResult>(op, command, TimeSpan.FromSeconds(15), dispatch.Token).WaitAsync(dispatch.Token);
+            if (result.Outcome == UpdateAck.Confirm && (retired || connection != machine.Host.ConnectionNumber || !ReferenceEquals(before, machine.Host.Update)))
+            { note = UpdateNowWords.NotSent; return null; }
+            // A later event or reconnect always outranks the state returned by this press.
+            if (result.Outcome == UpdateAck.Accepted && (result.State is not null || command.Now is not null)
+                && connection == machine.Host.ConnectionNumber && ReferenceEquals(before, machine.Host.Update))
+            {
+                replyState = result.State;
+                replyOf = before;
+                replyConnection = connection;
+            }
+            requestNote = result.Outcome == UpdateAck.Accepted && command.Now is not null && result.State is null or { Phase: UpdatePhase.Idle };
+            note = result.Outcome == UpdateAck.Accepted ? requestNote ? "Update requested." : null
+                : command.Now is not null ? result.Outcome == UpdateAck.Confirm ? null : UpdateNowWords.NotUpdated(result.Code, result.RetryAt ?? State?.UpdateNowAt)
+                : Line(string.IsNullOrWhiteSpace(result.Reason) ? "it refused" : result.Reason);
+            return result;
         }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException or InvalidOperationException
-            or System.Text.Json.JsonException or ObjectDisposedException)
+            or System.Text.Json.JsonException or ObjectDisposedException or MessageTooLargeException
+            or System.Net.WebSockets.WebSocketException or System.Net.Sockets.SocketException)
         {
-            note = $"{Name} did not take it: {Words.Sentence(e.Message)}";
+            note = command.Now is not null && e is (IOException or TimeoutException or OperationCanceledException or System.Text.Json.JsonException or ObjectDisposedException
+                or System.Net.WebSockets.WebSocketException or System.Net.Sockets.SocketException)
+                ? "Update not confirmed: the request may have reached the machine. Check its status before trying again."
+                : $"{Name} did not take it: {Words.Sentence(e.Message)}";
+            return null;
         }
-        busy = false;
-        Changed();
+        finally { busy = false; Changed(); }
     }
 
     // A line of its own, which a host's reason (written to follow a colon) starts.
@@ -190,7 +277,9 @@ public sealed class MachineUpdateViewModel : Observable
         Raise(nameof(CanUpdateNow));
         Raise(nameof(Name));
         Raise(nameof(StatusText));
+        Raise(nameof(StatusAnnouncement));
         Raise(nameof(LastText));
+        Raise(nameof(LastAnnouncement));
         Raise(nameof(HasLast));
         Raise(nameof(Note));
         Raise(nameof(HasNote));
@@ -198,6 +287,7 @@ public sealed class MachineUpdateViewModel : Observable
         Raise(nameof(CanInstall));
         Raise(nameof(InstallName));
         Raise(nameof(CheckName));
+        Raise(nameof(UpdateNowName));
     }
 }
 
