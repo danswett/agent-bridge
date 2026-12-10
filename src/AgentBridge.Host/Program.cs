@@ -548,6 +548,8 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Started at logon there is no console; the app shows the end of this file.
     HostLog.OpenFile(Path.Combine(folder, "logs", "host.log"));
+    var pathHealth = PathHealth.Capture();
+    if (pathHealth.Warning is { } pathWarning) { Log(pathWarning); }
     using var stop = new CancellationTokenSource();
     void CancelStarting(object? sender, ConsoleCancelEventArgs e) { e.Cancel = true; stop.Cancel(); }
     Console.CancelKeyPress += CancelStarting;
@@ -558,7 +560,7 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             Log(problem);
             if (handover.StoppedFromTheApp(folder)) { stop.Cancel(); }
-        }, stop.Token);
+        }, stop.Token, pathHealth.Warning ?? pathHealth.Summary);
     }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
     catch (EndpointInUseException e) { Log(e.Message); return 3; }
@@ -754,6 +756,9 @@ async Task<int> ServeAsync(HostHandover handover)
     // No reply into a session whose launch here has not seen its window ready (a restore at folder
     // trust above all): Enter would answer the question (#780).
     if (replies is ReplyService typist) { typist.LaunchHeld = launcher.HeldForReply; typist.Stopping = stop.Token; }
+    var ownerReplies = laneComposition is null ? null : new OwnerReplyQueue(laneComposition, source, replies,
+        OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => identity.Account?.AccountId,
+        proof => proof.Current(trustedPeers, identity.Account?.AccountId), ServeReadOnly, launcher.HeldForReply, Log);
     // Nor /exit, whose Enter would answer it the same way: such a session is terminated untyped (#855).
     if (stops is StopService stopper) { stopper.LaunchHeld = launcher.HeldForReply; }
     // A Copilot session whose host stopped taking messages (#687) is ended and resumed when that
@@ -870,7 +875,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => source.Held,
         () => settings.ReadOnly ? (settingsProblem is null ? DiagnosticsReadOnly.ConfigReadOnly : DiagnosticsReadOnly.ConfigProblem, null)
             : RemoteDiagnostics.AgentHaBridge(g5),
-        log: Log);
+        log: Log, pathState: pathHealth.State);
     var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
     var hostRoster = new HostRosterReader(HostRosterPinWriter.PinPath(identity.Folder), HostRoster.Now);
     RelayClient? pinRelay = null;
@@ -901,6 +906,8 @@ async Task<int> ServeAsync(HostHandover handover)
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        OwnerReplies = ownerReplies,
+        OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),
         Drivers = drivers,
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,
@@ -1063,6 +1070,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ReadOnly = () => ReadOnlyReason() ?? agentHaCached(),
         ReadOnlyNow = ServeReadOnly,
         Disk = new ProfileDisk(serveFolder!, log: Log).StatusLine,
+        PathWarning = () => PathHealth.Capture().Warning,
         Agents = agentReadiness,
         AgentSetup = agentSetup,
         AgentInstall = agentInstall,
@@ -1132,7 +1140,8 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         // Gated like AgentLiteSender: ILiteMode.On (the agentMessaging.remote setting and any lite kill) before and after signing, and the source host audits its own refusals.
         remoteLaunch = new AgentBridge.Host.Lite.FleetRemoteLaunchSender(liteLink, grantCredentials, liteKill,
-            AgentBridge.Host.Lite.AgentLiteSender.HostSigner(identity.Folder, liteKill), audit: agentAudit);
+            AgentBridge.Host.Lite.AgentLiteSender.HostSigner(identity.Folder, liteKill), audit: agentAudit)
+            { AvailabilityRoster = liteFleetRoster };
         var (grantRequests, grantRequestsProblem) = homeAssistant is { } ha ? (ha.LaunchRequests, ha.LaunchRequestsProblem)
             : AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(identity.Folder, TimeProvider.System);
         grantPipe = new AgentPipeLaunch(identity.Folder, grantCredentials, service, agentAudit, grantRequests, grantRequestsProblem,
@@ -1165,8 +1174,6 @@ async Task<int> ServeAsync(HostHandover handover)
         FleetRemoteLaunch.Wire(service, grantPipe, new AgentBridge.Host.Fleet.Grants.GrantStore(identity.Folder, identity.Key, new(identity.Folder), new([], [], [], [], [], [], [], [])), liteKill);
         if (homeAssistant is not null && !ReferenceEquals(grantPipe.Requests, homeAssistant.LaunchRequests))
         { throw new InvalidOperationException("HA and grant launches must share one request-store writer."); }
-        launcher.RequestRegistered += (id, session) => grantPipe.Registered(id, session);
-        launcher.RequestFailed += id => grantPipe.Failed(id);
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,

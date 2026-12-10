@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using AgentBridge.Transport;
 
@@ -49,7 +51,7 @@ public sealed partial class RelayFleetRoster
         {
             var connection = Volatile.Read(ref relay);
             var registry = connection?.RegistrySnapshot;
-            if (connection is null || registry is null) { InvalidatePublication(); return; }
+            if (connection is null || registry is null) { reduced.Clear(); InvalidatePublication(); return; }
             try
             {
                 var presence = connection.Snapshot;
@@ -61,10 +63,25 @@ public sealed partial class RelayFleetRoster
                 if (published is { } prior && !ReferenceEquals(prior.Presence, presence))
                 { removed.ExceptWith(presence.Presence.Where(p => p.Kind == "host").Select(p => p.Id)); }
                 previousRegistry = registry;
-                var machines = Read(Reconcile(registry, presence, removed), enforceFreshness: true).ToImmutableArray();
+                var members = Members();
+                var next = new Dictionary<string, Reduced>(StringComparer.Ordinal);
+                var parsed = new List<FleetMachine>();
+                foreach (var input in Reconcile(registry, presence, removed))
+                {
+                    // Checked before the record is read, as Parse does.
+                    if (members?.Contains(input.Id) == false) { continue; }
+                    if (input.Source is not { } source) { parsed.AddRange(Parse([input.Frame()], healthSource: healthRoster)); continue; }
+                    var last = reduced.GetValueOrDefault(input.Id);
+                    var memo = last is { } r && r.Name == input.Name && r.Live == input.Live && r.LastSeen == input.LastSeen
+                        && SameBytes(r.Source, source) ? r : Reduce(input, source, last);
+                    next[input.Id] = memo;
+                    parsed.Add(memo.Machine);
+                }
+                var machines = Settle(parsed, enforceFreshness: true).ToImmutableArray();
+                reduced = next;
                 var seen = cache.ToImmutableDictionary(p => p.Key, p => p.Value.Seen, StringComparer.Ordinal);
                 publicationError = null;
-                Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines), seen, Volatile.Read(ref invalidationEpoch)));
+                Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines, published?.Index), seen, Volatile.Read(ref invalidationEpoch)));
                 Retain(connection.AccountId, registry, machines, seen);
             }
             catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException or ArgumentException)
@@ -75,8 +92,54 @@ public sealed partial class RelayFleetRoster
         }
     }
 
+    // One machine's reconciled frame. A registry row keeps its Source frame so an unchanged row can reuse its parse.
+    internal sealed record ReconciledFrame(string Id, string? Name, bool Live, DateTimeOffset? LastSeen, JsonElement? Source, JsonElement? Record)
+    {
+        public JsonElement Frame() => Source is null
+            ? JsonSerializer.SerializeToElement(Live ? new { machine = Id, name = Name, online = true } : (object)new { machine = Id, name = Name, online = false, lastSeen = LastSeen })
+            : JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, record = Record });
+
+        // Frame() without its record, so a registry row is read in place instead of reserialized.
+        public JsonElement Header() => JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen });
+    }
+
+    // #6440: the last parse of each registry row, reused while its frame bytes and presence fields are unchanged,
+    // so a single-row update parses only that row. Within a changed row, a session whose bytes match the same
+    // index of the last parse keeps its FleetSession (ReadSession is pure). Rows are held from the registry
+    // cache's own merged rows, which are never disposed; retained session fields own session-sized documents.
+    // Membership is checked before the memo, so a roster change needs no reset. Guarded by the cache lock.
+    sealed record Reduced(JsonElement Source, string? Name, bool Live, DateTimeOffset? LastSeen, FleetMachine Machine, JsonElement[] Rows);
+    Dictionary<string, Reduced> reduced = new(StringComparer.Ordinal);
+
+    Reduced Reduce(ReconciledFrame input, JsonElement source, Reduced? prior)
+    {
+        var rec = input.Record;
+        var rows = rec is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("sessions", out var list)
+            && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().ToArray() : [];
+        // Clone() on the registry's non-disposable elements would retain the entire historical machine frame.
+        var machine = ReadMachine(input.Id, input.Header(), rec, null, healthRoster,
+            (i, s) => prior is not null && i < prior.Rows.Length && SameBytes(prior.Rows[i], s)
+                ? prior.Machine.Sessions[i] : ReadSession(JsonSerializer.SerializeToElement(s)));
+        // An unchanged list keeps its instance, so its cached session index is reused too.
+        if (prior is not null && machine.Sessions.Count == prior.Machine.Sessions.Count
+            && machine.Sessions.Zip(prior.Machine.Sessions).All(p => ReferenceEquals(p.First, p.Second)))
+        { machine = machine with { Sessions = prior.Machine.Sessions }; }
+        return new(source, input.Name, input.Live, input.LastSeen, machine, rows);
+    }
+
+    static bool SameBytes(JsonElement a, JsonElement b)
+    {
+        try
+        {
+            var x = JsonMarshal.GetRawUtf8Value(a);
+            var y = JsonMarshal.GetRawUtf8Value(b);
+            return x.Length == y.Length && (Unsafe.AreSame(ref MemoryMarshal.GetReference(x), ref MemoryMarshal.GetReference(y)) || x.SequenceEqual(y));
+        }
+        catch (ObjectDisposedException) { return false; }
+    }
+
     // Presence also updates machines that have never published a registry record.
-    internal static IEnumerable<JsonElement> Reconcile(RelayRegistrySnapshot registry, PresenceSnapshot presence, IReadOnlySet<string> removed)
+    internal static IEnumerable<ReconciledFrame> Reconcile(RelayRegistrySnapshot registry, PresenceSnapshot presence, IReadOnlySet<string> removed)
     {
         var online = presence.Presence.Where(p => p.Kind == "host").ToDictionary(p => p.Id, StringComparer.Ordinal);
         var known = presence.Known?.Where(p => p.Kind == "host").ToDictionary(p => p.Id, StringComparer.Ordinal);
@@ -91,20 +154,17 @@ public sealed partial class RelayFleetRoster
             KnownMachine? offline = null;
             known?.TryGetValue(id, out offline);
             var live = host is not null && (!hasRecord || frame.GetProperty("online").GetBoolean());
-            yield return JsonSerializer.SerializeToElement(new
-            {
-                machine = id, name = host?.Name ?? offline?.Name ?? Text(frame, "name"), online = live,
-                lastSeen = offline?.LastSeen ?? (frame.TryGetProperty("lastSeen", out var seen) && seen.ValueKind == JsonValueKind.String ? seen.GetDateTimeOffset() : (DateTimeOffset?)null),
-                record = live && hasRecord ? record : (JsonElement?)null,
-            });
+            yield return new(id, host?.Name ?? offline?.Name ?? Text(frame, "name"), live,
+                offline?.LastSeen ?? (frame.TryGetProperty("lastSeen", out var seen) && seen.ValueKind == JsonValueKind.String ? seen.GetDateTimeOffset() : null),
+                frame, live && hasRecord ? record : null);
         }
         foreach (var host in online.Values.Where(p => !listed.Contains(p.Id) && !removed.Contains(p.Id)))
         {
-            yield return JsonSerializer.SerializeToElement(new { machine = host.Id, name = host.Name, online = true });
+            yield return new(host.Id, host.Name, true, null, null, null);
         }
         foreach (var host in known?.Values.Where(p => !listed.Contains(p.Id) && !online.ContainsKey(p.Id) && !removed.Contains(p.Id)) ?? [])
         {
-            yield return JsonSerializer.SerializeToElement(new { machine = host.Id, name = host.Name, online = false, lastSeen = host.LastSeen });
+            yield return new(host.Id, host.Name, false, host.LastSeen, null, null);
         }
     }
 

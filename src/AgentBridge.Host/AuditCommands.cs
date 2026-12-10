@@ -60,6 +60,8 @@ public static class AuditCommands
             var anchored = AgentAuditLog.HasHeads(folder);
             using var auditLock = !alreadyLocked && (anchored || File.Exists(folder + ".lock")) ? AgentAuditLog.Lock(folder, read: true, timing: lockTiming) : null;
             anchored = AgentAuditLog.HasHeads(folder);
+            if (File.Exists(Path.Combine(folder, "compaction.pending")))
+            { error.WriteLine("audit: compaction is pending; report incomplete."); return 1; }
             foreach (var launch in anchored ? new[] { false, true } : Array.Empty<bool>())
             {
                 var status = AgentAuditLog.Continuity(Path.Combine(profileRoot, profile), launch, error.WriteLine);
