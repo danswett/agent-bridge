@@ -1190,7 +1190,7 @@ public sealed class AutoUpdater
                 // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
                 if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
-                var changed = relayChanged;
+                var (changed, copy) = (relayChanged, updater.DiscoveredAt);
                 polledAt = now;
                 try
                 {
@@ -1206,6 +1206,7 @@ public sealed class AutoUpdater
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);
                     }
+                    relayChanged |= updater.Source == from && updater.DiscoveredAt is { } adopted && adopted != copy;
                     (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, e.Message, from);
                     throw;
                 }

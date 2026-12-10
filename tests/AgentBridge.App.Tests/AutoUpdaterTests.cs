@@ -2359,6 +2359,8 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [InlineData(true, false, "unchanged")]
     [InlineData(false, false, "failed")]
     [InlineData(false, false, "unavailable")]
+    [InlineData(true, false, "failed")]
+    [InlineData(true, false, "unavailable")]
     [InlineData(false, true, "changed")]
     public async Task Probes_keep_freshness_and_retry_failed_checks_without_losing_later_lists_or_crossing_sources(bool scheduled, bool moved, string next)
     {
@@ -2369,7 +2371,6 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         var checkedAt = shared.CheckedAt;
         Assert.Equal((1, 0), (updater.Checks, updater.Probes));
-
         time.Advance(AutoUpdater.PollEvery);
         var asOf = time.GetUtcNow() - TimeSpan.FromSeconds(5);
         updater.Probe = () => new(false, asOf);
@@ -2394,7 +2395,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         time.Advance(scheduled ? AutoUpdater.CheckEvery : AutoUpdater.PollEvery);
         updater.Probe = () => new(true, null);
-        updater.DiscoveredAt = time.GetUtcNow();
+        updater.Asks = () => { updater.DiscoveredAt = time.GetUtcNow(); return Task.CompletedTask; };
         updater.CheckFails = new IOException("channel feed unavailable after list adoption");
         await auto.TickAsync();
         Assert.Equal((5, scheduled ? 2 : 3), (updater.Checks, updater.Probes));
