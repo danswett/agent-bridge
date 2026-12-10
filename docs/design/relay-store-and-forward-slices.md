@@ -212,6 +212,21 @@ capsules, hosts and frames are bounded; a reconnect clears the binding and waiti
 requests. It has no production caller or advertisement. Outcome/lookup dispatch and the
 capability binding remain with X0's dependencies above.
 
+**X3 status ([5680](https://github.com/danswett/agent-bridge/issues/5680)):** issue
+5680 scopes X3 as binding a relay message target to its trusted roster key, not the
+backlog fields in the X3 row above; those fields stay open there. An inert,
+optional key binding has landed in `RelayMessageTargetResolver`: with a key store and
+trusted roster, a `message-put` must pin a positive `keyVersion`, and the single
+resolved host must hold a key record that the current trusted roster verifies at that
+version. After a roster change rotates the host's hostSign, the old record refuses as
+`key-unavailable`, and once the host re-signs at a new version the old pin refuses as
+`key-changed`. An unpublished or unapproved record also refuses as `key-unavailable`,
+and an unreadable or late roster is `unavailable`. An accepted request's identical
+retry still returns its receipt, so it is never resealed. The key store still refuses
+to publish over a record the current roster cannot verify, so a hostSign rotation
+needs that record replaced. `RosterFields.cs`, the production roster adapter and the
+caller are unchanged.
+
 ## OPEN decisions and completion gates
 
 **O1 - Proof and eligibility:** lead must bind durable authenticated ordinary-message

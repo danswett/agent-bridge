@@ -49,6 +49,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
     readonly ConcurrentDictionary<string, byte> unowned = new(StringComparer.Ordinal); // #6191: its recovery Enter given up for good
+    readonly ConcurrentDictionary<string, string> narrow = new(StringComparer.Ordinal); // #6412: the last too-wide pointer logged
     internal void Relinquish(string ring) => unowned[ring] = 0;
 
     // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
@@ -82,10 +83,17 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
-            if (!composer.CanType(target.Session, text)) { return "not-current"; }
+            if (!composer.CanType(target.Session, text))
+            {
+                // #6412: a pointer wider than the composer's one row is named and logged (once per pointer), not a silent not-current.
+                if (composer.Fits(target.Session, text) != false) { return "not-current"; }
+                if (!(narrow.TryGetValue(target.Session, out var logged) && logged == text)) { narrow[target.Session] = text; log($"doorbell refused: reason=width length={text.Length}"); }
+                return "doorbell-width";
+            }
             if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
                 position, target.Pid, target.StartedAt, default)).Id;
+            narrow.TryRemove(target.Session, out _);
             // Keys in flight, kept per ring so an older ring's late finish cannot end them: lane-clear waits for them.
             lastKey[id] = DateTimeOffset.MaxValue;
         }
@@ -102,12 +110,15 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     // #5968: a pending ring whose Enter this process never confirmed (refused, thrown, or recovered after a restart) stays parked
     // and observed until it settles or retires. So does a Submitted ring the CLI never took: the composer's word is not proof,
     // so one still unsighted SubmitProof after its last key parks too. Null while its own keys are in flight or inside that window.
-    internal string? ParkedRing(string session)
+    // Since is when it parked, whenever it is first read: a Submitted ring at its window's close, an unconfirmed one at its last
+    // key, and one recovered after a restart (no key in this process) at its record.
+    internal (string Id, DateTimeOffset Since)? ParkedRing(string session)
     {
         lock (store.SessionLock(session))
         {
-            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && lastKey.GetValueOrDefault(ring.Id) is var key &&
-                key != DateTimeOffset.MaxValue && (!submitted.ContainsKey(ring.Id) || time.GetUtcNow() - key >= SubmitProof) ? ring.Id : null;
+            if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring || lastKey.GetValueOrDefault(ring.Id) is var key && key == DateTimeOffset.MaxValue) { return null; }
+            if (!submitted.ContainsKey(ring.Id)) { return (ring.Id, key > ring.At ? key : ring.At); }
+            return time.GetUtcNow() - key >= SubmitProof ? (ring.Id, key + SubmitProof) : null;
         }
     }
 
