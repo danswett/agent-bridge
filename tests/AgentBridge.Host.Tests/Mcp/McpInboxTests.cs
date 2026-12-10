@@ -110,6 +110,9 @@ public sealed class McpInboxTests
         Assert.Equal(framed, await Read());
         Assert.Equal("No unread messages.\n\nend page=p1 through=m1 more=false\n", await Read());
         Assert.Equal(["inbox.read", "inbox.commit", "inbox.read", "inbox.commit"], conn.Calls.Select(c => c.Op));
+        conn.Answer = op => op == "inbox.commit" ? new JsonObject { ["page"] = "p1" } : new JsonObject { ["text"] = framed, ["page"] = "p1" };
+        await Read();
+        Assert.DoesNotContain("SECRET-BODY", string.Concat(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Select(File.ReadAllText)));
     }
 
     // A page fetched before the log is held could be shown after another reader's later page, so the second read fetches nothing.
@@ -138,15 +141,12 @@ public sealed class McpInboxTests
     {
         var (folder, conn, output) = (Directory.CreateTempSubdirectory().FullName, new Conn("agent:m/s1", "inbox.read"), new MemoryStream());
         InboxIngestLog.SyncDirectory.Value = _ => throw new IOException("publication failed");
-        try
-        {
-            conn.Answer = _ => new JsonObject { ["text"] = Page.Replace("end page=", "[ab:from=user|id=m1] secret\n\nend page="), ["page"] = "p1" };
-            await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output);
-            Assert.True((bool?)JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["isError"]);
-            Assert.DoesNotContain("secret", Encoding.UTF8.GetString(output.ToArray()));
-            Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
-        }
+        conn.Answer = _ => new JsonObject { ["text"] = Page.Replace("end page=", "[ab:from=user|id=m1] secret\n\nend page="), ["page"] = "p1" };
+        try { await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output); }
         finally { InboxIngestLog.SyncDirectory.Value = null; Directory.Delete(folder, recursive: true); }
+        Assert.True((bool?)JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["isError"]);
+        Assert.DoesNotContain("secret", Encoding.UTF8.GetString(output.ToArray()));
+        Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
     }
 
     [Fact]

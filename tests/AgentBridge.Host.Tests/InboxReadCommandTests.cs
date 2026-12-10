@@ -3,7 +3,6 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Transport;
-using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #5919: the `agent-bridge-host inbox read` door over the inbox.read and inbox.commit pipe ops (docs/protocol/local-pipe.md).
@@ -34,14 +33,14 @@ public sealed class InboxReadCommandTests : IDisposable
 
     Task<int> Ingest(string folder, Func<string, object?, Task<JsonElement>> host, TextWriter output, params string[] options) =>
         InboxReadCommand.ExecuteAsync(["inbox", "read", "--session-id", Session, .. options], output, TextWriter.Null, host, folder);
+    static Func<string, object?, Task<JsonElement>> Lost(Func<string, object?, Task<JsonElement>> host) => (op, data) => op == "inbox.commit" ? throw new IOException("lost") : host(op, data);
+    string Logged() => string.Concat(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Select(File.ReadAllText));
 
     [Fact]
     public async Task Pages_served_again_before_their_commit_landed_print_each_body_once()
     {
-        var host = Host(Served(Page));
-        Func<string, object?, Task<JsonElement>> lost = (op, data) => op == "inbox.commit" ? throw new IOException("lost") : host(op, data);
         using var first = new StringWriter(); using var second = new StringWriter();
-        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, lost, first));
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, Lost(Host(Served(Page))), first));
         Assert.Equal(Page + Environment.NewLine, first.ToString());
         Assert.Equal(InboxReadCommand.Exit.Held, await Ingest(folder, Host(Served(Page.Replace("end page=", "[ab:held=1|authority=1] Unread messages the host could not verify: not shown, still unread.\n\nend page="))), second));
         Assert.DoesNotContain("SECRET-BODY", second.ToString());
@@ -66,31 +65,34 @@ public sealed class InboxReadCommandTests : IDisposable
             && text.IndexOf("[ab:section=agent]") < text.IndexOf("] SECRET-BODY"), text);
     }
 
-    [Theory, InlineData(false, false), InlineData(true, false), InlineData(true, true)]
-    public async Task Every_body_is_durably_published_before_output_and_a_failed_barrier_prints_and_commits_nothing(bool fail, bool compact)
+    // The host acks only the committed page's messages, so a confirmed commit drops just those frames and a read never reloads them.
+    [Fact]
+    public async Task A_confirmed_commit_drops_only_its_own_frames_from_the_log()
+    {
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, Host(Served(Page), Json(new { refused = "page" })), TextWriter.Null));
+        var agent = Page.IndexOf("[ab:section=agent]");
+        Assert.Equal(InboxReadCommand.Exit.Empty, await Ingest(folder, Host(Served(Page[..agent] + "end page=" + Token + " through=m1 more=true")), TextWriter.Null));
+        Assert.True(!Logged().Contains("id=x") && Logged().Contains("SECRET-BODY"), Logged());
+        using var output = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.Empty, await Ingest(folder, Host(Served(Page[agent..])), output));
+        Assert.DoesNotContain("SECRET-BODY", output + Logged());
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Every_body_is_durably_published_before_output_and_a_failed_barrier_prints_and_commits_nothing(bool fail)
     {
         var profile = Path.Combine(folder, "new", "profile");
-        if (compact)
-        {
-            using var old = new InboxIngestLog(profile, Session, new FakeTimeProvider(DateTimeOffset.UtcNow.AddDays(-8)));
-            old.Admit(Page);
-        }
         var synced = new List<string>();
         InboxIngestLog.SyncDirectory.Value = dir => { synced.Add(dir); if (fail) { throw new IOException("publication failed"); } };
-        string Logged() => string.Concat(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Select(File.ReadAllText));
         var output = new Recorder(events, onFlush: () =>
         {
-            Assert.Contains(Path.Combine(profile, "inbox-ingest"), synced);
-            Assert.Contains(profile, synced);
-            Assert.Contains(folder, synced);
+            foreach (var dir in new[] { Path.Combine(profile, "inbox-ingest"), profile, folder }) { Assert.Contains(dir, synced); }
             if (!OperatingSystem.IsWindows()) { Assert.Contains(Path.GetPathRoot(folder)!, synced); }
             Assert.Contains("SECRET-BODY", Logged());
         });
         Assert.Equal(fail ? InboxReadCommand.Exit.Unavailable : InboxReadCommand.Exit.Ok, await Ingest(profile, Host(Served(Page)), output));
         Assert.Equal(!fail, events.Contains("inbox.commit"));
-        if (!fail) { Assert.True(events.IndexOf("flushed") < events.IndexOf("inbox.commit")); }
-        if (compact) { Assert.DoesNotContain("inbox.read", events); }
-        if (fail) { Assert.Empty(output.ToString()); }
+        if (fail) { Assert.Empty(output.ToString()); } else { Assert.True(events.IndexOf("flushed") < events.IndexOf("inbox.commit")); }
     }
 
     [Fact]
@@ -106,14 +108,14 @@ public sealed class InboxReadCommandTests : IDisposable
     [Fact]
     public async Task Parts_of_a_message_already_printed_whole_are_not_printed_again()
     {
-        var host = Host(Served(Page));
-        Func<string, object?, Task<JsonElement>> lost = (op, data) => op == "inbox.commit" ? throw new IOException("lost") : host(op, data);
-        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, lost, TextWriter.Null));
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, Lost(Host(Served(Page))), TextWriter.Null));
         using var output = new StringWriter();
         var split = "[ab:section=agent]\nMessages from other agents.\n\n[ab:from=a|id=y|seq=m2|at=t|pri=normal|n=1|part=1/2] SECRET\n\n" +
             "end page=" + Token + " through=m2 more=true";
         Assert.Equal(InboxReadCommand.Exit.Empty, await Ingest(folder, Host(Served(split)), output));
         Assert.DoesNotContain("SECRET", output.ToString());
+        new InboxIngestLog(folder, Session, new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow.AddDays(8))).Dispose();
+        Assert.DoesNotContain("SECRET", Logged()); // the whole message's record outlives its committed part only until it expires
     }
 
     [Fact]
@@ -139,7 +141,7 @@ public sealed class InboxReadCommandTests : IDisposable
         Assert.Single(events, "inbox.read");
     }
 
-    // A session never read again never reopens its log, so a read of another session drops it, and any compaction temp a crash left, once idle past retention.
+    // A session never read again never reopens its log, so a read of another session drops it, and any rewrite temp a crash left, once idle past retention.
     [Fact]
     public async Task A_read_deletes_another_sessions_log_and_abandoned_temp_once_idle_past_seven_days()
     {

@@ -16,8 +16,7 @@ public interface IMcpConnection : IMcpCalls
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
 // speaks it. It lists only the tools the connection's effective capabilities name, and the acting ones only for an accepted agent principal; it sends the
 // host only the agent ops of those tools, and the host decides everything else (it classes this process by ancestry as the agent).
-// ingest: the profile folder that keeps read_inbox's ingest log (#6400); empty when the profile names none, so read_inbox is
-// unavailable; null only in tests that do not exercise it.
+// ingest: the profile folder of read_inbox's ingest log (#6400); empty when there is none, so read_inbox is unavailable; null only in tests.
 public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
@@ -99,10 +98,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             if (commit is { } c)
             {
                 commit = null;
-                // A crash before the mark shows these frames once more on the next read; it never drops one. A page whose showing
-                // could not be recorded is not committed, so the host serves it again.
+                // A crash before the mark shows these frames once more, never drops one; an unrecorded showing is not committed.
                 try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-                await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct);
+                if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
             }
         }
     }

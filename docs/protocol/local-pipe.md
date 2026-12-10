@@ -681,22 +681,15 @@ With `page` it replays that earlier page instead. Either way it commits nothing.
 **Committing.** `inbox.commit` is the ack: it marks that page's messages as `read`. Commit only after
 the page has been printed.
 
-**Ingest log (#6400).** The host serves a page again until its commit lands, so a lost commit would
-show the same bodies twice. Both reader doors (`inbox read` and the MCP `read_inbox`) therefore keep
-a consumer-side log at `<profile>\inbox-ingest\<hash of session>.log`. Before showing a page they
-durably sync `i` (ingested) records, including recovered ones, keyed by message id and part.
-File-name publication, new parent links and compaction replacements must also be durable; a failed
-barrier shows and commits nothing. After writing and
-flushing the output they write an `e` (emitted) record, then commit. A frame already emitted, or a
-part whose whole message was emitted, is left out of a page served again. A frame ingested but not
-emitted stays on its uncommitted page and is shown when the host serves that page again. If the
-emitted record cannot be written, the door does not commit, so the host serves the page again. One
-reader of a session holds the log at a time, from before it requests the page until it commits; a second
-concurrent read waits about a second, then is refused as unavailable without requesting a page. MCP
-`read_inbox` is unavailable when `AGENT_BRIDGE_PROFILE` names no profile folder. The log keeps each ingested frame, body included, in a folder private to the
-user, and drops records older than 7 days; a read also deletes another session's log, and any compaction temp a crash left, idle that long. The states stay distinct: the host's
-claim (served, not committed), the door's ingested and emitted records, and the host's `read`
-(committed). Whether the model processed a body is not proven by any of them.
+**Ingest log (#6400).** The host serves a page again until its commit lands, so a lost commit would show the same bodies twice. Both reader doors (`inbox read` and the MCP `read_inbox`) therefore keep
+a consumer-side log at `<profile>\inbox-ingest\<hash of session>.log`. Before showing a page they durably sync `i` (ingested) records, including recovered ones, keyed by message id and part; file-name
+publication and new parent links must also be durable, and a failed barrier shows and commits nothing. After writing and flushing the output they write an `e` (emitted) record, then commit.
+A frame already emitted, or a part whose whole message was emitted, is left out of a page served again. A frame ingested but not emitted stays on its uncommitted page and is shown when the host
+serves that page again. If the emitted record cannot be written, the door does not commit, so the host serves the page again. One reader of a session holds the log at a time, from before it requests
+the page until it commits; a second concurrent read waits about a second, then is refused as unavailable without requesting a page. MCP `read_inbox` is unavailable when `AGENT_BRIDGE_PROFILE` names no profile folder.
+The log, in a folder private to the user, holds bodies only while the host may serve them: a confirmed commit rewrites it without that page's frames, and records past 7 days are dropped. A read only loads
+the keys, and deletes another session's log, and any rewrite temp a crash left, idle that long. The states stay distinct: the host's claim (served, not committed), the door's ingested and emitted
+records, and the host's `read` (committed). Whether the model processed a body is not proven by any of them.
 
 **The reply.** Every reply is `{ text, page, through, more }`, or `{ page }` for a commit, or only
 `{ refused }`. A refusal reason is one of: `unavailable`, `request`, `session-mismatch`,

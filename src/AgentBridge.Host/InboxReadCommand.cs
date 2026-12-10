@@ -83,8 +83,7 @@ public static class InboxReadCommand
         try { output.Write(text); output.WriteLine(); output.Flush(); }
         catch (Exception e) when (e is IOException or ObjectDisposedException)
         { error.WriteLine("inbox read: could not print the page; it was not committed"); return Exit.PrintFailed; }
-        // A crash before the mark prints these frames once more on the next read; it never drops one. A page whose print could
-        // not be recorded is not committed, so the host serves it again.
+        // A crash before the mark prints these frames once more, never drops one; an unrecorded print is not committed.
         try { log?.MarkEmitted(keys); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { error.WriteLine("inbox read: the page was printed but could not be recorded; it was not committed"); return Exit.Uncommitted; }
@@ -94,7 +93,7 @@ public static class InboxReadCommand
         try
         {
             var ack = await request(InboxReadOps.Commit, new { session = options.Session, page });
-            if (Text(ack, "page") == page && Refusal(ack) is null) { return code; }
+            if (Text(ack, "page") == page && Refusal(ack) is null) { log?.Compact(); return code; }
         }
         catch (Exception e) when (Failure(e)) { }
         error.WriteLine("inbox read: the page was printed but its commit was not confirmed; a later read serves it again if it is still unread");

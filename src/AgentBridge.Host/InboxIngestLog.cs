@@ -17,8 +17,7 @@ internal sealed class InboxIngestLog : IDisposable
     readonly string path;
     readonly string? ancestor;
     readonly TimeProvider time;
-    readonly Dictionary<string, (long At, string Class, string Frame)> ingested = new(StringComparer.Ordinal);
-    readonly HashSet<string> emitted = new(StringComparer.Ordinal);
+    readonly HashSet<string> ingested = new(StringComparer.Ordinal), emitted = new(StringComparer.Ordinal), paged = new(StringComparer.Ordinal);
     readonly FileStream held;
 
     internal InboxIngestLog(string profile, string session, TimeProvider? time = null)
@@ -50,10 +49,7 @@ internal sealed class InboxIngestLog : IDisposable
     static FileStream Hold(string file)
     {
         for (var tries = 0; ; tries++)
-        {
-            try { return new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException) when (tries < 20) { Thread.Sleep(50); }
-        }
+        { try { return new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); } catch (IOException) when (tries < 20) { Thread.Sleep(50); } }
     }
 
     // Drop emitted frames (including parts of emitted wholes), sync ingestion, and retain the summary and end line.
@@ -71,8 +67,9 @@ internal sealed class InboxIngestLog : IDisposable
             if (!line.StartsWith("[ab:from=", StringComparison.Ordinal)) { continue; }
             // Never expected; this page is then emitted as served rather than blocking every later read.
             if (!Classes.Contains(cls) || Key(line) is not { } key) { return (page, []); }
+            paged.Add(key);
             if (emitted.Contains(key) || emitted.Contains(key.Split('|')[0]) || shown.Any(s => s.Key == key)) { changed = true; continue; }
-            if (ingested.TryAdd(key, (now, cls!, line))) { records.Append(Record("i", now.ToString(CultureInfo.InvariantCulture), cls!, key, line)); }
+            if (ingested.Add(key)) { records.Append(Record("i", now.ToString(CultureInfo.InvariantCulture), cls!, key, line)); }
             shown.Add((cls!, key, line));
         }
         Append(records.ToString());
@@ -106,7 +103,7 @@ internal sealed class InboxIngestLog : IDisposable
     void Append(string records)
     {
         // Even complete recovered records may still be only in the OS cache after a crash.
-        if (records.Length == 0 && ingested.Keys.All(emitted.Contains)) { return; }
+        if (records.Length == 0 && ingested.All(emitted.Contains)) { return; }
         using var stream = File.Exists(path) ? new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read) : PrivateFolder.CreateNew(path);
         stream.Write(Encoding.UTF8.GetBytes(records));
         stream.Flush(flushToDisk: true);
@@ -122,29 +119,33 @@ internal sealed class InboxIngestLog : IDisposable
     void Load()
     {
         if (!File.Exists(path)) { return; }
-        var cutoff = time.GetUtcNow().Subtract(Retention).ToUnixTimeMilliseconds();
-        var stale = false;
-        foreach (var line in File.ReadAllLines(path))
+        var (cutoff, expired) = (time.GetUtcNow().Subtract(Retention).ToUnixTimeMilliseconds(), false);
+        foreach (var f in File.ReadLines(path).Select(line => line.Split('\t')))
         {
-            var f = line.Split('\t');
-            if (f is ["i", var ms, var cls, var key, var frame, ""] && long.TryParse(ms, NumberStyles.None, CultureInfo.InvariantCulture, out var at))
-            {
-                if (at < cutoff) { stale = true; } else { ingested.TryAdd(key, (at, cls, frame)); }
-            }
+            if (f is ["i", var ms, _, var key, _, ""] && long.TryParse(ms, NumberStyles.None, CultureInfo.InvariantCulture, out var at)) { if (at >= cutoff) { ingested.Add(key); } else { expired = true; } }
             else if (f is ["e", var done, ""]) { emitted.Add(done); }
         }
-        emitted.IntersectWith(ingested.Keys);
-        if (!stale) { return; }
-        var temp = path + ".tmp";
-        File.Delete(temp);
-        using (var stream = PrivateFolder.CreateNew(temp))
+        emitted.IntersectWith(ingested); if (expired) { Compact(); } // keys only, streamed; expired bodies go even if no commit lands
+    }
+
+    // Called with this read's page only after its commit is confirmed: the host never serves those messages again, so the log is
+    // rewritten, streaming, without their records or expired ones. A whole message the host later split keeps its record until it
+    // expires, so parts still uncommitted stay deduped. A failed rewrite keeps the old log; a crash-left temp is swept.
+    internal void Compact()
+    {
+        try
         {
-            var kept = string.Concat(ingested.Select(e => Record("i", e.Value.At.ToString(CultureInfo.InvariantCulture), e.Value.Class, e.Key, e.Value.Frame))
-                .Concat(emitted.Select(k => Record("e", k))));
-            stream.Write(Encoding.UTF8.GetBytes(kept));
-            stream.Flush(flushToDisk: true);
+            if (!File.Exists(path)) { return; }
+            File.Delete(path + ".tmp");
+            using (var stream = PrivateFolder.CreateNew(path + ".tmp"))
+            {
+                foreach (var line in File.ReadLines(path).Where(l => (l.Split('\t') is ["i", _, _, var k, _, ""] ? k : l.Split('\t') is ["e", var d, ""] ? d : null) is { } key
+                    && ingested.Contains(key) && !paged.Contains(key))) { stream.Write(Encoding.UTF8.GetBytes("\n" + line)); }
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(path + ".tmp", path, overwrite: true);
+            Publish();
         }
-        File.Move(temp, path, overwrite: true);
-        Publish();
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 }

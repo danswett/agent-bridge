@@ -335,11 +335,9 @@ With `more=true` the agent reads again for the next unread page.
 then sends `commit <token>` back over the host pipe; the MCP server sends the commit after writing
 and flushing the tool result. Only then does the host write the `read` batch. This proves the
 reader's process emitted the page; downstream receipt by the model is not proven. If the reader
-dies before commit, the messages stay unread and the host serves them again. Each reader door keeps
-a local ingest log so a body it already emitted is not shown twice, and commits no page whose showing
-it could not record (#6400; see the ingest log in `docs/protocol/local-pipe.md`). Claim (served,
-uncommitted), ingested, emitted and `read` (committed) are separate states, and none proves the
-model *processed* the body. A `--page` replay is shown as it is and not logged. If output is lost after
+dies before commit, the messages stay unread and the host serves them again. Each reader door keeps a local ingest log so a body it already emitted is not shown twice,
+and commits no page whose showing it could not record (#6400; see the ingest log in `docs/protocol/local-pipe.md`). Claim (served, uncommitted), ingested, emitted and
+`read` (committed) are separate states, and none proves the model *processed* the body. A `--page` replay is shown as it is and not logged. If output is lost after
 commit, the messages count as read; recovery is `inbox read --page` (the agent can also ask for
 its last page with `--page last`) or a person's `show`, both only while the blob is retained
 (7 days, or less under the cap). **Q7** accepts this boundary. A committed page survives a host
@@ -571,5 +569,4 @@ Owner answers, about 17:55 PT via Chief S35:
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.
 - **Q6** Accepted: 64 MiB mailbox cap, 1 GiB free-disk floor, spill quotas, 10-minute re-ring.
-- **Q7** The ack boundary is accepted as written, with the reader-side ingest log (#6400) so a
-  page served again before its commit lands does not show an emitted body twice.
+- **Q7** The ack boundary is accepted as written, with the reader-side ingest log (#6400) so a page served again before its commit lands does not show an emitted body twice.
