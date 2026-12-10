@@ -6,7 +6,7 @@ if ($workflow -notmatch '(?ms)^  evaluate:\r?\n\s+needs: backstop\r?\n') {
 }
 $evaluate = [regex]::Match($workflow, '(?ms)^  evaluate:\r?\n(.*?)(?=^  \w|\z)').Groups[1].Value
 $condition = [regex]::Match($evaluate, '(?m)^    if: >-\r?\n((?:^      .*\r?\n)+)').Groups[1].Value
-if ($condition -notmatch '!cancelled\(\)') { throw 'Event evaluation must retain !cancelled() when backstop is skipped.' }
+if ($condition -notmatch 'always\(\)') { throw 'Event evaluation must retain always() when backstop is skipped or the writer is cancelled.' }
 . (Join-Path $PSScriptRoot 'merge-rule-backstop.ps1')
 
 $now = [DateTimeOffset]'2026-11-11T20:00:00Z'

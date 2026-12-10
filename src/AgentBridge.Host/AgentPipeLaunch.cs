@@ -115,15 +115,21 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }
         if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : [], fleet is not null) is { } invalid)
         { throw Refusal(invalid); }
+        var ungranted = fleet?.Ungranted == true;
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
-        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && grant is not null
-            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
+        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && (ungranted || grant is not null
+            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal))))
             .Select(w => w.Label).ToArray();
         // A remote subject has no local credential: its source host attested scope/depth, and the grant gate checks the workspace.
-        if (caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
+        // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
+        if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
-        { throw Refusal("the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)"); }
+        if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
+            : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
+        {
+            throw Refusal(ungranted ? "the launch must name an agent and an isolated launch workspace (launch.workspaces)"
+                : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
+        }
 
         var key = Key(principal, request.Request);
         var gate = credentials.LaunchGate;
