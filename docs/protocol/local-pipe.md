@@ -740,12 +740,16 @@ the typed route.
 
 ### The MCP server (`mcp/`)
 
-An agent reaches this pipe through `mcp/src/server.mjs`, an MCP server it starts as a stdio child
-of its own session, so its ancestry includes the credential's root process. It keeps
-agent-ha-bridge's tool names (`list_agent_sessions`, `read_agent_session`,
-`reply_to_agent_session`, `launch_agent_session`, `read_launch_result`, `get_launch_options`) and
-maps them to `sessions.list`, `session.get`, `session.reply`, `session.launch` and
-`launch.options`; `end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). It finds the host from `AGENT_BRIDGE_PIPE` (the rule that follows is the .NET MCP server's (`McpEndpoint`); the Node server `mcp/src/server.mjs`, until it is retired, still accepts any name or path; on Windows one local pipe name, or `\\.\pipe\` plus one, with no separator, colon, `..` or trailing dot; elsewhere an absolute socket path with no `..` or control character) or, on
+An agent reaches this pipe through `agent-bridge-host mcp` (.NET) or the legacy
+`mcp/src/server.mjs` (Node), an MCP server it starts as a stdio child of its own session,
+so its ancestry includes the credential's root process. Both keep agent-ha-bridge's read
+and launch tool names: `list_agent_sessions` maps to `sessions.list`, `read_agent_session`
+to `session.get`, `launch_agent_session` to `session.launch`, `read_launch_result` reads
+the server's launch ledger, and `get_launch_options` maps to `launch.options`;
+`end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). The .NET
+server no longer lists or dispatches `reply_to_agent_session` (#6401): agents message only through
+`send_to_agent_session` below; only the legacy Node server still maps `reply_to_agent_session`
+to `session.reply`. Each server finds the host from `AGENT_BRIDGE_PIPE` (the rule that follows is the .NET MCP server's (`McpEndpoint`); the Node server `mcp/src/server.mjs`, until it is retired, still accepts any name or path; on Windows one local pipe name, or `\\.\pipe\` plus one, with no separator, colon, `..` or trailing dot; elsewhere an absolute socket path with no `..` or control character) or, on
 Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT`, then
 `AGENT_BRIDGE_PROFILE`, default `default`). `AGENT_BRIDGE_TOKEN` is the credential, sent in
 `agent.hello`. The Node server lists only the tools whose capability `hello` names. The .NET
