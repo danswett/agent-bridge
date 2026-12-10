@@ -1325,6 +1325,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsAwaitingAnswer: relay.Capabilities.Contains(RegistrySessionStates.RelayCapability),
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
+                relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability),
                 relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);
             diagnosticsJournal.Record(JournalEvents.RelayClosed(endedWith, since.Elapsed, HostVersion()));

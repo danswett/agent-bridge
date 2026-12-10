@@ -40,13 +40,15 @@ public sealed partial class FleetPublisherTests
         source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with
         { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
         var publication = new FleetPublication(source, "machine", share: true, name: _ => new string('n', 64), time: time);
-        Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised));
+        Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised, relaySupportsPages: true));
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
-        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
-        Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
-        Assert.True(await publication.PollAsync(Put, force: true));
+        Assert.Equal(64, sent.Sum(r => Published(r).Length));
+        Assert.All(sent, r => Assert.False(r.GetProperty("truncated").GetBoolean()));
+        sent.Clear();
+        Assert.True(await publication.PollAsync(Put, force: true, relaySupportsPages: true));
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, 16384);
-        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.Equal(64, sent.Sum(r => Published(r).Length));
+        Assert.All(sent, r => Assert.False(r.GetProperty("truncated").GetBoolean()));
     }
 
     [Theory]
@@ -172,12 +174,12 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Oversized_snapshots_report_invalid_snapshot_and_back_off_without_ending_the_connection()
+    public async Task Oversized_snapshots_report_explicit_refusal_and_back_off_without_ending_the_connection()
     {
         // Valid session fields are bounded; oversize the fixture header to reach the defensive byte guard.
         var publication = new FleetPublication(source, new string('m', 16 * 1024), share: true, time: time);
         Assert.False(await publication.PollAsync(Put));
-        Assert.Equal(("failed", "invalid-snapshot", 1), (publication.Status.Result, publication.Status.Failure, publication.Status.Failures));
+        Assert.Equal(("failed", "refused:too-large", 1), (publication.Status.Result, publication.Status.Failure, publication.Status.Failures));
         Assert.Equal(time.GetUtcNow().AddSeconds(2), publication.Status.NextRetry);
         var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var run = publication.RunAsync(Put, disconnected.Task);
@@ -196,16 +198,16 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task A_truncated_total_counts_usable_ids_and_reports_skipped_ids_separately()
+    public async Task All_usable_ids_are_published_and_invalid_ids_are_counted_separately()
     {
         source.Sessions = Enumerable.Range(1, 65).Select(NewSession).ToList();
         source.Sessions.Add(NewSession(66) with { Id = "bad-id" });
         var publication = new FleetPublication(source, "machine", share: true, time: time);
-        Assert.True(await publication.PollAsync(Put));
+        Assert.True(await publication.PollAsync(Put, relaySupportsPages: true));
         var record = Assert.Single(sent);
-        Assert.True(record.GetProperty("truncated").GetBoolean());
-        Assert.Equal(65, record.GetProperty("total").GetInt32());
-        Assert.Equal(64, record.GetProperty("sessions").GetArrayLength());
+        Assert.False(record.GetProperty("truncated").GetBoolean());
+        Assert.False(record.TryGetProperty("total", out _));
+        Assert.Equal(65, record.GetProperty("sessions").GetArrayLength());
         Assert.Equal(1, publication.Status.SkippedInvalidIds);
     }
 
@@ -344,7 +346,7 @@ public sealed partial class FleetPublisherTests
             Assert.Null(registry.Put("account", "machine", record));
             sent.Add(record);
             return Task.CompletedTask;
-        }, relaySupportsEvidence: true));
+        }, relaySupportsEvidence: true, relaySupportsPages: true));
         Assert.All(Published(sent[^1]), s => Assert.Equal("question", s.GetProperty("attention").GetProperty("kind").GetString()));
     }
 
@@ -367,14 +369,14 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Truncation_keeps_recent_state_changes_and_a_hold_never_publishes_false_absence()
+    public async Task Every_state_change_is_kept_and_a_hold_never_publishes_false_absence()
     {
         source.Sessions = Enumerable.Range(1, 65).Select(NewSession).ToList();
         var publisher = new FleetPublisher(source, "machine", time: time);
-        Assert.True(await publisher.PublishAsync(Put));
-        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
-        Assert.Equal(65, sent[^1].GetProperty("total").GetInt32());
-        Assert.Equal(64, sent[^1].GetProperty("sessions").GetArrayLength());
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsPages: true));
+        Assert.False(sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.False(sent[^1].TryGetProperty("total", out _));
+        Assert.Equal(65, sent[^1].GetProperty("sessions").GetArrayLength());
         Assert.Equal(source.Sessions[^1].StatusSince, sent[^1].GetProperty("sessions")[0].GetProperty("since").GetDateTimeOffset());
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()) <= RosterFields.MaxRecordBytes);
         source.Held = new DiscoveryHeld("discovery incomplete", [AgentKind.Copilot]);

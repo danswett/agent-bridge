@@ -1,0 +1,137 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Protocol;
+using AgentBridge.Relay;
+using AgentBridge.Roster;
+using Xunit;
+
+public sealed partial class FleetPublisherTests
+{
+    [Theory]
+    [InlineData(65, 98304)]
+    [InlineData(64, 16384)]
+    public async Task Paging_an_older_relay_gets_an_explicit_refusal_before_any_unrepresentable_put(int count, int budget)
+    {
+        source.Sessions = Enumerable.Range(1, count).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var publication = new FleetPublication(source, "machine", true, _ => new string('n', 64), time);
+        Assert.False(await publication.PollAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relayRecordMaxBytes: budget));
+        Assert.Empty(sent);
+        Assert.Equal("refused:too-large", publication.Status.Failure);
+        Assert.Equal(time.GetUtcNow().AddSeconds(2), publication.Status.NextRetry);
+        time.Advance(TimeSpan.FromSeconds(2));
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = publication.RunAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, disconnected.Task,
+            relayRecordMaxBytes: budget, relaySupportsPages: true);
+        try { Assert.Equal(count, sent.Sum(r => Published(r).Length)); }
+        finally { disconnected.SetResult(); await run.WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Theory]
+    [InlineData(16384)]
+    [InlineData(98304)]
+    public async Task Paging_eight_hosts_keep_all_one_thousand_executions_and_their_old_idle_fields(int budget)
+    {
+        var registry = new SessionRegistry(time);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var point = key.ExportParameters(false).Q;
+        byte[] publicKey = [4, .. point.X!, .. point.Y!];
+        for (var host = 0; host < 8; host++)
+        {
+            var machine = $"machine-{host}";
+            var rows = new Source
+            {
+                Sessions = Enumerable.Range(host * 125 + 1, 125).Select(i => NewSession(i) with
+                { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList()
+            };
+            var publisher = new FleetPublisher(rows, machine, _ => new string('n', 64), time,
+                sign: r => FleetRecordSigning.Sign(r, bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256,
+                    DSASignatureFormat.IeeeP1363FixedFieldConcatenation))), launchOffers: LaunchOffer);
+            Assert.True(await publisher.PublishAsync((record, _) =>
+            {
+                Assert.InRange(Encoding.UTF8.GetByteCount(record.GetRawText()), 1, budget);
+                Assert.True(FleetRecordSigning.Verify(record, publicKey));
+                Assert.Null(registry.Put("account", machine, record));
+                return Task.CompletedTask;
+            }, relayRecordMaxBytes: budget, relaySupportsEvidence: true, relaySupportsLaunchOffers: true, relaySupportsPages: true));
+        }
+        var records = registry.Read("account").Select(r => JsonSerializer.Deserialize<JsonElement>(r.Json)).ToArray();
+        var sessions = records.SelectMany(r => r.GetProperty("sessions").EnumerateArray()).ToArray();
+        Assert.Equal(1000, sessions.Length);
+        Assert.Equal(1000, sessions.Select(s => s.GetProperty("node").GetString()).Distinct().Count());
+        Assert.All(records, r => { Assert.False(r.GetProperty("truncated").GetBoolean()); Assert.True(r.TryGetProperty("launch", out _)); });
+        Assert.All(sessions, s =>
+        {
+            Assert.Equal("idle", s.GetProperty("state").GetString());
+            Assert.Equal(new string('p', 128), s.GetProperty("owner").GetProperty("principal").GetString());
+            Assert.Equal(new string('n', 64), s.GetProperty("name").GetString());
+            Assert.True(s.TryGetProperty("observedAt", out _));
+        });
+        Assert.Contains(sessions, s => s.GetProperty("since").GetDateTimeOffset() == NewSession(1).StatusSince);
+        Assert.Empty(registry.Read("other-account"));
+    }
+
+    [Fact]
+    public async Task Paging_failed_sets_leave_the_previous_revision_whole_and_retry_without_losing_idle_rows()
+    {
+        var registry = new SessionRegistry(time);
+        var publisher = new FleetPublisher(source, "machine", _ => new string('n', 64), time: time);
+        int Count() => registry.Read("account").Sum(r => JsonSerializer.Deserialize<JsonElement>(r.Json).GetProperty("sessions").GetArrayLength());
+        Task Store(JsonElement record, CancellationToken _)
+        {
+            Assert.Null(registry.Put("account", "machine", record));
+            return Task.CompletedTask;
+        }
+        await publisher.PublishAsync(Store, relaySupportsPages: true);
+        source.Sessions = Enumerable.Range(1, 125).Select(NewSession).ToList();
+        var calls = 0;
+        await Assert.ThrowsAsync<IOException>(() => publisher.PublishAsync(async (record, ct) =>
+        {
+            if (++calls == 2) { throw new IOException("fake page failure"); }
+            await Store(record, ct);
+            Assert.Equal(3, Count());
+        }, relaySupportsPages: true));
+        Assert.Equal(3, Count());
+        Assert.True(await publisher.PublishAsync(async (record, ct) =>
+        {
+            await Store(record, ct);
+            var (page, pages) = RosterFields.PageOf(record);
+            Assert.Equal(page + 1 == pages ? 125 : 3, Count());
+        }, relaySupportsPages: true));
+        source.Sessions.RemoveAt(0);
+        Assert.True(await publisher.PublishAsync(Store, relaySupportsPages: true));
+        Assert.Equal(124, Count());
+    }
+
+    [Fact]
+    public async Task Paging_discovery_keeps_more_than_two_hundred_fifty_live_sessions_without_an_overflow_hold()
+    {
+        using var fixture = new Fixture();
+        for (var i = 1; i <= 251; i++)
+        {
+            fixture.CopilotSession($"{i:x8}-1111-4111-8111-111111111111", lockPid: i + 100);
+            fixture.Processes.Run(AgentKind.Copilot, i + 100);
+        }
+        await using var discovery = fixture.Source();
+        await discovery.RefreshAsync();
+        Assert.Equal(251, discovery.Snapshot().Count);
+        Assert.Null(discovery.Held);
+        await discovery.RefreshAsync();
+        Assert.Equal(251, discovery.Snapshot().Select(s => s.Id).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task Paging_backpressure_is_explicit_and_never_sends_a_trimmed_set()
+    {
+        source.Sessions = Enumerable.Range(1, 125).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var publication = new FleetPublication(source, new string('m', 15 * 1024), true, _ => new string('n', 64), time);
+        Assert.False(await publication.PollAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relaySupportsPages: true));
+        Assert.Empty(sent);
+        Assert.Equal("refused:backpressure", publication.Status.Failure);
+        Assert.Equal(time.GetUtcNow().AddSeconds(2), publication.Status.NextRetry);
+    }
+}

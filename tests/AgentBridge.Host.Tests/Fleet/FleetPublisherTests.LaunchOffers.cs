@@ -88,7 +88,7 @@ public sealed partial class FleetPublisherTests
     }
 
     [Fact]
-    public async Task Invalid_or_overfull_offers_are_diagnosed_without_evicting_session_routing()
+    public async Task Invalid_offers_are_diagnosed_and_valid_offers_never_evict_session_routing()
     {
         var logs = new List<string>();
         var invalid = LaunchOffer() with { Workspaces = [new(@"C:\private")] };
@@ -101,13 +101,16 @@ public sealed partial class FleetPublisherTests
         Assert.Single(logs);
         source.Sessions = Enumerable.Range(1, 64).Select(NewSession).ToList();
         var crowded = new FleetPublisher(source, "machine", _ => new string('+', 64), time, launchOffers: LaunchOffer, log: logs.Add);
-        Assert.True(await crowded.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsLaunchOffers: true));
-        Assert.False(sent[^1].TryGetProperty("launch", out _));
-        Assert.Contains("fleet launch offers: record-limit", logs);
-        Assert.Null(new SessionRegistry(time).Put("account", "machine", sent[^1]));
+        sent.Clear();
+        Assert.True(await crowded.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsLaunchOffers: true, relaySupportsPages: true));
+        Assert.All(sent, r => Assert.True(r.TryGetProperty("launch", out _)));
+        Assert.Equal(64, sent.Sum(r => r.GetProperty("sessions").GetArrayLength()));
+        var registry = new SessionRegistry(time);
+        Assert.All(sent, r => Assert.Null(registry.Put("account", "machine", r)));
         var baseline = new FleetPublisher(source, "machine", _ => new string('+', 64), time);
-        await baseline.PublishAsync(Put, relaySupportsEvidence: true);
-        Assert.Equal(sent[^1].GetProperty("sessions").GetArrayLength(), sent[^2].GetProperty("sessions").GetArrayLength());
+        sent.Clear();
+        await baseline.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsPages: true);
+        Assert.Equal(64, sent.Sum(r => r.GetProperty("sessions").GetArrayLength()));
         var huge = LaunchOffer() with { Agents = [new("copilot", Enumerable.Range(0, 40).Select(i => "model" + i + new string('x', 110)).ToArray(), [], [])] };
         Assert.False(FleetLaunchOffers.Valid(JsonSerializer.SerializeToElement(huge, ProtocolJson.Options)));
     }

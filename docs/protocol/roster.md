@@ -239,7 +239,20 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
   The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
   assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
-  rather than show one page; the host publisher and reader assembly are #6129.
+  rather than show one page; reader assembly remains #6129. The host publisher now
+  retains every usable discovered row and its supported fields, including old idle rows,
+  launch offers and health. It packs by actual UTF-8 bytes under this connection's
+  record budget, reserves signature/counter space, and signs each finalized page once.
+  All pages share `epoch,seq,at`; success is cached only after every put succeeds.
+  A retry uses a newer revision, leaving the previous committed set visible meanwhile.
+  An unrepresentable header or individual row is an explicit invalid-snapshot error;
+  exceeding the legacy 32-page set bound is explicit backpressure before any put,
+  never a trim-to-fit success. `truncated` now indicates discovery holds, not row eviction.
+  Discovery has no fixed 250-session ceiling; real unreadable-discovery holds remain.
+  The host requires `registryPagesV1` for more than 64 rows or a multi-page set;
+  without it, an unrepresentable legacy snapshot reports typed `too-large` before
+  any put, never trims, and retains the normal retry backoff. Reconnects use their own advert.
+  This does not activate the cut-3 shard carrier or add field-group producers.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
