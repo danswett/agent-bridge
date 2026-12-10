@@ -233,7 +233,7 @@ public sealed class RegistryShardEnvelopeTests
     {
         Assert.Null(Put(Page(revision: 10)));
         var recovered = new SessionRegistry(clock);
-        Assert.Equal(1, recovered.Rehydrate(registry.Snapshot()));
+        Assert.Equal(1, recovered.Rehydrate(registry.Snapshot().Select(r => (r.Account, r.Machine, r.Json, (DateTimeOffset?)r.ReceivedAt))));
         Assert.True(recovered.IsStale("a", "m"));
         Assert.Equal("stale", recovered.Put("a", "m", JsonSerializer.SerializeToElement(Page(seq: 2, revision: 9))));
         Assert.Null(recovered.Put("a", "m", JsonSerializer.SerializeToElement(Page(seq: 2, revision: 10))));
