@@ -277,6 +277,36 @@ public sealed class RosterSnapshotJobTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, 30)]
+    [InlineData(true, 30)]
+    [InlineData(false, 29)]
+    [InlineData(true, 29)]
+    public async Task Monotonic_deadline_still_bounds_publication_when_timeout_callbacks_are_delayed(
+        bool expiresAtCompletion, int elapsedSeconds)
+    {
+        var completed = false;
+        roster.OnRead = () =>
+        {
+            if (!expiresAtCompletion) { time.TimestampOffset = TimeSpan.FromSeconds(elapsedSeconds); }
+        };
+        roster.OnComplete = () =>
+        {
+            completed = true;
+            if (expiresAtCompletion) { time.TimestampOffset = TimeSpan.FromSeconds(elapsedSeconds); }
+        };
+        await using var job = Job();
+        File.WriteAllText(Target, "previous");
+        await job.CycleAsync();
+
+        var expired = elapsedSeconds >= 30;
+        Assert.Equal(expiresAtCompletion || !expired, completed);
+        Assert.Equal(expired, File.ReadAllText(Target) == "previous");
+        Assert.Equal(expired, log.Any(s => s.Contains("refused (TimeoutException)")));
+        Assert.Equal(!expired, log.Any(s => s.Contains("published")));
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
+    [Theory]
     [InlineData(300, 60, 4, 0, 0)]
     [InlineData(105, 75, 0, 1, 0)]
     [InlineData(60, 60, 0, 0, 20)]
