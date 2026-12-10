@@ -35,7 +35,8 @@ subscriptions, and are cleared on account change or loss of the person grant.
 Enrollment, list snapshots and removal stay bound to their starting account
 generation under the account-switch lock: switching accounts discards an in-flight
 request, even if the host switches back before it completes.
-That lock also guards grant revalidation and the enrollment's result/log count.
+That lock also guards grant revalidation, the enrollment's result/log count and
+the removal's log count.
 Grant revalidation uses the channel's original authorized lease, not a new lookup
 by key: revoking and reapproving that key never upgrades an in-flight request.
 Native storage is independently bounded to 16 registrations, evicting the oldest

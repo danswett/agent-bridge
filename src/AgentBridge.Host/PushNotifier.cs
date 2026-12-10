@@ -566,13 +566,15 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     var request = ReadApns(op, data);
                     if (request.Target is not { } target) { throw new InvalidOperationException("validated native push request had no target"); }
                     bool removed;
+                    int count;
                     lock (gate)
                     {
                         RequireRegistrationAccount(generation, peer.AccountId);
                         if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
                         removed = store.RemoveApns(peer.Device, target);
+                        count = store.ApnsCount;
                     }
-                    if (removed) { log($"APNs registration removed by {Clean(peer.Name) ?? peer.Device[..Math.Min(8, peer.Device.Length)]} for {target}; {store.ApnsCount} left"); }
+                    if (removed) { log($"APNs registration removed by {Clean(peer.Name) ?? peer.Device[..Math.Min(8, peer.Device.Length)]} for {target}; {count} left"); }
                     return new PushUnsubscribeResult(removed);
                 }
             case ApnsPushRequest.List:
