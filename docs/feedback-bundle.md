@@ -21,6 +21,10 @@ Schema `slipgates-feedback.v1`, the PWA's, with `platform: "Windows"`. In order:
 
 The whole bundle is capped at 2 MiB and gathering at 10 s. A source that cannot be read
 becomes `"unavailable"`; the error is never recorded, since it could carry content.
+Normal feedback's random 16-byte bundle ID is regenerated if its base64url text
+happens to match the shared credential scan, so whole-bundle validation does not
+depend on chance. Eight rejected candidates fail gathering explicitly. The sender
+still validates the ID structurally and excludes it from its text scans.
 
 ## Redaction
 

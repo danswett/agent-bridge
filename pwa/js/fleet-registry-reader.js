@@ -7,7 +7,7 @@ import { checkRosterSignature, verify } from './roster/p256.js';
 import { isUtc } from './roster/entry.js';
 import { instant, instantOfMs, compareInstants } from './roster/commands.js';
 
-const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'sig'];
+const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'page', 'pages', 'sig'];
 const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt', 'error', 'model', 'contextUse'];
 const laneError = (v) => members(v, ['kind', 'code', 'reason']) && Object.keys(v).length === 3
   && v.kind === 'not-responding' && v.code === 'lane-parked' && ['composer-unverified', 'foreign-draft'].includes(v.reason);
@@ -33,7 +33,8 @@ export const registrySignedBytes = (record) => frame(utf8('agent-bridge fleet re
 function schema(r, machine) {
   return members(r, recordFields) && r.v === 1 && r.machine === machine && hex16(r.epoch)
     && typeof r.seq === 'number' && r.seq >= 1 && typeof r.at === 'string' && isUtc(r.at) && typeof r.truncated === 'boolean'
-    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions) && r.sessions.length <= 64
+    && typeof r.sig === 'string' && r.sig.length <= 256 && Array.isArray(r.sessions)
+    && ((!Object.hasOwn(r, 'page') && !Object.hasOwn(r, 'pages')) || (r.page === 0 && r.pages === 1))
     && (r.total === undefined || (r.truncated && Number.isInteger(r.total) && r.total > r.sessions.length && r.total <= 2147483647))
     && r.sessions.every((s) => members(s, sessionFields) && hex16(s.id) && typeof s.node === 'string'
       && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending', 'errored'].includes(s.state)
