@@ -8,8 +8,6 @@ using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-// #5874 (docs/design/doorbell-mailbox-delivery.md, Q1): a person's session.reply is owner mail wherever the lane would
-// leave it untyped; everything else keeps today's typed path.
 public sealed partial class PersonReplyMailboxTests : IDisposable
 {
     const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
@@ -28,6 +26,7 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
     bool failAppend, saved, failOpen, unavailable, laneOn = true;
     long freeDisk = 2L << 30;
     string? readOnly, g5, held;
+    Action? onSave, onDisk;
     static readonly object Clear = new { body = "b", by = "d", mac = "m" };
     Exception fault = new IOException("disk full");
 
@@ -40,7 +39,6 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         doors.Advertise(target);
     }
 
-    // A new lane is a host restart: it replays what earlier runs appended, over the same mail store, and no reader is proven yet.
     LaneComposition Lane()
     {
         var readers = new ProvenReaderGate(doors);
@@ -54,26 +52,21 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
             // The typed route's durable queue needs DPAPI; elsewhere the lane queues without it.
             recovery: OperatingSystem.IsWindows() ? _ => (() => true, () => false) : null)
         {
-            // Main's factory answers null when the mailbox cannot open, and delivery then stays typed.
             OpenMailbox = (j, _) =>
             {
                 if (unavailable) { return null; }
-                var store = new MailboxStore(Path.Combine(folder, "mail"), j, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
-                    blobs.ContainsKey, id => blobs.Remove(id), () => freeDisk, _ => { }, time, null);
+                var store = new MailboxStore(Path.Combine(folder, "mail"), j, i => { var kept = blobs.TryAdd(i.Request, i) || blobs[i.Request] == i; onSave?.Invoke(); return kept; },
+                    blobs.ContainsKey, id => blobs.Remove(id), () => { onDisk?.Invoke(); return freeDisk; }, _ => { }, time, null);
                 return mailbox = new MailboxDelivery(() => mode, _ => AgentKind.Copilot, _ => false, readers, store,
                     new DoorbellRinger(store, j, new NoComposer(), time, _ => { }, gate), j, _ => 1, _ => null, _ => new HashSet<Guid>());
             },
         };
     }
-
     public void Dispose() { lane.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
-
     SessionService Service(Func<string?>? account = null, SessionDrivers? drivers = null) => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
     { Drivers = drivers, PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), new ReadOnlyGate(new G5(() => g5), readOnly), time, _ => held) };
-
     static Task<object?> Reply(SessionService service, string peer, object data, ReplyIntent intent = ReplyIntent.Steer, Func<ReplyIntent>? live = null) =>
         service.HandleAsync(new Channel(peer), Ops.SessionReply, JsonSerializer.SerializeToElement(data), null, null, replyIntent: live ?? (() => intent));
-
     MailboxEntry[] Mail() => journal?.Mailbox(S) ?? [];
 
     [Fact]
@@ -82,13 +75,10 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         var service = Service();
         var request = Guid.NewGuid().ToString("D");
         var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
-
         Assert.Equal((AnswerOutcome.Unconfirmed, (ReplyStage?)ReplyStage.Mailboxed), (first.Outcome, first.Stage));
         Assert.Equal("owner", Assert.Single(Mail()).Class);
         Assert.Equal("owner:phone", Mail()[0].Accepted.Header.From);
-        // The same device asks again: answered from the mailbox. Another caller, or the route since turned typed: refused, never typed.
         Assert.Equal(first, await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
-        // A retry that adds attachments or a clear was never filed with them: refused, never answered from history or typed.
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase", attachments = new[] { new { id = Guid.NewGuid().ToString("D") } } })).Outcome);
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase", clear = Clear })).Outcome);
         mode = MessageDeliverySettings.Off;
@@ -99,8 +89,6 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         Assert.Single(Mail());
     }
 
-    // After a restart the lane is cold and this run has no routes: persisted mail still keeps its UUID off the typed path,
-    // whether the mailbox or lane delivery itself has since been turned off, or no reader is proven yet.
     [Theory, InlineData(""), InlineData("mailbox"), InlineData("lane")]
     public async Task A_reply_mailed_before_a_restart_is_never_typed_on_its_retry(string off)
     {
@@ -108,8 +96,6 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         var first = Assert.IsType<ReplyResult>(await Reply(Service(), "phone", new { id = S, request, text = "please rebase" }));
         lane.Dispose(); (lane, mode, laneOn) = (Lane(), off == "mailbox" ? MessageDeliverySettings.Off : mode, off != "lane");
         var service = Service();
-
-        // An off lane builds no scheduler to answer from, so its history refuses the retry rather than type it.
         var retry = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "please rebase" }));
         if (off == "lane") { Assert.Equal(AnswerOutcome.Refused, retry.Outcome); } else { Assert.Equal(first, retry); }
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "app", new { id = S, request, text = "please rebase" })).Outcome);
@@ -117,21 +103,17 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         Assert.Single(Mail());
     }
 
-    // A restarted lane that cannot load its history cannot tell whether a UUID was mailed: no retry is typed, whatever its kind.
     [Fact]
     public async Task A_restarted_lane_that_cannot_load_its_history_types_no_retry()
     {
         var request = Guid.NewGuid().ToString("D");
         await Reply(Service(), "phone", new { id = S, request, text = "please rebase" });
         lane.Dispose(); (lane, failOpen) = (Lane(), true);
-
         var retry = await Reply(Service(), "phone", new { id = S, request, text = "please rebase" }, ReplyIntent.Unknown);
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(retry).Outcome);
         Assert.Empty(replier.Typed);
     }
 
-    // A write that may have landed is unconfirmed, and its retry stays so until a restart's recovery can tell: never typed, never
-    // refused as if nothing was filed. A record saved before the failure is the mail; one that never landed is delivered once then.
     [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
     public async Task An_uncertain_mailbox_write_stays_unconfirmed_until_a_restart_and_is_delivered_once(bool tooLarge, bool landed)
     {
@@ -144,7 +126,6 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         failAppend = false;
         Assert.Equal(first, await Reply(service, "phone", new { id = S, request, text = "hi" }));
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "app", new { id = S, request, text = "hi" })).Outcome);
-        // A day later another request prunes typed routes, but uncertainty still refuses every new route.
         time.Advance(TimeSpan.FromHours(25));
         mode = MessageDeliverySettings.Off;
         await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "other" });
@@ -163,10 +144,25 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         var service = Service(() => signedIn);
         await Reply(service, "phone", data);
         if (restart) { lane.Dispose(); lane = Lane(); service = Service(() => signedIn); } signedIn = current;
-
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", data)).Outcome);
         Assert.Single(Mail());
         Assert.Empty(replier.Typed);
+    }
+
+    [Theory, InlineData("account"), InlineData("target"), InlineData("incarnation")]
+    public async Task An_uncertain_retry_keeps_the_original_account_target_and_incarnation(string changed)
+    {
+        var targetId = S; var signedIn = "account";
+        var service = Service(() => signedIn);
+        var request = Guid.NewGuid().ToString("D");
+        failAppend = true;
+        Assert.Equal(AnswerOutcome.Unconfirmed, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = targetId, request, text = "hi" })).Outcome);
+        failAppend = false;
+        if (changed == "account") { signedIn = "other"; }
+        if (changed == "target") { targetId = "other-session"; }
+        if (changed == "incarnation") { sessions.Process = new(42, time.GetUtcNow()); }
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = targetId, request, text = "hi" })).Outcome);
+        Assert.Empty(Mail()); Assert.Empty(replier.Typed);
     }
 
     [Fact]
@@ -178,7 +174,6 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" }));
         Assert.Equal((AnswerOutcome.Refused, "lowDisk"), (first.Outcome, first.Reason));
         freeDisk = 2L << 30;
-
         var retry = Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "hi" }));
         Assert.Equal(AnswerOutcome.Refused, retry.Outcome);
         Assert.Equal("lowDisk", retry.Reason);
@@ -188,7 +183,6 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         Assert.Empty(replier.Typed);
     }
 
-    // Wired but undecidable (journal not opened, pump stopped, journal in doubt), or read-only (delivery.readOnly, G5): refused, nothing typed.
     [Theory, InlineData("open"), InlineData("stopped"), InlineData("uncertain"), InlineData("uncertain off"), InlineData("stopped late")]
     [InlineData("stopped off"), InlineData("stopped attachments"), InlineData("read-only"), InlineData("g5")]
     public async Task A_lane_that_cannot_choose_a_route_refuses_and_types_nothing(string why)
@@ -200,17 +194,14 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         if (why.StartsWith("uncertain", StringComparison.Ordinal))
         { failAppend = true; await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "first" }); failAppend = false; }
         if (why.EndsWith(" off", StringComparison.Ordinal)) { mode = MessageDeliverySettings.Off; }
-        // An otherwise typed reply (attachments) is refused too: the stopped check comes before any typed fallback.
         object data = why.EndsWith("attachments", StringComparison.Ordinal)
             ? new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi", attachments = new[] { new { id = Guid.NewGuid().ToString("D") } } }
             : new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" };
-
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", data)).Outcome);
         Assert.Empty(replier.Typed);
         Assert.Empty(Mail());
     }
 
-    // Mail filed while the host may type is not announced while it is read-only (G5), and is again once it may type.
     [Fact]
     public async Task Mail_filed_before_the_host_turns_read_only_is_held_until_it_may_type_again()
     {
@@ -220,18 +211,47 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         g5 = null; Assert.True(mailbox.Authorized(S));
     }
 
-    // A pin that stops being current while the route is looked up files nothing as owner mail.
-    [Fact]
-    public async Task A_person_pin_lost_before_filing_files_nothing()
+    [Theory, InlineData("lookup"), InlineData("pin"), InlineData("question"), InlineData("hold")]
+    public async Task Admission_stays_current_until_filing_without_latching_journal_uncertainty(string changed)
     {
+        var intent = ReplyIntent.Steer;
         var asks = 0;
-        var result = await Reply(Service(), "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" }, live: () => asks++ == 0 ? ReplyIntent.Steer : ReplyIntent.Unknown);
+        onSave = () =>
+        {
+            if (changed == "pin") { intent = ReplyIntent.Unknown; }
+            if (changed == "question") { sessions.Asking = new() { Id = "q", Kind = QuestionKind.Form, Message = "which?", AskedAt = time.GetUtcNow() }; }
+            if (changed == "hold") { held = "starting"; }
+        };
+        var service = Service();
+        var result = await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" }, live: () => changed == "lookup" && asks++ > 0 ? ReplyIntent.Unknown : intent);
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(result).Outcome);
-        Assert.Empty(Mail());
-        Assert.Empty(replier.Typed);
+        Assert.Empty(Mail()); Assert.Empty(replier.Typed); Assert.Empty(blobs);
+        Assert.False(journal!.Uncertain);
+        (intent, sessions.Asking, held, onSave) = (ReplyIntent.Steer, null, null, null);
+        Assert.Equal(ReplyStage.Mailboxed, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "again" }, live: () => intent)).Stage);
+        intent = ReplyIntent.Unknown; held = "starting"; sessions.Asking = new() { Id = "q", Kind = QuestionKind.Form, Message = "which?", AskedAt = time.GetUtcNow() };
+        Assert.True(mailbox!.Authorized(S));
     }
 
-    // The typed path keeps its own admission (an open question, a launch hold) and a local clear: ReplyService answers them.
+    [Fact]
+    public async Task A_second_choice_typed_route_keeps_the_live_person_pin_until_handoff()
+    {
+        var intent = ReplyIntent.Steer;
+        onDisk = () => mode = MessageDeliverySettings.Off; // The probe chose mail; the scheduler chooses again.
+        var result = await Reply(Service(), "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" }, live: () => intent);
+        Assert.Equal(AnswerOutcome.Unconfirmed, Assert.IsType<ReplyResult>(result).Outcome);
+        Assert.Null(Assert.IsType<ReplyResult>(result).Stage);
+        Assert.Empty(Mail());
+        var scheduler = lane.Resolve().Scheduler!;
+        await lane.Screens.RefreshAsync(S);
+        intent = ReplyIntent.Unknown;
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(S));
+        Assert.Empty(replier.Typed);
+        intent = ReplyIntent.Steer;
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(S));
+        Assert.Single(replier.Typed);
+    }
+
     [Theory, InlineData("agent"), InlineData("off"), InlineData("unproven"), InlineData("attachments"), InlineData("slash"), InlineData("process")]
     [InlineData("unavailable"), InlineData("clear"), InlineData("question"), InlineData("held")]
     public async Task Anything_the_lane_would_type_keeps_todays_typed_path_and_files_nothing(string why)
@@ -250,11 +270,9 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
             _ => new { id = S, request, text = "hi" },
         };
         var service = Service();
-
         Assert.Equal(AnswerOutcome.Delivered, Assert.IsType<ReplyResult>(await Reply(service, "phone", data, intent)).Outcome);
         Assert.Single(replier.Typed);
         Assert.Empty(Mail());
-        // A repeat of a typed request stays typed even once the mailbox would take it, while ReplyService may still remember it.
         (mode, sessions.Process) = (MessageDeliverySettings.All, new SessionProcess(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)));
         doors.Advertise(target);
         time.Advance(TimeSpan.FromMinutes(30));
@@ -262,15 +280,13 @@ public sealed partial class PersonReplyMailboxTests : IDisposable
         Assert.Equal(2, replier.Typed.Count);
         Assert.Empty(Mail());
     }
-
     sealed class G5(Func<string?> reason) : IAgentHaBridgeProbe { public string? Active() => reason(); }
-
     sealed class Replier : ISessionReplier
     {
         public readonly List<string> Typed = []; public bool Available => true;
         public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
         {
-            if (peer is null) { throw new InvalidOperationException("the lane typed a person's reply"); } Typed.Add(request.Request);
+            Typed.Add(peer is null ? request.HandoffText!() : request.Request);
             return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
         }
     }
