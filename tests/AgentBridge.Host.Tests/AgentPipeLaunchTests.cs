@@ -649,17 +649,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Guid.Empty, "SG Builder 271", "App", "claude", Permissions: permissions, Prompt: "hello"), ProtocolJson.Options);
 
     [Theory]
-    [InlineData(false, "123", null)]
-    [InlineData(true, "123", "kill-switch")]
-    [InlineData(false, null, "policy")]
+    [InlineData(AgentProtocol.ScopeRead, false, "123", null)]
+    [InlineData(AgentProtocol.ScopeReadReply, false, "123", null)]
+    [InlineData(AgentProtocol.ScopeReadReplyLaunch, false, "123", null)]
+    [InlineData(AgentProtocol.ScopeRead, true, "123", "kill-switch")]
+    [InlineData(AgentProtocol.ScopeReadReply, true, "123", "kill-switch")]
+    [InlineData(AgentProtocol.ScopeRead, false, null, "policy")]
+    [InlineData(AgentProtocol.ScopeReadReply, false, null, "policy")]
     public async Task Mcp_launch_uses_the_grantless_native_path_and_keeps_the_callers_identity_and_kill_switch(
-        bool disabled, string? signedInAccount, string? refusal)
+        string scope, bool disabled, string? signedInAccount, string? refusal)
     {
         account = signedInAccount;
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
         var parent = Guid.NewGuid().ToString("D");
-        var pipe = Open(session: parent, depth: 1, grantKey: key, source: source, grantOnly: true);
+        var pipe = Open(session: parent, scope: scope, depth: 1, grantKey: key, source: source, grantOnly: true);
         RegistrationEvidence(pipe, source);
         if (disabled)
         {
@@ -668,39 +672,66 @@ public sealed class AgentPipeLaunchTests : IDisposable
             settings["launch"]!["enabled"] = false;
             File.WriteAllText(config, settings.ToJsonString());
         }
-        var connection = new McpLaunchConnection(pipe);
+        var calls = new List<(string Op, JsonElement Data)>();
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), (_, op, data) =>
+        {
+            if (op == Ops.Hello)
+            {
+                return Task.FromResult<object?>(new HelloResult(1, new("machine", "Test", "windows", "0.1.0"), ["sessions.read"]));
+            }
+            if (op == AgentProtocol.Hello)
+            {
+                return Task.FromResult<object?>(new { principal = pipe.Credentials.PrincipalOn(pipe.Channel),
+                    scope = pipe.Credentials.Of(pipe.Channel)!.Scope });
+            }
+            if (op != "inbox.register") { calls.Add((op, data.Clone())); }
+            return pipe.Handle(pipe.Channel, op, data);
+        });
+        await using var connection = await McpHost.OpenAsync(server.Endpoint, "fixture-credential");
         var call = new { jsonrpc = "2.0", id = 1, method = "tools/call",
             @params = new { name = "launch_agent_session", arguments = new { request, name = "MCP worker", agent = "claude",
                 workspace = "App", permissions = "Ask permission", prompt = "hello" } } };
-        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(call) + "\n"));
+        var lines = new List<string>
+        {
+            """{"jsonrpc":"2.0","id":0,"method":"tools/list"}""",
+            JsonSerializer.Serialize(call),
+            JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 2, method = "tools/call",
+                @params = new { name = "read_launch_result", arguments = new { request } } }),
+        };
+        if (scope != AgentProtocol.ScopeReadReplyLaunch)
+        {
+            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 3, method = "tools/call",
+                @params = new { name = "end_agent_session", arguments = new { session_id = parent } } }));
+            lines.Add(JsonSerializer.Serialize(new { jsonrpc = "2.0", id = 4, method = "tools/call",
+                @params = new { name = "resume_agent_session", arguments = new { version = 1, request, session = parent } } }));
+        }
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(string.Join("\n", lines) + "\n"));
         using var output = new MemoryStream();
         await new McpServer(() => Task.FromResult<IMcpConnection?>(connection)).RunAsync(input, output);
-        var result = JsonNode.Parse(output.ToArray())!["result"]!;
+        var replies = System.Text.Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonNode.Parse(line)!).ToArray();
+        var names = replies[0]["result"]!["tools"]!.AsArray().Select(tool => (string)tool!["name"]!).ToArray();
+        Assert.Contains("launch_agent_session", names);
+        Assert.Contains("read_launch_result", names);
+        foreach (var name in new[] { "end_agent_session", "resume_agent_session", "wait_for_launch" })
+        { Assert.Equal(scope == AgentProtocol.ScopeReadReplyLaunch, names.Contains(name)); }
+        if (scope != AgentProtocol.ScopeReadReplyLaunch)
+        {
+            Assert.All(replies.Skip(3), reply => Assert.True((bool?)reply["result"]!["isError"]));
+        }
+        var result = replies[1]["result"]!;
         Assert.Null(result["isError"]);
         var answer = result["structuredContent"]!;
         Assert.Equal(refusal is null ? "started" : "refused", (string?)answer["outcome"]);
         Assert.Equal(refusal, (string?)answer["reason"]);
         Assert.Equal(refusal is null, (bool?)answer["registered"]);
-        var sent = Assert.Single(connection.Calls);
+        Assert.True(JsonNode.DeepEquals(answer, replies[2]["result"]!["structuredContent"]));
+        var sent = Assert.Single(calls);
         Assert.Equal(LaunchProtocol.Launch, sent.Op);
         Assert.Equal(Guid.Empty.ToString("D"), sent.Data.GetProperty("grant").GetString());
         Assert.Equal(refusal is null ? 1 : 0, launcher.Launches);
         Assert.DoesNotContain("home-assistant", launcher.Peers);
         if (refusal is null) { Assert.Equal($"agent:machine/{parent}", Assert.Single(launcher.Peers)); }
-    }
-
-    sealed class McpLaunchConnection(Pipe pipe) : IMcpConnection
-    {
-        public string? Principal => pipe.Credentials.PrincipalOn(pipe.Channel);
-        public bool IsOpen => true;
-        public bool Has(string capability) => capability == "sessions.launch";
-        public List<(string Op, JsonElement Data)> Calls { get; } = [];
-        public async Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
-        {
-            var payload = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
-            Calls.Add((op, payload));
-            return JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op, payload), ProtocolJson.Options);
-        }
     }
 
     [Theory]
