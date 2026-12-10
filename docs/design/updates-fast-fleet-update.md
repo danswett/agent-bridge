@@ -161,7 +161,7 @@ to, request, at}`, `bytes`, `total`, `downloaded`, `mode`, `checksHeldUntil`, `p
 (host `back`; old host: `current` on reconnect, by inference). Waiting is Creative's waiting line before
 Installing, never a step. Health bars read "Not measured while updating" from state 7 to 10.
 
-Signed roster/CLI `appUpdate` carries app versions, state/time and failure code/step; reader-first relay activation is deferred ([wire contract](../protocol/roster.md)).
+Signed roster/CLI `appUpdate` is dormant reader/publisher preparation, not completion: activation and mixed-version regression remain tracked in [#6219](https://github.com/danswett/agent-bridge/issues/6219); normal rows stay unknown until a reader-compatible relay advertises `rosterAppUpdateV1` ([wire contract](../protocol/roster.md)).
 
 **Thresholds.** `slow` at 3 minutes: three times a normal restart (`PAUSE_LINE`, update.js:310), and
 Creative's card c (Keep waiting; Try again reconnects and sends no press). `didNotComeBack` at 10: the
