@@ -24,6 +24,10 @@ type only a small pointer and let the agent read the queued messages from the ho
 
 ## Summary
 
+**Convergence invariant:** Exactly one path types into a session; everything else goes through the mailbox.
+Quality rejects PRs that break it. `InjectorArchitectureTests` enforces the composer
+boundary with an explicit, shrinking allow-list of legacy callers tracked to their removal slices.
+
 - The host types a short fixed-format **doorbell** (about 130 ASCII characters: a ring tag, counts,
   sequence numbers and the session's own id; no sender or content).
 - Message bodies stay in a host-owned **mailbox**: the existing protected queue store, new
@@ -59,6 +63,11 @@ is 149 characters; the hard maximum is 150, and a formatter that would exceed it
 types nothing. The doorbell carries no sender, sender class, body, path or token. The session
 id is not a secret (the roster already shows it) and grants nothing alone: the read also checks
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
+
+**Narrow consoles (#6412).** Submit proves only one composer row, so the pointer plus cursor must
+fit that row. When a fresh read shows it cannot (a 120-column console), the host types and
+journals nothing, returns `doorbell-width` and logs `doorbell refused: reason=width` once per
+pointer text; the mail stays readable. A wider console or the next pointer rings as usual.
 
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
@@ -385,8 +394,10 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 
 ## 5. Fallback and migration
 
-**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off` (default), `fleet` or `all`.
-Fleet enables it by config. It covers every sender class at once; there is no per-class switch.
+**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off`, `fleet` or `all` (default
+since #6344, so a release update alone turns the doorbell on; a person sets `off` at the machine
+to keep typed delivery, and a section the host cannot read is `off`).
+It covers every sender class at once; there is no per-class switch.
 Copilot CLI sessions first: Claude sessions keep the typed route under any value until a later
 leaf qualifies Claude's reader and adds it.
 
@@ -417,7 +428,7 @@ when the setting is off, the session lacks a proven reader, or only the mailbox-
 unavailable (index folder, lock). If the shared payload store or journal fails, or `storeFull`
 applies, both routes refuse or hold exactly as today; fallback never bypasses a cap or a closed
 journal. Typed fallback is today's typed path with today's limits and framing, owner messages
-included. Its backlog policy (fyi/normal TTL, per-sender topic supersede and a summary line) is the
+included. Its backlog policy (fyi TTL, per-sender topic supersede and a summary line) is the
 typed route's own (#6158, [message-delivery.md](../message-delivery.md) Hygiene); #3574 rules 1-2 remain
 a prerequisite for fallback-heavy fleets beyond that. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.
