@@ -1055,7 +1055,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
      manifest identity over complete membership and checkpoint/run/evaluator provenance;
      it has no production caller and does not authorize publication or completion.
-     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
+     `MergeRuleJoin.cs` then joins one acknowledged result per planned head; it also has no
+     caller. A cancelled POST counts as unpublished, keeps the drain open and owes one fresh
+     POST only to a still-current planned head; it is never redirected to a moved PR's head.
+     Cross-job SHA serialization, trusted manifest transport, join wiring and safe cutover
      remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
