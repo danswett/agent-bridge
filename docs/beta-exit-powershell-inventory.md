@@ -22,6 +22,9 @@ The mirror retirement slice [5811](https://github.com/danswett/agent-bridge/issu
 also removes `quality/nuget-mirror.ps1` after the last local runner caller moves
 to the package-free native bootstrap. Native policy/output tests remain; the
 pinned counts are unchanged and closure still requires the merged PR receipt.
+The [red-minutes retirement](https://github.com/danswett/agent-bridge/pull/6292)
+removes the production script; its test script was retired by [PR 6054](https://github.com/danswett/agent-bridge/pull/6054).
+Native acquisition, reports and parity tests remain; the pinned baseline rows below are historical.
 
 ## Scope, counts and closure
 

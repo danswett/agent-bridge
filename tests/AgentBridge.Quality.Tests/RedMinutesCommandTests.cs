@@ -195,6 +195,47 @@ public class RedMinutesCommandTests : IDisposable
     }
 
     [Fact]
+    public void Failed_partial_cache_writes_preserve_the_previous_snapshot_and_remove_temporary_files()
+    {
+        string[] args = ["--repository", "owner/repo", "--now", Now, "--cache-file", cache];
+        using var output = new StringWriter();
+        Assert.Equal(0, RedMinutesCommand.Run(args, output, (_, _) => Page([])));
+        var saved = File.ReadAllText(cache);
+        output.GetStringBuilder().Clear();
+        Assert.Equal(2, RedMinutesCommand.Run(args, output, (_, _) => Page([Run("failure", Now)]),
+            writeCache: (path, _) => { File.WriteAllText(path, "{"); throw new IOException("secret-invalid"); }));
+        Assert.Equal(saved, File.ReadAllText(cache));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(cache)!, Path.GetFileName(cache) + ".*.tmp"));
+        Assert.Contains("cannot read or persist run snapshot", output.ToString());
+        Assert.DoesNotContain("red_minutes", output.ToString());
+        Assert.DoesNotContain("secret-invalid", output.ToString());
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, RedMinutesCommand.Run(args, output, (_, _) =>
+            "HTTP/2 304 Not Modified\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n"));
+    }
+
+    [Fact]
+    public void Cache_readers_see_the_previous_complete_snapshot_until_the_new_write_finishes()
+    {
+        string[] args = ["--repository", "owner/repo", "--now", Now, "--cache-file", cache];
+        using var output = new StringWriter();
+        Assert.Equal(0, RedMinutesCommand.Run(args, output, (_, _) => Page([])));
+        var saved = File.ReadAllText(cache);
+        output.GetStringBuilder().Clear();
+        Assert.Equal(0, RedMinutesCommand.Run(args, output, (_, _) => Page([Run("failure", "2026-11-09T07:00:00Z")]),
+            writeCache: (path, json) =>
+            {
+                using var reader = new StreamReader(new FileStream(cache, FileMode.Open, FileAccess.Read, FileShare.Read));
+                File.WriteAllText(path, json);
+                Assert.Equal(saved, File.ReadAllText(cache));
+                Assert.Equal(saved, reader.ReadToEnd());
+            }));
+        Assert.NotEqual(saved, File.ReadAllText(cache));
+        Assert.Equal(60, Number(JsonSerializer.Deserialize<JsonElement>(output.ToString()), "red_minutes"));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(cache)!, Path.GetFileName(cache) + ".*.tmp"));
+    }
+
+    [Fact]
     public void Repository_defaults_are_24_hours_and_read_errors_never_replay_a_cached_report()
     {
         string[] args = ["--repository", "owner/repo", "--cache-file", cache];

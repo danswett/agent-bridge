@@ -37,7 +37,8 @@ static class RedMinutesCommand
     [QualityCommand("red-minutes", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args.ToArray(), output);
 
-    internal static int Run(string[] args, TextWriter output, Func<string, string?, string>? read = null, TimeProvider? clock = null)
+    internal static int Run(string[] args, TextWriter output, Func<string, string?, string>? read = null, TimeProvider? clock = null,
+        Action<string, string>? writeCache = null)
     {
         try
         {
@@ -69,7 +70,7 @@ static class RedMinutesCommand
             Action? saveCache = null;
             using var snapshot = JsonDocument.Parse(online
                 ? ReadRuns(repository!, options.GetValueOrDefault("--cache-file") ??
-                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read, clock ?? TimeProvider.System, out saveCache)
+                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read, clock ?? TimeProvider.System, writeCache, out saveCache)
                 : File.ReadAllText(Need("--runs-file")));
             var root = snapshot.RootElement;
             var runs = root.ValueKind switch
@@ -153,7 +154,7 @@ static class RedMinutesCommand
             output.WriteLine(e switch
             {
                 JsonException => "red-minutes: malformed run snapshot JSON.",
-                IOException or UnauthorizedAccessException => "red-minutes: cannot read run snapshot.",
+                IOException or UnauthorizedAccessException => "red-minutes: cannot read or persist run snapshot.",
                 AcquisitionBudgetException => "red-minutes: run history exceeds the 10-minute acquisition budget; use --runs-file.",
                 InvalidOperationException or TimeoutException or System.ComponentModel.Win32Exception =>
                     "red-minutes: cannot acquire a complete run snapshot; check GitHub access, quota and cache.",
@@ -168,7 +169,8 @@ static class RedMinutesCommand
     sealed record Cached(string? etag, string body);
     sealed class AcquisitionBudgetException : InvalidOperationException { }
 
-    static string ReadRuns(string repository, string cacheFile, Func<string, string?, string>? read, TimeProvider clock, out Action saveCache)
+    static string ReadRuns(string repository, string cacheFile, Func<string, string?, string>? read, TimeProvider clock,
+        Action<string, string>? writeCache, out Action saveCache)
     {
         var cache = File.Exists(cacheFile)
             ? JsonSerializer.Deserialize<Dictionary<string, Cached>>(File.ReadAllText(cacheFile)) ??
@@ -220,7 +222,16 @@ static class RedMinutesCommand
                 throw new InvalidOperationException("Run pagination is incomplete or inconsistent.");
             if (runs.Count == total)
             {
-                saveCache = () => File.WriteAllText(cacheFile, JsonSerializer.Serialize(cache));
+                saveCache = () =>
+                {
+                    var temporary = $"{cacheFile}.{Guid.NewGuid():N}.tmp";
+                    try
+                    {
+                        (writeCache ?? File.WriteAllText)(temporary, JsonSerializer.Serialize(cache));
+                        File.Move(temporary, cacheFile, overwrite: true);
+                    }
+                    finally { File.Delete(temporary); }
+                };
                 return JsonSerializer.Serialize(runs.Where(r => Text(r, "head_branch") == "main" && Text(r, "event") == "push"));
             }
         }

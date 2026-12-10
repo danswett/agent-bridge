@@ -2083,6 +2083,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   There is no run-count ceiling: acquisition has a 10-minute deadline, each page at most 30 seconds or the remaining time.
   Budget exhaustion, inconsistent totals, short pages and unavailable quota fail without a report or cache update.
   New runs can change totals and invalidate the crawl; failures never replay stale data or retry.
+  Validated caches replace atomically through a unique sibling file; failed writes preserve the previous snapshot.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the
