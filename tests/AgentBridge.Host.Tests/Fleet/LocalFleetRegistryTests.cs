@@ -51,7 +51,7 @@ public sealed class LocalFleetRegistryTests
         Assert.Null(recovered.Launch);
         Assert.Null(recovered.HealthReader);
         var completed = await reader.ReadForIdAsync("agent_bridge_aaaaaaaaaaaaaaaa", null, default);
-        Assert.Contains("lookupUnavailable", JsonSerializer.Serialize(FleetList.Find(completed, "agent_bridge_aaaaaaaaaaaaaaaa", null)));
+        Assert.Contains("refused: lookupUnavailable", JsonSerializer.Serialize(FleetList.Find(completed, "agent_bridge_aaaaaaaaaaaaaaaa", null)));
         cache.ApplyChanged(JsonSerializer.SerializeToElement(new { t = "registry-changed", generation = Generation, revision = 1,
             machine = "M", online = true, record = Frame().GetProperty("record") }));
         connection.RegistrySnapshot = cache.Snapshot;

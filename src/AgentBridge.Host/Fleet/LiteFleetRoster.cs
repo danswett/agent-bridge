@@ -33,27 +33,19 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
     {
         CheckOn();
         var mayRetry = pinned is null;
+        var identity = identityAccount();
+        CheckLookupAccount(identity);
         var captured = connection();
         if (captured is null)
         {
-            var identity = identityAccount();
-            if (pinned is not null && pinned != identity) { throw Mismatch(pinned, identity, "the host reconnected signed in as"); }
-            // A gap has no relay account to pin; retain sign-in before any backoff instead.
-            if (RegistryReads.LookupAccount is { } firstAccount)
-            {
-                if (firstAccount.Value is { } initial && initial != identity) { throw Mismatch(initial, identity, "the host reconnected signed in as"); }
-                if (!string.IsNullOrWhiteSpace(identity)) { firstAccount.Value ??= identity; }
-            }
             var message = $"refused: {NotConnected}: this host has no relay connection right now"
                 + $" (signed in as {Redact(identity)}); nothing was sent. Retry after it reconnects; if `agent-bridge whoami` shows it"
                 + " is not signed in, the person runs `agent-bridge sign-in` at this machine";
-            if (RegistryReads.LookupAccount?.Value is not null) { throw new Reconnecting(message); }
-            throw new InvalidOperationException(message);
+            throw id is not null && !string.IsNullOrWhiteSpace(identity) ? new ReconnectPending(message) : new InvalidOperationException(message);
         }
         if (!mayRetry && captured.Account != pinned) { throw Mismatch(pinned, captured.Account, "its relay reconnected for"); }
         CheckAccount(captured, mayRetry);
-        if (RegistryReads.LookupAccount is { } first && (first.Value ??= captured.Account) != captured.Account)
-        { throw Mismatch(first.Value, captured.Account, "its relay reconnected for"); }
+        CheckLookupAccount(captured.Account);
         FleetRosterSnapshot snapshot;
         try { snapshot = await (id is not null && captured.ReadForIdAsync is { } find ? find(id, machine, ct) : captured.ReadAsync(ct)); }
         finally { CheckOn(); CheckAccount(captured, mayRetry); }
@@ -99,12 +91,22 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         {
             if (mayRetry) { throw new ConnectionReplaced(captured.Account); }
             // A retry's connection replaced again by another account is an account difference, not a reconnect: name it.
-            if (connection() is { } replacement && replacement.Account != captured.Account)
+            var replacement = connection();
+            if (replacement is not null && replacement.Account != captured.Account)
             { throw Mismatch(identity, replacement.Account, "its relay reconnected for"); }
-            throw new InvalidOperationException($"refused: {NotConnected}: this host's relay connection (same account, {Redact(identity)})"
-                + " changed again during lookup; nothing was sent. Retry once the host stays connected");
+            var message = $"refused: {NotConnected}: this host's relay connection (same account, {Redact(identity)})"
+                + " changed again during lookup; nothing was sent. Retry once the host stays connected";
+            throw replacement is null && RegistryReads.LookupAccount is not null ? new ReconnectPending(message) : new InvalidOperationException(message);
         }
     }
+
+    static void CheckLookupAccount(string? account)
+    {
+        if (!string.IsNullOrWhiteSpace(account) && RegistryReads.LookupAccount is { } first && (first.Value ??= account) != account)
+        { throw Mismatch(first.Value, account, "its relay reconnected for"); }
+    }
+
+    internal sealed class ReconnectPending(string message) : InvalidOperationException(message);
 
     static InvalidOperationException Mismatch(string? host, string? other, string relation) => new(
         $"refused: notSameAccount: this host is signed in as {Redact(host)} but {relation} {Redact(other)}; nothing was sent."
@@ -115,7 +117,6 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         : "account ..." + (account.Length > 4 ? account[^4..] : "");
 
     sealed class ConnectionReplaced(string account) : Exception { public string Account { get; } = account; }
-    internal sealed class Reconnecting(string message) : InvalidOperationException(message);
 
     void CheckOn()
     {

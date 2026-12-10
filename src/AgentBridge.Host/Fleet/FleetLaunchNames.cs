@@ -30,6 +30,7 @@ public sealed class FleetLaunchNames
         this.log = log;
         this.launcher = launcher;
         config = Path.Combine(folder, HostSettings.FileName);
+        launcher.RequestObserved += Bind;
         launcher.RequestRegistered += Bind;
         launcher.RequestFailed += key => { lock (gate) { pending.Remove(key); } };
     }
