@@ -989,6 +989,19 @@ does not leave the old report displayed; a newer status event or connection wins
 Settings drops displayed agent rows on disconnect and explains an older host's missing
 capability instead of presenting its agents as not installed.
 
+## Copilot MCP registration
+
+The local app alone receives `host.agents.setup.mcp` when the setup backend is available.
+`host.agents.setup` accepts optional `registerMcp` (default false); remote hooks-only repair
+and older apps never implicitly opt in. `host.settings` accepts the same explicit consent
+when messaging is on. Messaging off removes only this profile's owned Copilot MCP entry.
+Setup/settings results and `host.status.mcpRegistration` expose `{configPath, backupPath?,
+migrated}` only after a changed registration; repeated/no-op operations clear the notice.
+Registration uses the packaged `agent-bridge-host.exe mcp`, never a repository or Node script.
+On startup/update only a previously owned registration is refreshed, subject to read-only
+and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
+Existing stdio MCP children are not serving-host update blockers.
+
 ## The host without the relay
 
 `serve` always opens the pipe. It goes to the relay only when the profile is signed in,
