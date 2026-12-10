@@ -15,12 +15,35 @@ public sealed record AgentLaunchStatus(string Request, string State, string? Ses
 // caller's request id on the record HA's launch card uses (#2743), and launch.status to read it.
 // The record keeps no principal, so an id is kept under a hash of the principal and the id:
 // another caller's id never matches, and reading it finds nothing.
-public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
-    AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null, FleetGrantLaunch? fleetGrants = null)
+public sealed class AgentPipeLaunch
 {
-    readonly AgentLaunchCallerCheck callers = new(audit, time);
-    readonly LocalApi.RefusalAudits refusals = new(time ?? TimeProvider.System);
+    readonly string folder;
+    readonly AgentCredentials credentials;
+    readonly SessionService sessions;
+    readonly AgentAuditLog audit;
+    readonly LaunchRequestStore? store;
+    readonly string? storeProblem;
+    readonly FleetGrantLaunch? fleetGrants;
+    readonly AgentLaunchCallerCheck callers;
+    readonly LocalApi.RefusalAudits refusals;
+    readonly TimeProvider clock;
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
+
+    public AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
+        AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null, FleetGrantLaunch? fleetGrants = null)
+    {
+        this.folder = folder;
+        this.credentials = credentials;
+        this.sessions = sessions;
+        this.audit = audit;
+        this.store = store;
+        this.storeProblem = storeProblem;
+        this.fleetGrants = fleetGrants;
+        callers = new(audit, time);
+        clock = time ?? TimeProvider.System;
+        refusals = new(clock);
+        sessions.ObserveAgentLaunches(this, credentials.LaunchGate);
+    }
 
     public const string StatusOp = "launch.status";
     const string Prefix = "pipe-";
@@ -58,11 +81,12 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     LaunchCaller Local(AgentCredential caller) => new(credentials.PrincipalOf(caller), caller.Chain, caller);
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
-    public Task<FleetLaunchReceipt> LaunchGrantedAsync(AgentCredential caller, JsonElement data) =>
-        GrantedAsync(Local(caller), data, (grants, input) => grants.PrepareAsync(caller, input));
-    internal Task<FleetLaunchReceipt> LaunchGrantedRemoteAsync(GrantSubject subject, FleetLaunchInput input) =>
+    public Task<FleetLaunchReceipt> LaunchGrantedAsync(AgentCredential caller, JsonElement data, Task? closed = null) =>
+        GrantedAsync(Local(caller), data, (grants, input) => grants.PrepareAsync(caller, input), closed);
+    internal Task<FleetLaunchReceipt> LaunchGrantedRemoteAsync(GrantSubject subject, FleetLaunchInput input, Task? closed = null) =>
         GrantedAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], null),
-            JsonSerializer.SerializeToElement(input, ProtocolJson.Options), (grants, parsed) => grants.PrepareRemoteAsync(subject, parsed));
+            JsonSerializer.SerializeToElement(input, ProtocolJson.Options), (grants, parsed) => grants.PrepareRemoteAsync(subject, parsed),
+            closed);
     // #4170: a refusal the receiver makes after the envelope verified. The caller is the authenticated peer device; its subject is not
     // known to be named by any grant, so the principal says only the device. Uses the same limiter as every other refused launch.
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
@@ -72,7 +96,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         return reason;
     }
     async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
-        Func<FleetGrantLaunch, FleetLaunchInput, Task<FleetLaunchContext>> prepare)
+        Func<FleetGrantLaunch, FleetLaunchInput, Task<FleetLaunchContext>> prepare, Task? closed = null)
     {
         FleetLaunchInput? input = null;
         FleetLaunchContext? context = null;
@@ -81,6 +105,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             input = FleetGrantLaunch.Parse(data);
             if (fleetGrants is null) { throw new FleetLaunchDenied("unavailable"); }
             context = await prepare(fleetGrants, input);
+            if (input.WatchUntil is not null) { return await WatchUngrantedAsync(caller, context, closed); }
             if (context.Replay is { } replay) { return replay; }
             var result = await LaunchAsync(caller, JsonSerializer.SerializeToElement(context.Request, ProtocolJson.Options), context);
             return fleetGrants.Finish(context, result);
@@ -95,9 +120,30 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
     }
+    async Task<FleetLaunchReceipt> WatchUngrantedAsync(LaunchCaller caller, FleetLaunchContext context, Task? closed)
+    {
+        var input = context.Input;
+        var key = Key(caller.Principal, input.Request.ToString("D"));
+        if (store is null) { throw new FleetLaunchDenied("unavailable"); }
+        if (store.Get(key) is not { } kept) { throw new FleetLaunchDenied("scope"); }
+        // A watch confirms only the launch it names: a changed payload (permissions, prompt, workspace...) is not that request.
+        if (kept.TextHash != LaunchRequestStore.Hash(context.Binding)) { throw new FleetLaunchDenied("duplicate-id"); }
+        // A peer-supplied deadline can hold the watch for at most 15 minutes.
+        using var stop = new CancellationTokenSource();
+        var watching = store.WatchAsync(key, new[] { input.WatchUntil!.Value, clock.GetUtcNow().AddMinutes(15) }.Min(), stop.Token);
+        await Task.WhenAny(watching, closed ?? watching);
+        if (closed?.IsCompleted == true) { stop.Cancel(); }
+        await watching;
+        fleetGrants!.CheckWatch(context, caller.Credential);
+        var record = store.Get(key) ?? throw new FleetLaunchDenied("scope");
+        var receipt = fleetGrants!.Finish(context, Told(record));
+        // The launch's own recorded refusal is terminal: no reason code, so the CLI reports it refused instead of pending.
+        return record.State == LaunchRequestState.Refused ? receipt with { Reason = null } : receipt;
+    }
+
     async Task<LaunchResult> LaunchAsync(LaunchCaller caller, JsonElement data, FleetLaunchContext? fleet)
     {
-        // Grant refusals are audited once by the outer catch, using the same limiter as legacy launches.
+        // Fleet refusals (granted or Phase 1 ungranted) are audited once by the outer catch, using the same limiter as legacy launches.
         InvalidOperationException Refusal(string why) =>
             fleet is null ? Refused(caller.Credential!, data, why) : new($"refused: {why}");
         var principal = caller.Principal;
@@ -147,7 +193,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
                 _ => "busy: too many launch requests are kept on this machine; try again in a moment",
             });
         }
-        var verdict = gate.CheckLaunch(principal, request.Request, binding);
+        var verdict = ungranted ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
         if (!verdict.Allowed)
         {
             Save(() => store.Refuse(key, "refused"));
@@ -196,8 +242,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             catch (InvalidOperationException) { }
         }
         else if (result.Outcome == LaunchOutcome.Failed) { Failed(id); }
-        // Unconfirmed stays launching and holds its live slot: the launcher's registration or failure settles
-        // both, and one it stops following without either keeps them until the host restarts (closed, not open).
+        // Unconfirmed holds its slot only while followed. Registration, failure, or the end of following settles it.
         return result;
     }
 
@@ -236,17 +281,23 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     void Registered(Guid id, string session, bool confirmed)
     {
         if (Take(id, unverifiedRegistration: !confirmed) is not { } p) { return; }
-        try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session, fleet: p.Fleet is not null); } catch (InvalidOperationException) { }
+        if (p.Fleet?.Ungranted != true)
+        { try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session, fleet: p.Fleet is not null); } catch (InvalidOperationException) { } }
         Save(() => store!.Launched(p.Key, session));
         if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
     }
 
-    public void Failed(Guid id)
+    public void Failed(Guid id) => Finish(id, "failed", new(LaunchOutcome.Failed, "policy"));
+    internal void FollowingEnded(Guid id, string? observed) => Finish(id, "unconfirmed", new(LaunchOutcome.Unconfirmed), observed);
+
+    void Finish(Guid id, string code, LaunchResult result, string? observed = null)
     {
         if (Take(id) is not { } p) { return; }
-        credentials.LaunchGate.LaunchFinished(p.Principal, p.Request);
-        Save(() => store!.Fail(p.Key, "failed"));
-        if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Failed, "policy")); }
+        if (observed is not null && p.Fleet?.Ungranted != true)
+        { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, observed, fleet: p.Fleet is not null); }
+        else { credentials.LaunchGate.LaunchFinished(p.Principal, p.Request); }
+        Save(() => store!.Fail(p.Key, code));
+        if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, result); }
     }
 
     // A record write that fails after the launch decided keeps the record as it was; the gate is settled regardless.

@@ -54,6 +54,44 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract, end.ToString());
     }
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_off_or_unwired_person_mailbox_preserves_the_recorded_typed_outcome_and_replay(bool wired)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true,
+            PreRead = false,
+            ConfirmTimeout = TimeSpan.FromSeconds(2),
+            PollInterval = TimeSpan.FromMilliseconds(25),
+            Time = clock,
+        })
+        { Mailbox = wired ? new(_ => false, new DisabledMailbox()) : null };
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("D"), Text = Body, IntentSource = () => ReplyIntent.Steer };
+        var result = await replier.ReplyAsync(request, "person-device");
+
+        Assert.Equal((AnswerOutcome.Delivered, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
+        Assert.Equal(result, await replier.ReplyAsync(request, "person-device"));
+        // Wired binds the body to the UUID even while OFF, so changed text is refused instead of replaying Delivered.
+        Assert.Equal(wired ? AnswerOutcome.Refused : AnswerOutcome.Delivered, (await replier.ReplyAsync(request with { Text = "changed" }, "person-device")).Outcome);
+        Assert.Equal(Body, Assert.Single(console.Recorded));
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+        Assert.Empty(console.Box);
+    }
+
+    sealed class DisabledMailbox : IReplyMailboxSubmit
+    {
+        public ReplyResult? Find(ReplyRequest request, string peer) => null;
+        public ReplyResult Submit(ReplyRequest request, string peer, SessionProcess incarnation) =>
+            throw new InvalidOperationException("a disabled mailbox must not accept a typed reply");
+    }
+
     // Red cases still run their floor, and fail loudly once a fix makes them meet the full contract, so the fix must move
     // the case to Meets (where a later regression is caught) instead of leaving it asserting only the floor.
     [Theory]
@@ -274,8 +312,8 @@ public sealed class TypedDeliveryContractTests
         Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
     }
 
-    // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
-    // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
+    // Parked is the public lane error the PWA badges, separate from session status (#6566).
+    // Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
         bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
     {
@@ -358,7 +396,7 @@ public sealed class TypedDeliveryContractTests
         return new(agent, fault, state,
             Recorded: console.Recorded.Count == 1 && console.Recorded[0].Contains(body) && !console.Box.Contains(body),
             NothingTyped: console.HostTyped.Length == 0 && state is DeliveryOfferState.Pending or DeliveryOfferState.Queued && scheduler.HasPending(id),
-            Parked: shown is { Status: SessionStatus.Errored, Attention: { Code: "lane-parked", Reason: not null } },
+            Parked: shown is { QueueDeferral.LaneError: not null },
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),

@@ -1,5 +1,11 @@
 # Roster scale
 
+**Dec 9 design amendment, not activation:** [Durable partitioned session
+log](durable-partitioned-session-log.md) replaces the proposed memory-only
+restart/republication recovery model below with committed service-side history
+and checkpoints. Paging/byte budgets and incomplete-view rules remain required;
+this docs-only amendment does not increase the relay replica count.
+
 Design and first slice for [5040](https://github.com/danswett/agent-bridge/issues/5040).
 Related: [fit-before-sign](https://github.com/danswett/agent-bridge/issues/2837),
 [completeness](https://github.com/danswett/agent-bridge/issues/2374) and

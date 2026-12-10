@@ -68,6 +68,7 @@ public sealed class HostControlOptions
     public Func<string?>? ReadOnlyNow { get; init; }
     // HostStatus.Disk: what ProfileDisk says of the profile's disk; null when fine.
     public Func<string?> Disk { get; init; } = () => null;
+    public Func<string?> PathWarning { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -213,9 +214,11 @@ public sealed class HostControl
             UpdateAsks = options.Updates?.Asks is { Count: > 0 } asks ? asks : null,
             ReadOnly = fresh && options.ReadOnlyNow is { } afresh ? afresh() : options.ReadOnly(),
             Disk = options.Disk(),
+            PathWarning = options.PathWarning(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
+            McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
         };
@@ -360,9 +363,12 @@ public sealed class HostControl
 
     SettingsResult SettingsLocked(SettingsRequest request, List<string>? devices)
     {
+        if (request.RegisterMcp && (options.AgentSetup is null || (request.AgentMessagingScope ?? Configured().AgentMessagingScope) != "same-person"))
+            throw new InvalidOperationException("MCP setup requires a current host and agent messaging turned on.");
         // The scope asked for is the one in force (a kill counts): nothing is written and nothing is logged for it.
         if (request.AgentMessagingScope is { } sameScope && Configured().AgentMessagingScope == sameScope)
         {
+            if (sameScope == "off") { options.AgentSetup?.MessagingMcp(false, ownedOnly: true); }
             request = request with { AgentMessagingScope = null };
             if (request == new SettingsRequest() && devices is null)
             {
@@ -417,12 +423,24 @@ public sealed class HostControl
             keep(keepAwake);
             lock (gate) { running = running with { DevBoxKeepAwake = keepAwake }; }
         }
+        // MCP failure must not leave the live host using permissions already revoked in config.
+        AgentMcpRegistrationNotice? mcp = null;
+        if (request.AgentMessagingScope is not null || request.RegisterMcp)
+        {
+            try { mcp = options.AgentSetup?.MessagingMcp(Configured().AgentMessagingScope == "same-person", ownedOnly: !request.RegisterMcp); }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                Changed();
+                log($"agent messaging scope saved but MCP setup failed: {e.Message}");
+                throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e);
+            }
+        }
         log($"settings changed by the app{(request.RemoteApproval is { } r ? $": remote approval {(r ? "on" : "off")}" : "")}{(request.RemoteFolderTrust is { } t ? $"; folder trust from devices {(t ? "on" : "off")}" : "")}{(devices is not null ? $"; devices approved for folder trust: {(devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => d[..8])))}" : "")}{(request.DevBoxKeepAwake is { } k ? $"; Dev Box keep-awake {(k ? "on" : "off")}" : "")}{(request.PhoneSignIn is { } p ? $"; sign-in from devices {(p ? "on" : "off")} at the next start" : "")}{(request.Name is not null ? "; machine name changed" : "")}");
         if (request.FleetLaunchRule is { } launchRule) { log($"fleet name launch rule changed by the app: {launchRule}"); }
         if (request.AgentMessagingScope is { } messagingScope) { log($"agent messaging scope changed by the app: {messagingScope}"); }
         var now = Configured();
         Changed();
-        return new SettingsResult(now, NeedsRestart(now));
+        return new SettingsResult(now, NeedsRestart(now), McpRegistration: mcp);
     }
 
     // Only ever with the relay that issued the account, so the app never sends the token

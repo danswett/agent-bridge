@@ -97,8 +97,9 @@ Empty/corrupt records count as unclean. Marker writes flush a
 same-directory temporary file before atomically replacing the old marker; failed writes
 preserve the old marker and remove the temporary file. Only an actual exit,
 not hiding to the tray, calls `Complete()`, including tray Quit and a successful update
-handoff immediately before exit. Crash evidence survives closing; a teardown
-crash restores the marker. Self-tests leave markers alone.
+handoff immediately before exit. Crash evidence survives closing, with successful shutdown
+recorded separately so a survived cycle does not reset healthy layout. A teardown
+crash restores the marker and reset eligibility. Self-tests leave markers alone.
 
 **A hung UI thread leaves a minidump (the hang watchdog, #2869).** In the real app (not a self-test or the demo) `UiHangWatchdog` runs a
 background thread that posts a no-op to the UI dispatcher every 3 seconds. A no-op unanswered for more than 15 seconds means the UI thread is
@@ -171,6 +172,17 @@ The native panel stays in `KeepItemsInView`: the app's deferred correction owns 
 `KeepLastItemInView` can itself cycle with variable-height content
 ([WinUI issue 11128](https://github.com/microsoft/microsoft-ui-xaml/issues/11128));
 switching it during native layout also gives the native panel and the app competing scroll owners (#3782).
+Explicit layout in reading-position restores and history corrections catches layout cycles (`0x802B0014`):
+WinAppSDK can fail-fast on an exception leaving a `DispatcherQueue` callback even when `UnhandledException`
+marks it handled. A cycle in the reading-position restore
+drops the restore, including when drawing an older saved turn, and posts end-follow on a fresh dispatcher turn
+through the same deferred, storm-guarded path, even after its second pass and without another layout event.
+A cycle in history layout stops background drawing until changed history or reader input resumes it,
+whether before or after prepending rows, without using unsettled geometry;
+if rows were already prepended, the owed correction retries once at low priority, unless navigation takes over.
+A second cycle drops the retry. `app.log` records each dropped correction.
+If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
+`-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again
@@ -276,6 +288,13 @@ up…", "Repairing…", "Removing…") and result stay on its own row (`AgentSta
 live region named for its agent ("Copilot CLI: Setting up…") and raised again as each is drawn,
 once per status: a raise for a status the row has moved on from is skipped. A failure is in Danger. Successful changes refresh
 readiness evidence, and restart remains a separate person's action. No CLI sign-in, hook trust or workspace approval is implied.
+With messaging on, Copilot/Agency setup explicitly asks to register the packaged `slipgates`
+MCP server in the shared user-wide config, including cross-workspace read scope. Healthy
+non-migrated rows retain **Set up MCP** for explicit repair, independently of hook readiness. A prior config is backed up before changes;
+structured results show the config/backup paths and any legacy-name migration, including
+partial setup failures after registration. Turning messaging on asks for the same consent;
+turning it off removes only an owned entry. Updates refresh existing consent only.
+An older host without `host.agents.setup.mcp` is never sent an MCP opt-in.
 **Sign in / Switch account** separately confirms opening the supported CLI's own browser/
 terminal login flow. It preserves the same agent home and Claude configuration mode as
 future sessions; the refreshed child PATH also includes newly installed runtimes.
@@ -627,6 +646,13 @@ controls consume that same contract; this extraction does not disable or remove 
   The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
   and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
   checks still reject tampered bytes before readiness or activation.
+* Update phase boundaries are journaled in the profile's app preferences before reporting
+  to the host, independently of pipe availability; progress ticks do not rewrite the journal.
+  Atomic replacement keeps the previous complete preferences file during a write. After
+  app-process loss, unfinished work becomes a durable failed outcome (an unfinished device
+  press remains refused), with its phase and release, and the reporter retries it on reconnect.
+  Saved phases never restore live progress or authorize an old install press. An actual
+  install's startup announcement takes precedence and clears the phase journal.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
@@ -824,23 +850,25 @@ controls consume that same contract; this extraction does not disable or remove 
     without a word.
   * **Install between turns** (*For a machine agents use*; the owner sets it on dev boxes and VMs
     until a machine role exists, #384): it installs by itself, through the same path as Restart
-    to update, at the first moment no session on this machine has a turn running or a question
-    waiting, over a whole snapshot read in full and settled for five seconds (`SettleFor`), with
-    no two-minute wait: a session going idle sets a tick for then, rather than the next minute's.
-    A machine that never goes quiet installs at the **six-hour backstop** (`WaitAtMost`, and no
-    sooner than 20 minutes after the machine last stopped refusing, `ReturnGrace`), over a turn
-    running. **An update never strands a waiting question:** installing stops the host
+    to update, with a whole snapshot read in full. An idle snapshot settles for five seconds
+    (`SettleFor`), with no two-minute wait: a session going idle sets a tick for then, rather
+    than the next minute's.
+    **Running turns never hold an automatic install** (#6500): with a complete, readable snapshot
+    and no question waiting, it installs at once, including after a prior refusal clears.
+    `WaitAtMost` and `ReturnGrace` govern held-update reminders only, never installation.
+    **An update never strands a waiting question:** installing stops the host
     (`HostManager.StopAndApplyAsync`), and the app can't establish that a question waiting stays
     answerable from the person's other devices through that (its own restart warning says it may
     then have to be answered at the machine), so while a question waits, or whether one does
     can't be told (the host's link down, its sessions not read in full, or one read past a
-    field), the backstop skips. The update state's `waiting` then reads exactly "Update ready ·
+    field), automatic installation waits (question handover is tracked in #6530).
+    After six hours the update state's `waiting` reads exactly "Update ready ·
     waiting for a question to be answered" (for the question; "Needs you: …" for not knowing), its
     phase `waiting` and `automatic` true, and the log says "Needs you: …" at most daily. The PWA's
     update line and the app's machine rows show that line as it is. An Install pressed on another
     device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
-    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): the gap and the backstop
+    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
     install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
     at the moment from the updater's clock, so daylight saving moves it). Outside it a ready release waits, phase `waiting`, and
     `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A time unset or unreadable is the whole
@@ -870,18 +898,15 @@ controls consume that same contract; this extraction does not disable or remove 
     consoles are separate processes and keep running, and what the host was carrying (a question or
     approval) is the cost the restart warning already names.
   * **Update now, from another device** (#1159; design in
-    [v1-update.md](protocol/v1-update.md#update-now-1159); the host's and this app's halves built,
-    the clients' buttons not yet): the
+    [v1-update.md](protocol/v1-update.md#update-now-1159)): the
     person's phone, or this app on another machine, asks for the release ready here to go now,
     accepting about a minute of downtime. The app then skips its two-minute wait, the backstop
     and its own "Restart to update now?" dialog (the phone's confirmation stands in), but nothing
     else: another profile running, a build folder, the probes' hold and the checked package copy
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
-    while an answer or reply is being typed. If the machine is busier than the person confirmed
-    when it is ready (a turn started during the download), it keeps the download and installs at
-    the next quiet moment, using the settled gap, or when the person confirms again (Product, on
-    #1161), within the press's 15 minutes from its signature; after that the press is dropped and
-    the release stays ready. A press signed on that device within two minutes, `permissions.remoteManage` on, and
+    while an answer or reply is being typed. Once confirmed, turns, questions and approvals never
+    hold the update, even if the snapshot changes (owner correction, 2026-11-30 in the protocol).
+    The press expires after 15 minutes from its signature. A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
     (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
     question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
@@ -893,7 +918,12 @@ controls consume that same contract; this extraction does not disable or remove 
     signing out discards it. A plain Install keeps its existing status. The app remembers the
     last 32 Update now requests it signed per machine before sending, so their later outcomes
     use the fixed code wording even if the press's reply was lost and its update row was
-    recreated on reconnect. This does not add the Windows Update now button or send loop.
+    recreated on reconnect.
+    The existing Machines-page Install is now **Update now**: one press if quiet, otherwise the existing session/state/warning sheet before signing.
+    It sends only `now`, never plain Install. Confirmation takes at most 40 seconds, the whole dispatch (including queued sends) 15, with a shared 55-second click budget even when the host asks for fresh confirmation.
+    A deadline cancels queued dispatch; an unconfirmed send may have reached the machine, so feedback says to check its status before trying again. Nothing retries automatically.
+    Accepted state lasts until a newer event/connection; without progress, "Update requested." never invents it. Refusals show without retry/bypass; `confirm` shows the host's current busy sessions and requires fresh consent.
+    Disabled controls explain absent/unknown reasons; disconnected or presence-offline confirmations leave page feedback until the machine returns. Each new press clears its result announcement, so identical later outcomes announce again; download start/finish/restart announce politely, not every percent.
   * **Ready:** a banner over every page, "Version *v* is ready. Restart to update." with
     **Restart to update** (an `InfoBar` with no close button, like the other app banners, so it
     stays while the release waits), and the same line and button in Settings. No toast: toasts
@@ -1081,7 +1111,7 @@ controls consume that same contract; this extraction does not disable or remove 
     and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
     logged when the refused release changes, not once per retry. Local Restart to update and
     an Update now whose host has already departed still report stop failures. An install going
-    ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
+    ahead by itself (a device's Install, or Install between turns)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
     whether it still goes ahead, and the release, as of then), and the host starts no new probe
@@ -1138,7 +1168,7 @@ controls consume that same contract; this extraction does not disable or remove 
     the phase stays `idle` so the devices keep their Install, and there is no forced install
     after six hours, nor #923's 20-minute grace, since #516 waits for the person's Restart. Set
     to Install between turns, Needs you is said only for what keeps the update from installing:
-    the machine refusing, a download failing, or the backstop unable to tell whether a question
+    the machine refusing, a download failing, or the updater unable to tell whether a question
     waits (above).
     The PWA's update line and the app's rows for other machines show a `waiting` that starts
     with "Needs you" in any phase, in the host's words; acting on it from the phone (Restart to
@@ -1173,6 +1203,14 @@ controls consume that same contract; this extraction does not disable or remove 
     `failed` once each time, never over an update made or a press answered in the last day,
     which the devices may not have seen yet. Velopack's `GithubSource` is given
     no token, so the checks are unauthenticated.
+  * A discovery hold for an unreachable, refused or unreadable release list uses that same
+    durable retry deadline too, not a second 30-minute schedule. A queued Install and its
+    downloaded target stay queued while discovery retries; nothing installs on the strength
+    of the failed recheck. A successful fresh check resumes the ordinary download and install
+    guards, and a source change drops the old source's hold. Update now keeps its original
+    expiry, and an app restart still refuses an unfinished press rather than replaying it.
+    Rate-limit refusals still answer a device's press immediately, as above. Discovery's
+    existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
     downloaded is applied (`IUpdater.Ready`), checked again immediately before the host stops: a
     release replaced since (a check from Settings, or "Include pre-releases" or `feed.txt`
@@ -1212,14 +1250,15 @@ controls consume that same contract; this extraction does not disable or remove 
   be installed now. The app here does it, through the same `AutoUpdater` (`UpdateReporter`
   between the two): it tells its host what the updater is doing (`host.update.report`), which the
   host serves to the account's devices as `update.*`, and takes the presses the host carries in
-  its status (`updateAsks`), each once. A check is made at once. An install is refused at once
+  its status (`updateAsks`), each once. A check is made at once. A plain Install is refused at once
   if another profile's app or host runs from this installation, or the host is gone; otherwise
   the latest release is found, downloaded and installed once this machine's host has been idle
   (no session with a turn running or a question waiting) for two minutes without a break, seen at
   every minute's tick and every session change, and since its sessions were last read in full (a
   reconnect starts the wait again), however long that takes, with "Download updates
   automatically" off too: being asked stands in
-  for the switch, for that release. How it ended is kept in the profile's settings
+  for the switch, for that release. The Windows app sends signed Update now instead (above);
+  confirmed turns and questions never hold it. How it ended is kept in the profile's settings
   (`lastUpdate`, with the press it answers in `updateRequest` across the restart), so the new
   version reports `updated`, or `failed` if it did not take, and the devices see it; an
   install from the banner that fails is reported `failed` too, as is one from Settings (its
