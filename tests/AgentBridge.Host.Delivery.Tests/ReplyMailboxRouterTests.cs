@@ -2,6 +2,7 @@ using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class ReplyMailboxRouterTests : IAsyncLifetime
@@ -28,10 +29,11 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
 
     public async Task DisposeAsync() { await source.DisposeAsync(); fixture.Dispose(); }
 
-    ReplyService Replier(AttachmentStore? attachments = null, ISessionSource? sessions = null, DeliveryGate? gate = null, bool supported = true) => new(gate ?? new DeliveryGate(), sessions ?? source, fixture.Processes, probe, guard, console, new ReplyOptions
+    ReplyService Replier(AttachmentStore? attachments = null, ISessionSource? sessions = null, DeliveryGate? gate = null, bool supported = true, TimeProvider? time = null) => new(gate ?? new DeliveryGate(), sessions ?? source, fixture.Processes, probe, guard, console, new ReplyOptions
     {
         CopilotHome = fixture.CopilotHome,
         PlatformSupported = supported,
+        Time = time ?? TimeProvider.System,
         PreRead = false,
         ConfirmTimeout = TimeSpan.FromMilliseconds(100),
         PollInterval = TimeSpan.FromMilliseconds(10),
@@ -96,26 +98,20 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
     }
 
-    [Fact]
-    public async Task Person_intent_lost_after_admission_is_refused_not_typed()
-    {
-        var intent = ReplyIntent.Steer;
-        var replier = Replier();
-        replier.LaunchHeld = _ => { intent = ReplyIntent.Unknown; return null; };
-        var result = await replier.ReplyAsync(Request() with { IntentSource = () => intent }, Peer);
-        Assert.Equal(AnswerOutcome.Stale, result.Outcome);
-        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
-        Assert.Equal((0, 0), (mailbox.Submissions, console.Calls));
-    }
-
     [Theory, InlineData(false), InlineData(true)]
-    public async Task Remembered_mail_is_not_typed_or_refused_by_a_new_replier_when_the_mode_is_now_off_or_history_unreadable(bool unreadable)
+    [InlineData(false, true, false, 16), InlineData(true, false, false, 16)]
+    [InlineData(false, true, true), InlineData(false, false, true)]
+    public async Task A_receipt_expiring_between_cache_probes_or_retried_after_restart_is_never_retyped_while_off(bool committed, bool unreadable = false, bool restarted = false, int minutes = 14)
     {
+        var clock = new FakeTimeProvider(Fixture.T0);
+        var replier = Replier(time: clock);
         var request = Request();
-        Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
-        enabled = false; mailbox.FailLookup = unreadable;
-        var retry = await Replier().ReplyAsync(request, Peer);
-        Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.NoKeysSent), (retry.Outcome, retry.KeyDisposition));
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await replier.ReplyAsync(request, Peer)).Outcome);
+        enabled = false; mailbox.Delivered = committed; mailbox.FailLookup = unreadable;
+        clock.Advance(TimeSpan.FromMinutes(minutes));
+        clock.AutoAdvanceAmount = TimeSpan.FromMinutes(2);
+        var retry = await (restarted ? Replier() : replier).ReplyAsync(request, Peer);
+        Assert.Equal((committed ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed, ReplyKeyDisposition.NoKeysSent), (retry.Outcome, retry.KeyDisposition));
         Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
     }
 
@@ -227,31 +223,27 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     [InlineData("authorization"), InlineData("target")]
     [InlineData("launch"), InlineData("read-only")]
     [InlineData("missing"), InlineData("pid")]
-    [InlineData("start")]
+    [InlineData("start"), InlineData("intent"), InlineData("files"), InlineData("clear")]
     public async Task A_fenced_reply_is_not_submitted_or_typed(string fence)
     {
+        using var store = new AttachmentStore(new() { StagingRoot = Path.Combine(fixture.Root, "staging") }, sweep: false);
+        var intent = ReplyIntent.Steer;
         var request = Request();
+        if (fence == "intent") { request = request with { IntentSource = () => intent }; }
+        if (fence == "files") { request = request with { Attachments = [new() { Id = Guid.NewGuid().ToString("D") }] }; }
+        if (fence == "clear") { request = request with { ClearConfirmation = _ => null }; }
         var session = source.Get(Target)!;
         var process = fence == "missing" ? null : new SessionProcess(fence == "pid" ? 101 : 100, fence == "start" ? null : Fixture.T0);
-        var replier = Replier(sessions: fence is "missing" or "pid" or "start" ? new ProcessSource(session, process) : source);
+        var replier = Replier(attachments: store, sessions: fence is "missing" or "pid" or "start" ? new ProcessSource(session, process) : source);
         if (fence == "authorization") { request = request with { StillCurrent = () => false }; }
         if (fence == "target") { guard.Reason = "fixture target refused"; }
         if (fence == "launch") { replier.LaunchHeld = _ => "fixture startup question"; }
         if (fence == "read-only") { probe.Reason = "fixture read-only"; }
+        if (fence == "intent") { replier.LaunchHeld = _ => { intent = ReplyIntent.Unknown; return null; }; }
         var result = await replier.ReplyAsync(request, Peer);
-        Assert.Equal(fence == "authorization" ? AnswerOutcome.Stale : AnswerOutcome.Refused, result.Outcome);
-        Assert.Equal((0, 0), (mailbox.Submissions, console.Calls));
-    }
-
-    [Theory, InlineData(false), InlineData(true)]
-    public async Task Enabled_mailbox_does_not_type_an_attachment_or_a_clear_confirmation(bool files)
-    {
-        using var store = new AttachmentStore(new() { StagingRoot = Path.Combine(fixture.Root, "staging") }, sweep: false);
-        var request = files ? Request() with { Attachments = [new() { Id = Guid.NewGuid().ToString("D") }] }
-            : Request() with { ClearConfirmation = _ => null };
-        var result = await Replier(attachments: store).ReplyAsync(request, Peer);
-        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
-        Assert.Contains("mailbox replies", result.Reason);
+        Assert.Equal(fence is "authorization" or "intent" ? AnswerOutcome.Stale : AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        if (fence is "files" or "clear") { Assert.Contains("mailbox replies", result.Reason); }
         Assert.Equal((0, 0), (mailbox.Submissions, console.Calls));
     }
 
