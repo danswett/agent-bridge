@@ -78,6 +78,8 @@ public sealed class RosterReducerTests(ITestOutputHelper output)
         var after = (await reader.ReadScopedAsync(default)).Machines;
         Assert.Equal("idle", Find(reader, Fixture.Id(1)).GetProperty("session").GetProperty("state").GetString());
         Assert.NotSame(before[0].Sessions, after[0].Sessions);
+        Assert.NotSame(before[0].Sessions[0], after[0].Sessions[0]);
+        for (var s = 1; s < before[0].Sessions.Count; s++) { Assert.Same(before[0].Sessions[s], after[0].Sessions[s]); }
         Assert.Equal(2, after[0].Order!.Value.Seq);
         for (var m = 1; m < Machines; m++) { Assert.Same(before[m], after[m]); }
         Assert.Equal(400, after.Sum(m => m.Sessions.Count));
