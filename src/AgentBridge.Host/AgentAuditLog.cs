@@ -106,9 +106,10 @@ public sealed partial class AgentAuditLog
 
     // text is only measured and hashed, never kept. Returns whether the line was written. A successful write also flushes any pending
     // unaudited-HA count, once. Keep it visible to evidence readers until the failure marker is durable.
-    public bool Append(AgentAuditEntry entry, string? text = null)
+    public bool Append(AgentAuditEntry entry, string? text = null) => Append(entry, retryableLock: false, text);
+    internal bool Append(AgentAuditEntry entry, bool retryableLock, string? text = null)
     {
-        var written = AppendCore(entry, text);
+        var written = AppendCore(entry, text, retryableLock);
         lock (gate)
         {
             var count = Volatile.Read(ref unauditedHa);
@@ -119,9 +120,10 @@ public sealed partial class AgentAuditLog
         return written;
     }
 
-    bool AppendCore(AgentAuditEntry entry, string? text = null)
+    bool AppendCore(AgentAuditEntry entry, string? text = null, bool retryableLock = false)
     {
         var now = time.GetUtcNow();
+        var acquiringLock = false;
         try
         {
             var bytes = text is null || entry.Gate is not null ? null : Encoding.UTF8.GetBytes(text);
@@ -133,7 +135,9 @@ public sealed partial class AgentAuditLog
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
+                acquiringLock = true;
                 using var folderLock = Lock(folder, timing: LockTiming);
+                acquiringLock = false;
                 Resume(folder);
                 // A first notice is evidence too, not a legacy prefix for the first answer to adopt.
                 var evidence = entry.Gate is not null || entry.Action is "push" or FleetEndBatch.Op or "fleet.role.accounting";
@@ -198,7 +202,10 @@ public sealed partial class AgentAuditLog
             }
             return true;
         }
-        // Nothing is thrown to the caller, who must refuse the action when this returns false (design/agent-launch-scope.md, #1401).
+        catch (IOException e) when (retryableLock && acquiringLock
+            && (OperatingSystem.IsWindows() ? (e.HResult & 0xffff) is 32 or 33 : e.HResult is 11 or 35))
+        { log("agent audit append deferred: lock contention before writing"); throw; }
+        // Other failures may follow a write: callers must refuse, never assume a safe retry.
         catch (Exception e)
         {
             lock (gate)
