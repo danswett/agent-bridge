@@ -97,14 +97,14 @@ Azure or production authority. `relay-probe` exists, but its source/caller
 retirement is separate; preserve HTTP, CORS, TLS, DNS and failure evidence.
 Do not move repo deployment policy into the generic host.
 
-### `quality`: repo automation, execution and regressions (37 at baseline; 36 retained)
+### `quality`: repo automation, execution and regressions (37 at baseline; 34 retained)
 
 `agent-bridge-quality main-red --run-id N --repository OWNER/REPO [--dry-run]`
 applies incident plans, classification and guarded quarantine using UTF-8 body files.
 Dry run writes nothing; the workflow and legacy `main-red.ps1` await separate cutover/removal.
 
 Automation group: `ci-speed.ps1`, `main-red.ps1`, `merge-rule-backstop.ps1`,
-`merge-rule-sweep.ps1`, `pages-candidate.ps1`, `pages-gate.ps1`,
+`merge-rule-sweep.ps1`, `pages-candidate.ps1`,
 `post-receipt.ps1`, `red-minutes.ps1`, `rerun-known-flakes.ps1`,
 `revert-culprit.ps1`.
 
@@ -121,7 +121,7 @@ Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
 Regression group: `efficiency-active-session.Tests.ps1`,
 `test-ci-diagnostics.ps1`, `test-ci-speed.ps1`, `test-halts-upload.ps1`,
 `test-main-red.ps1`, `test-merge-rule-backstop.ps1`,
-`test-merge-rule-sweep.ps1`, `test-pages-gate.ps1`,
+`test-merge-rule-sweep.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
 `test-product-crash.ps1`, `test-product-retry.ps1`,
 `test-product-shards.ps1`, `test-public-results.ps1`,
@@ -134,6 +134,9 @@ cutover also [4952][i4952]. Reuse the existing self-registering
 `post-receipt`, `red-minutes`, `rerun-known-flakes`, `revert-culprit`,
 `merge-rule-backstop` and `pages-gate`.
 Pure evaluators are not whole gather/publish/execute parity.
+The [Pages cutover](https://github.com/danswett/agent-bridge/pull/5998) removes
+`pages-gate.ps1` and `test-pages-gate.ps1`; the workflow uses native `pages-gate`,
+with native gate tests and combined candidate/rollback/workflow fixtures in `test-pages-workflow.ps1`.
 The two `ci.yml` mirror callers use the dependency-free Quality bootstrap,
 which compiles the same `NugetMirrorConfigCommand` source as Quality. It can
 generate the strict, byte-identical config before package restore without

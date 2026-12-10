@@ -144,7 +144,7 @@ jobs:
             } catch { Write-Warning 'live-version-unreadable' }
             # Option-like root paths cannot affect Pages and must not enter CLI option parsing.
             $files = @($files | Where-Object { $_ -notlike '--*' })
-            $verdict = @(& dotnet $quality pages-gate --head $head --live $live --status "$status" --main-status $mainStatus --rollback-status $rollbackStatus --files @files)
+            $verdict = @(& dotnet $quality pages-gate --head $head --live $live --status "$status" --main-status "$mainStatus" --rollback-status "$rollbackStatus" --files @files)
             if ($LASTEXITCODE -ne 0) { throw 'pages-gate-evaluation-failed' }
             Write-Host $verdict[1]
             "sha=$head" >> $env:GITHUB_OUTPUT

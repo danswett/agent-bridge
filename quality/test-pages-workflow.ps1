@@ -14,7 +14,7 @@ Require ($on -match '(?m)^\s+types: \[completed\]') 'workflow_run must fire on c
 Require ($on -match '(?m)^\s+branches: \[main\]') 'workflow_run must be limited to main'
 Require ($on -match '(?ms)^  workflow_dispatch:.*?^\s+ref:') 'workflow_dispatch needs a ref input, for rollback'
 Require ($on -match "cron: '\*/5 \* \* \* \*'") 'Pages needs a five-minute named-job check'
-Require ($text -match '(?m)^run-name: .*Pages rollback.*Pages resume' -and $text -match 'event=workflow_dispatch&per_page=100' -and $text -match 'dotnet \$quality pages-rollback --history \$historyFile\.FullName' -and $text -match '--rollback-status \$rollbackStatus') 'manual rollback must fence automatic deployment until a newer head or successful explicit resume'
+Require ($text -match '(?m)^run-name: .*Pages rollback.*Pages resume' -and $text -match 'event=workflow_dispatch&per_page=100' -and $text -match 'dotnet \$quality pages-rollback --history \$historyFile\.FullName' -and $text -match '--rollback-status "\$rollbackStatus"') 'manual rollback must fence automatic deployment until a newer head or successful explicit resume'
 
 $gate = [regex]::Match($text, '(?ms)^  gate:\r?\n(.*?)^  build:').Groups[1].Value
 $gateOutputs = [regex]::Match($gate, '(?ms)^    outputs:\r?\n(.*?)(?=^    \S)').Groups[1].Value
@@ -34,7 +34,7 @@ foreach ($case in @(@('workflow_dispatch', '1', $false), @('workflow_dispatch', 
     try { & ([scriptblock]::Create($guard)) } catch { $refused = $_.Exception.Message -eq 'manual-rerun-refused-dispatch-again' }
     Require ($refused -eq $case[2]) 'the publishing guard must refuse only a repeated manual deployment'
 }
-Require ($gate -match '& dotnet \$quality pages-gate --head \$head --live \$live --status "\$status" --main-status \$mainStatus --rollback-status \$rollbackStatus --files @files' -and $text -notmatch 'quality/pages-gate\.ps1|commits/main') 'the native gate must retain every ancestry, rollback and changed-path input'
+Require ($gate -match '& dotnet \$quality pages-gate --head \$head --live \$live --status "\$status" --main-status "\$mainStatus" --rollback-status "\$rollbackStatus" --files @files' -and $text -notmatch 'quality/pages-gate\.ps1|commits/main') 'the native gate must retain every ancestry, rollback and changed-path input'
 Require ($gate -match "if \(\`$LASTEXITCODE -ne 0\) \{ throw 'pages-gate-evaluation-failed' \}") 'a native gate refusal must fail the workflow before emitting a decision'
 Require ($text -match 'quality/pages-candidate\.ps1' -and $text -match 'per_page=20' -and $text -notmatch 'workflow_run\.conclusion') 'Pages must select bounded same-SHA named-job evidence, not the whole CI conclusion'
 Require ($build -cmatch '(?m)^          TARGET_SHA: \$\{\{ needs\.gate\.outputs\.sha \|\| inputs\.ref \|\| github\.sha \}\}\r?$') 'the build must prefer the tested SHA, then the manual rollback ref, then the current SHA'
@@ -54,23 +54,21 @@ $savedExit = $global:LASTEXITCODE
 function Test-PagesCi([int[]]$exits) {
     $state = @{ Index = 0; Files = @() }
     function pwsh {
-        if ($args.Count -ne 3 -or $args[0] -ne '-NoProfile' -or $args[1] -ne '-File' -or $state.Index -ge 2) { throw 'unexpected CI test command' }
+        if ($args.Count -ne 3 -or $args[0] -ne '-NoProfile' -or $args[1] -ne '-File' -or $state.Index -ge 1) { throw 'unexpected CI test command' }
         $state.Files += "$($args[2])"
         $global:LASTEXITCODE = $exits[$state.Index]; $state.Index++
     }
     $global:LASTEXITCODE = 0
     & $ciStep
     $code = $LASTEXITCODE
-    Require (($state.Files -join ',') -ceq 'quality/test-pages-workflow.ps1,quality/test-pages-gate.ps1') 'CI must execute both the combined and retained Pages suites even when one fails'
-    Require (($code -ne 0) -eq ($exits -contains 1)) "CI must preserve either Pages suite failure ($($exits -join '/'))"
+    Require (($state.Files -join ',') -ceq 'quality/test-pages-workflow.ps1') 'CI must execute the combined Pages suite exactly once'
+    Require (($code -ne 0) -eq ($exits -contains 1)) "CI must preserve a Pages suite failure ($($exits -join '/'))"
     Write-Host "CI Pages suite exits $($exits -join '/') => $code"
 }
 try {
     # A mocked child exit must not disguise a CI step that falls through without failing.
     Set-Content -LiteralPath $ciStep -Value (($ciBlock.Groups[1].Value -replace '(?m)^          ', '') + "`n`$global:LASTEXITCODE = 0")
-    Test-PagesCi @(0, 0)
-    Test-PagesCi @(1, 0)
-    Test-PagesCi @(0, 1)
+    foreach ($code in @(0, 1)) { Test-PagesCi @($code) }
 } finally {
     Remove-Item -LiteralPath $ciStep
     $global:LASTEXITCODE = $savedExit
@@ -79,11 +77,9 @@ if ($failures.Count) { $failures | ForEach-Object { Write-Host "FAIL: $_" }; exi
 $candidate = Join-Path $PSScriptRoot 'pages-candidate.ps1'
 $head = 'a' * 40
 $live = 'b' * 40
-function Run([int]$number, [string]$sha) {
-    @{ run_number = $number; head_sha = $sha; event = 'push'; head_branch = 'main'; jobs = @(
-        Get-Content -Raw (Join-Path $PSScriptRoot 'pages-jobs.json') | ConvertFrom-Json | ForEach-Object {
-            @{ name = $_; head_sha = $sha; status = 'completed'; conclusion = 'success' }
-        }) }
+function LaneJobs([string]$sha, [string[]]$names) { @($names | ForEach-Object { @{ name = $_; head_sha = $sha; status = 'completed'; conclusion = 'success' } }) }
+function Run([int]$number, [string]$sha, [string[]]$names = (Get-Content -Raw (Join-Path $PSScriptRoot 'pages-jobs.json') | ConvertFrom-Json)) {
+    @{ run_number = $number; head_sha = $sha; event = 'push'; head_branch = 'main'; jobs = (LaneJobs $sha $names) }
 }
 foreach ($fault in @('none', 'installer-red', 'failure', 'cancelled', 'skipped', 'missing', 'running', 'wrong-sha', 'docs-only', 'extra-shard')) {
     $run = Run 2 $head
@@ -96,9 +92,8 @@ foreach ($fault in @('none', 'installer-red', 'failure', 'cancelled', 'skipped',
         'docs-only' { $run.jobs[-1].conclusion = 'skipped' }
         { $_ -in @('failure', 'cancelled', 'skipped') } { $run.jobs[1].conclusion = $fault }
     }
-    $got = & $candidate -Runs @($run)
     $expected = if ($fault -in @('none', 'installer-red')) { $head } else { '' }
-    if ($got.sha -ne $expected) { throw "candidate fixture failed: $fault" }
+    if ((& $candidate -Runs @($run)).sha -ne $expected) { throw "candidate fixture failed: $fault" }
 }
 $oldLegs = Run 2 $head
 $newLegs = Run 2 $head
@@ -125,12 +120,8 @@ $new.jobs[1].conclusion = 'cancelled'
 if ((& $candidate -Runs @($new, $old)).sha -ne $live) { throw 'newest eligible SHA did not win' }
 $new = Run 3 $live; $new.jobs[1].conclusion = 'skipped'
 if ((& $candidate -Runs @($old, $new)).sha) { throw 'older evidence replaced the latest run for a SHA' }
-# Exercise the native caller with the shared candidate and workflow fixtures.
 $fastNames = @('plan', 'product (ubuntu-latest, 1/4)', 'product (ubuntu-latest, 2/4)', 'product (ubuntu-latest, 3/4)', 'product (ubuntu-latest, 4/4)')
 $pwaNames = @(Get-Content -Raw (Join-Path $PSScriptRoot 'pages-jobs.json') | ConvertFrom-Json | ForEach-Object { $_ } | Where-Object { $_ -cnotin $fastNames })
-function LaneJobs([string]$sha, [string[]]$names) { @($names | ForEach-Object { @{ name = $_; head_sha = $sha; status = 'completed'; conclusion = 'success' } }) }
-function LaneRun([int]$number, [string]$sha, [string[]]$names) { @{ run_number = $number; head_sha = $sha; event = 'push'; head_branch = 'main'; jobs = (LaneJobs $sha $names) } }
-$script:fullCalls = @()
 function Candidate($runs, [hashtable]$fullBySha) {
     $calls = [System.Collections.Generic.List[string]]::new()
     $getFull = { param($sha) $calls.Add($sha); $fullBySha[$sha] }.GetNewClosure()
@@ -142,39 +133,32 @@ function FullRun([string]$sha, [string[]]$names, [string]$conclusion = 'success'
 
 foreach ($shard in $fastNames | Where-Object { $_ -like 'product*' }) {
     foreach ($fault in @('success', 'missing', 'failure', 'cancelled', 'skipped', 'in_progress')) {
-        $run = LaneRun 2 $head ($fastNames + $pwaNames)
+        $run = Run 2 $head ($fastNames + $pwaNames)
         if ($fault -eq 'missing') { $run.jobs = @($run.jobs | Where-Object name -ne $shard) }
         elseif ($fault -eq 'in_progress') { ($run.jobs | Where-Object name -eq $shard).status = $fault }
         else { ($run.jobs | Where-Object name -eq $shard).conclusion = $fault }
         if ([bool](& $candidate -Runs @($run)).sha -ne ($fault -eq 'success')) { throw "Linux product shard fixture failed: $shard $fault" }
     }
 }
-$historical = LaneRun 2 $head (@('plan', 'product (ubuntu-latest)') + $pwaNames)
+$historical = Run 2 $head (@('plan', 'product (ubuntu-latest)') + $pwaNames)
 if ((& $candidate -Runs @($historical)).sha -ne $head) { throw 'historical unsharded product evidence was refused' }
 foreach ($extra in @('product (ubuntu-latest)', 'product (ubuntu-latest, 1/4)', 'product (ubuntu-latest, 5/5)')) {
-    $run = LaneRun 2 $head ($fastNames + $pwaNames + $extra)
+    $run = Run 2 $head ($fastNames + $pwaNames + $extra)
     if ((& $candidate -Runs @($run)).sha) { throw "mixed, duplicate or extra product evidence deployed: $extra" }
 }
-$moved = LaneRun 2 $head $fastNames
+$moved = Run 2 $head $fastNames
 $got = Candidate @($moved) @{ $head = (FullRun $head $pwaNames) }
 if ($got.sha -ne $head -or @($got.jobs).Count -ne $fastNames.Count + $pwaNames.Count -or ($script:fullCalls -join ',') -ne $head) { throw 'a FAST run with the PWA jobs in the same commit''s FULL run was refused' }
-$got = Candidate @((LaneRun 2 $head ($fastNames + $pwaNames))) @{}
-if ($got.sha -ne $head -or $script:fullCalls.Count) { throw 'a FAST run that holds every job needed a FULL lookup' }
+if ((Candidate @((Run 2 $head ($fastNames + $pwaNames))) @{}).sha -ne $head -or $script:fullCalls.Count) { throw 'a FAST run that holds every job needed a FULL lookup' }
 $got = Candidate @($moved) @{ $head = $null }
 if ($got.sha -or $got.reason -ne 'named-jobs-not-success' -or $script:fullCalls.Count -ne 1) { throw 'Pages deployed on a FAST run alone' }
-$got = Candidate @($moved) @{}
-if ($got.sha) { throw 'Pages deployed with no FULL run to read' }
-$got = Candidate @((LaneRun 3 $live $fastNames), (LaneRun 2 $head $fastNames)) @{ $head = (FullRun $head $pwaNames) }
-if ($got.sha -ne $head -or ($script:fullCalls -join ',') -ne "$live,$head") { throw 'the newest commit with a FULL run did not win over a newer one without' }
-$got = Candidate @((LaneRun 2 $head ($fastNames + @($pwaNames | Where-Object { $_ -like 'pwa-ui*' })))) @{ $head = (FullRun $head @('pwa-e2e')) }
-if ($got.sha -ne $head) { throw 'PWA jobs split between the lanes (pwa-ui in FAST, pwa-e2e in FULL, as when only one has moved) were refused' }
-$got = Candidate @((LaneRun 2 $head ($fastNames + @('pwa-e2e')))) @{ $head = (FullRun $head @($pwaNames | Where-Object { $_ -like 'pwa-ui*' })) }
-if ($got.sha -ne $head) { throw 'PWA jobs split between the lanes (pwa-e2e in FAST, pwa-ui in FULL) were refused' }
-$redFast = LaneRun 2 $head $fastNames; $redFast.jobs[1].conclusion = 'failure'
-$got = Candidate @($redFast) @{ $head = (FullRun $head $pwaNames) }
-if ($got.sha -or $script:fullCalls.Count) { throw 'a red FAST job was read past, or cost a FULL lookup' }
-$got = Candidate @($moved) @{ $head = (FullRun $head $pwaNames 'failure') }
-if ($got.sha -ne $head) { throw 'a FULL run red elsewhere (spikes, Arm64) held the Pages deploy: only the named PWA jobs count' }
+if ((Candidate @($moved) @{}).sha) { throw 'Pages deployed with no FULL run to read' }
+if ((Candidate @((Run 3 $live $fastNames), (Run 2 $head $fastNames)) @{ $head = (FullRun $head $pwaNames) }).sha -ne $head -or ($script:fullCalls -join ',') -ne "$live,$head") { throw 'the newest commit with a FULL run did not win over a newer one without' }
+if ((Candidate @((Run 2 $head ($fastNames + @($pwaNames | Where-Object { $_ -like 'pwa-ui*' })))) @{ $head = (FullRun $head @('pwa-e2e')) }).sha -ne $head) { throw 'PWA jobs split between the lanes (pwa-ui in FAST, pwa-e2e in FULL, as when only one has moved) were refused' }
+if ((Candidate @((Run 2 $head ($fastNames + @('pwa-e2e')))) @{ $head = (FullRun $head @($pwaNames | Where-Object { $_ -like 'pwa-ui*' })) }).sha -ne $head) { throw 'PWA jobs split between the lanes (pwa-e2e in FAST, pwa-ui in FULL) were refused' }
+$redFast = Run 2 $head $fastNames; $redFast.jobs[1].conclusion = 'failure'
+if ((Candidate @($redFast) @{ $head = (FullRun $head $pwaNames) }).sha -or $script:fullCalls.Count) { throw 'a red FAST job was read past, or cost a FULL lookup' }
+if ((Candidate @($moved) @{ $head = (FullRun $head $pwaNames 'failure') }).sha -ne $head) { throw 'a FULL run red elsewhere (spikes, Arm64) held the Pages deploy: only the named PWA jobs count' }
 foreach ($fault in @('red-leg', 'cancelled-leg', 'missing-leg', 'extra-shard', 'running', 'wrong-sha', 'duplicate')) {
     $fullJobs = LaneJobs $head $pwaNames
     switch ($fault) {
@@ -184,21 +168,19 @@ foreach ($fault in @('red-leg', 'cancelled-leg', 'missing-leg', 'extra-shard', '
         'extra-shard' { $fullJobs += @{ name = 'pwa-ui (webkit 4/4)'; head_sha = $head; status = 'completed'; conclusion = 'success' } }
         'running' { $fullJobs[1].status = 'in_progress'; $fullJobs[1].conclusion = $null }
         'wrong-sha' { $fullJobs[1].head_sha = $live }
-        'duplicate' { $run = LaneRun 2 $head ($fastNames + @('pwa-e2e')) }
+        'duplicate' { $run = Run 2 $head ($fastNames + @('pwa-e2e')) }
     }
     $fastRun = if ($fault -eq 'duplicate') { $run } else { $moved }
-    $got = Candidate @($fastRun) @{ $head = [pscustomobject]@{ Id = 77; Conclusion = 'success'; jobs = $fullJobs } }
-    if ($got.sha) { throw "Pages deployed on a FULL run with a $fault" }
+    if ((Candidate @($fastRun) @{ $head = [pscustomobject]@{ Id = 77; Conclusion = 'success'; jobs = $fullJobs } }).sha) { throw "Pages deployed on a FULL run with a $fault" }
 }
-$legacy = & $candidate -Runs @($moved)
-if ($legacy.sha) { throw 'without a FULL lookup, a run lacking the PWA jobs deployed' }
+if ((& $candidate -Runs @($moved)).sha) { throw 'without a FULL lookup, a run lacking the PWA jobs deployed' }
 $root = Split-Path -Parent $PSScriptRoot
 $block = [regex]::Match($text, '(?ms)^  gate:\r?\n.*?^        run: \|\r?\n(.*?)(?=^  build:)')
 if (-not $block.Success) { throw 'the actual Pages gate shell block was not found' }
 function WorkflowGate(
-    $runs, [string]$relation = 'identical', [string]$sha = $head, [switch]$Unreadable,
+    $runs, $relation = 'identical', [string]$sha = $head, [switch]$Unreadable,
     [int]$TotalCount = 0, [switch]$AncestryError, [string]$Trigger = 'schedule',
-    [switch]$NoCandidate, [string]$MainStatus = 'ahead', [switch]$MainError, [string]$AppAtRoot = 'true',
+    [switch]$NoCandidate, $MainStatus = 'ahead', [switch]$MainError, [string]$AppAtRoot = 'true',
     [switch]$FullLane, [switch]$NoFullRun, [string]$FullEvent = 'workflow_run', [string]$FullBranch = 'main',
     [switch]$MalformedHistory, [switch]$RollbackToolError, [switch]$GateToolError, [string[]]$Files = @('pwa/index.html')
 ) {
@@ -240,12 +222,10 @@ function WorkflowGate(
     $snapshotPath = Join-Path $dir 'rollback history.json'
     function New-TemporaryFile { New-Item -ItemType File -Path $snapshotPath }
     if ($RollbackToolError -or $GateToolError) {
-        # Linux can resolve dotnet through both /usr/bin and /bin; exercise that on every host.
-        $nativeDotnet = Get-Command dotnet -CommandType Application | Select-Object -First 1
-        function Get-Command { @($nativeDotnet, $nativeDotnet) }
+        $nativeDotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
         function dotnet {
             if ($RollbackToolError -or $args[1] -eq 'pages-gate') { $global:LASTEXITCODE = 3 }
-            else { & (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source @args; $global:LASTEXITCODE = $LASTEXITCODE }
+            else { & $nativeDotnet @args; $global:LASTEXITCODE = $LASTEXITCODE }
         }
     }
     Push-Location $root
@@ -280,7 +260,7 @@ $manual = @{ head_sha = $head; display_title = 'Pages rollback'; status = 'compl
 foreach ($tick in 1..2) {
     if ((WorkflowGate $manual) -ne 'skip') { throw 'cron replayed bad B after rollback to good A, without new CI' }
 }
-foreach ($relation in @('behind', 'diverged', '')) {
+foreach ($relation in @('behind', 'diverged', '', $null)) {
     if ((WorkflowGate $manual $relation) -ne 'skip') { throw 'an unproven rollback fence was cleared' }
 }
 if ((WorkflowGate $manual 'ahead' ('c' * 40)) -ne 'deploy') { throw 'newer green C did not clear the B rollback fence' }
@@ -313,7 +293,7 @@ if ((WorkflowGate @() -Files @('--notes.md')) -ne 'skip') { throw 'an unrelated 
 foreach ($trigger in @('schedule', 'workflow_run')) {
     if ((WorkflowGate $manual -Trigger $trigger) -ne 'skip') { throw "$trigger bypassed the rollback fence" }
     if ((WorkflowGate @() -Trigger $trigger -NoCandidate) -ne 'skip') { throw "$trigger deployed without an eligible candidate" }
-    foreach ($mainRelation in @('ahead', 'identical', 'behind', 'diverged', '')) {
+    foreach ($mainRelation in @('ahead', 'identical', 'behind', 'diverged', '', $null)) {
         $got = WorkflowGate $manual 'ahead' ('c' * 40) -Trigger $trigger -MainStatus $mainRelation
         if (($got -eq 'deploy') -ne ($mainRelation -in @('ahead', 'identical'))) { throw "$trigger ignored main ancestry: $mainRelation" }
     }
