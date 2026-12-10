@@ -28,7 +28,7 @@ log or a cross-replica sequencer. Machine-roster blobs and sealed arrangement
 records are likewise not a substitute for durable session rows.
 
 The log covers authenticated session lifecycle and allow-listed field changes,
-plus durable queued-message envelopes and their acceptance/outcome metadata.
+plus existing durable message capsules and their custody/outcome metadata.
 It does NOT persist terminal streams, raw Noise frames, prompts, questions,
 approvals, console drafts or arbitrary relay traffic. The
 [mailbox design](doorbell-mailbox-delivery.md), [message delivery](../message-delivery.md)
@@ -59,6 +59,11 @@ publisher signature evidence where required; a relay log offset is not a signatu
 The store assigns a strictly increasing partition offset. A transaction atomically
 checks the current writer fence and producer cursor, appends the entry, and updates
 the operation-ID result. The current-state reducer consumes committed entries only.
+Producer cursors are per lifecycle/field publisher class and incarnation, not shared
+with concurrent message senders. Message dedupe uses the queue's account/target-host/
+sender/request binding and immutable digest; it does not demand a host publisher sequence.
+Reserve separate message and lifecycle budgets, including update/end/checkpoint
+headroom for every admitted execution; message backlog cannot consume that reserve.
 
 One partition has one logical writer at a time, on any relay. Lease acquisition
 uses the store's linearizable compare-and-swap and returns a monotonically
@@ -66,8 +71,18 @@ increasing fencing token; every append and checkpoint publish checks it in that
 same durable transaction. Lease time alone never fences an isolated old writer.
 The storage adapter must provide a durable, replicated commit and conditional
 transactions within a partition; process memory, local disk, eventual blob
-overwrite and Redis pub/sub do not satisfy it. Backend selection/provisioning is
-an implementation task, not authorization to create a service in this PR.
+overwrite and Redis pub/sub do not satisfy it. Before adapter slice 3, Engineering
+records a backend choice, atomic fence/append/result feasibility tests, measured
+write amplification and per-partition rate/byte budgets. Provisioning follows
+existing resource admission; neither this design nor the choice creates a service.
+An ingress replica forwards appends to the lease holder with the original operation
+ID; only holder failure/lease expiry permits fenced takeover, not each request.
+Bound forwarding/retry queues and return pending/unavailable rather than thrash leases.
+Do not append heartbeat or `observedAt`-only republishes (currently every 20 seconds).
+They update bounded live presence only; recovery retains the last committed
+observation and starts stale until a live authenticated heartbeat arrives.
+Coalesce unacknowledged field changes within the recorded rate budget; never drop
+acknowledged events or let field churn starve lifecycle/end admission.
 
 Answer success only after durable commit under that backend's replication
 contract, never after enqueueing a background flush. An ambiguous timeout reports
@@ -82,6 +97,14 @@ Within one partition, all consumers apply the same committed offset order.
 Publisher sequences cannot skip predecessors silently: a gap requests bounded
 resync and marks the view incomplete. A full authenticated snapshot may establish
 a new producer baseline explicitly; it cannot manufacture omitted signed ends.
+Stage legacy whole-machine snapshots within their existing 96 KiB/page, 32-page
+bounds, binding every page to the same account/generation/publisher/sequence.
+Atomically commit a manifest of validated bounded entries only when every page is
+present; publish no partial reduction or success. An omitted row becomes unobserved/
+incomplete, never ended; `finished` is a field, not authenticated terminal proof.
+The host publisher must persist operation identity/sequence and produce the signed
+end specified by session-set D2/D3 before automatic end reduction is activated.
+Until then retain rows; a destroyed host requires explicit authorized forget.
 There is no global order across machines or accounts. Account-wide reads carry a
 vector of partition offsets and the membership revision they cover, not a claimed
 instantaneous global snapshot. Membership change during assembly invalidates
@@ -136,18 +159,38 @@ recovery keeps the same message ID and explicitly marks replay. Do not promise
 exactly-once model receipt. New sends and relay-driven recovery are distinct:
 senders query the existing ID/outcome, not resend with new IDs.
 
-A durable message is an application envelope, not a captured Noise transport
-frame: channel keys/counters cannot be replayed after reconnect. The negotiated
-envelope contract must bind authenticated sender identity/class, target account,
-machine and execution incarnation, message ID, original acceptance time/expiry
-and immutable payload integrity. Its body remains end-to-end protected for the
-intended recipient using the existing authenticated device trust; relays must not
-decrypt, reclassify a sender as owner or substitute an incarnation. Exact sealing,
-sender authentication, rotation and byte limits require protocol vectors before
-transport activation; this design alone adds no cryptographic wire format.
+### Reuse the custody foundation, do not create a parallel queue
 
-Append an envelope to the destination machine's partition. First offers follow
-committed partition order; concurrent senders have no prior ordering promise.
+Re-back `RelayMessageQueue` (#5062) with the partitioned log, preserving its
+conditional acceptance, per-session heads, request-binding dedupe and sender-scoped
+lookup. The existing account-wide ETag-CAS v2 document has a 192 KiB ceiling;
+its `RelayMessageBounds`, `messageTtl`, `receiptRetention` and v1 `migration-required`
+refusal stay binding until an explicit, versioned storage migration replaces them.
+Cross-partition account quotas need shared conditional reservations, not per-relay
+counters; reserve before append, release only after a proven abort/retirement.
+The migration marker permits one custody authority, never old-document plus new-log
+dual admission. This is a new scalable backing, not evidence that the inert queue
+or `agentStoreForwardV1` is wired or advertised today.
+
+Persist unchanged `DurableMessageCapsule` bytes, not captured Noise frames:
+reconnected channel keys/counters differ. Reuse its P-256/HKDF/AES-GCM and versioned
+AAD binding, `RelayTargetKeyStore` and `RelayMessageComposer` retry ciphertext.
+Use claim-signing-v2 `DurableMessageEligibility` for grant-free agent sessions,
+not the grant-requiring legacy `DurableMessageAdmission` path. Encryption alone
+is not sender authentication; preserve the signed claim/device proof, exact
+incarnation, current approvals/kill-switch checks and immutable content binding.
+Owner messages keep their existing owner-authenticated route/class; this does not
+reclassify an agent as owner. Extend existing wire vectors for replay/rotation/limits,
+not a second sealing format; absent/changed keys refuse without resealing.
+Keep #6399's protected sender custody and current 24-hour pruning semantics:
+local pruning is not proof of non-delivery or a new-ID retry. Later sender receipt/
+resend integration keeps the original ID and exposes unknown/expired-retention.
+
+Append a capsule to the destination machine's message stream. First offers to
+each target session follow committed offset order; concurrent senders have no prior
+ordering promise. Per-session durable outcome cursors/heads advance independently:
+an uncertain or unacknowledged head parks only that session, not other sessions or
+registry projection. Partition append order is not a global delivery barrier.
 Recovery can repeat an earlier ID after a later offer was accepted, but never
 relabels it as a new message or orders effects by a new arrival timestamp.
 `replay=true` is authenticated transport metadata attached on any recovery offer,
@@ -157,14 +200,18 @@ Never replay terminal output or previously issued console keys.
 
 **Host dedupe.** Check the scoped message ID, immutable content and current
 authority/incarnation against the existing protected queue/journal before
-admission. Payload flush plus mailbox/journal commit precedes a host `queued`
-ack. Duplicate accepted IDs return the recorded outcome without another queue
+admission. Payload flush plus mailbox/journal commit precedes a **host-accepted**
+ack (distinct from the relay receipt named `queued`). Duplicates return the recorded outcome without another queue
 entry, mailbox sequence, TTL reset or doorbell obligation. A changed body,
 sender/class or target under that ID refuses; unknown durable history holds
-rather than guessing. TTL starts at original acceptance, not relay replay.
+rather than guessing. Host TTL starts at original host acceptance, not relay replay.
 Owner messages keep the mailbox's no-expiry rule and reserve; expired agent/system
 bodies are not offered as live. An uncertain typed handoff stays parked under
 the existing no-retype rule, even if a relay re-offers the ID.
+Relay `messageTtl` instead bounds relay custody before committed host confirmation.
+`failed:expired` means that confirmation is missing, NOT that the host never wrote:
+a late host ack cannot cause new delivery or revive an expired body. Preserve the
+same-ID reconciliation evidence without silently changing that terminal receipt.
 
 **Recipient dedupe.** The reader's durable ingest log binds account, target
 incarnation, message ID and part identity to immutable content, and serializes
@@ -178,19 +225,23 @@ success. Explicit person/agent page replay remains visibly deliberate and does
 not create a second host delivery. Propagating the replay flag through mailbox
 pages and both reader doors is required before durable replay is enabled.
 
-Relay admission, host acceptance, reader emission and host `read` are separate
-durable outcomes. A consumer cursor advances only with its corresponding durable
-acceptance/outcome; a disconnect cannot guess it forward. Host `queued` allows
-the relay to stop offering the body but retains ID/outcome evidence; the host
-mailbox now owns delivery and reports its later terminal result idempotently.
+Relay receipts remain only `queued`, `delivered-to-host`, `failed:expired` and
+`expired-retention`; do not store reader/session-delivery states in that schema.
+Host acceptance, reader emission and host `read` belong to their own durable
+journals. Each per-session cursor advances only with its durable outcome, never
+on disconnect. Committed host confirmation changes relay `queued` to
+`delivered-to-host` and retires ciphertext; it is not model receipt. Later host/
+reader outcomes remain idempotent and need separately versioned writers/readers
+before any new sender-visible state is advertised.
 Revocation, account change or unsupported replay peers hold/refuse explicitly,
 never downgrade to new-ID typed delivery.
 
 ## 5. Retention, privacy and bounded failure
 
 Live and last-known offline session rows survive log compaction in current-state
-checkpoints until authenticated end, forget or a separately implemented retention
-transition. A timer or storage quota cannot silently erase the offline inventory.
+checkpoints until authenticated end or explicit authorized forget/revocation/
+account deletion. No timeout-based offline deletion policy is selected here.
+A timer or storage quota cannot silently erase the offline inventory.
 Keep producer high-water marks and terminal/dedupe fences so an old publisher
 cannot revive an ended execution. Compaction first verifies a recoverable
 checkpoint and durable consumer coverage; an offline cursor outside the retained
@@ -200,14 +251,24 @@ suffix. This does not add a cross-device Ended UI or change sealed arrangements.
 
 Message bodies follow the mailbox's existing expiry and seven-day replay horizon,
 including owner no-expiry before read; never trim an unread owner body to enforce
-a replay horizon. Terminal body reclamation preserves ID/outcome fences. A
+a replay horizon. Relay custody retains its separately configured TTL/receipt
+rules above, not an invented seven-day relay-receipt expiry. Terminal body reclamation preserves ID/outcome fences. A
 recipient log trimmed under that horizon must not be fed an older ordinary
 delivery: enforce a retained delivery floor/generation at host and relay, or hold
 for explicit recovery. A reset/missing recipient journal is unknown, not permission
 to emit all historical messages again.
 
-Bound record/page bytes, partition backlog, staging and subscriber buffers;
-backpressure new admission with a fixed reason rather than evicting unread work.
+Bound record/page bytes, retained inventory, partition backlog, staging and subscriber
+buffers; backpressure new sessions/messages with a fixed reason rather than evicting
+offline rows/unread work. Reserved lifecycle/update/end headroom remains available.
+Expose capacity and authorized forget controls, not automatic fabricated ends;
+finite capacity is not an unlimited inventory claim. Revocation/forget fences and
+purges the affected projection and queued capsules; account deletion purges all
+account bodies/metadata, checkpoints and backup copies under existing deletion policy.
+Keep only permitted non-identifying fences, or retire the entire generation so
+deletion cannot allow resurrection. Deny reads immediately; retries cannot restore
+purged bodies. Device-local journals follow their existing cleanup boundaries,
+not an unfulfillable promise to erase a disconnected device remotely.
 Storage/replication loss refuses durable writes and authoritative reads; retain
 already accepted work. An isolated relay may continue unrelated existing live
 channels under their existing rules, never claim durable admission through them.
@@ -215,19 +276,25 @@ Checksums/versions detect torn or corrupt state; recovery never skips an unknown
 entry and calls the remaining history complete. New schema readers refuse
 unsupported required events and expose incomplete status.
 
-Persist only the registry allow-list and protected message envelopes. Titles stay
-sealed, paths/transcripts stay excluded, and durable storage does not make
+Persist only the registry allow-list and protected capsules. Existing relay-visible
+bounded session names, owner principals, PR and state fields become durable data;
+the old quiet-minute erasure no longer describes that proposed storage. Detail
+titles stay sealed, paths/transcripts stay excluded, and durable storage does not make
 unsigned rows trusted. Apply current account isolation, service access and
 at-rest protection; no plaintext payload in diagnostics. Logs/metrics use fixed
 reason codes, counts, sizes and latency, never account/device/session IDs, names,
-bodies, keys or tokens. Additional at-rest consent/retention-policy controls stay
-Phase 2, not a reason to choose the weaker volatile design or waive current gates.
+bodies, keys or tokens. Update the linked registry privacy table with the cutover
+contract; diagnostic "not logged" still applies, not "never durably stored".
+The existing privacy, isolation, encryption-at-rest and deletion tests are Phase 1
+technical gates. Additional consent/retention-policy controls stay Phase 2, not a
+new owner approval dependency or a reason to choose the weaker volatile design.
 
 ## 6. Migration and activation
 
 1. Ship the storage/reducer seams and fake recovery vectors dark. Keep legacy
    publication and the current single serving replica unchanged.
-2. Implement the durable adapter, protocol negotiation, projection and routing.
+2. Record backend feasibility/capacity; implement the durable adapter, signed-end
+   publisher dependency, protocol negotiation, projection, routing and purge paths.
    Shadow writes compare committed reductions, but the volatile path remains
    authoritative and makes no new durability promise.
 3. Before cutover, drain in-flight writes for each partition, checkpoint its
@@ -236,6 +303,8 @@ Phase 2, not a reason to choose the weaker volatile design or waive current gate
    Legacy omissions remain incomplete; an offline row already lost before
    cutover cannot be reconstructed or claimed recovered. Late legacy writes are
    fenced, not dual-acknowledged. Resume from the committed marker after a crash.
+   The marker records the minimum compatible storage/protocol version. Relay
+   startup must read it before serving and fail closed on unknown/incompatible state.
 4. With one serving replica, verify committed recovery while fake hosts remain
    disconnected, dedupe and replay vectors, byte budgets and visible failure.
    Route only negotiated peers to durable-message recovery; legacy peers retain
@@ -247,9 +316,13 @@ Phase 2, not a reason to choose the weaker volatile design or waive current gate
 
 Rollback before cutover discards only shadow state. After durable acceptance,
 retain the log/checkpoints and use a compatible durable reader/writer, even if
-serving is pinned back to one replica. Never roll back to volatile-only code or
-delete accepted records to make an older binary start. Freeze affected admission
-with a named reason if compatibility cannot be proven.
+serving is pinned back to one replica. Before cutover, the deploy owner must bound
+automatic previous-digest smoke recovery and manual `rollback_to` to a validated
+compatible-digest floor; pre-marker binaries cannot enforce their own refusal.
+Keep a compatible recovery digest available and test both workflow paths before
+activation. If none qualifies, deploy recovery leaves durable admission unavailable
+with a named reason rather than starting volatile-only code or deleting records.
+This plan changes no workflow or production automatic-deploy authority in this PR.
 
 ## 7. Numbered implementation slices
 
@@ -262,19 +335,24 @@ no network, real host or console keys.
 | Order | Bounded slice and proposed seam | WHOLE | Depends on / acceptance |
 |---|---|---|---|
 | 1 | **First code slice: fenced partition append core** in `AgentBridge.Relay`, a new store interface and fake-store xUnit tests | 280-380 | This design; commit-before-ack, stale-fence refusal, identical-ID replay, conflicting-ID refusal and crash before/after commit |
-| 2 | Pure lifecycle/field reducer and checkpoint contract | 260-380 | 1; disconnected-host recovery, gap/corruption refusal, retained offline rows, signed-end/generation fencing |
-| 3 | Durable backend adapter: conditional append and operation-result transaction only | 260-390 | 1; selected service satisfies replicated commit/CAS; fake SDK faults and ambiguous commit, no provisioning |
+| 2 | Pure lifecycle/field reducer and checkpoint contract | 260-380 | 1; disconnected-host recovery, omission/finished never end, gaps/corruption, retained offline rows and signed-end/generation vectors |
+| 3 | Durable backend adapter: conditional append and operation-result transaction only | 260-390 | 1; recorded backend feasibility/rate/byte budget; replicated commit/CAS, fake SDK faults and ambiguous commit, no provisioning |
 | 4 | Durable checkpoint, suffix replay and safe compaction adapter | 260-390 | 2-3; crash at checkpoint publication/deletion, dedupe/terminal fences survive compaction |
-| 5 | Registry publication admission and single-replica cutover marker, dark | 260-390 | 2-4; existing validation preserved, interrupted/legacy baseline incomplete, no volatile acknowledgement after cutover |
-| 6 | Negotiated durable roster cursors/baseline vectors and relay framing | 240-380 | 2,5; membership-vector race, bounded gap resync, adjacent-version refusal; no client activation |
+| 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable incarnation/sequence across restart; no inferred ends |
+| 5b | Paged publication staging and atomic manifest admission, dark | 260-390 | 3-4,5a; all/missing/reordered legacy pages, independent producer classes, lifecycle reserve, no heartbeat-only appends |
+| 5c | Single-replica cutover marker and startup compatibility fence, dark | 240-380 | 5b; crash-safe baseline, minimum storage/protocol version, unavailable store/old binary refuses service |
+| 6 | Negotiated durable roster cursors/baseline vectors and relay framing | 240-380 | 2,5c; membership-vector race, bounded gap resync, adjacent-version refusal; no client activation |
 | 7 | Host/shared C# roster reader, then JS reader in a separate PR | 220-380 each | 6; same replay/freshness/offline/empty vectors, no new action authority |
-| 8 | Store-fenced socket directory and cross-replica forwarding seam | 260-390 | 3,6; two fake relays, reconnect/old-holder fence, lost wakeup, account separation; replicas still one |
-| 9 | Durable application-envelope protocol, sealing and replay-flag vectors | 240-380 | 1; identity/rotation/byte contract, raw Noise replay prohibited; no new grant/pin dependency |
-| 10 | Relay envelope append, destination tail and durable outcome tracking | 260-390 | 3-4,8-9; commit/ack crash, ordered first offers, replay same ID, offline recipient and backpressure |
-| 11 | Host mailbox replay admission/dedupe and outcome propagation | 260-390 | 9-10, #6335 guard; duplicate/conflict, unchanged TTL/class/incarnation, parked handoff never retyped |
+| 8 | Store-fenced writer/socket routing and cross-replica forwarding seam | 260-390 | 3,6; two fake relays, bounded holder forwarding/takeover, reconnect fence, lost wakeup; replicas still one |
+| 9 | Existing capsule/Eligibility, key-store/composer and replay-wire integration vectors | 240-380 | 1; claim-signing v2, grant-free authority, unchanged ciphertext/ID, rotation/byte refusal; no raw Noise replay |
+| 10a | Queue v2-to-log custody migration and conditional account quota reservations | 260-390 | 3-4,9; one authority, retained bounds/receipts/tombstones, no mixed storage or over-admission |
+| 10b | Per-session relay offer/outcome cursors and sender custody/receipt integration | 260-390 | 8,10a; one parked session cannot block another, TTL/late-ack ambiguity, original ID after sender pruning |
+| 11 | Host mailbox replay admission/dedupe and outcome propagation | 260-390 | 9,10b, #6335 guard; duplicate/conflict, host-vs-relay TTL/class/incarnation, parked handoff never retyped |
 | 12 | Recipient ingest/replay propagation, CLI then MCP in separate PRs | 220-380 each | 11, #6426 semantics; ingested/emitted/commit crash windows, same ID plus replay flag, retained delivery floor |
-| 13 | Single-replica activation and rollback compatibility tests/docs | 220-380 | 5-12; fake total-relay restart with offline hosts, no new grant/pin; production rollout admission remains separate |
-| 14 | Replicated-serving rollout/runbook and separately bounded configuration cut | 180-360 each | 13; approved staging failover evidence, compatible rollback and measured capacity before any production replica increase |
+| 13a | Durable purge/generation retirement and privacy-table contract | 240-380 | 4,10a-12; revoke/delete during replay, checkpoint/backup coverage, offline inventory quota reserve, no payload diagnostics |
+| 13b | Deploy compatibility floor for automatic smoke recovery/manual rollback | 220-380 | 5c; reject pre-marker digest, compatible recovery available, no compatible digest leaves admission unavailable |
+| 13c | Single-replica activation and recovery tests/docs | 220-380 | 5a-13b; fake total-relay restart with offline hosts, existing privacy/test gates; no new grant/pin or approval dependency |
+| 14 | Replicated-serving rollout/runbook and separately bounded configuration cut | 180-360 each | 13c; approved staging failover evidence, compatible rollback and measured capacity before any production replica increase |
 
 Acceptance is not a live SLO claim. Required fault cases include two isolated fake
 writers, loss of every relay cache, offline hosts across recovery, a lagging

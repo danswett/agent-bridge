@@ -758,6 +758,13 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Storage | Machine blob, 30 s writes | Registry is **not** in the machine blob | Memory, with an azure-backend snapshot blob a restarted relay rehydrates as stale rows until each host puts again ([roster.md](../protocol/roster.md#session-registry-each-machines-sessions), #6420) |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
 
+**Proposed durable replacement (#6406):** the [partitioned log](durable-partitioned-session-log.md#5-retention-privacy-and-bounded-failure)
+persists the existing allow-listed relay-visible fields (including bounded names,
+owner/PR/state) beyond the quiet minute, until authenticated end or authorized
+forget/revocation/deletion. This changes data retention, not diagnostic logging or
+permission to include paths/prompts. Cutover requires the documented purge,
+at-rest protection and account-isolation tests; the table above describes current behavior.
+
 ## Per client change
 
 | Client | Change |
