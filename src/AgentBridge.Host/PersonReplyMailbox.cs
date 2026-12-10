@@ -11,7 +11,7 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
     static readonly TimeSpan RouteFor = TimeSpan.FromHours(24);
     // Only typed routes age out; an ambiguous lane write must never fall back to typing.
     readonly Dictionary<Guid, (bool Mailed, DateTimeOffset At)> routes = [];
-    readonly Dictionary<Guid, DeliveryQueueItem> doubted = [];
+    readonly Dictionary<Guid, (DeliveryQueueItem Item, ReplyResult Result)> outcomes = [];
     readonly object claim = new();
     internal ReplyResult? Offer(ReplyRequest request, string peer, out bool repeat, Func<bool>? disconnected = null)
     {
@@ -27,6 +27,7 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
     static bool Unavailable(Exception e) => e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException or
         System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException;
     static ReplyResult Doubted() => new(AnswerOutcome.Unconfirmed, "the mailbox write may have landed; check the session's mail before sending again");
+    static ReplyResult Foreign() => new(AnswerOutcome.Refused, "the request belongs to another sender, target or authorization; check the original reply before sending again");
     ReplyResult? Claim(ReplyRequest request, Guid id, string peer, out bool repeat, Func<bool>? disconnected)
     {
         repeat = false;
@@ -38,19 +39,25 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         var person = request.Intent == ReplyIntent.Steer;
         var plain = person && request.Attachments is not { Count: > 0 } && request.Clear is null;
         var body = DeliveryEnvelope.NormalizeBody(request.Text ?? "");
+        bool Same(DeliveryQueueItem item) => item.Sender == sender && item.Body == body && item.Target == request.Id &&
+            item.Account == account() && item.Process == source.ProcessOf(request.Id);
+        bool Person() => disconnected?.Invoke() != true && request.Intent == ReplyIntent.Steer;
         if (plain && lane.Status(id, request.Id, sender) is { } known && lane.SameBody(id, body) &&
-            (!lane.Mailed(id) || account() is { Length: > 0 } owner && source.ProcessOf(request.Id) is { } incarnation &&
-                lane.SameMail(new(id, request.Id, request.Id, sender, body, owner, incarnation, now))))
-        { repeat = true; return Map(known, lane.Mailed(id)); }
-        if (plain && doubted.TryGetValue(id, out var doubt) && doubt.Sender == sender && doubt.Body == body &&
-            doubt.Target == request.Id && doubt.Account == account() && doubt.Process == source.ProcessOf(request.Id))
-        { repeat = true; return Doubted(); }
+            (lane.Mailed(id) ? account() is { Length: > 0 } owner && source.ProcessOf(request.Id) is { } incarnation &&
+                lane.SameMail(new(id, request.Id, request.Id, sender, body, owner, incarnation, now))
+                : outcomes.TryGetValue(id, out var original) && Same(original.Item)))
+        { repeat = true; var result = Map(known, lane.Mailed(id)); return Person() ? result : Foreign(); }
+        if (plain && outcomes.TryGetValue(id, out var kept) && Same(kept.Item))
+        { repeat = true; return Person() ? kept.Result : Foreign(); }
         if (lane.Holds(id) || routes.TryGetValue(id, out var route) && route.Mailed)
-        { return new(AnswerOutcome.Refused, "the request belongs to another sender, target or authorization; check the original reply before sending again"); }
+        { return Foreign(); }
         if (person && !routes.ContainsKey(id) && lane.OpenMailbox is not null && (!lane.Accepting || lane.Uncertain))
         { return new(AnswerOutcome.Refused, "lane delivery cannot choose a route now; nothing was typed"); }
+        var session = source.GetForDelivery(request.Id);
+        if (plain && session?.Question is not null) { return new(AnswerOutcome.Refused, "the session is asking a question; answer it before replying"); }
+        if (plain && session is not null && held?.Invoke(session.Id) is { } hold) { return new(AnswerOutcome.Refused, hold); }
         if (routes.ContainsKey(id) || !plain || Replies.Check(request) is not null ||
-            source.GetForDelivery(request.Id) is not { ProcessId: { } pid, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } session || held?.Invoke(session.Id) is not null ||
+            session is not { ProcessId: { } pid, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } ||
             source.ProcessOf(request.Id) is not { Id: > 0, StartedAt: not null } process || process.Id != pid ||
             account() is not { Length: > 0 } signedIn)
         { return Route(id, mailed: false); }
@@ -65,14 +72,19 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         // The person's pin must hold until the lane has filed the reply; filed mail is then delivered on the session's authority.
         bool Current() => readOnly.Active() is null && account() == signedIn && source.ProcessOf(request.Id) == process &&
             source.GetForDelivery(request.Id) is { ProcessId: { } still, Status: SessionStatus.Idle or SessionStatus.Working } live && still == pid &&
-            (filed() || request.Intent == ReplyIntent.Steer && live.Question is null && held?.Invoke(request.Id) is null);
+            (filed() || live.Question is null && held?.Invoke(request.Id) is null && Person());
         using var admission = lane.TryEnterDelivery();
         if (admission is null) { return new(AnswerOutcome.Refused, "delivery is held for a lifecycle operation; nothing was typed"); }
         Route(id, mailed: true);
-        DeliveryOfferStatus offered;
-        try { offered = lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable, recoverTyped: false); }
-        catch (Exception e) when (Unavailable(e) && (lane.Uncertain || lane.Mailed(id))) { doubted[id] = durable; return Doubted(); }
-        return Map(offered, lane.Mailed(id), fresh: true);
+        var mailing = false;
+        ReplyResult answer;
+        try { answer = Map(lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable, recoverTyped: false,
+            mailing: () => mailing = true), lane.Mailed(id), fresh: true); }
+        catch (Exception e) when (Unavailable(e))
+        { answer = mailing && (lane.Uncertain || lane.Mailed(id)) ? Doubted() : new(AnswerOutcome.Refused,
+            !mailing && lane.Uncertain ? "the reply was not queued for typing; nothing was typed" : "the delivery journal or mailbox store is unavailable; nothing was typed"); }
+        outcomes[id] = (durable, answer);
+        return answer;
     }
     ReplyResult? Route(Guid id, bool mailed)
     {

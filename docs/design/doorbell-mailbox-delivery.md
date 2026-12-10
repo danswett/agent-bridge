@@ -430,6 +430,11 @@ Damaged mailbox history refuses a new agent or system UUID to an unrepaired sess
 `mailbox-damaged` (#5930) and writes nothing, rather than choosing either route; owner words still go typed. A query or unchanged retry of an authentic accepted mail UUID whose outcome
 is held or unproven answers Pending; a different body, sender or sender class is still refused.
 
+Person replies check open questions and startup holds before new mail. Their live person
+authority is checked last before filing and before disclosing a retry receipt. Non-mail
+lane receipts also require the original account and incarnation; a restart without that
+binding refuses the retry, never releasing its UUID to direct typing.
+
 **Migration**, the one explicit route change. When the setting currently covers a session, it has
 a proven reader and the mailbox is healthy, the host,
 under the dispatch gate, moves its authenticated items of every class that have no reservation or

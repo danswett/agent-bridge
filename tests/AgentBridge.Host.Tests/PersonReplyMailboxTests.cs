@@ -26,7 +26,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
     bool failAppend, saved, failOpen, unavailable, laneOn = true;
     long freeDisk = 2L << 30;
     string? readOnly, g5, held;
-    Action? onSave, onDisk, onJournalClock;
+    Action? onSave, onDisk, onJournalClock, onHeld;
     static readonly object Clear = new { body = "b", by = "d", mac = "m" };
     Exception fault = new IOException("disk full");
     public PersonReplyMailboxTests()
@@ -62,7 +62,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
     }
     public void Dispose() { lane.Dispose(); if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     SessionService Service(Func<string?>? account = null, SessionDrivers? drivers = null) => new(sessions, new MachineInfo("host", "Fixture", "windows", "test"), replies: replier)
-    { Drivers = drivers, PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), new ReadOnlyGate(new G5(() => g5), readOnly), time, _ => held) };
+    { Drivers = drivers, PersonMailbox = new PersonReplyMailbox(lane, sessions, account ?? (() => "account"), new ReadOnlyGate(new G5(() => g5), readOnly), time, _ => { onHeld?.Invoke(); return held; }) };
     static Task<object?> Reply(SessionService service, string peer, object data, ReplyIntent intent = ReplyIntent.Steer, Func<ReplyIntent>? live = null, IProtocolChannel? channel = null) =>
         service.HandleAsync(channel ?? new Channel(peer), Ops.SessionReply, JsonSerializer.SerializeToElement(data), null, null, replyIntent: live ?? (() => intent));
     MailboxEntry[] Mail() => journal?.Mailbox(S) ?? [];
@@ -165,6 +165,54 @@ public sealed class PersonReplyMailboxTests : IDisposable
         Assert.DoesNotContain("lowDisk", Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request, text = "different" })).Reason!);
         Assert.Empty(Mail()); Assert.Empty(replier.Typed);
     }
+    [Theory, InlineData(false, "account"), InlineData(false, "process"), InlineData(false, "restart")]
+    [InlineData(true, "account"), InlineData(true, "process"), InlineData(true, "restart")]
+    public async Task Non_mail_receipts_require_the_original_account_and_incarnation(bool queued, string changed)
+    {
+        var signedIn = "account"; var service = Service(() => signedIn);
+        var data = new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" };
+        if (queued) { onDisk = () => mode = MessageDeliverySettings.Off; } else { freeDisk = 0; }
+        await Reply(service, "phone", data);
+        if (changed == "account") { signedIn = "other"; }
+        if (changed == "process") { sessions.Process = new(42, time.GetUtcNow()); }
+        if (changed == "restart") { lane.Dispose(); lane = Lane(); service = Service(() => signedIn); }
+        var retry = Assert.IsType<ReplyResult>(await Reply(service, "phone", data));
+        Assert.Equal(AnswerOutcome.Refused, retry.Outcome);
+        Assert.DoesNotContain("lowDisk", retry.Reason!); Assert.Empty(Mail()); Assert.Empty(replier.Typed);
+    }
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_pin_revoked_during_receipt_lookup_discloses_no_outcome(bool uncertain)
+    {
+        var intent = ReplyIntent.Steer; var revoke = false;
+        var service = Service(() => { if (revoke) { intent = ReplyIntent.Unknown; } return "account"; });
+        var data = new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" };
+        failAppend = uncertain;
+        Assert.Equal(AnswerOutcome.Unconfirmed, Assert.IsType<ReplyResult>(await Reply(service, "phone", data, live: () => intent)).Outcome);
+        revoke = true; failAppend = false;
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(await Reply(service, "phone", data, live: () => intent)).Outcome);
+        Assert.Empty(replier.Typed);
+    }
+    [Fact]
+    public async Task A_pin_revoked_during_the_launch_hold_read_cannot_file_mail()
+    {
+        var intent = ReplyIntent.Steer;
+        onSave = () => onHeld = () => intent = ReplyIntent.Unknown;
+        var result = await Reply(Service(), "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" }, live: () => intent);
+        Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(result).Outcome);
+        Assert.Empty(Mail()); Assert.Empty(blobs); Assert.Empty(replier.Typed);
+    }
+    [Fact]
+    public async Task A_failed_second_choice_typed_append_never_claims_a_mailbox_write()
+    {
+        onDisk = () => mode = MessageDeliverySettings.Off; failAppend = true;
+        var service = Service(); var data = new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" };
+        var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", data));
+        Assert.Equal(AnswerOutcome.Refused, first.Outcome);
+        Assert.Contains("not queued for typing", first.Reason!);
+        failAppend = false;
+        Assert.Equal(first, await Reply(service, "phone", data));
+        Assert.Empty(Mail()); Assert.Empty(replier.Typed);
+    }
     [Theory, InlineData("open"), InlineData("stopped"), InlineData("uncertain"), InlineData("uncertain off"), InlineData("stopped late")]
     [InlineData("stopped off"), InlineData("stopped attachments"), InlineData("read-only"), InlineData("g5"), InlineData("quiet")]
     public async Task A_lane_that_cannot_choose_a_route_refuses_and_types_nothing(string why)
@@ -208,7 +256,8 @@ public sealed class PersonReplyMailboxTests : IDisposable
             if (changed == "journal") { onJournalClock = () => { intent = ReplyIntent.Unknown; onJournalClock = null; }; }
         };
         var service = Service();
-        var result = await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" },
+        var data = new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" };
+        var result = await Reply(service, "phone", data,
             live: () => changed == "throw" && blobs.Count > 0 && asks++ == 0 ? throw new IOException("authority unavailable") : changed == "lookup" && asks++ > 0 ? ReplyIntent.Unknown : intent);
         Assert.Equal(AnswerOutcome.Refused, Assert.IsType<ReplyResult>(result).Outcome);
         Assert.Empty(Mail()); Assert.Empty(replier.Typed); Assert.Empty(blobs);
@@ -217,6 +266,7 @@ public sealed class PersonReplyMailboxTests : IDisposable
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(mailbox!)!);
         (intent, sessions.Asking, held, onSave) = (ReplyIntent.Steer, null, null, null);
         sessions.Status = SessionStatus.Idle;
+        if (changed == "throw") { Assert.Equal(result, await Reply(service, "phone", data, live: () => intent)); }
         Assert.Equal(ReplyStage.Mailboxed, Assert.IsType<ReplyResult>(await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "again" }, live: () => intent)).Stage);
         intent = ReplyIntent.Unknown; held = "starting"; sessions.Asking = new() { Id = "q", Kind = QuestionKind.Form, Message = "which?", AskedAt = time.GetUtcNow() };
         Assert.True(mailbox!.Authorized(S));
@@ -240,13 +290,14 @@ public sealed class PersonReplyMailboxTests : IDisposable
             _ => new { id = S, request, text = "hi" },
         };
         var service = Service();
-        Assert.Equal(AnswerOutcome.Delivered, Assert.IsType<ReplyResult>(await Reply(service, "phone", data, intent)).Outcome);
-        Assert.Single(replier.Typed); Assert.Empty(Mail());
+        var refused = why is "question" or "held";
+        Assert.Equal(refused ? AnswerOutcome.Refused : AnswerOutcome.Delivered, Assert.IsType<ReplyResult>(await Reply(service, "phone", data, intent)).Outcome);
+        Assert.Equal(refused ? 0 : 1, replier.Typed.Count); Assert.Empty(Mail());
         (mode, sessions.Process) = (MessageDeliverySettings.All, new SessionProcess(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)));
         doors.Advertise(target);
         time.Advance(TimeSpan.FromMinutes(30));
         await Reply(service, "phone", data, intent);
-        Assert.Equal(2, replier.Typed.Count); Assert.Empty(Mail());
+        Assert.Equal(refused ? 0 : 2, replier.Typed.Count); Assert.Empty(Mail());
     }
     [Theory, InlineData("pin"), InlineData("restart"), InlineData("closed")]
     public async Task TypedDelivery_a_second_choice_typed_route_keeps_its_original_person_authority(string changed)
