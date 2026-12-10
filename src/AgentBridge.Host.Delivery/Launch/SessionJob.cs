@@ -98,16 +98,13 @@ internal sealed class SessionJob : IStartupTree
         }
         return true;
     }
+    public void ExitVerified() => exited?.Invoke();
     public void Dispose()
     {
-        try { if (exited is not null && ActiveProcesses() == 0) { exited(); } }
-        finally
-        {
-            root?.Dispose();
-            var released = Interlocked.Exchange(ref storage, 0);
-            if (released != 0) { if (initialized) { DeleteProcThreadAttributeList(released); } Marshal.FreeHGlobal(released); }
-            handle.Dispose();
-        }
+        root?.Dispose();
+        var released = Interlocked.Exchange(ref storage, 0);
+        if (released != 0) { if (initialized) { DeleteProcThreadAttributeList(released); } Marshal.FreeHGlobal(released); }
+        handle.Dispose();
     }
 
     [StructLayout(LayoutKind.Sequential)]

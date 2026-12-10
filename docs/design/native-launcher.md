@@ -198,11 +198,11 @@ With `--wait`, the CLI returns one of the following:
 **Exit 7 (`pending`) is not a final answer, and never permission to relaunch.** It covers two cases: the wait deadline passed with the record still `queued`, `starting` or `following`, in which case the receipt names that state; and the transport was lost after the request was sent. In both cases the work stays where it is. To get the outcome, run `launches status --request <same id> --wait`, which is answerable while the result is retained (4.1). The "never retry with a fresh request id" rule in fleet-grants-cli.md is unchanged.
 
 **S5 implementation boundary.** `LaunchStartup.StartAsync` opts the Windows starter into
-a named, non-breakaway outer job and a protected request-keyed ledger; capture is flushed
-before the suspended bootstrap resumes. `CheckAsync` observes or aborts that tree using
-fresh question/turn gates. Missing job handles after restart remain unverified, not exited.
-This additive adapter does not enable deadlines or release reservations in the legacy
-`LaunchService`: S4/S6/S9 must wire reconciliation, outcomes and holds together.
+a named, non-breakaway outer job; protected request-keyed capture is flushed before resume.
+`CheckAsync` uses fresh question/turn gates. Only confirmed termination proves abort;
+intent-only recovery records `Exited` (unknown cause). Handles retire after durable proof.
+Missing job handles remain unverified. This adapter does not enable deadlines or release
+reservations in legacy `LaunchService`: S4/S6/S9 must wire reconciliation, outcomes and holds.
 
 ### 4.4 Claims on the host, not in a shared file
 

@@ -4,13 +4,14 @@ using AgentBridge.Host.Delivery.Staging;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
-internal enum StartupProof { Unverified, NoProcess, NaturalExit, Aborted, Refused }
-internal sealed record StartupOwnership(Started? Identity, StartupProof Proof = StartupProof.Unverified, bool AbortAsked = false);
+internal enum StartupProof { Unverified, NoProcess, NaturalExit, Aborted, Exited, Refused }
+internal sealed record StartupOwnership(Started? Identity, StartupProof Proof = StartupProof.Unverified, bool AbortAsked = false, bool AbortConfirmed = false);
 internal interface IStartupTree : IDisposable
 {
     Started Identity { get; }
     uint ActiveProcesses();
     void Terminate();
+    void ExitVerified();
     Task<bool> WaitForExitAsync(TimeSpan timeout);
 }
 
@@ -42,7 +43,7 @@ internal sealed class LaunchStartup
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         { unavailable = true; log("startup ownership is unreadable; new launches are refused and unresolved trees remain held"); }
     }
-    static bool Valid(StartupOwnership? row) => row is not null && row.Proof is >= StartupProof.Unverified and <= StartupProof.Aborted
+    static bool Valid(StartupOwnership? row) => row is not null && row.Proof is >= StartupProof.Unverified and <= StartupProof.Exited && (!row.AbortConfirmed || row.AbortAsked)
         && (row.Identity is { ProcessId: > 0, StartedAt: var at, Tree: { } tree } && at != default
             && tree.StartsWith("AgentBridge.Startup.", StringComparison.Ordinal) && Guid.TryParseExact(tree[20..], "N", out _)
             ? row.Proof != StartupProof.NoProcess : row.Identity is null && row.Proof is StartupProof.Unverified or StartupProof.NoProcess && !row.AbortAsked);
@@ -71,7 +72,7 @@ internal sealed class LaunchStartup
     {
         lock (gate)
         {
-            if (Read(request)?.Proof is not (StartupProof.NoProcess or StartupProof.NaturalExit or StartupProof.Aborted))
+            if (Read(request)?.Proof is not (StartupProof.NoProcess or StartupProof.NaturalExit or StartupProof.Aborted or StartupProof.Exited))
             { throw new InvalidOperationException("unverified startup ownership must remain held"); }
             Save(request, null);
         }
@@ -88,11 +89,11 @@ internal sealed class LaunchStartup
         try
         {
             var row = Read(request);
-            if (row is { Proof: StartupProof.NoProcess or StartupProof.NaturalExit or StartupProof.Aborted }) { return row.Proof; }
+            if (row is { Proof: StartupProof.NoProcess or StartupProof.NaturalExit or StartupProof.Aborted or StartupProof.Exited }) { return row.Proof; }
             if (row?.Identity is not { } identity) { log("startup abort-unverified: no durable identity"); return StartupProof.Unverified; }
             using var tree = open(identity);
             if (tree is null || tree.Identity != identity) { log("startup abort-unverified: exact tree ownership is unavailable or reused"); return StartupProof.Unverified; }
-            var proof = row.AbortAsked ? StartupProof.Aborted : StartupProof.NaturalExit;
+            var proof = row.AbortConfirmed ? StartupProof.Aborted : row.AbortAsked ? StartupProof.Exited : StartupProof.NaturalExit;
             if (tree.ActiveProcesses() != 0)
             {
                 if (!abort) { return StartupProof.Unverified; }
@@ -101,11 +102,13 @@ internal sealed class LaunchStartup
                 if (activity() != (false, false))
                 { lock (gate) { Save(request, row); } log("startup abort refused: activity changed before dispatch"); return StartupProof.Refused; }
                 tree.Terminate();
+                lock (gate) { Save(request, row = row with { AbortAsked = true, AbortConfirmed = true }); }
                 if (!await tree.WaitForExitAsync(TimeSpan.FromSeconds(5)) || tree.ActiveProcesses() != 0)
                 { log("startup abort-unverified: descendants have not all exited"); return StartupProof.Unverified; }
                 proof = StartupProof.Aborted;
             }
-            lock (gate) { Save(request, row with { Proof = proof, AbortAsked = proof == StartupProof.Aborted }); }
+            lock (gate) { Save(request, row with { Proof = proof }); }
+            tree.ExitVerified();
             return proof;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or Win32Exception or InvalidOperationException)

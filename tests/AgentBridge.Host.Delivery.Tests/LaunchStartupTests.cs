@@ -38,28 +38,37 @@ public sealed class LaunchStartupTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => store.ReleaseVerified(request));
         Assert.Equal(StartupProof.Unverified, await store.CheckAsync(request, true, Quiet));
         Assert.Equal(1, tree.Terminations);
-        Assert.Equal(StartupProof.Unverified, Store().Read(request)?.Proof);
-        tree.Remaining = 0;
-        Assert.Equal(StartupProof.Aborted, await store.CheckAsync(request, true, Quiet));
+        Assert.Equal(new StartupOwnership(identity, AbortAsked: true, AbortConfirmed: true), Store().Read(request));
+        tree.Active = 0; store = Store(_ => tree);
+        Assert.Equal(StartupProof.Aborted, await store.CheckAsync(request, false, Quiet));
         Assert.Equal(StartupProof.Aborted, Store().Read(request)?.Proof);
         Assert.Equal(StartupProof.Aborted, await Store(_ => throw new Win32Exception(2)).CheckAsync(request, false, Quiet));
         store.ReleaseVerified(request);
         Assert.Null(Store().Read(request));
     }
 
-    [Fact]
-    public async Task Positive_no_process_natural_exit_and_abort_have_distinct_proofs()
+    [Theory]
+    [InlineData(0), InlineData(1), InlineData(2)]
+    public async Task Positive_no_process_natural_exit_and_uncertain_abort_have_distinct_proofs(int interruption)
     {
         var store = Store();
         store.Begin(request)(null);
         Assert.Equal(StartupProof.NoProcess, await store.CheckAsync(request, true, Quiet));
         Assert.Equal(StartupProof.NoProcess, Store().Read(request)?.Proof);
         var other = Guid.NewGuid();
-        var exited = Store(_ => new Tree { Active = 0 });
+        var tree = new Tree { ExitOnDispose = true, TerminateFails = interruption == 2 };
+        var exited = Store(_ => tree.Retired ? null : tree);
         exited.Begin(other)(identity);
-        Assert.Equal(StartupProof.NaturalExit, await exited.CheckAsync(other, false, Quiet));
-        Assert.Equal(StartupProof.NaturalExit, Store().Read(other)?.Proof);
-        Assert.Equal(StartupProof.NaturalExit, await Store(_ => throw new Win32Exception(2)).CheckAsync(other, false, Quiet));
+        var reads = 0;
+        Assert.Equal(StartupProof.Unverified, await exited.CheckAsync(other, interruption != 0,
+            () => interruption == 1 && ++reads == 2 ? throw new IOException("interrupted dispatch") : Quiet()));
+        Assert.False(tree.Retired);
+        var proof = interruption == 0 ? StartupProof.NaturalExit : StartupProof.Exited;
+        Assert.Equal(proof, await Store(_ => tree.Retired ? null : tree).CheckAsync(other, false, Quiet));
+        Assert.Equal(proof, Store().Read(other)?.Proof);
+        Assert.True(tree.Retired);
+        Assert.Equal(proof, await Store(_ => throw new Win32Exception(2)).CheckAsync(other, false, Quiet));
+        Store().ReleaseVerified(other);
     }
 
     [Theory]
@@ -124,9 +133,10 @@ public sealed class LaunchStartupTests : IDisposable
     }
 
     [Fact]
-    public void Capture_write_failure_does_not_publish_identity_or_allow_the_starter_to_resume()
+    public async Task Failed_capture_never_resumes_and_failed_exit_proof_keeps_the_tree_for_retry()
     {
-        var store = Store();
+        var tree = new Tree { Active = 0, OnVerified = () => Assert.Equal(StartupProof.NaturalExit, Store().Read(request)?.Proof) };
+        var store = Store(_ => tree.Retired ? null : tree);
         var capture = store.Begin(request);
         File.Delete(PathName);
         Directory.CreateDirectory(PathName);
@@ -135,6 +145,13 @@ public sealed class LaunchStartupTests : IDisposable
         Assert.True(failure is IOException or UnauthorizedAccessException);
         Assert.False(resumed);
         Assert.Null(store.Read(request)?.Identity);
+        Directory.Delete(PathName);
+        capture(identity);
+        File.Move(PathName, PathName + ".held"); Directory.CreateDirectory(PathName);
+        Assert.Equal(StartupProof.Unverified, await store.CheckAsync(request, false, Quiet)); Assert.False(tree.Retired);
+        Directory.Delete(PathName); File.Move(PathName + ".held", PathName);
+        Assert.Equal(StartupProof.NaturalExit, await store.CheckAsync(request, false, Quiet));
+        Assert.True(tree.Retired);
     }
 
     [Fact]
@@ -164,9 +181,12 @@ public sealed class LaunchStartupTests : IDisposable
         public Started Identity { get; init; } = identity;
         public uint Active = 1, Remaining;
         public int Terminations;
+        public bool ExitOnDispose, TerminateFails, Retired;
+        public Action? OnVerified;
         public uint ActiveProcesses() => Active;
-        public void Terminate() { Terminations++; Active = Remaining; }
+        public void Terminate() { if (TerminateFails) { throw new IOException("termination failed"); } Terminations++; Active = Remaining; }
+        public void ExitVerified() { OnVerified?.Invoke(); Retired = true; }
         public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(Active == 0);
-        public void Dispose() { }
+        public void Dispose() { if (ExitOnDispose) { Active = 0; } }
     }
 }
