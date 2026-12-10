@@ -1,5 +1,15 @@
 # Fleet session registry and name lookup
 
+**Dec 9 design amendment, not activation:** [Durable partitioned session
+log](durable-partitioned-session-log.md) selects #6406's Option A for lifecycle,
+fields and offline recovery behind replicated relays. It supersedes the
+memory-only/republication recovery target below, not current runtime behavior,
+signature requirements or action authority. The relay remains single-replica.
+
+**Pending split implementation:** Registry recovery, incremental reduction and
+authoritative exact-ID lookup changes below are staged from
+[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
+
 Status: design note (slice 3a of the Home Assistant retirement epic, #1396);
 partially implemented, as recorded below.
 Revised after Engineering and Trust review (PR #1422). Feeds #1400 (roster fields), #1412 (agent
@@ -109,8 +119,10 @@ an unsigned record is only a display hint, like presence is today: clients may s
 it labelled "unverified"; outside the own-account messaging exception, name lookup never returns "found"
 or routes a message from it. When #1776's signing and trusted readers land, a forged
 or altered record is rejected. Even then the relay can still read the list, hold it back, or show
-a copy up to 60 seconds old. The list is kept in relay memory only: never in the stored roster,
-never in logs, never in metrics.
+a copy up to 60 seconds old. The list is held in relay memory; Azure backends also
+checkpoint it in a separate registry blob, not the machine roster. Recovered rows
+remain stale until host confirmation and retain their original receipt deadline
+across restarts. Session payloads never enter logs or metrics.
 
 **Names are not trusted text.** Enrollment is person-only, but a same-user process can tamper
 with host state; caller classification is a safety rail, not proof of identity. A name is
@@ -362,6 +374,64 @@ advertising `registryStreamV1` must be deployed before host activation. Without 
 `fleet.list`/`fleet.find`, Lite roster reads and registry-dependent named sends
 refuse with `unsupported`; there is no per-query registry-get fallback.
 
+## Incremental roster reducer (#6440)
+
+Phase 1 of [6308](https://github.com/danswett/agent-bridge/issues/6308), implementing
+[6440](https://github.com/danswett/agent-bridge/issues/6440). A
+registry or presence change used to parse every row, reserialize every frame and
+rebuild the machine index. The ENG290 baseline recorded in
+[6440](https://github.com/danswett/agent-bridge/issues/6440) is 599 ms mean
+(1,249 ms maximum) at 5,000 rows × 100 columns, not a p99 measurement.
+The staged publication design touches only the rows that changed:
+
+The implementation is split: [PR 6451](https://github.com/danswett/agent-bridge/pull/6451)
+prepares the row reader and incremental indexes; it does not change `Refresh` to
+use a memo or the previous index. [PR 6467](https://github.com/danswett/agent-bridge/pull/6467)
+owns that integration, attachment resets, deterministic reuse/presence/freshness
+tests and the opt-in benchmark below. Until that integration lands, publication
+still reparses the roster; this preparatory slice claims no performance improvement.
+
+- **Per-row memo.** Refresh keeps the last `FleetMachine` per registry row with its
+  frame. A row whose frame bytes and presence fields (name, live, lastSeen) are
+  unchanged reuses that machine. Within a changed row, a session whose bytes match
+  the same index of the last parse keeps its `FleetSession`. If every session is
+  reused, the list instance is kept, so its cached `FleetSessionIndex` is too. The
+  memo is held under the cache lock. It is cleared when the relay or registry goes
+  away, and kept (still byte-checked) across a refused publication. Membership is
+  checked before the memo. Health is read lazily, so memoized rows stay current.
+- **No reserialize.** A registry row is read in place with a small header (machine,
+  name, online, lastSeen, stale) instead of `Frame()` re-encoding the record. Recovered
+  stale rows retain sessions but no live, messaging, launch or health authority. Presence-only
+  rows still use `Frame()`.
+- **Incremental machine index.** `FleetMachineIndex` takes the previous
+  publication's index. If the machine ids match in order and both old and new
+  session lists are immutable, only machines whose list reference changed are
+  re-indexed. Otherwise the index is rebuilt. Truncated online machines still join
+  every lookup, so the unknown-id refusal is unchanged.
+- **Cached live ids.** `FleetSessionIndex.LiveIds` is computed once per immutable
+  session list.
+
+Tests: this preparatory slice includes index equivalence in `FleetFindTests.Indexed`.
+`RosterReducerTests` (red-first p99 target, row/session reuse, presence and
+freshness) and its selector below belong to PR 6467, not PR 6451. The timing
+benchmark is skipped in ordinary local and CI runs. Only on an approved Azure
+performance worker dedicated to this measurement, set the process-only opt-in
+`AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK=1` and select
+`FullyQualifiedName~RosterReducerTests.A_single_field_update_at_5000_rows_and_100_columns_reads_back_under_100_ms_at_p99`
+with `dotnet test tests/AgentBridge.Host.Tests --filter <selector>`. Never set the
+opt-in globally, on an owner machine or on shared CI runners. Its non-parallel
+xunit collection prevents same-process contention, not contention from other
+processes. Deterministic reuse, presence, freshness and index-equivalence tests
+remain in the default suite.
+
+Separate historical measurements carried from [PR 6467](https://github.com/danswett/agent-bridge/pull/6467),
+not the ENG290 baseline above, not rerun or claimed as new consolidation-head performance evidence:
+
+| 5,000 × 100, one-field update | p50 | p95 | p99 | bytes/op |
+|---|---|---|---|---|
+| Before (VM6) | 258 ms | 344 ms | 352 ms | ~101 MB |
+| After (VM6) | 10 ms | 25 ms | 31 ms | 2.3 MB |
+
 ## Native local roster projection
 
 Preparatory slice for [4951](https://github.com/danswett/agent-bridge/issues/4951)
@@ -507,7 +577,7 @@ resolved machine/node, never a node ID typed by a person.
 -> { "result": "notFound",   "fleetScope": "<account id>" }
 ```
 
-**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. Unknown, stale or offline IDs now produce a loud `refused:` reason naming the ID, not the legacy `notFound`/`offline` responses above. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. In the staged exact-ID contract, a fresh, complete trusted registry with no live match reports `notFound`, including an ended ID; missing/stale registry or uncertain session evidence refuses with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the protocol](../protocol/agent-operations.md#fleetfind) and its pending-implementation notice. Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 
 Every `session` and candidate holds typed fields only; **the session name is never echoed back**.
 Where a reply includes a machine object, session or candidate, it may also carry `machineName`
@@ -535,8 +605,9 @@ not today's roster-verified behavior. Own-account messaging uses the distinct tr
    the target machine/channel ([roster scale](roster-scale.md)).
 4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
    absence is unknown. A machine pin restricts this check too.
-5. Otherwise refuse the unknown, stale or offline ID explicitly; legacy `offline`/`notFound`
-   below are historical name-selector responses, not current ID lookup results.
+5. In the staged contract, otherwise return `notFound` only for authoritative absence
+   from a fresh, complete trusted registry; uncertain evidence refuses as above.
+   The legacy `offline` branch below remains a historical name-selector response.
 
 * **Name-only is not identity proof.** A verified same-account machine can claim another
   session's name while the original is offline. Removing the first pin does not solve
@@ -684,16 +755,23 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Item | Before | After | Mitigation |
 |---|---|---|---|
 | Machine names, last seen | Relay sees | Same | Unchanged |
-| Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not stored, not logged |
+| Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not logged; held in memory and, with the azure backend, in the registry snapshot blob (#6420; [at-rest controls #6406](https://github.com/danswett/agent-bridge/issues/6406)) |
 | Session state and since | Never | Relay sees | Coarse enum only |
 | Session role (`sessionRole`, #4745) | Never | Relay sees, only when recorded | `one-shot` or `lead`; absent means unknown |
 | Process startedAt (#2360, planned) | Never | Relay sees | Optional process time only; signed before ranking |
-| Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not stored, not logged |
+| Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not logged; held in memory and, with the azure backend, in the registry snapshot blob (#6420; [at-rest controls #6406](https://github.com/danswett/agent-bridge/issues/6406)) |
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |
 | Attention kind, open-ask count, observed time (owner decision A1) | Never | Relay sees, and agents with read scope through `fleet.list` | Closed shapes from existing state only; no question text, composer length or keyed hash; negotiated with `rosterEvidence` |
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
-| Storage | Machine blob, 30 s writes | Registry is **not** in the blob | Memory only; lost on relay restart, rebuilt from host heartbeats within 20 s |
+| Storage | Machine blob, 30 s writes | Registry is **not** in the machine blob | Memory, with an azure-backend snapshot blob a restarted relay rehydrates as stale rows until each host puts again ([roster.md](../protocol/roster.md#session-registry-each-machines-sessions), #6420) |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
+
+**Proposed durable replacement (#6406):** the [partitioned log](durable-partitioned-session-log.md#5-retention-privacy-and-bounded-failure)
+persists the existing allow-listed relay-visible fields (including bounded names,
+owner/PR/state) beyond the quiet minute, until authenticated end or authorized
+forget/revocation/deletion. This changes data retention, not diagnostic logging or
+permission to include paths/prompts. Cutover requires the documented purge,
+at-rest protection and account-isolation tests; the table above describes current behavior.
 
 ## Per client change
 
@@ -956,7 +1034,7 @@ The former is now `rosterEvidence`; the current A1 producer emits no `approval` 
 
 * The allow-list and its pinning test (host and relay both), including that a prompt and a folder
   name can never become a name.
-* That the registry is memory-only and absent from the blob, logs and metrics.
+* That the registry is absent from the machine blob, logs and metrics (its own snapshot blob aside, #6420).
 * Same-account fan-out, host-only put, and refusal of cross-account requests.
 * The name rules, the "untrusted display text" marking, that `fleet.find`'s exact-ID branch never
   echoes a session name (display-role discovery exposes names only with `include: "content"`), and

@@ -13,6 +13,22 @@ public sealed partial class DeliveryJournal
     readonly Dictionary<(string, string), List<DeliveryJournalRecord>> keysMarked = [];
     long position;
 
+    static bool PossibleSend(DeliveryJournalRecord record) => record.State is "handoff" or "typed" or "unconfirmed";
+
+    bool ReplayIdentity(DeliveryJournalRecord record)
+    {
+        try { return record.ReplayHmac is not null && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            Convert.FromBase64String(record.ReplayHmac), Mac(record with { ReplayHmac = null }, "typed-replay-identity-v1")); }
+        catch (FormatException) { return false; }
+    }
+
+    internal void ReconcileHandoffs(IReadOnlyDictionary<Guid, DeliveryQueueItem> payloads)
+    {
+        lock (gate) { replayEvidence.RemoveWhere(r => PossibleSend(r) &&
+            Guid.TryParseExact(r.Header.Id, "D", out var id) && payloads.TryGetValue(id, out var saved) &&
+            Matches(r, DeliveryEnvelope.NormalizeBody(saved.Body))); }
+    }
+
     internal DeliveryJournalRecord[] PendingRecords()
     {
         lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted" && !Migrated(record.Header.Id))
@@ -67,13 +83,11 @@ public sealed partial class DeliveryJournal
             var key = (session, request.ToString("D"));
             if (Recoverable(key, request, body) is not { } record) { return false; }
             // A protected body authenticates pending delivery, never quarantined priority authority.
-            if (keysMarked.Remove(key))
-            {
-                handoffs.Remove(key);
-                handoffHistory.Remove(key);
-            }
             unverified.Remove(key);
             replayed.Remove(key);
+            handoffs.Remove(key);
+            handoffHistory.Remove(key);
+            keysMarked.Remove(key);
             header = record.Header;
             return true;
         }
@@ -83,15 +97,15 @@ public sealed partial class DeliveryJournal
     DeliveryJournalRecord? Recoverable((string, string) key, Guid request, string body)
     {
         var words = DeliveryEnvelope.NormalizeBody(body);
-        var marked = keysMarked.TryGetValue(key, out var chain);
         if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) ||
-            !marked && (handoffs.ContainsKey(key) || handoffHistory.Contains(key)) || droppedHistory.Contains(key) ||
+            (handoffs.ContainsKey(key) || handoffHistory.Contains(key)) && !keysMarked.ContainsKey(key) || droppedHistory.Contains(key) ||
             Migrated(key.Item2) || !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
             unverified.Contains(key) && record.Header.N == 0 ||
             record.Capability is not null || record.PriorityReason is not null ||
             record.PriorityPrevious is not null || record.PriorityBinding is not null ||
             record.Header.Seq is not null || !Matches(record, words) ||
-            marked && !chain!.All(evidence => Matches(evidence, words)))
+            keysMarked.TryGetValue(key, out var chain) &&
+                (!chain.All(handoff => Matches(handoff, words)) || replayEvidence.Any(r => PossibleSend(r) && !Matches(r, words))))
         { return null; }
         return record;
     }

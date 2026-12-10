@@ -10,7 +10,7 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host;
 
 public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context,
-    string? LaunchProfile = null, string? Permissions = null);
+    string? LaunchProfile = null, string? Permissions = null, bool Ungranted = false);
 
 public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
     AgentAuditLog audit, LaunchRequestStore? requests, Func<FleetPlacementQuery, CancellationToken, Task<FleetPlacementCandidate>> local,
@@ -28,17 +28,28 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     Task? localWorker, disposal;
     static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
 
-    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant inbound)
+    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant? inbound)
     {
         var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
         return available && offered.Busy is null && agent is not null
-            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound.AllowAllLaunch)
+            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound?.AllowAllLaunch == true)
             && (query.Agent == "agency"
-                ? (agent.Profiles ?? []).Any(p => inbound.Profiles.Contains(p) && (query.LaunchProfile is null || query.LaunchProfile == p))
+                ? (agent.Profiles ?? []).Any(p => inbound?.Profiles.Contains(p) == true && (query.LaunchProfile is null || query.LaunchProfile == p))
                 : query.LaunchProfile is null or "default")
             && (query.Model is null || agent.Models.Contains(query.Model))
             && (query.Effort is null || agent.Efforts.Contains(query.Effort))
             && (query.Context is null || agent.Contexts.Contains(query.Context));
+    }
+
+    // Mirrors grantless admission (#6382): with agents.restrictions off the inbound agent and workspace lists do not gate;
+    // allowAll and Agency profiles stay the owner's opt-ins, and excluded workspaces stay out.
+    internal static (bool Agent, bool Workspace) Admits(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentPolicy agents)
+    {
+        var inbound = agents.InboundLocal.Launch;
+        var open = query.Ungranted && !agents.Restrictions;
+        return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound),
+            offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true) && !agents.ExcludedWorkspaces.Contains(query.Workspace)
+            && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
     }
 
     internal static void Restore(LaunchRequestStore? requests)
@@ -124,8 +135,8 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         {
             if (disposal is not null || shutdown.IsCancellationRequested) { return Refuse("unavailable"); }
             if (!mode.On) { return Refuse("kill-switch"); }
-            FleetGrantLaunch.Subject(credentials, link.Account, link.Self, caller);
-            if (!attempts.CheckRead(credentials.PrincipalOf(caller)).Allowed) { return Refuse("policy"); }
+            FleetGrantLaunch.Subject(credentials, link.Account, link.Self, caller, FleetGrantLaunch.Ungranted(input));
+            if (!FleetGrantLaunch.Ungranted(input) && !attempts.CheckRead(credentials.PrincipalOf(caller)).Allowed) { return Refuse("policy"); }
             if (requests is null) { return Refuse("audit-unavailable"); }
             // Fence the original auto request before observing targets; a repeat never chooses another host.
             var held = requests.Enqueue(key, JsonSerializer.Serialize(input, ProtocolJson.Options));
@@ -138,7 +149,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self) || roster is null)
             { return Refuse("target-offline"); }
             var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context,
-                input.LaunchProfile, input.Permissions);
+                input.LaunchProfile, input.Permissions, FleetGrantLaunch.Ungranted(input));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, shutdown.Token);
             async Task<Dictionary<string, FleetHostBuild>?> ReadBuilds()
