@@ -44,7 +44,7 @@ internal sealed partial class CopilotDoorbellComposer
         }
         var typing = await InjectAsync(new KeyPlan(
             [new KeySend("/exit", false, 0, CopilotPlanner.ReplyEnterDelayMs, box.Rows, Mode(box))])
-            { Proceed = proceed, Final = proceed });
+        { Proceed = proceed, Final = proceed });
         if (typing.Status != InjectionStatus.Typed) { return (typing, false, null); }
 
         // The command menu can relocate the box. Submit only a fresh, exact /exit in a safe mode.
@@ -57,7 +57,7 @@ internal sealed partial class CopilotDoorbellComposer
         var exit = new CopilotInputBox(state.Rows, state.Content);
         typing = await InjectAsync(new KeyPlan(
             [new KeySend("", true, 0, 0, exit.Rows, [.. Mode(exit), new(exit.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)])])
-            { Proceed = proceed, Final = proceed });
+        { Proceed = proceed, Final = proceed });
         return (typing, typing.Status == InjectionStatus.Interrupted, null);
     }
 }
