@@ -76,12 +76,11 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(1, false, false)]
-    [InlineData(2, false, false)]
-    [InlineData(3, false, false)]
-    [InlineData(1, true, false)]
-    [InlineData(3, true, true)]
-    public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt, bool restart, bool plain)
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(3, false)]
+    [InlineData(3, true)]
+    public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt, bool plain)
     {
         if (plain)
         {
@@ -93,14 +92,29 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         channel.FailAt = failAt;
         if (plain) { await auto.TickAsync(); } else { await Press(); }
         Retained();
-        if (restart) { Restart(); Retained(); }
         channel.FailAt = null;
-        if (plain) { await auto.TickAsync(); Assert.False(package.Applied); clock.Advance(TimeSpan.FromMinutes(3)); }
+        if (plain) { clock.Advance(TimeSpan.FromMinutes(3)); }
         await auto.TickAsync();
         Assert.True(package.Applied, string.Join("\n", log));
         Assert.Equal(plain ? 0 : 1, channel.Departures);
         Assert.Equal(Request, prefs.UpdateRequest);
         Assert.Empty(processes.Started);
+    }
+
+    [Fact]
+    public async Task A_retained_press_is_recorded_as_interrupted_after_an_app_restart_and_never_installed()
+    {
+        channel.FailAt = 1;
+        await Press();
+        Retained();
+        Restart();
+        Assert.Null(auto.State.Request);
+        Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request));
+        Assert.Null(prefs.UpdateAccepted);
+        channel.FailAt = null;
+        await auto.TickAsync();
+        Assert.False(package.Applied);
+        Assert.Equal(0, channel.Departures);
     }
 
     [Fact]
@@ -135,7 +149,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Retained();
         if (interrupted) { prefs = inFlight!; }
         Restart();
-        if (!interrupted) { Retained(); }
+        Assert.Null(auto.State.Request);
         channel.Departure = new(UpdateDepartOutcome.Committed);
         await auto.TickAsync();
         Assert.False(package.Applied);
@@ -178,28 +192,6 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         channel.StatusUnavailable = false;
         await auto.Ask(UpdateAskKind.Install, Other, Make.T0);
         Assert.Contains(Other, prefs.UpdateTaken ?? []);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Resuming_does_not_require_a_cleanup_write_and_retries_failed_cleanup(bool cleanup)
-    {
-        channel.FailAt = 1;
-        await Press();
-        prefs = prefs with { UpdateCheckAsked = cleanup ? Other : null };
-        channel.StatusUnavailable = true;
-        refuseSave = _ => true;
-        Create();
-        Retained();
-        await auto.TickAsync();
-        Retained();
-        Assert.Equal(cleanup ? Other : null, prefs.UpdateCheckAsked);
-        if (cleanup) { Assert.Contains(log, line => line.Contains("cleanup")); }
-        refuseSave = null;
-        await auto.TickAsync();
-        Assert.Null(prefs.UpdateCheckAsked);
-        Retained();
     }
 
     [Theory]
@@ -293,8 +285,6 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         channel.FailAt = 1;
         await Press();
         Retained();
-        Restart();
-        Retained();
         channel.Status = change switch
         {
             "account" => channel.Status with { Account = new("other", "other") },
@@ -379,7 +369,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         public ChannelReader<ChannelEvent> Events => events.Reader;
         public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
         {
-            if (op == HostOps.Status && (++reads == FailAt || StatusUnavailable)) { throw new IOException("fake transient status loss"); }
+            if (op == HostOps.Status && (++reads >= FailAt || StatusUnavailable)) { throw new IOException("fake transient status loss"); }
             if (op == HostOps.UpdateReport) { Reports.Add((UpdateReport)data!); }
             object answer = op switch
             {

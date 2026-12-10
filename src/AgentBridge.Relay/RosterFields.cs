@@ -38,7 +38,7 @@ public static class RosterFields
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages"];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages", "view", "groups", "manifest", "shards"];
     static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "claim", "metadata", "fieldObservedAt", "model", "contextUse", .. SessionEvidence.Members, .. RosterScreenProof.Members];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
@@ -53,7 +53,9 @@ public static class RosterFields
         {
             if (!RecordMembers.Contains(p.Name) || !seen.Add(p.Name)) { return "bad-record"; }
         }
-        if (!seen.IsSupersetOf(["v", "machine", "epoch", "seq", "at", "truncated", "sessions"])) { return "bad-record"; }
+        var shard = seen.Contains("view");
+        if (!seen.IsSupersetOf(["v", "machine", "epoch", "seq", "at", "truncated"])
+            || !shard && (!seen.Contains("sessions") || seen.Overlaps(["groups", "manifest", "shards"]))) { return "bad-record"; }
         if (!Int(record.GetProperty("v"), out var v) || v != 1) { return "bad-record"; }
         // A host speaks only for itself.
         if (!Is(record.GetProperty("machine"), JsonValueKind.String) || record.GetProperty("machine").GetString() != machine) { return "bad-record"; }
@@ -71,6 +73,7 @@ public static class RosterFields
         if (seen.Contains("pages") && (!Int(record.GetProperty("page"), out var page) || !Int(record.GetProperty("pages"), out var pages)
             || page < 0 || page >= pages)) { return "bad-record"; }
         if (PageOf(record).Pages > MaxPages) { return "too-large"; }
+        if (shard) { return RosterShardEnvelope.Check(record); }
         var sessions = record.GetProperty("sessions");
         if (sessions.ValueKind != JsonValueKind.Array) { return "bad-record"; }
         if (seen.Contains("total") && (!truncated.GetBoolean() || !Int(record.GetProperty("total"), out var total) || total <= sessions.GetArrayLength())) { return "bad-record"; }
@@ -143,9 +146,9 @@ public static class RosterFields
 // it as stale rows, shown at once and gone within a minute unless the host puts again (#6420).
 public sealed class SessionRegistry(TimeProvider time)
 {
-    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string[] Pages, bool Truncated, bool Announced = false, bool Erased = false, bool Stale = false);
+    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string[] Pages, bool Truncated, bool Announced = false, bool Erased = false, bool Stale = false, RosterShardFence? Fence = null);
     // A page set still arriving: never read, and abandoned for any newer revision.
-    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string?[] Pages, bool Truncated, bool Erased = false);
+    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string?[] Pages, bool Truncated, bool Erased = false, RosterShardFence? Fence = null);
     static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
     readonly Dictionary<(string Account, string Machine), Staged> staged = new();
@@ -174,6 +177,10 @@ public sealed class SessionRegistry(TimeProvider time)
     static bool Newer(string epoch, long seq, DateTimeOffset at, string oldEpoch, long oldSeq, DateTimeOffset oldAt) =>
         epoch == oldEpoch ? seq > oldSeq : at > oldAt;
 
+    static bool Replays(RosterShardFence? next, RosterShardFence? old, bool equal = true) => old is not null
+        && (next is null || next.Scope == old.Scope && next.Generation == old.Generation
+            && (next.Revision < old.Revision || equal && next.Revision == old.Revision));
+
     public string? Put(string account, string machine, JsonElement record) => Put(account, machine, record, out _);
 
     // Null when kept, else why not: too-large, bad-record, stale (not newer than what is held or arriving), or
@@ -187,6 +194,7 @@ public sealed class SessionRegistry(TimeProvider time)
         if (RosterFields.Check(record, machine, out var epoch, out var seq, out var at) is { } why) { return why; }
         var (page, pages) = RosterFields.PageOf(record);
         var truncated = record.GetProperty("truncated").GetBoolean();
+        var fence = RosterShardEnvelope.Fence(record);
         var key = (account, machine);
         // Staging and commit share one short lock, so a page cannot join a set that a newer revision replaced.
         lock (staged)
@@ -194,6 +202,7 @@ public sealed class SessionRegistry(TimeProvider time)
             var now = time.GetUtcNow();
             EraseExpiredStaging(key, now);
             if (held.TryGetValue(key, out var old) && !old.Stale && !Newer(epoch, seq, at, old.Epoch, old.Seq, old.At)) { return "stale"; }
+            if (old is not null && Replays(fence, old.Fence, equal: !old.Stale)) { return "stale"; }
             string[] set = [json];
             // A whole record cannot share a revision with a set still arriving.
             if (staged.TryGetValue(key, out var arriving))
@@ -201,12 +210,13 @@ public sealed class SessionRegistry(TimeProvider time)
                 if (pages == 1 && arriving.Epoch == epoch && arriving.Seq == seq) { return "conflict"; }
                 if (!Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
                     && (arriving.Erased || arriving.Epoch != epoch || arriving.Seq != seq)) { return "stale"; }
+                if ((arriving.Epoch != epoch || arriving.Seq != seq) && Replays(fence, arriving.Fence)) { return "stale"; }
             }
             if (pages > 1)
             {
                 var s = arriving is null || Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
-                    ? new Staged(epoch, seq, at, now, new string?[pages], false) : arriving;
-                if (s.At != at || s.Pages.Length != pages || s.Pages[page] is { } prior && prior != json) { return "conflict"; }
+                    ? new Staged(epoch, seq, at, now, new string?[pages], false, Fence: fence) : arriving;
+                if (s.At != at || s.Pages.Length != pages || s.Fence != fence || s.Pages[page] is { } prior && prior != json) { return "conflict"; }
                 s.Pages[page] = json;
                 staged[key] = s = s with { Truncated = s.Truncated || truncated };
                 if (s.Pages.Contains(null)) { return null; }
@@ -215,7 +225,7 @@ public sealed class SessionRegistry(TimeProvider time)
             // An arriving set at or below the committed revision can never become visible.
             if (staged.TryGetValue(key, out var pending) && !Newer(pending.Epoch, pending.Seq, pending.At, epoch, seq, at)) { staged.Remove(key); }
             // A newer put replaces a concurrently expired or announced entry and rearms it.
-            held[key] = new Held(epoch, seq, at, time.GetUtcNow(), set, truncated);
+            held[key] = new Held(epoch, seq, at, time.GetUtcNow(), set, truncated, Fence: fence);
             Interlocked.Increment(ref version);
             committed = set.Length;
             return null;

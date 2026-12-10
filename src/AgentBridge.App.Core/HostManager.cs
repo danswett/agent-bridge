@@ -280,6 +280,9 @@ public sealed class HostManager
     }
 
     // Whether the host answers on its pipe now.
+    static bool TpmWaiting(string message) => message == DeviceKeyNotReadyException.StatusDetail
+        || message.StartsWith(DeviceKeyNotReadyException.StatusDetail + "; PATH ", StringComparison.Ordinal);
+
     public async Task<bool> IsRunningAsync(CancellationToken ct = default)
     {
         try
@@ -288,7 +291,7 @@ public sealed class HostManager
             await ch.HelloAsync(ct);
             return true;
         }
-        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { return true; }
+        catch (HostErrorException e) when (TpmWaiting(e.Message)) { return true; }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -304,7 +307,7 @@ public sealed class HostManager
             return true;
         }
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
-        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (TpmWaiting(e.Message)) { throw new HostRefusedException(e.Message); }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested) { return false; }
     }
 
@@ -923,7 +926,7 @@ public sealed class HostManager
         // Refused at the connection (one of the host and this app elevated, the other not): the
         // host is there and said no, as a refused stop does (#106 review).
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
-        catch (HostErrorException e) when (e.Message == DeviceKeyNotReadyException.StatusDetail) { throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (TpmWaiting(e.Message)) { throw new HostRefusedException(e.Message); }
         // No host answering (none running, a launcher between crash restarts, or one not responding):
         // stopped on purpose all the same, so the launcher starts none (#106).
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException)

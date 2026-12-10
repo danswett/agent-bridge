@@ -29,14 +29,21 @@ Set to "Restart to update" (the default), the app never installs a release by it
 downloads it in the background ("Download updates automatically") and waits for a person, Restart
 to update at the machine or Install here. Set to "Install between turns" (#689, a machine agents
 use), it installs at the first gap with no turn running and no question waiting, or at a six-hour
-backstop that never installs while a question waits; its state says so (`automatic` true, phase
+backstop that never selects an install while a question waits; its state says so (`automatic` true, phase
 `waiting`), and while the backstop skips for a question `waiting` reads "Update ready · waiting for
 a question to be answered". Both go only inside the update window, 02:00-05:00 Pacific Time by default (#4468):
 outside it `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A press (Restart to update,
 Install, Update now) is never held by the window.
 Being asked stands in for that switch, for that release: an asked install goes ahead with the
 switch off. However long ago the release was found, it waits until no session there has been busy
-for two minutes; nobody at the machine was warned, so a busy session always holds it.
+for two minutes before admission; nobody at the machine was warned, so a busy session
+holds that initial selection. Once a plain Install or automatic install is selected,
+turns or questions arriving during status/probe vetting, file checks or just before stopping
+the host do not send it back to a quiet-time wait (#6485), including a backstop-selected install.
+The original request stays in the app's kept intent and is recorded for handoff.
+A replacement session snapshot must still be read in full. Current owner policy,
+read-only/other-profile refusals, probe holds and package integrity/source checks remain gates.
+This does not change signed Update now's host departure checks or startup replay.
 
 An app from before #516 still installs by itself, and goes ahead six hours after it found the
 release whatever the sessions are doing. Its update state can't be told from a newer app's (it
@@ -50,8 +57,10 @@ longer, and the caveat stays until no such app is left.
 
 Accepted installs durably retain the original account, relay, profile folder, machine and Update now terms,
 expiry and waiting state atomically with de-duplication before ownership is acknowledged. Transient host/status loss retries
-across restart, revalidating identity, read-only and expiry without a second press or starting an absent host.
-Departure-in-flight is saved before sending; only a saved Waiting result allows resumption, never a lost answer.
+while the app runs, revalidating identity, read-only and expiry without a second press or starting an absent host.
+A TPM deferral waits as on main (#6586); an unrelated link failure after one, a host refusing the link,
+or an app restart ends the press as any other; a restart records it as interrupted.
+Departure-in-flight is saved before sending; a lost departure answer is terminal.
 Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often
@@ -214,6 +223,11 @@ gone, a build folder) come back as `last` with `outcome: "refused"`, since the h
 answered `accepted` by then. A press the app has not taken within ten minutes lapses at the
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
 `last` saying so, rather than carrying it out late.
+
+An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
+Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
+installation, with rechecks while sessions are busy. Update now keeps its expiry; after an app
+restart, the interrupted press is refused, never replayed or reported successful.
 
 ## Update now (#1159)
 
