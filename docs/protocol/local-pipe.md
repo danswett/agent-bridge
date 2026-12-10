@@ -740,12 +740,16 @@ the typed route.
 
 ### The MCP server (`mcp/`)
 
-An agent reaches this pipe through `mcp/src/server.mjs`, an MCP server it starts as a stdio child
-of its own session, so its ancestry includes the credential's root process. It keeps
-agent-ha-bridge's tool names (`list_agent_sessions`, `read_agent_session`,
-`reply_to_agent_session`, `launch_agent_session`, `read_launch_result`, `get_launch_options`) and
-maps them to `sessions.list`, `session.get`, `session.reply`, `session.launch` and
-`launch.options`; `end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). It finds the host from `AGENT_BRIDGE_PIPE` (the rule that follows is the .NET MCP server's (`McpEndpoint`); the Node server `mcp/src/server.mjs`, until it is retired, still accepts any name or path; on Windows one local pipe name, or `\\.\pipe\` plus one, with no separator, colon, `..` or trailing dot; elsewhere an absolute socket path with no `..` or control character) or, on
+An agent reaches this pipe through `agent-bridge-host mcp` (.NET) or the legacy
+`mcp/src/server.mjs` (Node), an MCP server it starts as a stdio child of its own session,
+so its ancestry includes the credential's root process. Both keep agent-ha-bridge's read
+and launch tool names: `list_agent_sessions` maps to `sessions.list`, `read_agent_session`
+to `session.get`, `launch_agent_session` to `session.launch`, `read_launch_result` reads
+the server's launch ledger, and `get_launch_options` maps to `launch.options`;
+`end_agent_session` maps to `fleet.end` with no grant (mcp/README.md). The .NET
+server no longer lists or dispatches `reply_to_agent_session` (#6401): agents message only through
+`send_to_agent_session` below; only the legacy Node server still maps `reply_to_agent_session`
+to `session.reply`. Each server finds the host from `AGENT_BRIDGE_PIPE` (the rule that follows is the .NET MCP server's (`McpEndpoint`); the Node server `mcp/src/server.mjs`, until it is retired, still accepts any name or path; on Windows one local pipe name, or `\\.\pipe\` plus one, with no separator, colon, `..` or trailing dot; elsewhere an absolute socket path with no `..` or control character) or, on
 Windows, as above from the user's SID and the profile folder (`AGENT_BRIDGE_ROOT`, then
 `AGENT_BRIDGE_PROFILE`, default `default`). `AGENT_BRIDGE_TOKEN` is the credential, sent in
 `agent.hello`. The Node server lists only the tools whose capability `hello` names. The .NET
@@ -988,6 +992,19 @@ After a manual scan, Settings also reads status explicitly so a delayed or absen
 does not leave the old report displayed; a newer status event or connection wins the race.
 Settings drops displayed agent rows on disconnect and explains an older host's missing
 capability instead of presenting its agents as not installed.
+
+## Copilot MCP registration
+
+The local app alone receives `host.agents.setup.mcp` when the setup backend is available.
+`host.agents.setup` accepts optional `registerMcp` (default false); remote hooks-only repair
+and older apps never implicitly opt in. `host.settings` accepts the same explicit consent
+when messaging is on. Messaging off removes only this profile's owned Copilot MCP entry.
+Setup/settings results and `host.status.mcpRegistration` expose `{configPath, backupPath?,
+migrated}` only after a changed registration; repeated/no-op operations clear the notice.
+Registration uses the packaged `agent-bridge-host.exe mcp`, never a repository or Node script.
+On startup/update only a previously owned registration is refreshed, subject to read-only
+and messaging/kill guards; a deleted entry requires fresh setup consent, not automatic recreation.
+Existing stdio MCP children are not serving-host update blockers.
 
 ## The host without the relay
 
