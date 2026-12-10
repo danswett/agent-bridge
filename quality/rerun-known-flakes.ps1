@@ -101,7 +101,7 @@ function Get-Pacific([datetime]$Utc) {
 function Get-CiGateEchoes([string[]]$Names, [StringComparer]$Comparer = [StringComparer]::Ordinal) {
     $gates = [Collections.Generic.HashSet[string]]::new($Comparer)
     $qualityInputs = [Collections.Generic.HashSet[string]]::new([string[]]@('plan', 'runner-pool', 'product', 'product-complete', 'ha-integration', 'light'), $Comparer)
-    $appInputs = [Collections.Generic.HashSet[string]]::new([string[]]@('plan', 'app', 'app-installer'), $Comparer)
+    $appInputs = [Collections.Generic.HashSet[string]]::new([string[]]@('plan', 'app-pack', 'app', 'app-installer'), $Comparer)
     foreach ($name in $Names) {
         $family = ($name -split ' \(', 2)[0]
         if ($qualityInputs.Contains($family)) { [void]$gates.Add('quality-gate') }
