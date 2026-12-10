@@ -57,8 +57,9 @@ backstop). Unknown values read as `RestartToUpdate` (:84). The phone only shows 
 - Update now (#1159) is `update.install {now: SignedCommand}` through the `SignedPress` gate
   (src/AgentBridge.Host/SignedPress.cs:55-76): a person's device, not the app beside this host, not
   read-only, `remoteManage` on. **The signed command must reach the host within 120 seconds of signing**
-  (`ManageProtocol.MaxLifetime`, src/AgentBridge.Protocol/Manage.cs:42; SignedPress.cs:83-89). **The
-  work it starts lives 15 minutes** from the same signature (`NowLife`, Update.cs:33).
+  (`ManageProtocol.MaxLifetime`, src/AgentBridge.Protocol/Manage.cs:42; SignedPress.cs:83-89). **What
+  it confirmed covers the machine for 15 minutes** from the same signature (`NowLife`, Update.cs:33);
+  after that the accepted press waits on for a quiet machine (#6507).
 - A press spends its device's `NowKind` budget before it is decided (UpdateService.cs:407-419), so a
   press answered `confirm` (busier than accepted, :465-468) has spent one.
 - A second Update now is refused `busy` only while one is queued, carried or departing (:478, `UnderWay`
@@ -312,8 +313,8 @@ another's waits is the supersession above. A machine already `current` is not pi
 
 **Refused, and stays refused.** A press from a machine or agent (SignedPress.cs:73), the app beside the
 host (:74), a read-only machine (:75), `remoteManage` off, an app too old, a changed release, a halted
-release, an unreadable policy for a batch (§4), a command received more than 120 seconds after signing,
-work not done within 15 minutes. Owner-only presses wait for the roster (#55).
+release, an unreadable policy for a batch (§4), a command received more than 120 seconds after signing.
+Past 15 minutes an accepted press is not refused; it waits for a quiet machine (#6507). Owner-only presses wait for the roster (#55).
 
 **Limits a person meets (owner's rule: no allowance, rate-limit message or disabled button in ordinary use).**
 - **Check now leaves the card;** Check for updates stays in the card menu and Settings; Check all moves to the page menu.
@@ -441,7 +442,7 @@ sends. Its follow-up must await the last state's actual send before stop, or lea
 
 **10.1 Fleet coordinator (owner-gated, fleet #22).** Product wants a run that outlives the phone, but
 not at the cost of security, so v1 stops. Today a phone cannot sign later waves in advance: a signed
-command must reach the host within 120 seconds, and the work it starts lives 15 minutes. A coordinator
+command must reach the host within 120 seconds, and what it confirmed covers the machine for 15 minutes. A coordinator
 therefore needs delegated signing. **Recommended owner answer:** a person signs one bounded *batch
 grant* naming the exact machines, release, wave size, each machine's `accept`, and an expiry of at most
 1 hour, with presence (WebAuthn where the device has it); it is carried by one of the owner's own hosts,

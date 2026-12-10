@@ -904,7 +904,7 @@ controls consume that same contract; this extraction does not disable or remove 
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
     while an answer or reply is being typed. Once confirmed, turns, questions and approvals never
     hold the update, even if the snapshot changes (owner correction, 2026-11-30 in the protocol).
-    The press expires after 15 minutes from its signature. A press signed on that device within two minutes, `permissions.remoteManage` on, and
+    What was confirmed covers the machine for 15 minutes from its signature; after that the press is kept and installs only at a quiet moment (#6507). A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
     (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
     question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
