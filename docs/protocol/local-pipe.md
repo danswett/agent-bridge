@@ -627,8 +627,7 @@ See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### `agent.receipt` (AP5-lite)
 
-Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
-The lookup/result contract below specifies the separate sender slice, not rollout clearance.
+Sender B supports lookup over the bounded in-memory receiver journal, not durable end-to-end status or fleet-tool rollout.
 
 Windows only, pipe only, after `agent.hello` with a live session credential;
 script credentials are refused. The connection alone selects the principal:

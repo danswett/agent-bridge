@@ -19,11 +19,11 @@ public sealed record LiteDelivery(bool Typed, string? Code)
 {
     public LiteKind? Outcome { get; init; }
     public bool MayHaveTyped { get; init; } // a replier refusal not proven NoKeysSent: still acks refused, but its receipt and rate never treat it as untyped (#3891)
-    public bool HistoryUnread { get; init; } // refused before the lane read this id's history (a restart reoffer): acks refused and refunds rate, but its receipt says unconfirmed (#3891)
     public DateTimeOffset? At { get; init; }
 }
 internal interface ILiteReplayQuery
 {
+    // History answers carry an explicit LiteDelivery.Outcome; a plain refusal concerns only the current attempt.
     Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".

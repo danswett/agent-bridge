@@ -46,23 +46,23 @@ public sealed class AgentLiteSender(
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
     // Stable sender ownership survives credential replacement and evictable lookup records; late envelopes can leave a 150 s receipt.
-    sealed record Sent(string Credential, string Request, string Machine, string Session, string Digest, DateTimeOffset Until);
+    sealed record Sent(string Credential, string Account, string Request, string Machine, string Session, string Digest, DateTimeOffset Until);
     static string Digest(string? text) => Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(text ?? "")));
     readonly object recordsGate = new();
     readonly List<Sent> records = [];
-    readonly Dictionary<(string Sender, string Request), Sent> bindings = [];
+    readonly Dictionary<(string Account, string Sender, string Request), Sent> bindings = [];
 
-    string? Remember(AgentCredential caller, string request, LiteSendInput input, long issuedAt, bool lookup = true)
+    string? Remember(AgentCredential caller, string account, string request, LiteSendInput input, long issuedAt, bool lookup = true)
     {
         lock (recordsGate)
         {
             var now = time.GetUtcNow(); records.RemoveAll(s => s.Until <= now);
             var until = DateTimeOffset.FromUnixTimeSeconds(issuedAt).AddSeconds(EnvelopeBody.MaxLifetimeSeconds);
-            var sent = new Sent(caller.Id, request, input.Machine, input.Session, Digest(input.Text), until);
+            var sent = new Sent(caller.Id, account, request, input.Machine, input.Session, Digest(input.Text), until);
             if (!lookup)
             {
                 foreach (var key in bindings.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { bindings.Remove(key); }
-                var id = (caller.Principal ?? caller.Session, request);
+                var id = (account, caller.Principal ?? caller.Session, request);
                 if (bindings.TryGetValue(id, out var prior) && (prior.Machine != sent.Machine || prior.Session != sent.Session || prior.Digest != sent.Digest)) { return "requestReused"; }
                 if (!bindings.ContainsKey(id) && bindings.Count >= ReplayStore.Max) { return "requestCapacity"; }
                 bindings[id] = sent with { Until = until.AddSeconds(UnverifiedEnvelope.MaxSkewSeconds) + ReplayStore.Lifetime };
@@ -81,7 +81,8 @@ public sealed class AgentLiteSender(
         lock (recordsGate)
         {
             var now = time.GetUtcNow(); records.RemoveAll(s => s.Until <= now);
-            return records.FirstOrDefault(s => s.Credential == caller.Id && s.Request == request);
+            var owned = records.Where(s => s.Credential == caller.Id && s.Request == request);
+            return owned.LastOrDefault(s => s.Account == link.Account) ?? owned.LastOrDefault();
         }
     }
 
@@ -108,9 +109,10 @@ public sealed class AgentLiteSender(
         DeliveryPriorityRequest.Validate(input.Priority, input.Reason, input.Topic);
         var request = input.Request ?? Guid.NewGuid().ToString("D");
         long issuedAt = 0;
+        string account = "";
         // Every refusal made here is local and before anything left this host; a receiver's refusal is built at the ack below.
-        LiteOutcome Out(LiteKind kind, string? code) { if (kind == LiteKind.Unconfirmed) { Remember(caller, request, input, issuedAt); } return new(kind, code, request) { NothingSent = kind == LiteKind.Refused }; }
-        LiteOutcome ReceiverRefused(string code) { Remember(caller, request, input, issuedAt, true); return new(LiteKind.Refused, code, request); } // an expects-reply pipe reports it unconfirmed under this id, so a lookup must find it
+        LiteOutcome Out(LiteKind kind, string? code) { if (kind == LiteKind.Unconfirmed) { Remember(caller, account, request, input, issuedAt); } return new(kind, code, request) { NothingSent = kind == LiteKind.Refused }; }
+        LiteOutcome ReceiverRefused(string code) { Remember(caller, account, request, input, issuedAt, true); return new(LiteKind.Refused, code, request); } // an expects-reply pipe reports it unconfirmed under this id, so a lookup must find it
 
         if (input.Request is not null && !ValidRequest(input.Request)) { return Out(LiteKind.Refused, "badRequest"); }
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
@@ -123,7 +125,7 @@ public sealed class AgentLiteSender(
 
         // Presence comes from the relay; names are display only and cannot retarget an absent device ID.
         // One account is read here and held through signing and the opened channel, so a sign-in meanwhile sends nothing.
-        var account = link.Account;
+        account = link.Account;
         if (!Wire.IsDeviceId(input.Machine)) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, BadMachine, "must be an exact device ID; names never route")); }
         var ids = input.Machine == link.Self ? [link.Self]
             : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
@@ -143,7 +145,7 @@ public sealed class AgentLiteSender(
         issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
-        if (Remember(caller, request, input, issuedAt, lookup: false) is { } refusal) { return Out(LiteKind.Refused, refusal); }
+        if (Remember(caller, account, request, input, issuedAt, lookup: false) is { } refusal) { return Out(LiteKind.Refused, refusal); }
 
         using var timeout = new CancellationTokenSource(ackTimeout, time);
         using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
@@ -195,10 +197,12 @@ public sealed class AgentLiteSender(
         if ((script ? !AgentCredentials.ValidScript(caller, machine)
             : caller.Kind != "session" || string.IsNullOrEmpty(caller.Session) || caller.Principal is not null)
             || !credentialLive(caller)) { return Unknown("lookup: " + NoCredential); }
-        var (account, peerId) = (link.Account, sent.Machine);
+        var (account, peerId) = (sent.Account, sent.Machine);
+        if (link.Account != account) { return Unknown("lookup: " + LiteReceiver.NotSameAccount); }
         if (string.IsNullOrEmpty(account) || (peerId != link.Self && !link.Presence.Any(p => p.Kind == "host" && p.Id == peerId))) { return Unknown("lookup: offline"); }
         var signed = signer();
         if (!mode.On) { return Unknown("lookup: off"); }
+        if (link.Account != account) { return Unknown("lookup: " + LiteReceiver.NotSameAccount); }
         if (signed is not { } key) { return Unknown("lookup: " + NoSigner); }
         if (!credentialLive(caller)) { return Unknown("lookup: " + NoCredential); }
 
@@ -220,6 +224,7 @@ public sealed class AgentLiteSender(
             var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = "", killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point) }, flight.Token);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (switchedOff || !mode.On) { return Unknown("lookup: off"); }
+            if (link.Account != account) { return Unknown("lookup: " + LiteReceiver.NotSameAccount); }
             if (ack.Request != request) { return Unknown("lookup: " + BadAck); }
             switch (ack.Status)
             {

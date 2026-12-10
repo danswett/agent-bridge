@@ -47,9 +47,9 @@ public class LiteReceiverTests
 
         public byte[] Point { get { var q = Key.ExportParameters(false).Q; return [0x04, .. q.X!, .. q.Y!]; } }
         public void Dispose() => Key.Dispose();
-        public JsonElement Request(string text = "hello", string? id = null, string? machine = null, string? add = null, string? target = null, string? signedText = null, byte[]? point = null, long killEpoch = 0, string? session = null)
+        public JsonElement Request(string text = "hello", string? id = null, string? machine = null, string? add = null, string? target = null, string? signedText = null, byte[]? point = null, long killEpoch = 0, string? session = null, string account = Account)
         {
-            var sender = new LiteSender(Account, machine ?? Peer, add ?? Codec.Base64Url(SHA256.HashData(PeerStatic)), session ?? "agent-a1",
+            var sender = new LiteSender(account, machine ?? Peer, add ?? Codec.Base64Url(SHA256.HashData(PeerStatic)), session ?? "agent-a1",
                 Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
             var sealedBytes = LiteProfile.Seal(sender, new LiteTarget(target ?? Self, "agent-b2", Codec.Base64Url(new byte[12])), id ?? Id("1"),
                 Encoding.UTF8.GetBytes(signedText ?? text), Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
@@ -59,10 +59,10 @@ public class LiteReceiverTests
         public Task<LiteAck> Send(JsonElement data) => Receiver.ReceiveAsync(Channel, data, default);
 
         // A receipt lookup (#3875): a signed lite session.read envelope for an earlier request id, empty data.
-        public JsonElement Probe(string? id = null, byte[]? peerStatic = null, string text = "", string? session = null)
+        public JsonElement Probe(string? id = null, byte[]? peerStatic = null, string text = "", string? session = null, string account = Account)
         {
             var stat = peerStatic ?? PeerStatic;
-            var sender = new LiteSender(Account, Wire.DeviceId(stat), Codec.Base64Url(SHA256.HashData(stat)), session ?? "agent-a1",
+            var sender = new LiteSender(account, Wire.DeviceId(stat), Codec.Base64Url(SHA256.HashData(stat)), session ?? "agent-a1",
                 Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
             var sealedBytes = LiteProfile.SealReceipt(sender, new LiteTarget(Self, "agent-b2", Codec.Base64Url(new byte[12])), id ?? Id("1"),
                 Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
@@ -71,6 +71,20 @@ public class LiteReceiverTests
     }
 
     static string Id(string n) => new Guid(int.Parse(n), 0, 0, new byte[8]).ToString("D");
+
+    [Fact]
+    public async Task A_new_account_cannot_read_or_replay_the_previous_accounts_receipt()
+    {
+        using var r = new Rig();
+        Assert.Equal("delivered", (await r.Send(r.Request())).Status);
+        r.Channel = r.Channel with { Account = Self };
+        Assert.Equal("unknown", (await r.Send(r.Probe(account: Self))).Status);
+        Assert.Equal("delivered", (await r.Send(r.Request(account: Self))).Status);
+        Receipt(await r.Send(r.Probe(account: Self)), "delivered", Id("1"));
+        r.Channel = r.Channel with { Account = Account };
+        Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+        Assert.Equal(2, r.Deliver.Calls);
+    }
 
     sealed class Querying : ILiteDeliver, ILiteReplayQuery
     {
@@ -527,12 +541,11 @@ public class LiteReceiverTests
         Assert.Equal(1, r.Deliver.Calls);
     }
 
-    // After a receiver restart the journal has no entry, so a same-payload reoffer is offered again; a lane refusal returned before
-    // its history of the id was read still acks refused and refunds the rate, but never certifies the first attempt refused (#3891).
+    // A restart forgets receiver history; a refusal before reading lane history refunds rate, but cannot certify the first attempt.
     [Theory, InlineData("laneStopped"), InlineData("busy")]
     public async Task A_restart_reoffer_refused_before_lane_history_was_read_leaves_the_receipt_unconfirmed(string code)
     {
-        using var r = new Rig(new LiteDelivery(false, code) { HistoryUnread = true });
+        using var r = new Rig(custom: new RefusingQuery(first: Task.FromResult(new LiteDelivery(false, code))));
         for (var i = 1; i <= RateCap.PerMinute + 1; i++) { Refused(await r.Send(r.Request(id: Id(i.ToString()))), code); }
         Receipt(await r.Send(r.Probe(id: Id("1"))), "unconfirmed", Id("1"));
     }
@@ -613,7 +626,7 @@ public class LiteReceiverTests
         finally
         {
             older.TrySetResult(new LiteDelivery(true, null));
-            replacement.SetResult(new LiteDelivery(false, "busy"));
+            replacement.SetResult(new LiteDelivery(false, "busy") { Outcome = LiteKind.Refused });
             await current;
         }
         Refused(await current, "busy");

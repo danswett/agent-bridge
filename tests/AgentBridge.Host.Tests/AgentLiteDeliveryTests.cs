@@ -945,7 +945,7 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(result.Typed);
         Assert.True(result.Outcome is null or LiteKind.Refused);
         Assert.Equal("laneStopped", result.Code);
-        Assert.Equal(!built, result.HistoryUnread); // unbuilt: refused before any history read, so never certifies a restart reoffer refused (#3891)
+        Assert.Null(result.Outcome);
         Assert.False(result.MayHaveTyped);
         Assert.Equal(before, writes);
         Assert.Equal(built ? 2 : 0, opens);
@@ -977,7 +977,7 @@ public sealed class AgentLiteDeliveryTests
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
         var deliver = f.Build(composition: lane);
         var journalRefused = await deliver.DeliverAsync(Envelope("hi"), "hi", default);
-        Assert.Equal((LiteCodes.Busy, true), (journalRefused.Code, journalRefused.HistoryUnread));
+        Assert.Equal((LiteCodes.Busy, (LiteKind?)null), (journalRefused.Code, journalRefused.Outcome));
         pump.BeginStop(); f.Asking = true; f.Log.Clear();
         var refused = await deliver.DeliverAsync(Envelope("hi", Guid.NewGuid().ToString("D")), "hi", default);
         Assert.False(refused.Typed);
@@ -1512,11 +1512,13 @@ public sealed class AgentLiteDeliveryTests
         public void TurnOff(string why) => throw new InvalidOperationException(why);
         public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected kill");
     }
-    [Fact]
-    public async Task A_rate_limited_reoffer_after_receiver_restart_cannot_certify_a_delivered_request_refused()
+    [Theory, InlineData("rate"), InlineData("busy"), InlineData("queueHeld")]
+    public async Task A_refused_reoffer_after_receiver_restart_cannot_certify_a_delivered_or_queued_request_refused(string refusal)
     {
         var f = new Fixture { Account = new string('a', 32) }; f.Launch(LaunchProtocol.Ask);
         using var r = new LaneRig(f);
+        if (refusal == "queueHeld") { f.Agent = AgentKind.Claude; f.Rows = ClaudeBox; f.Status = SessionStatus.Working; f.BusyQueue = true; f.Stage = ReplyStage.Queued; }
+        var deliver = refusal == "rate" ? r.Deliver : f.Build();
         byte[] stat = new byte[32]; var peer = AgentBridge.Transport.Wire.DeviceId(stat);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256); var q = key.ExportParameters(false).Q;
         var sender = new LiteSender(f.Account, peer, AgentBridge.Roster.Codec.Base64Url(SHA256.HashData(stat)), "sess-9",
@@ -1528,13 +1530,15 @@ public sealed class AgentLiteDeliveryTests
                 LiteProfile.Seal(sender, target, id, Encoding.UTF8.GetBytes("hi"), f.Clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key))),
             text = probe ? "" : "hi", signPoint = AgentBridge.Roster.Codec.Base64Url([0x04, .. q.X!, .. q.Y!])
         });
-        var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), r.Deliver, f.Clock);
-        Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
-        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
-        receiver = new LiteReceiver(new ReceiptMode(), r.Deliver, f.Clock);
-        for (var i = 0; i < RateCap.PerMinute; i++) { Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Guid.NewGuid().ToString("D")), default)).Status); }
+        var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
+        Assert.Equal(refusal == "rate" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
+        if (refusal == "rate") { Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target)); }
+        else if (refusal == "busy") { f.Status = SessionStatus.Working; }
+        receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
+        if (refusal == "rate")
+        { for (var i = 0; i < RateCap.PerMinute; i++) { Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Guid.NewGuid().ToString("D")), default)).Status); } }
         var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
-        Assert.Equal(("refused", LiteReceiver.Rate), (refused.Status, refused.Code));
+        Assert.Equal(("refused", refusal), (refused.Status, refused.Code));
         var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
         Assert.Equal(("receipt", "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
         Assert.Single(f.Typed);

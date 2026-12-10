@@ -100,7 +100,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (body.Target.Machine != channel.Self) { return Refuse(Target, body.Request); }
         // Verification is the acceptance boundary: a kill before it refuses; an accepted delivery may finish.
         if (!mode.On) { return Refuse(Off, body.Request); }
-        var key = channel.PeerId + "/" + body.Request;
+        var key = body.Account + "/" + channel.PeerId + "/" + body.Request;
         // The journal answers only the same principal about the same target session: a reused id never reports another session's attempt (#3891).
         var owner = body.Principal.SenderId + ">" + body.Target.Session;
         // A receipt lookup (#3875): what the first attempt of this id became, for the peer that made it. Never delivery, never added.
@@ -143,9 +143,9 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime())
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
-        // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt. A refusal before the
-        // lane read the id's history (stopped after a restart) is the same: it still refunds above, but never certifies refused (#3891).
-        if (!replay && (result.MayHaveTyped || result.HistoryUnread) && ack.Status == "refused") { Replays.Record(key, generation, "unconfirmed", ack.Code); return ack; } // no proof nothing was typed (#3891)
+        // History-capable delivery returns an explicit Outcome for history; a plain refusal (including legacy busy/queueHeld)
+        // proves only this attempt typed nothing, not that a forgotten first attempt did. Its rate refund still stands.
+        if (!replay && (result.MayHaveTyped || query is not null && result.Outcome is null) && ack.Status == "refused") { Replays.Record(key, generation, "unconfirmed", ack.Code); return ack; }
         return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);
 
         // Past the identity checks, every answer says when this host stopped lane delivery.
