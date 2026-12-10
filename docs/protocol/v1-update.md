@@ -38,6 +38,12 @@ Being asked stands in for that switch, for that release: an asked install goes a
 switch off. It goes at once, over turns running and questions waiting, which are re-attached after
 the update (owner, Dec 9, #6362; #6504, #6496); only a snapshot of its sessions still being read holds it.
 
+Supporting hosts transfer their hook-intake cursor on the app's planned replacement stop.
+The replacement claims it once, before renewing the unchanged heartbeat, within its existing
+60-second lifetime. Session/question identities and answer attempts stay unchanged; queued
+terminal events still retire approvals. Expired, unplanned or unverified gaps remain
+fail-closed: their Codex approvals must be answered at the machine.
+
 An app from before #516 still installs by itself, and goes ahead six hours after it found the
 release whatever the sessions are doing. Its update state can't be told from a newer app's (it
 sends `automatic` too, and nothing in the state carries the app's behaviour), so a device's Install
