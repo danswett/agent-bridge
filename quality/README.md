@@ -2072,18 +2072,16 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
   p90 of red minutes per hour at most 10 over any rolling 24 h, mean at most 3, no single spell over
-  30 minutes, and every spell gets a named cause. It reads with a cached ETag, so a poll that finds
-  nothing new costs no rate limit. The Quality Lead puts its one-line result in the 08:00 digest and
+  30 minutes, and every spell gets a named cause. Stable historical ranges reuse cached ETags. The Quality Lead puts its one-line result in the 08:00 digest and
   in the weekly report. A failure that went green on a re-run is invisible to it, so it undercounts.
   For an acquired run snapshot, the native offline command is
   `agent-bridge-quality red-minutes --runs-file runs.json --now 2026-11-09T08:00:00Z --hours 24`.
   It emits JSON without GitHub reads or cache updates; add `--text` for Pacific spell details.
   Repository defaults: UTC now, 24 hours, temporary-directory `red-minutes-cache.json`; override with `--now`, `--hours`, `--cache-file`.
-  Acquisition reads complete history and selects main/push locally, avoiding filtered-search caps and unsafe completion-order stops.
-  There is no run-count ceiling: acquisition has a 10-minute deadline, each page at most 30 seconds or the remaining time.
-  Budget exhaustion, inconsistent totals, short pages and unavailable quota fail without a report or cache update.
-  New runs can change totals and invalidate the crawl; failures never replay stale data or retry.
-  Validated caches replace atomically through a unique sibling file; failed writes preserve the previous snapshot.
+  Acquisition reads all retained main/push history, including old reruns, with a fixed `--now` creation cutoff excluding new arrivals.
+  Fixed bisection boundaries before UTC midnight reuse ETags across clocks; ranges at GitHub's 1,000-result cap split, never truncate.
+  Pages have at most 30 seconds within a 10-minute acquisition budget; incomplete history, low quota or failures produce no report/cache update or stale replay.
+  Only required run fields and acquired leaf pages are cached. Atomic delete-sharing replacement prunes stale keys; failed writes preserve the previous snapshot.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the

@@ -70,7 +70,7 @@ static class RedMinutesCommand
             Action? saveCache = null;
             using var snapshot = JsonDocument.Parse(online
                 ? ReadRuns(repository!, options.GetValueOrDefault("--cache-file") ??
-                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), read, clock ?? TimeProvider.System, writeCache, out saveCache)
+                    Path.Combine(Path.GetTempPath(), "red-minutes-cache.json"), now, read, clock ?? TimeProvider.System, writeCache, out saveCache)
                 : File.ReadAllText(Need("--runs-file")));
             var root = snapshot.RootElement;
             var runs = root.ValueKind switch
@@ -168,73 +168,96 @@ static class RedMinutesCommand
 
     sealed record Cached(string? etag, string body);
     sealed class AcquisitionBudgetException : InvalidOperationException { }
+    internal static StreamReader OpenCache(string path) => new(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
 
-    static string ReadRuns(string repository, string cacheFile, Func<string, string?, string>? read, TimeProvider clock,
+    static string ReadRuns(string repository, string cacheFile, DateTimeOffset now, Func<string, string?, string>? read, TimeProvider clock,
         Action<string, string>? writeCache, out Action saveCache)
     {
-        var cache = File.Exists(cacheFile)
-            ? JsonSerializer.Deserialize<Dictionary<string, Cached>>(File.ReadAllText(cacheFile)) ??
-                throw new FormatException("Invalid run cache.")
-            : [];
+        using var reader = File.Exists(cacheFile) ? OpenCache(cacheFile) : null;
+        var cache = reader is null ? [] : JsonSerializer.Deserialize<Dictionary<string, Cached>>(reader.ReadToEnd()) ??
+            throw new FormatException("Invalid run cache.");
+        var fresh = new Dictionary<string, Cached>();
         var runs = new List<JsonElement>();
-        int? expectedTotal = null;
         var started = clock.GetTimestamp();
-        // Server-side branch/event filters cap history at 1,000; creation order cannot bound completion time.
-        for (var page = 1; ; page++)
+        var cutoff = now.ToUnixTimeSeconds();
+        var day = cutoff - cutoff % 86400;
+        var pending = new Stack<(long From, long To)>();
+        pending.Push((0, DateTimeOffset.MaxValue.ToUnixTimeSeconds()));
+        void Split((long From, long To) range)
         {
-            var remaining = TimeSpan.FromMinutes(10) - clock.GetElapsedTime(started);
-            if (remaining <= TimeSpan.Zero) throw new AcquisitionBudgetException();
-            var path = $"repos/{repository}/actions/workflows/ci.yml/runs?per_page=100&page={page}";
-            cache.TryGetValue(path, out var saved);
-            var response = read is null
-                ? GhCli.Instance.RestHeaders(path, saved?.etag, remaining < TimeSpan.FromSeconds(30) ? remaining : TimeSpan.FromSeconds(30))
-                : read(path, saved?.etag);
-            if (clock.GetElapsedTime(started) >= TimeSpan.FromMinutes(10)) throw new AcquisitionBudgetException();
-            var parts = response.Replace("\r\n", "\n").Split("\n\n", 2);
-            var status = Regex.Match(parts[0], @"\AHTTP/\S+\s+(200|304)\b").Groups[1].Value;
-            int Budget(string name) => int.TryParse(Regex.Match(parts[0], $@"(?im)^{name}:\s*(\d+)").Groups[1].Value,
-                NumberStyles.None, Inv, out var value) ? value : 0;
-            var limit = Budget("X-RateLimit-Limit");
-            if (limit <= 0 || Budget("X-RateLimit-Remaining") <= limit * .1)
-                throw new InvalidOperationException("Run read quota unavailable.");
-            string body;
-            if (status == "304" && saved is not null) body = saved.body;
-            else if (status == "200" && parts.Length == 2)
+            if (range.From >= range.To) throw new InvalidOperationException("Run creation range exceeds GitHub's search cap.");
+            var middle = range.From + (range.To - range.From) / 2;
+            pending.Push((middle + 1, range.To));
+            pending.Push((range.From, middle));
+        }
+        while (pending.TryPop(out var range))
+        {
+            if (range.From > cutoff) continue;
+            if (range.From < day && range.To >= day) { Split(range); continue; }
+            int? expectedTotal = null;
+            var collected = 0;
+            for (var page = 1; ; page++)
             {
-                body = parts[1];
-                var etag = Regex.Match(parts[0], @"(?im)^etag:\s*([^\r\n]+)").Groups[1].Value.Trim();
-                cache[path] = new(etag.Length == 0 ? null : etag, body);
-            }
-            else throw new InvalidOperationException("Run page unavailable.");
-            using var document = JsonDocument.Parse(body);
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("total_count", out var count) ||
-                !count.TryGetInt32(out var total) || total < 0 ||
-                !root.TryGetProperty("workflow_runs", out var items) || items.ValueKind != JsonValueKind.Array)
-                throw new FormatException("Run page requires total_count and workflow_runs.");
-            expectedTotal ??= total;
-            var got = items.EnumerateArray().Select(r => r.Clone()).ToArray();
-            if (got.Any(r => !r.TryGetProperty("head_branch", out _) || Text(r, "event") is null))
-                throw new FormatException("Run source fields are missing.");
-            runs.AddRange(got);
-            if (total != expectedTotal || got.Length > 100 || runs.Count > total ||
-                (got.Length < 100 && runs.Count < total))
-                throw new InvalidOperationException("Run pagination is incomplete or inconsistent.");
-            if (runs.Count == total)
-            {
-                saveCache = () =>
+                var remaining = TimeSpan.FromMinutes(10) - clock.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero) throw new AcquisitionBudgetException();
+                string Stamp(long seconds) => DateTimeOffset.FromUnixTimeSeconds(seconds).ToString("yyyy-MM-ddTHH:mm:ssZ", Inv);
+                var path = $"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&created={Stamp(range.From)}..{Stamp(Math.Min(range.To, cutoff))}&per_page=100&page={page}";
+                cache.TryGetValue(path, out var saved);
+                var response = read is null
+                    ? GhCli.Instance.RestHeaders(path, saved?.etag, remaining < TimeSpan.FromSeconds(30) ? remaining : TimeSpan.FromSeconds(30))
+                    : read(path, saved?.etag);
+                if (clock.GetElapsedTime(started) >= TimeSpan.FromMinutes(10)) throw new AcquisitionBudgetException();
+                var parts = response.Replace("\r\n", "\n").Split("\n\n", 2);
+                var status = Regex.Match(parts[0], @"\AHTTP/\S+\s+(200|304)\b").Groups[1].Value;
+                int Budget(string name) => int.TryParse(Regex.Match(parts[0], $@"(?im)^{name}:\s*(\d+)").Groups[1].Value,
+                    NumberStyles.None, Inv, out var value) ? value : 0;
+                var limit = Budget("X-RateLimit-Limit");
+                if (limit <= 0 || Budget("X-RateLimit-Remaining") <= limit * .1)
+                    throw new InvalidOperationException("Run read quota unavailable.");
+                string body;
+                if (status == "304" && saved is not null) body = saved.body;
+                else if (status == "200" && parts.Length == 2)
                 {
-                    var temporary = $"{cacheFile}.{Guid.NewGuid():N}.tmp";
-                    try
-                    {
-                        (writeCache ?? File.WriteAllText)(temporary, JsonSerializer.Serialize(cache));
-                        File.Move(temporary, cacheFile, overwrite: true);
-                    }
-                    finally { File.Delete(temporary); }
-                };
-                return JsonSerializer.Serialize(runs.Where(r => Text(r, "head_branch") == "main" && Text(r, "event") == "push"));
+                    body = parts[1];
+                    var etag = Regex.Match(parts[0], @"(?im)^etag:\s*([^\r\n]+)").Groups[1].Value.Trim();
+                    saved = new(etag.Length == 0 ? null : etag, body);
+                }
+                else throw new InvalidOperationException("Run page unavailable.");
+                using var document = JsonDocument.Parse(body);
+                var root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("total_count", out var count) ||
+                    !count.TryGetInt32(out var total) || total < 0 ||
+                    !root.TryGetProperty("workflow_runs", out var items) || items.ValueKind != JsonValueKind.Array)
+                    throw new FormatException("Run page requires total_count and workflow_runs.");
+                // Fixed, disjoint creation ranges exclude arriving runs without losing old reruns.
+                if (total >= 1000 && page == 1) { Split(range); break; }
+                expectedTotal ??= total;
+                var got = items.EnumerateArray().Select(r => r.Clone()).ToArray();
+                if (got.Any(r => !r.TryGetProperty("head_branch", out _) || Text(r, "event") is null))
+                    throw new FormatException("Run source fields are missing.");
+                fresh[path] = new(saved!.etag, JsonSerializer.Serialize(new { total_count = total, workflow_runs = got.Select(r =>
+                    r.EnumerateObject().Where(p => p.Name is "conclusion" or "updated_at" or "head_sha" or "html_url" or "head_branch" or "event")
+                        .ToDictionary(p => p.Name, p => p.Value)) }));
+                runs.AddRange(got);
+                collected += got.Length;
+                if (total != expectedTotal || got.Length > 100 || collected > total ||
+                    (got.Length < 100 && collected < total))
+                    throw new InvalidOperationException("Run pagination is incomplete or inconsistent.");
+                if (collected == total) break;
             }
         }
+        saveCache = () =>
+        {
+            var temporary = $"{cacheFile}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                (writeCache ?? File.WriteAllText)(temporary, JsonSerializer.Serialize(fresh));
+                try { File.Move(temporary, cacheFile); }
+                catch (IOException) when (File.Exists(cacheFile)) { File.Replace(temporary, cacheFile, null); }
+            }
+            finally { File.Delete(temporary); }
+        };
+        return JsonSerializer.Serialize(runs.Where(r => Text(r, "head_branch") == "main" && Text(r, "event") == "push"));
     }
 
     static DateTimeOffset Clock(JsonElement value)
