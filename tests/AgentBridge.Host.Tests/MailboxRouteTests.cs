@@ -30,13 +30,16 @@ public sealed class MailboxRouteTests
         MailboxHealth health = MailboxHealth.Healthy, DoorbellTarget? incarnation = null, DoorbellPointer? p = null) =>
         MailboxRouting.Decide(mode, agent, fleet, health, readers, incarnation ?? target, p ?? pointer);
 
+    // #6344: all is the default, so a release update alone turns the doorbell on.
     [Theory]
-    [InlineData("{}", "off")]
-    [InlineData("""{"messageDelivery":null}""", "off")]
+    [InlineData("{}", "all")]
+    [InlineData("""{"messageDelivery":null}""", "all")]
+    [InlineData("""{"messageDelivery":{}}""", "all")]
+    [InlineData("""{"messageDelivery":{"mailbox":null}}""", "all")]
     [InlineData("""{"messageDelivery":{"mailbox":"off"}}""", "off")]
     [InlineData("""{"messageDelivery":{"mailbox":"fleet"}}""", "fleet")]
     [InlineData("""{"messageDelivery":{"mailbox":"all"}}""", "all")]
-    public void Setting_reads_the_three_values_and_defaults_to_off(string json, string expected)
+    public void Setting_reads_the_three_values_and_defaults_to_all(string json, string expected)
     {
         Assert.Equal(expected, Mode(json));
         Assert.Empty(HostSettings.Parse(json, "config.json").Settings.SectionProblems);
@@ -57,8 +60,37 @@ public sealed class MailboxRouteTests
         Assert.Contains(settings.SectionProblems, p => p.Contains("messageDelivery", StringComparison.Ordinal));
     }
 
+    // A file the host cannot trust may have said off, so the default never turns the mailbox on through it.
+    [Theory]
+    [InlineData("{not json")]
+    [InlineData("""{"version":999}""")]
+    public void Unreadable_or_newer_file_is_off(string json) => Assert.Equal(MessageDeliverySettings.Off, Mode(json));
+
     [Fact]
-    public void Unreadable_file_is_off() => Assert.Equal(MessageDeliverySettings.Off, Mode("{not json"));
+    public void A_person_can_still_set_the_mailbox_off_at_the_machine()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-off-config-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            Assert.Equal(MessageDeliverySettings.All, HostSettings.Load(folder).Settings.MessageDelivery.Mailbox);
+            Assert.Equal(0, ConfigCommands.Run(["config", "set", "messageDelivery.mailbox", "off"], folder, TextWriter.Null, TextWriter.Null));
+            Assert.Equal(MessageDeliverySettings.Off, HostSettings.Load(folder).Settings.MessageDelivery.Mailbox);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public void Default_on_still_types_to_a_Copilot_session_without_a_proven_reader_and_to_Claude_or_Codex()
+    {
+        var mode = Mode("{}");
+        Assert.Equal(new RouteDecision(MessageRoute.Typed), Route(mode: mode, fleet: false));
+        doors.Advertise(target);
+        Assert.Equal(MessageRoute.Typed, Route(mode: mode, agent: AgentKind.Claude).Route);
+        Assert.Equal(MessageRoute.Typed, Route(mode: mode, agent: AgentKind.Codex).Route);
+        Assert.Equal(MessageRoute.Mailbox, Route(mode: mode, fleet: false).Route);
+        Assert.Equal(MessageRoute.Typed, Route(mode: mode, incarnation: target with { Pid = 43 }).Route);
+    }
 
     [Theory]
     [InlineData("{}", 60)]
@@ -74,7 +106,7 @@ public sealed class MailboxRouteTests
         Assert.Empty(settings.SectionProblems);
     }
 
-    // As for any other bad value in the section: said, and the whole section reads as its default.
+    // As for any other bad value in the section: said, and the whole section reads as off and 60 minutes.
     [Theory]
     [InlineData("0")]
     [InlineData("-5")]
