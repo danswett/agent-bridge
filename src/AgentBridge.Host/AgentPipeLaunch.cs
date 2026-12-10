@@ -15,13 +15,35 @@ public sealed record AgentLaunchStatus(string Request, string State, string? Ses
 // caller's request id on the record HA's launch card uses (#2743), and launch.status to read it.
 // The record keeps no principal, so an id is kept under a hash of the principal and the id:
 // another caller's id never matches, and reading it finds nothing.
-public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
-    AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null, FleetGrantLaunch? fleetGrants = null)
+public sealed class AgentPipeLaunch
 {
-    readonly AgentLaunchCallerCheck callers = new(audit, time);
-    readonly LocalApi.RefusalAudits refusals = new(time ?? TimeProvider.System);
-    readonly TimeProvider clock = time ?? TimeProvider.System;
+    readonly string folder;
+    readonly AgentCredentials credentials;
+    readonly SessionService sessions;
+    readonly AgentAuditLog audit;
+    readonly LaunchRequestStore? store;
+    readonly string? storeProblem;
+    readonly FleetGrantLaunch? fleetGrants;
+    readonly AgentLaunchCallerCheck callers;
+    readonly LocalApi.RefusalAudits refusals;
+    readonly TimeProvider clock;
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
+
+    public AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
+        AgentAuditLog audit, LaunchRequestStore? store, string? storeProblem, TimeProvider? time = null, FleetGrantLaunch? fleetGrants = null)
+    {
+        this.folder = folder;
+        this.credentials = credentials;
+        this.sessions = sessions;
+        this.audit = audit;
+        this.store = store;
+        this.storeProblem = storeProblem;
+        this.fleetGrants = fleetGrants;
+        callers = new(audit, time);
+        clock = time ?? TimeProvider.System;
+        refusals = new(clock);
+        sessions.ObserveAgentLaunches(this, credentials.LaunchGate);
+    }
 
     public const string StatusOp = "launch.status";
     const string Prefix = "pipe-";
@@ -220,8 +242,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             catch (InvalidOperationException) { }
         }
         else if (result.Outcome == LaunchOutcome.Failed) { Failed(id); }
-        // Unconfirmed stays launching and holds its live slot: the launcher's registration or failure settles
-        // both, and one it stops following without either keeps them until the host restarts (closed, not open).
+        // Unconfirmed holds its slot only while followed. Registration, failure, or the end of following settles it.
         return result;
     }
 
@@ -266,12 +287,17 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
     }
 
-    public void Failed(Guid id)
+    public void Failed(Guid id) => Finish(id, "failed", new(LaunchOutcome.Failed, "policy"));
+    internal void FollowingEnded(Guid id, string? observed) => Finish(id, "unconfirmed", new(LaunchOutcome.Unconfirmed), observed);
+
+    void Finish(Guid id, string code, LaunchResult result, string? observed = null)
     {
         if (Take(id) is not { } p) { return; }
-        credentials.LaunchGate.LaunchFinished(p.Principal, p.Request);
-        Save(() => store!.Fail(p.Key, "failed"));
-        if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Failed, "policy")); }
+        if (observed is not null && p.Fleet?.Ungranted != true)
+        { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, observed, fleet: p.Fleet is not null); }
+        else { credentials.LaunchGate.LaunchFinished(p.Principal, p.Request); }
+        Save(() => store!.Fail(p.Key, code));
+        if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, result); }
     }
 
     // A record write that fails after the launch decided keeps the record as it was; the gate is settled regardless.

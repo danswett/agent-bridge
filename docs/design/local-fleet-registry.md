@@ -25,6 +25,11 @@ Exact-ID queries require the latest local publication through completion. A comp
 fresh, verified or own-account registry with no live match reports `notFound`, including
 an ended ID. Empty/unverified registries, missing/stale records and uncertain matching
 session evidence report `lookupUnavailable`; truncation retains `incomplete`.
+Authoritative absence requires complete evidence for every in-scope machine.
+A fresh, complete online registry cannot prove absence while an offline bystander
+remains in scope: an unknown or ended ID still exhausts the bounded retries as
+`lookupUnavailable`, never `notFound`. Authoritative offline-absence evidence is
+a follow-up slice; this change deliberately preserves the conservative fence.
 The host retries transient registry/publication and I/O failures after
 1, 2 and 4 seconds (seven seconds of injected/cancellable delay, at most four attempts).
 Publication lag exhausts as `registryIncomplete`, other outages as `lookupUnavailable`.
