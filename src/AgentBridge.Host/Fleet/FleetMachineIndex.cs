@@ -72,8 +72,9 @@ internal sealed class FleetMachineIndex
     public IEnumerable<FleetMachine> Find(string id, string? machine)
     {
         var key = id.Length == 16 ? "agent_bridge_" + id : id;
-        // Keep incomplete machines for the existing unknown-id refusal; they never mask a hit.
-        IEnumerable<int> selected = ids.TryGetValue(key, out var matches) ? matches.Concat(incomplete).Distinct().Order() : incomplete;
+        // A miss or pin must retain stale, unverified or missing-record evidence before claiming absence.
+        if (machine is not null || !ids.TryGetValue(key, out var matches)) { return machines.Where(m => machine is null || m.Id == machine); }
+        IEnumerable<int> selected = matches.Concat(incomplete).Distinct().Order();
         return selected.Select(i => machines[i]).Where(m => machine is null || m.Id == machine);
     }
 }

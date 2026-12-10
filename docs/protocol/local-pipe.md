@@ -470,6 +470,17 @@ it is never launched again. A pipe launch that was launching when the host stopp
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
 
+While the launcher follows an unconfirmed start, its record stays pending and its live slot
+stays reserved. When following ends without registration or proven failure, the record finishes
+as `failed` / `unconfirmed` without claiming the process exited. Its slot is released unless a
+session was observed: an observed session whose window was never seen ready stays charged until
+removal. A removed session releases its slot even when removal precedes registration binding.
+Neither settlement allows the same request to launch again. A refused id likewise remains refused throughout
+retention (currently 24 hours, not the original 15-minute window); changing its payload is not a retry.
+
+Remaining #3421 follow-up: exclude pipe-originated records from the HA recent-launch sensor
+and card restore/sweep path; record the lifecycle prerequisite on #2769 before adding issuance.
+
 ### `launch.watch`
 
 After `agent.hello`, `{ "request": UUID, "deadline": timestamp }` waits on the same
@@ -681,6 +692,16 @@ With `page` it replays that earlier page instead. Either way it commits nothing.
 **Committing.** `inbox.commit` is the ack: it marks that page's messages as `read`. Commit only after
 the page has been printed.
 
+**Ingest log (#6400).** The host serves a page again until its commit lands, so a lost commit would show the same bodies twice. Both reader doors (`inbox read` and the MCP `read_inbox`) therefore keep
+a consumer-side log at `<profile>\inbox-ingest\<hash of session>.log`. Before showing a page they durably sync `i` (ingested) records, including recovered ones, keyed by message id and part; file-name
+publication and new parent links must also be durable, and a failed barrier shows and commits nothing. An `o` (emit intent) record is synced before output; only after writing and flushing the output do they write an `e` (emitted) record, then commit.
+A frame already emitted, or a part whose whole message was emitted, is left out of a page served again. A frame ingested but not emitted stays on its uncommitted page and is shown when the host
+serves that page again. An intent without emission confirmation replays with the same id and `|replay=true` in the frame header: a crash window may duplicate output, never discard an unprinted body (Phase 1 at-least-once, no recipient ACK). If the emitted record cannot be written, the door does not commit. One reader of a session holds the log at a time, from before it requests
+the page until it commits; a second concurrent read waits about a second, then is refused as unavailable without requesting a page. MCP `read_inbox` is unavailable when `AGENT_BRIDGE_PROFILE` names no profile folder.
+The log, in a folder private to the user, holds bodies only while the host may serve them: a confirmed commit rewrites it without that page's frames, and records past 7 days are dropped. A read only loads
+the keys, and deletes another session's log, and any rewrite temp a crash left, idle that long. The states stay distinct: the host's claim (served, not committed), the door's ingested and emitted
+records, and the host's `read` (committed). Whether the model processed a body is not proven by any of them.
+
 **The reply.** Every reply is `{ text, page, through, more }`, or `{ page }` for a commit, or only
 `{ refused }`. A refusal reason is one of: `unavailable`, `request`, `session-mismatch`,
 `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget` or `page`.
@@ -701,9 +722,11 @@ with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pi
 #### The `inbox read` command
 
 `agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]`
-sends `hello`, then `inbox.read`. It prints `text` to stdout as it is, flushes stdout, and only then
-sends `inbox.commit` for the page it served. If printing fails, it commits nothing. A `--page` replay
-commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
+sends `hello`, then `inbox.read`. Before printing, it records each new frame in its local ingest log
+(see below) and drops frames it already printed. It then prints the text to stdout, flushes stdout,
+and only then sends `inbox.commit` for the page it served. If the ingest log cannot be written, it
+prints nothing, commits nothing and exits 20. If printing fails, it commits nothing. A `--page`
+replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. stderr carries
 fixed words only: never a body, a sender or host error text. Exit codes:
 
 | Code | Meaning |
@@ -716,7 +739,7 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 20 | refused `unavailable`, or the host could not be reached or answered something unexpected |
 | 21–28 | refused `request`, `session-mismatch`, `ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget`, `page` |
 | 29 | refused for a reason this command does not know |
-| 30 | printed, but the commit was refused or its reply was lost, so it is not confirmed; a later read serves the page again if it is still unread |
+| 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
 ### `inbox.register` (#6156)
@@ -825,7 +848,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `machine` | As in hello: id, name, OS |
 | `account` | `{ login, accountId }` once signed in, else absent |
 | `relay` | `{ state, url?, detail?, since? }`; `state` is `off` (`--local-only`), `signedOut`, `connecting`, `connected` or `refused` (sign in again) |
-| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`; `discovery-held` means a partial record was published without the held agents' rows), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`), never exception text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
+| `fleetPublication` | Optional `{ result, skippedInvalidIds, failures, nextRetry?, failure? }`: last registry result (`not-started`, `published`, `sharing-off`, `discovery-held`, `failed`; `discovery-held` means a partial record was published without the held agents' rows), count skipped in the last examined snapshot, consecutive failures and estimated next retry time. Failure is a closed code (`invalid-snapshot`, `refused`, `timeout`, `transport`) or `refused:<reason>`, where reason is `not-allowed`, `too-large`, `bad-record`, `stale`, `conflict` or `unknown`, never raw relay text or session content. Retry waits use monotonic time: 2, 4, 8, 16, then at most 30 seconds; success resets the backoff. Connection state remains in `relay` |
 | `signIn` | `{ state, userCode?, verificationUri?, expiresAt?, error? }`; `state` is `idle`, `pending` or `failed` |
 | `agentHaBridge` | Why answering, replying and stopping are off: agent-ha-bridge runs for this user (design G5). Absent when not |
 | `homeAssistant` | Why the Home Assistant connector is not reaching Home Assistant: it rejected the token, or has banned this machine's address, with what to do and when it is next tried ([ha-connector.md](../ha-connector.md#troubleshooting)). Absent when nothing is refused |

@@ -111,6 +111,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
         public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter, WordWrap, InterruptClear;
+        public bool Plain;
         public string Text = "";
         public int Width = 100;
         // A window this many rows tall: like Copilot, the box keeps only its last line-cap rows and the rest scrolls out above.
@@ -130,8 +131,9 @@ public sealed partial class DeliveryLaneSchedulerTests
                 .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
             if (Height is int tall && Math.Min(Math.Max(3, (tall - 4) / 2), tall - 3) is var cap && lines.Length > cap) { lines = lines[^cap..]; }
             var height = Height ?? 30;
-            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" || Height is not null ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
-                .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
+            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" || Height is not null ? 0 : 8), Plain ? new string('\u2500', Width) : "\u257B" + new string('\u2584', Width - 1),
+                .. lines.Select((s, i) => (Plain ? i == 0 ? "\u276F " : "  " : "\u2503 ") + s),
+                Plain ? new string('\u2500', Width) : "\u2579" + new string('\u2580', Width - 1),
                 Footer ?? (working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
                     ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
             return rows.Length <= height ? [.. rows, .. Enumerable.Repeat("", height - rows.Length)] : rows[^height..];

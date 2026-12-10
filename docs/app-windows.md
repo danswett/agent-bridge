@@ -97,8 +97,9 @@ Empty/corrupt records count as unclean. Marker writes flush a
 same-directory temporary file before atomically replacing the old marker; failed writes
 preserve the old marker and remove the temporary file. Only an actual exit,
 not hiding to the tray, calls `Complete()`, including tray Quit and a successful update
-handoff immediately before exit. Crash evidence survives closing; a teardown
-crash restores the marker. Self-tests leave markers alone.
+handoff immediately before exit. Crash evidence survives closing, with successful shutdown
+recorded separately so a survived cycle does not reset healthy layout. A teardown
+crash restores the marker and reset eligibility. Self-tests leave markers alone.
 
 **A hung UI thread leaves a minidump (the hang watchdog, #2869).** In the real app (not a self-test or the demo) `UiHangWatchdog` runs a
 background thread that posts a no-op to the UI dispatcher every 3 seconds. A no-op unanswered for more than 15 seconds means the UI thread is
@@ -171,6 +172,17 @@ The native panel stays in `KeepItemsInView`: the app's deferred correction owns 
 `KeepLastItemInView` can itself cycle with variable-height content
 ([WinUI issue 11128](https://github.com/microsoft/microsoft-ui-xaml/issues/11128));
 switching it during native layout also gives the native panel and the app competing scroll owners (#3782).
+Explicit layout in reading-position restores and history corrections catches layout cycles (`0x802B0014`):
+WinAppSDK can fail-fast on an exception leaving a `DispatcherQueue` callback even when `UnhandledException`
+marks it handled. A cycle in the reading-position restore
+drops the restore, including when drawing an older saved turn, and posts end-follow on a fresh dispatcher turn
+through the same deferred, storm-guarded path, even after its second pass and without another layout event.
+A cycle in history layout stops background drawing until changed history or reader input resumes it,
+whether before or after prepending rows, without using unsettled geometry;
+if rows were already prepended, the owed correction retries once at low priority, unless navigation takes over.
+A second cycle drops the retry. `app.log` records each dropped correction.
+If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
+`-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again
@@ -634,6 +646,13 @@ controls consume that same contract; this extraction does not disable or remove 
   The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
   and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
   checks still reject tampered bytes before readiness or activation.
+* Update phase boundaries are journaled in the profile's app preferences before reporting
+  to the host, independently of pipe availability; progress ticks do not rewrite the journal.
+  Atomic replacement keeps the previous complete preferences file during a write. After
+  app-process loss, unfinished work becomes a durable failed outcome (an unfinished device
+  press remains refused), with its phase and release, and the reporter retries it on reconnect.
+  Saved phases never restore live progress or authorize an old install press. An actual
+  install's startup announcement takes precedence and clears the phase journal.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
