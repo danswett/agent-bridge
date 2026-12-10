@@ -78,6 +78,8 @@ public sealed class RegistryRecoveryCompatibilityTests
             Assert.Null(registry.Put("7", "aaaaaaaaaaaaaaaa", Record("aaaaaaaaaaaaaaaa", 1, page, pages)));
             Assert.Equal(page < pages - 1, registry.IsStale("7", "aaaaaaaaaaaaaaaa"));
         }
+        Assert.Null(registry.Put("7", "bbbbbbbbbbbbbbbb", Record("bbbbbbbbbbbbbbbb", 1, 0, 2)));
+        Assert.True(registry.IsStale("7", "bbbbbbbbbbbbbbbb"));
         await writer.FlushAsync(default);
         await writer.StopAsync(default);
         time.Advance(TimeSpan.FromSeconds(20));
@@ -87,6 +89,8 @@ public sealed class RegistryRecoveryCompatibilityTests
         registry = third.Services.GetRequiredService<RelayHub>().Registry;
         Assert.Equal(2 * pages, registry.Snapshot().Count);
         Assert.All(registry.Snapshot(), row => Assert.Equal(row.Machine == "aaaaaaaaaaaaaaaa" ? At.AddSeconds(20) : At, row.ReceivedAt));
+        Assert.All(registry.Snapshot().Where(row => row.Machine == "bbbbbbbbbbbbbbbb"),
+            row => Assert.Equal(50, JsonSerializer.Deserialize<JsonElement>(row.Json).GetProperty("seq").GetInt64()));
         time.Advance(TimeSpan.FromSeconds(21));
         Assert.Equal(pages, registry.Snapshot().Count);
         Assert.All(registry.Snapshot(), row => Assert.Equal("aaaaaaaaaaaaaaaa", row.Machine));
