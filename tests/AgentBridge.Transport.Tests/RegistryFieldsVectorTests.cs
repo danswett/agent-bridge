@@ -23,7 +23,7 @@ public sealed class RegistryFieldsVectorTests
     {
         var held = (IDictionary)typeof(SessionRegistry).GetField("held", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(registry)!;
         var retained = Assert.Single(held.Values.Cast<object>());
-        return retained.GetType().GetProperty("Json")!.GetValue(retained);
+        return Assert.Single((string[])retained.GetType().GetProperty("Pages")!.GetValue(retained)!);
     }
 
     static JsonObject Record(JsonObject vectors, JsonObject? changes = null)

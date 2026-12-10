@@ -66,8 +66,11 @@ public static class LiteComposition
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
+        Func<bool> open = () => fenceSettings().RestrictionsOff;
+        gates = [.. gates, new RestrictionsOffGate(open, currentSettings)];
+        // #6392: restrictions come from the fence's one settings snapshot, not a config.json read per member.
         var targetFence = TargetFence(launches, fenceSettings, modeOn,
-            () => lane is null ? captureMode?.Invoke() ?? (_ => modeOn()) : lane.ReadMode());
+            () => lane is null ? captureMode?.Invoke() ?? (_ => modeOn()) : lane.ReadMode(), snapshot => snapshot.RestrictionsOff);
         InboxReadOps? inbox = null;
         if (gate is not null)
         {
@@ -185,7 +188,7 @@ public static class LiteComposition
     };
 
     internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn,
-        Func<Func<AgentMessagingSettings, bool>>? captureMode = null)
+        Func<Func<AgentMessagingSettings, bool>>? captureMode = null, Func<AgentMessagingSettings, bool>? open = null)
     {
         var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
@@ -196,9 +199,9 @@ public static class LiteComposition
             {
                 var mode = captureMode?.Invoke() ?? (_ => modeOn());
                 var snapshot = settings();
-                return mode(snapshot) && snapshot.RemoteEnabled
-                    && admitted is not null && launches.Capture(id) == admitted
-                    && (ask.Allows(id) || all.Allows(id, snapshot));
+                // Phase 1 (#6382): with agents.restrictions off any session is a target; the kill switch and the messaging switch still hold.
+                return mode(snapshot) && snapshot.RemoteEnabled && (open?.Invoke(snapshot) == true
+                    || admitted is not null && launches.Capture(id) == admitted && (ask.Allows(id) || all.Allows(id, snapshot)));
             };
         };
     }
@@ -252,4 +255,11 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
                 && (settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)
                     || launches.LaunchSessionOf(targetSession) is { } original && settings.AllowAllTargetSessions.Contains(original, StringComparer.Ordinal))));
     }
+}
+
+// Phase 1 (#6382): agents.restrictions off makes every session a target while messaging is on; the account check stays in LiteDeliver.
+public sealed class RestrictionsOffGate(Func<bool> open, Func<AgentMessagingSettings> currentSettings) : IReplyTargetGate
+{
+    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession)
+        => Task.FromResult(open() && currentSettings().RemoteEnabled ? GateDecision.Allow() : GateDecision.Refuse("agents.restrictions is on"));
 }
