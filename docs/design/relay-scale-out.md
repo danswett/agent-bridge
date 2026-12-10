@@ -1,5 +1,11 @@
 # Relay scale-out and capacity
 
+**Dec 9 scoped replacement:** [Durable partitioned session
+log](durable-partitioned-session-log.md) selects #6406's Option A (not this note's
+sticky-routing Option A) for session lifecycle/field recovery and queued-message
+replay. Volatile pub/sub alone cannot supply that contract. Live-frame transport
+remains separate; this design amendment changes no resources or replica count.
+
 Status: design proposal for #1148. Part of #1148. Docs only: no relay change, no deploy, no scale change. Any relay deploy or replica change needs owner approval (#55).
 
 Audience: Engineering, SRE, Product, the owner.

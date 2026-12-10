@@ -1,5 +1,11 @@
 # Fleet session registry and name lookup
 
+**Dec 9 design amendment, not activation:** [Durable partitioned session
+log](durable-partitioned-session-log.md) selects #6406's Option A for lifecycle,
+fields and offline recovery behind replicated relays. It supersedes the
+memory-only/republication recovery target below, not current runtime behavior,
+signature requirements or action authority. The relay remains single-replica.
+
 **Pending split implementation:** Registry recovery, incremental reduction and
 authoritative exact-ID lookup changes below are staged from
 [PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.

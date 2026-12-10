@@ -167,6 +167,13 @@ listed again and its notifications resume.
 
 ## Session registry: each machine's sessions
 
+**Future contract amendment, Dec 9:** [Durable partitioned session
+log](../design/durable-partitioned-session-log.md) specifies #6406's chosen
+service-side lifecycle/field history and offline recovery. It replaces the
+memory-only recovery target, not the wire/runtime rules below: existing Azure
+snapshots remain best effort until durable-commit admission and negotiated
+cursors land. This docs-only change enables nothing; serving stays single-replica.
+
 A host also tells the relay its sessions so one read gives an agent the whole account's picture
 (design: [fleet-session-registry.md](../design/fleet-session-registry.md)).
 
