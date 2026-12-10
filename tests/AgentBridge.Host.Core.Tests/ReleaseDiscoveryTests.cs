@@ -99,6 +99,53 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         await direct.ReleasesAsync(Url, CancellationToken.None);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stale_kept_relay_copy_refreshes_without_losing_the_persisted_GitHub_retry(bool freshAvailable)
+    {
+        await GitHubAnswered();
+        time.Advance(ReleaseDiscovery.Interval);
+        var until = time.GetUtcNow() + TimeSpan.FromMinutes(30);
+        github.Answer = _ => new(HttpStatusCode.TooManyRequests) { Headers = { RetryAfter = new(TimeSpan.FromMinutes(30)) } };
+        using (var direct = new ReleaseDiscovery(folder, github, time, random: () => 0, cdn: false))
+        {
+            await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => direct.ReleasesAsync(Url, CancellationToken.None));
+        }
+        github.Answer = _ => Cdn("0.1.2", TimeSpan.FromMinutes(9));
+        using (var cached = Discovery())
+        {
+            Assert.Equal(ListOf("0.1.2"), await cached.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+        }
+        time.Advance(TimeSpan.FromMinutes(2));
+        github.Answer = _ => freshAvailable ? Cdn("0.1.3", TimeSpan.Zero) : new(HttpStatusCode.ServiceUnavailable);
+        using var restarted = Discovery();
+
+        if (freshAvailable)
+        {
+            Assert.Equal(ListOf("0.1.3"), await restarted.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+            Assert.Equal(time.GetUtcNow(), restarted.FetchedAt);
+        }
+        else
+        {
+            var held = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() =>
+                restarted.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+            Assert.Equal(until, held.RetryAt);
+        }
+        Assert.Equal(2, github.Requests.Count(r => r.Url == ReleaseDiscovery.CdnList));
+        Assert.Equal(2, github.Requests.Count(r => r.Url == Url));
+        using (var saved = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, ReleaseDiscovery.FileName))))
+        {
+            Assert.Equal(until, saved.RootElement.GetProperty("notBefore").GetDateTimeOffset());
+            Assert.Equal(Now, saved.RootElement.GetProperty("gitHubAnsweredAt").GetDateTimeOffset());
+        }
+
+        time.Advance(until - time.GetUtcNow());
+        github.Answer = r => r.RequestUri!.AbsoluteUri == Url ? Ok(ListOf("0.1.4"), "\"v2\"") : new(HttpStatusCode.ServiceUnavailable);
+        Assert.Equal(ListOf("0.1.4"), await restarted.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+        Assert.Equal(3, github.Requests.Count(r => r.Url == Url));
+    }
+
     // Owner, Nov 22: a person's press reads the CDN first, fresh (at most five minutes old), then GitHub.
     [Fact]
     public async Task A_pressed_check_reads_a_fresh_CDN_copy_first_and_asks_GitHub_nothing()
