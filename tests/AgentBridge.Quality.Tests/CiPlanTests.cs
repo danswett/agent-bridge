@@ -454,6 +454,15 @@ public class CiPlanTests
     }
 
     [Fact]
+    public void Main_only_scheduling_does_not_make_main_green_jobs_exempt()
+    {
+        var catalog = Catalog.Parse(Fixture.CatalogYaml.Replace("where: ci.yml ha-integration",
+            "where: ci.yml ha-integration, app\n    schedule_after_merge: [ha-integration, app (win-arm64)]", StringComparison.Ordinal));
+        Assert.Empty(catalog.PostMergeJobs());
+        Assert.Empty(CiPlan.Check(catalog, TierWired));
+    }
+
+    [Fact]
     public void The_quality_gate_allows_unselected_packages_but_keeps_other_whole_ring_jobs_required()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -465,7 +474,7 @@ public class CiPlanTests
         // The waiver's steps come first; the check is the one that reads the needs.
         var check = steps.Children.Cast<YamlDotNet.RepresentationModel.YamlMappingNode>()
             .Single(step => step.Children.ContainsKey("run") && step["run"].ToString().Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\"", StringComparison.Ordinal));
-        Assert.Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\" or ($all and .key != \"app\" and .key != \"app-installer\") or $plan[.key] == \"true\"",
+        Assert.Contains(".key == \"plan\" or .key == \"runner-pool\" or .key == \"product-complete\" or ($all and .key != \"app-pack\" and .key != \"app\" and .key != \"app-installer\") or $plan[.key] == \"true\"",
             check["run"].ToString(), StringComparison.Ordinal);
         // A pull request skips post-merge jobs, so its gate doesn't count them as selected (#3209).
         foreach (var part in new[] { "jq -r --arg off \"$PR_OFF\" '", "($off | split(\" \")) as $off", "| select(.key | IN($off[]) | not)" })
@@ -563,10 +572,10 @@ public class CiPlanTests
             .SelectMany(id => ((YamlDotNet.RepresentationModel.YamlSequenceNode)((YamlDotNet.RepresentationModel.YamlMappingNode)jobs[id])["needs"])
                 .Children.Select(n => n.ToString())).Distinct();
         Assert.Equal(new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "app",
-            "app-installer", "light" }.Order(), needs.Order());
+            "app-pack", "app-installer", "light" }.Order(), needs.Order());
         var installer = (YamlDotNet.RepresentationModel.YamlMappingNode)jobs["app-installer"];
         var installerNeeds = Assert.IsType<YamlDotNet.RepresentationModel.YamlSequenceNode>(installer["needs"]);
-        Assert.Equal(new[] { "plan", "app" },
+        Assert.Equal(new[] { "plan", "app-pack" },
             installerNeeds.Children.Select(n => n.ToString()));
         Assert.StartsWith("!cancelled() && github.event_name != 'pull_request' && (", installer["if"].ToString(), StringComparison.Ordinal);
         var strategy = (YamlDotNet.RepresentationModel.YamlMappingNode)installer["strategy"];
