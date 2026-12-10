@@ -2680,31 +2680,89 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(automatic ? 0 : 1, warned);
     }
 
-    [Theory]
-    [InlineData("scan")]
-    [InlineData("confirm")]
+    [Fact]
     [Trait("Category", "Network")]
-    public async Task A_turn_arriving_during_a_clear_scan_or_confirmation_is_not_stopped(string phase)
+    public async Task A_turn_arriving_during_a_clear_scan_is_not_stopped()
     {
-        await StartAsync(null, Make.Session("s1", phase == "confirm" ? SessionStatus.Working : SessionStatus.Idle));
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
         var changed = false;
-        void Turn()
-        {
-            if (changed) { return; }
-            changed = true;
-            TestUi.ForTest.Invoke(() => connection.Sessions.Upsert(Make.Session("s2", SessionStatus.Working)));
-            Assert.True(TestUi.Read(() => connection.Sessions.All.Any(s => s.Id == "s2")));
-        }
         var scans = 0;
-        preflight = () => { if (phase == "scan" && ++scans == 1) { Turn(); } return null; };
+        preflight = () =>
+        {
+            if (++scans == 1 && !changed)
+            {
+                changed = true;
+                TestUi.ForTest.Invoke(() => connection.Sessions.Upsert(Make.Session("s2", SessionStatus.Working)));
+                Assert.True(TestUi.Read(() => connection.Sessions.All.Any(s => s.Id == "s2")));
+            }
+            return null;
+        };
 
-        var refusal = await auto.RestartToUpdateAsync(_ => { if (phase == "confirm") { Turn(); return Task.FromResult(true); } return Task.FromResult(false); });
+        await auto.RestartToUpdateAsync(_ => Task.FromResult(false));
 
         Assert.True(changed);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
-        if (phase == "confirm") { Assert.Equal("the sessions changed after confirmation; choose Restart to update again", refusal); }
+    }
+
+    // #6481 (51 seen): a turn starting, a question asked or a turn ending while the person's
+    // Restart to update dialog was open refused the install they had just confirmed, and asked
+    // them to press again.
+    [Theory]
+    [InlineData("turn")]
+    [InlineData("question")]
+    [InlineData("ends")]
+    [Trait("Category", "Network")]
+    public async Task Sessions_that_change_after_Restart_to_update_is_confirmed_do_not_undo_it_or_ask_again(string change)
+    {
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        var asked = 0;
+        var changed = change switch
+        {
+            "turn" => Make.Session("s2", SessionStatus.Working),
+            "question" => Make.Session("s1", SessionStatus.Waiting),
+            _ => Make.Session("s1", SessionStatus.Idle),
+        };
+
+        var refusal = await auto.RestartToUpdateAsync(_ =>
+        {
+            asked++;
+            TestUi.ForTest.Invoke(() => connection.Sessions.Upsert(changed));
+            return Task.FromResult(true);
+        });
+
+        Assert.Null(refusal);
+        Assert.Equal(1, asked);
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal("0.1.0", prefs.UpdatedFrom);
+    }
+
+    // #6481 review: no dialog was shown while the sessions were idle, so a turn starting during
+    // the last clear scan was never accepted and still refuses the press.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_turn_starting_after_an_idle_Restart_to_update_skipped_the_dialog_is_not_stopped()
+    {
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
+        await auto.TickAsync();
+        var scans = 0;
+        var asked = 0;
+        preflight = () =>
+        {
+            if (++scans == 2) { TestUi.ForTest.Invoke(() => connection.Sessions.Upsert(Make.Session("s2", SessionStatus.Working))); }
+            return null;
+        };
+
+        var refusal = await auto.RestartToUpdateAsync(_ => { asked++; return Task.FromResult(true); });
+
+        Assert.True(scans >= 2);
+        Assert.Equal(0, asked);
+        Assert.NotNull(refusal);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
     }
 
     [Theory]
