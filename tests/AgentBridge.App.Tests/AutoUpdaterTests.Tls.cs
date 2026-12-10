@@ -213,11 +213,20 @@ public sealed partial class AutoUpdaterTests
     public async Task Package_TLS_recovery_never_downloads_without_first_saving_the_accepted_target()
     {
         await StartAsync();
-        auto = new(updater, connection, manager, () => prefs,
-            _ => throw new IOException("fake durable store refuses write"), log.Add, _ => null, time);
+        var refused = 0;
+        auto = new(updater, connection, manager, () => prefs, p =>
+        {
+            if (p.UpdateDownloadTarget != prefs.UpdateDownloadTarget)
+            {
+                refused++;
+                throw new IOException("fake durable store refuses write");
+            }
+            prefs = p;
+        }, log.Add, _ => null, time);
 
         await auto.TickAsync();
 
+        Assert.Equal(1, refused);
         Assert.Equal(0, updater.Downloads);
         Assert.Null(auto.Ready);
         Assert.Contains(log, s => s.Contains("fake durable store refuses write", StringComparison.Ordinal));
