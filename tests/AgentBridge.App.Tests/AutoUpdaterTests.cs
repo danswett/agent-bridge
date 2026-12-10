@@ -3393,6 +3393,71 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(denied || deniedAfterTpm ? 0 : 1, host.Sent(HostOps.Stop).Count());
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [Trait("Category", "Network")]
+    public async Task A_TPM_deferred_install_that_recovers_while_busy_ends_on_a_later_unrelated_link_failure(bool reconnecting, bool tickAfterRecovery)
+    {
+        string? refusal = null;
+        TaskCompletionSource? hold = null;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        linkConnect = async ct =>
+        {
+            if (hold is { } gate)
+            {
+                started.TrySetResult();
+                await gate.Task.WaitAsync(ct);
+            }
+            if (refusal is { } why) { throw new LocalRefusedException(why); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        };
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        refusal = DeviceKeyNotReadyException.StatusDetail;
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the TPM is unavailable");
+        await PressAsync();
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+
+        refusal = null;
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the trusted link recovered while busy");
+        if (tickAfterRecovery) { await auto.TickAsync(); }
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Null(auto.State.Last);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+
+        if (reconnecting)
+        {
+            hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            connection.Reconnect();
+            await started.Task.WaitAsync(FakeHost.Patience);
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "an unrelated reconnect is held");
+        }
+        else
+        {
+            refusal = "the host refused this account";
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.StateDetail == refusal, "a later permanent denial");
+        }
+        await auto.TickAsync();
+
+        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+        Assert.Equal(AutoUpdater.HostGone, auto.State.Last.Reason);
+        refusal = null;
+        hold?.TrySetResult();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the link recovered after refusal");
+        await GoIdleAsync("s1");
+        await TwoIdleTicksAsync();
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
     async Task<TaskCompletionSource<string?>> HoldTpmReconnectAsync(bool updateNow = false)
     {
         var refused = false;

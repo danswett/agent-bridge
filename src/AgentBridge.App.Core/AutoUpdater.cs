@@ -232,6 +232,7 @@ public sealed class AutoUpdater
     string? installRequest;
     string? installVetted;
     string? installTpmDeferred;
+    bool installNeedsRevet;
     volatile bool checkNow;
     // From stopping the host for an install until it fails (success ends the app).
     volatile bool installing;
@@ -293,6 +294,10 @@ public sealed class AutoUpdater
         // it before the next tick: the idle time before it is no evidence about the time after.
         host.Sessions.Upserted += s => { if (Busy(s) || host.Sessions.Unsure) { idleSince = null; } else { Gap(); } };
         host.Sessions.Synced += () => { idleSince = null; Gap(); };
+        host.Changed += () =>
+        {
+            lock (asks) { if (host.State == LinkState.Connected) { installTpmDeferred = null; } }
+        };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
         // before any check (offline, or the feed refusing for a while, #530), as it was when that
@@ -589,6 +594,7 @@ public sealed class AutoUpdater
                 installRequest = request;
                 installVetted = null;
                 installTpmDeferred = null;
+                installNeedsRevet = false;
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
@@ -625,6 +631,7 @@ public sealed class AutoUpdater
             {
                 now = installNow is not null;
                 installTpmDeferred = null;
+                installNeedsRevet = false;
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
             field = null;
@@ -942,9 +949,14 @@ public sealed class AutoUpdater
             DropExpired();
             // An install asked for is refused now, rather than after the download and the wait,
             // if it could never go ahead: the host gone, or another profile running from here.
-            if (Asked(UpdateAskKind.Install) is { } install && installVetted != install)
+            string? install;
+            lock (asks)
             {
-                installVetted = install;
+                install = installRequest is { } request && (installVetted != request || installNeedsRevet) ? request : null;
+                installVetted = installRequest;
+            }
+            if (install is not null)
+            {
                 try
                 {
                     if (await VetAsync(asked: true) is ({ } refused, var code)) { Finish(ref installRequest, install, UpdateOutcome.Refused, refused, code: code); }
@@ -1282,7 +1294,8 @@ public sealed class AutoUpdater
                     || host.State == LinkState.Connecting && installTpmDeferred == request)) { return false; }
             // Reconnect can replace the TPM refusal with Connecting before the next tick.
             installTpmDeferred = request;
-            installVetted = null;
+            // A recovered link may fail permanently while sessions still hold the install.
+            installNeedsRevet = true;
             return true;
         }
     }
