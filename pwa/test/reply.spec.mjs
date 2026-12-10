@@ -212,9 +212,10 @@ test.describe('on a phone', () => {
     await expect(input).toHaveValue('');
   });
 
-  for (const draft of ['', 'first next']) {
-    test(`delivery preserves an active composition with ${draft ? 'the sent prefix' : 'an empty intermediate draft'}`, async ({ page }) => {
+  for (const [outcome, draft] of [['delivered', ''], ['delivered', 'first next'], ['queued', ''], ['queued', 'first next']]) {
+    test(`${outcome} preserves an active composition with ${draft ? 'the sent prefix' : 'an empty intermediate draft'}`, async ({ page }) => {
       await openDemo(page);
+      await script(page, outcome);
       const input = box(page, IDLE).getByRole('textbox', { name: 'Reply' });
       await input.fill('discarded draft');
       await input.fill('');
@@ -228,7 +229,7 @@ test.describe('on a phone', () => {
       await input.evaluate((el) => el.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true })));
       expect(await composing.evaluate((el) => el.isConnected)).toBe(true);
       await release(page);
-      await expect(box(page, IDLE)).toHaveAttribute('data-reply', 'delivered');
+      await expect(box(page, IDLE)).toHaveAttribute('data-reply', outcome);
       expect(await composing.evaluate((el) => el.isConnected)).toBe(true);
       await expect(input).toHaveValue(draft);
       await expect(input).toBeFocused();
@@ -237,6 +238,7 @@ test.describe('on a phone', () => {
       await input.dispatchEvent('compositionend', { data: draft });
       await expect(input).toHaveValue(draft ? 'next' : '');
       await expect(input).toBeFocused();
+      if (outcome === 'queued') { await expect(box(page, IDLE).getByRole('button', { name: 'Send' })).not.toHaveClass(/\bchecked\b/); }
       expect(await log(page)).toHaveLength(1);
     });
   }
@@ -255,6 +257,33 @@ test.describe('on a phone', () => {
 test.describe('outcomes', () => {
   test.use({ viewport: { width: 390, height: 664 } });
 
+  test('queued accepts a working session reply without claiming delivery or restoring sent text on reopen', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate((id) => {
+      const d = window.agentBridgeDemo;
+      d.upsert({ ...d.host.get(id), status: 'working' });
+    }, IDLE);
+    await script(page, { outcome: 'queued', reason: 'unreadable composer' });
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    await input.fill('first');
+    await hold(page);
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply).toHaveAttribute('data-reply', 'sending');
+    await input.fill('first next');
+    await release(page);
+    await expect(reply).toHaveAttribute('data-reply', 'queued');
+    await expect(reply.locator('.reply-status')).toHaveText('queued, will type when the session is ready');
+    await expect(reply.locator('.reply-status')).not.toHaveClass(/\b(warn|bad)\b/);
+    await expect(reply.getByRole('button', { name: 'Send' })).not.toHaveClass(/\bchecked\b/);
+    await expect(input).toHaveValue('next');
+    expect(await typed(page)).toEqual([]);
+    expect(await log(page)).toHaveLength(1);
+    await open(page, ASKING);
+    await open(page, IDLE);
+    await expect(box(page, IDLE).getByRole('textbox', { name: 'Reply' })).not.toHaveValue('first');
+  });
+
   test('unconfirmed keeps the words and says to check the conversation before sending again', async ({ page }) => {
     await openDemo(page);
     await script(page, { outcome: 'unconfirmed', reason: 'the session did not record the reply within 60 seconds' });
@@ -268,7 +297,7 @@ test.describe('outcomes', () => {
 
   test('an outcome from a newer host reads as unconfirmed', async ({ page }) => {
     await openDemo(page);
-    await script(page, { outcome: 'queued', reason: 'later' });
+    await script(page, { outcome: 'future', reason: 'later' });
     const reply = box(page, IDLE);
     await reply.getByRole('textbox', { name: 'Reply' }).fill('go');
     await reply.getByRole('button', { name: 'Send' }).click();

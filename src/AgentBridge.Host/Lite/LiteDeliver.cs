@@ -129,6 +129,8 @@ public sealed class LiteDeliver(
         {
             if (status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped)
             { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
+            // Audit item 6: a host-wide stop outranks the lane's own reason. Read after Query: its stop lock never nests in the lane's.
+            if (status.Overdue && Composition?.DeliveryStopped is { } stop) { status = status with { Deferral = new("lane-stopped", stop.Since) }; }
             return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
                 ? FromLane(status) with { Code = notice } : FromLane(status);
         }
@@ -186,8 +188,8 @@ public sealed class LiteDeliver(
         var composer = await ComposerAsync(session, pid, busyQueue, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
-            // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
-            return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
+            // A proven-empty busy screen is not a dirty composer; unknown/occupied idle targets still forbid HA fallback.
+            return Refused(composer is { Idle: false, Empty: true } || session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
                 composer.Idle == false ? LiteRefusalCause.State : composer.Empty == false ? LiteRefusalCause.Composer : LiteRefusalCause.Other);
         }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
@@ -226,7 +228,6 @@ public sealed class LiteDeliver(
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
-            AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
             KeysGoing = () =>
@@ -339,7 +340,9 @@ public sealed class LiteDeliver(
         void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
     }
 
-    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? status.Reason)
+    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
+        ? $"{status.Reason?.TrimEnd('.')}; deferred: {why.Reason} since {why.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}"
+        : status.Reason))
     {
         Outcome = status.State switch
         {

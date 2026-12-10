@@ -702,7 +702,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - Caches (#468): `ci.yml` saves NuGet packages for `product` and `ha-integration`, keyed by job,
      runner and every `*.csproj`, `Directory.*` file, `nuget.config`, `global.json` and the
      tool manifest, and only on `main`'s push runs; a pull request restores main's, and the
-     nearest older NuGet key when its projects differ. `full.yml` (the FULL lane) only restores:
+     nearest older NuGet key when its projects differ. `workflow-lint.yml` also restores the
+     hosted `product` job's exact NuGet key into its job-local `NUGET_PACKAGES` before building
+     Quality (#6330). It never saves, uses no prefix fallback and always builds and lints,
+     including on a miss or eviction. `WorkflowLintCacheTests` uses a local fake package feed
+     and real NuGet restores: a cold job needs the package source, while a fresh warm job can
+     restore with that source removed. This proves package-fetch avoidance, not hosted timing;
+     no build output, shipping job or test selection changes. `full.yml` (the FULL lane) only restores:
      NuGet for `spikes`, Playwright's browsers (keyed by OS, architecture and all three consumer lockfiles) for `spikes-linux`,
      `pwa-ui` and `pwa-e2e`, and the archives-only apt cache, through the restore-only `playwright-system-packages` action. It runs from a `workflow_run` in the default branch's context, so it never writes a cache (CodeQL's cache-poisoning alerts, S2 piece 4), and no job in `ci.yml` calls the `-save` action any more
       (the jobs that wrote those keys moved into FULL). **The apt archives cache is written by one workflow, `prime-playwright-cache.yml`** (S2; it lands right after this one): automatically on a push to `main` that
@@ -1034,6 +1040,17 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      an older read could post success after another writer revoked it. Workflow-only partitioning
      cannot prove ordering safety. No arming is added; exact-head publication, main-only evaluator,
      existing admission slots, kill switch and serialized writer queue remain unchanged.
+     The first [publication-barrier](../docs/design/merge-rule-publication-barrier.md) code stage
+     extracts final revalidation and immutable-SHA publication into `MergeRulePublication.cs`.
+     A cancelled POST is unacknowledged, ends the drain with failure, and cannot complete its
+     generation or retry a cached verdict. The next admitted recovery reads fresh facts and
+     attempts one fresh POST for a still-current head whose status needs publication.
+     This is not a cancellation fence: an already submitted request can still land on its
+     original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
+     manifest identity over complete membership and checkpoint/run/evaluator provenance;
+     it has no production caller and does not authorize publication or completion.
+     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
+     remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
      A CodeQL run that ended `skipped` (a pull request opened seconds before `ready_for_review`,
@@ -1175,10 +1192,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      supersession and writer completion when validating the rollout.
      SHA-only events retain head keys, not guessed PR numbers: the evaluator must still judge
      every PR sharing that head. The off switch retains uncancellable all-head admission.
-     Additive native parity: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
+     Native cron caller: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
-     warnings on uncertainty, and prints `proceed=true|false`. It posts nothing; the existing
-     PowerShell workflow caller and its offline tests remain until a separate cutover.
+     warnings on uncertainty, and prints `proceed=true|false`. The workflow builds main's
+     command before exposing its read-only token, logs warnings and exports only the verdict.
+     It posts nothing; the retained PowerShell helper and offline tests remain as parity fixtures.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
@@ -1318,12 +1336,12 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
 filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
 
-**Product shards (hosted activation).** `quality/product-test-shards.ps1 -Target FILE -Shard I -Of N` uses the existing
+**Product shards (hosted activation).** `agent-bridge-quality product-test-shards --target FILE --shard I --of N` uses the existing
 `shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
-bounded child processes (four hosted, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
+a next-free-worker queue (four hosted processes, the existing share cap self-hosted), retaining Windows' failed-case retry and Linux's single attempt. Each child
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
-An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Cleanup kills each owned worker's
-whole process tree. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. The existing offline retry checks also run `quality/test-product-shards.ps1`; native `ProductShardGateCommandTests` cover completeness refusals and the exact Arm64 waiver.
+An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
+whole process tree; a forced termination of the parent cannot run that cleanup. Each child publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
 **The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
 `TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
@@ -1527,7 +1545,7 @@ start within about a minute; a queue that grows is the signal to add runners or 
 
 `ProductTrx.Read` in `tools/AgentBridge.Quality` is the reusable native reader/classifier
 for `product-test-retry`, now called directly by `ci.yml`'s hosted ARM leg. Sharded legs
-still use the legacy helper; its script/tests remain for bounded deletion separately.
+use native `product-test-shards`; legacy source/tests remain for bounded deletion separately.
 The reader preserves counters, identities,
 backed xUnit diagnostics and `AllowEmpty` marker; `ProductTrxTests` uses synthetic
 adapter evidence only.

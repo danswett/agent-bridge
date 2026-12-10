@@ -45,6 +45,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
             capabilities.Add(McpInbox.Capability);
             capabilities.Add("fleet.list");
             capabilities.Add(LaunchProtocol.Options);
+            capabilities.Add(LaunchProtocol.Launch);
             if (scope == AgentProtocol.ScopeReadReplyLaunch) { capabilities.Add("sessions.launch"); }
         }
     }
