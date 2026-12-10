@@ -318,6 +318,18 @@ public sealed class PersonReplyMailboxTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(S));
         Assert.Single(replier.Typed);
     }
+    [Theory, InlineData("question"), InlineData("held")]
+    public async Task A_typed_route_retry_keeps_todays_typed_path_during_a_question_or_launch_hold(string changed)
+    {
+        mode = MessageDeliverySettings.Off;
+        var service = Service(); var data = new { id = S, request = Guid.NewGuid().ToString("D"), text = "hi" };
+        var first = Assert.IsType<ReplyResult>(await Reply(service, "phone", data));
+        Assert.Equal(AnswerOutcome.Delivered, first.Outcome);
+        if (changed == "question") { sessions.Asking = new() { Id = "q", Kind = QuestionKind.Form, Message = "which?", AskedAt = time.GetUtcNow() }; }
+        else { held = "the session is still starting"; }
+        Assert.Equal(first, await Reply(service, "phone", data));
+        Assert.Equal(2, replier.Typed.Count); Assert.Empty(Mail());
+    }
     sealed class G5(Func<string?> reason) : IAgentHaBridgeProbe { public string? Active() => reason(); }
     sealed class Replier : ISessionReplier
     {

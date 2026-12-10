@@ -54,8 +54,8 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         if (person && !routes.ContainsKey(id) && lane.OpenMailbox is not null && (!lane.Accepting || lane.Uncertain))
         { return new(AnswerOutcome.Refused, "lane delivery cannot choose a route now; nothing was typed"); }
         var session = source.GetForDelivery(request.Id);
-        if (plain && session?.Question is not null) { return new(AnswerOutcome.Refused, "the session is asking a question; answer it before replying"); }
-        if (plain && session is not null && held?.Invoke(session.Id) is { } hold) { return new(AnswerOutcome.Refused, hold); }
+        if (plain && !routes.ContainsKey(id) && session?.Question is not null) { return new(AnswerOutcome.Refused, "the session is asking a question; answer it before replying"); }
+        if (plain && !routes.ContainsKey(id) && session is not null && held?.Invoke(session.Id) is { } hold) { return new(AnswerOutcome.Refused, hold); }
         if (routes.ContainsKey(id) || !plain || Replies.Check(request) is not null ||
             session is not { ProcessId: { } pid, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } ||
             source.ProcessOf(request.Id) is not { Id: > 0, StartedAt: not null } process || process.Id != pid ||
