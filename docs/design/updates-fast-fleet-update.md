@@ -48,9 +48,9 @@ from GitHub's HTTPS API (`?per_page=10`, no ETag, :80; was 100 until Nov 23, whe
 
 **Modes** (src/AgentBridge.App.Core/Stores.cs:80-106, per machine and profile): `AutoUpdate` (default
 on); `WhenUpdateReady` is `RestartToUpdate` (default, #516) or `InstallBetweenTurns` (#689).
-Since #6500, running turns never hold automatic installation: a complete readable snapshot with
-no waiting question admits it promptly, including after a prior refusal clears. Idle snapshots
-still settle for five seconds. Questions/unread sessions retain their separate hold (#6530);
+Since #6500 and #6530, running turns and pending questions never hold automatic installation:
+a complete readable snapshot admits it promptly, including after a prior refusal clears.
+Idle snapshots still settle for five seconds. Unread sessions retain their separate hold;
 six-hour waits and return grace are reminders only. The existing stop/apply/reconnect path
 leaves session consoles independent of the host; this does not wire the future slot coordinator.
 Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice (docs/design/ui.md:1977-1991).

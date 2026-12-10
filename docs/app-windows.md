@@ -853,19 +853,17 @@ controls consume that same contract; this extraction does not disable or remove 
     to update, with a whole snapshot read in full. An idle snapshot settles for five seconds
     (`SettleFor`), with no two-minute wait: a session going idle sets a tick for then, rather
     than the next minute's.
-    **Running turns never hold an automatic install** (#6500): with a complete, readable snapshot
-    and no question waiting, it installs at once, including after a prior refusal clears.
+    **Running turns and pending questions never hold an automatic install** (#6500, #6530):
+    with a complete, readable snapshot, it installs at once, including after a prior refusal clears.
     `WaitAtMost` and `ReturnGrace` govern held-update reminders only, never installation.
-    **An update never strands a waiting question:** installing stops the host
-    (`HostManager.StopAndApplyAsync`), and the app can't establish that a question waiting stays
-    answerable from the person's other devices through that (its own restart warning says it may
-    then have to be answered at the machine), so while a question waits, or whether one does
-    can't be told (the host's link down, its sessions not read in full, or one read past a
-    field), automatic installation waits (question handover is tracked in #6530).
-    After six hours the update state's `waiting` reads exactly "Update ready ·
-    waiting for a question to be answered" (for the question; "Needs you: …" for not knowing), its
-    phase `waiting` and `automatic` true, and the log says "Needs you: …" at most daily. The PWA's
-    update line and the app's machine rows show that line as it is. An Install pressed on another
+    Installing stops only the host (`HostManager.StopAndApplyAsync`), not the agent sessions.
+    Transcript-backed questions retain their full session/question identities when the host
+    rereads the unchanged transcripts, and resume their previous answerability without dismissal.
+    Existing hook-only answer-at-machine restrictions are unchanged.
+    An unread snapshot still holds admission (the host's link down,
+    its sessions not read in full, or one read past a field); after six hours the log and update
+    state's `waiting` say "Needs you: …", at most daily in the log.
+    An Install pressed on another
     device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
     **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
