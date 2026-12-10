@@ -51,7 +51,7 @@ public sealed class AgentAnswerLookupAuditTests : IDisposable
             Assert.Contains("for the person", refusal.Message);
         }
         else if (op == FleetList.FindOp)
-        { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, op, Body))).Message); }
+        { Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, op, Body))).Message); }
         else { Assert.NotNull(await handle(channel, op, Body)); }
         var entry = Assert.Single(Lines());
         Assert.Equal("agent:machine1/sess-1", entry.GetProperty("principal").GetString());
