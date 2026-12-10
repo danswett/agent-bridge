@@ -182,8 +182,9 @@ public sealed class UpdateReporterTests
         return host;
     }
 
-    sealed class ReportChannel : IClientChannel
+    internal sealed class ReportChannel : IClientChannel
     {
+        public HostStatus Status = FakeHost.StatusOf();
         readonly Channel<ChannelEvent> events = Channel.CreateUnbounded<ChannelEvent>();
         readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource<JsonElement> pendingReport = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -210,7 +211,7 @@ public sealed class UpdateReporterTests
             {
                 result = new HelloResult(1, new MachineInfo("host-id", "Test PC", "windows", "0.1.0"), [HostOps.Capability]);
             }
-            else if (op is HostOps.Subscribe or HostOps.Status) { result = FakeHost.StatusOf(); }
+            else if (op is HostOps.Subscribe or HostOps.Status) { result = Status; }
             else if (op == HostOps.UpdateReport)
             {
                 Interlocked.Increment(ref attempts);

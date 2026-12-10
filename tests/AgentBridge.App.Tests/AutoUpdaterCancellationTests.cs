@@ -5,9 +5,93 @@ using Xunit;
 
 public sealed partial class AutoUpdaterTests
 {
+    [Fact]
+    public async Task Remote_recovery_revocation_does_not_remove_the_local_owners_restart_choice()
+    {
+        await MemoryUpdaterAsync(recovery: true, eligible: false);
+        updater.Ready = "0.2.0";
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.Upsert(Make.Session("busy", SessionStatus.Working));
+        connection.Sessions.EndSnapshot();
+        var confirmed = false;
+        var why = await auto.RestartToUpdateAsync(_ => { confirmed = true; return Task.FromResult(false); });
+        Assert.True(confirmed, why);
+        Assert.Equal(AutoUpdater.NotNow, why);
+        Assert.False(updater.Applied);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Cold_recovery_waits_for_a_snapshot_then_requires_current_authority(bool? eligible)
+    {
+        await MemoryUpdaterAsync(recovery: true, connected: false, eligible);
+        await auto.TickAsync();
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.NotNull(prefs.UpdateDeparture);
+        Assert.Null(prefs.LastUpdate);
+        connection.Start();
+        await connection.WhenConnectedAsync();
+        await auto.TickAsync();
+        Assert.Equal(Press, auto.State.Request);
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.EndSnapshot();
+        await auto.TickAsync();
+        Assert.Equal(eligible == true ? Press : null, auto.State.Request);
+        Assert.False(updater.Applied);
+        if (eligible != true) { return; }
+        time.Advance(UpdateProtocol.NowLife);
+        await auto.TickAsync();
+        Assert.Null(prefs.UpdateDeparture);
+        Assert.Equal(ManageReason.Expired, prefs.LastUpdate?.Code);
+    }
+
+    [Fact]
+    public async Task A_new_press_does_not_inherit_the_interrupted_checks_retry_hold()
+    {
+        await MemoryUpdaterAsync();
+        updater.CheckFails = new OperationCanceledException();
+        await auto.Ask(UpdateAskKind.Check, Press);
+        updater.CheckFails = null;
+        await auto.Ask(UpdateAskKind.Check, Again);
+        Assert.Equal("0.2.0", auto.Ready);
+        Assert.Null(prefs.UpdateCheckAsked);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Wrapped_internal_cancellation_does_not_create_download_failure_backoff(bool timeout)
+    {
+        var observed = new ObservedUpdater(updater, time);
+        await observed.CheckAsync();
+        updater.DownloadFails = new AggregateException(timeout ? new TaskCanceledException() : new OperationCanceledException());
+        await Assert.ThrowsAsync<AggregateException>(() => observed.DownloadAsync(_ => { }));
+        Assert.Equal(timeout, observed.RetryAt is not null);
+    }
+
+    async Task MemoryUpdaterAsync(bool recovery = false, bool connected = true, bool? eligible = true)
+    {
+        prefs = prefs with
+        {
+            AutoUpdate = false,
+            UpdateTaken = recovery ? [Press] : null,
+            UpdateInstallAsked = recovery ? Press : null,
+            UpdateDeparture = recovery ? new(Press, new("0.2.0", null, time.GetUtcNow() + UpdateProtocol.NowLife), null) : null
+        };
+        var channel = new UpdateReporterTests.ReportChannel { Status = FakeHost.StatusOf() with { UpdateRecoveryEligible = eligible } };
+        connection = new HostConnection(_ => Task.FromResult<AgentBridge.Transport.IClientChannel>(channel), InlineDispatcher.Instance) { Subscribes = false };
+        manager = new HostManager(new InstallLayout(app, host.Folder, "test"), tasks, processes,
+            _ => throw new InvalidOperationException("no host management in a memory-only test"));
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time, preflight: _ => null);
+        if (connected) { connection.Start(); await connection.WhenConnectedAsync(); }
+    }
+
     [Theory]
     [InlineData("checking")]
     [InlineData("downloading")]
+    [Trait("Category", "Network")]
     public async Task An_interrupted_Check_retries_its_download_without_a_failure_hold(string phase)
     {
         prefs = prefs with { AutoUpdate = false };
@@ -40,11 +124,10 @@ public sealed partial class AutoUpdaterTests
     [InlineData("checking")]
     [InlineData("downloading")]
     [InlineData("installing")]
+    [Trait("Category", "Network")]
     public async Task Internal_cancellation_keeps_the_accepted_press_and_retries_without_another_owner_action(string phase)
     {
-        prefs = prefs with { AutoUpdate = false };
-        processes.OnStart = () => host.Start();
-        await StartAsync();
+        await StartCancellationAsync();
         var cancelled = new OperationCanceledException("fake internal interruption");
         if (phase == "checking") { updater.CheckFails = cancelled; }
         if (phase == "downloading") { updater.DownloadFails = cancelled; }
@@ -75,6 +158,7 @@ public sealed partial class AutoUpdaterTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    [Trait("Category", "Network")]
     public async Task Only_an_explicit_local_owner_decline_ends_the_pending_press_as_cancelled(bool signed)
     {
         prefs = prefs with { AutoUpdate = false };
@@ -103,18 +187,10 @@ public sealed partial class AutoUpdaterTests
     }
 
     [Fact]
+    [Trait("Category", "Network")]
     public async Task Internal_cancellation_after_departure_does_not_extend_the_signed_press()
     {
-        prefs = prefs with { AutoUpdate = false };
-        processes.OnStart = () => host.Start();
-        await StartAsync();
-        Departs(Committed);
-        updater.ApplyFails = new OperationCanceledException("fake interruption after departure");
-        await NowAsync();
-        Assert.Equal(Press, auto.State.Request);
-        Assert.Null(prefs.LastUpdate);
-
-        updater.ApplyFails = null;
+        await InterruptSignedAsync();
         time.Advance(UpdateProtocol.NowLife + TimeSpan.FromSeconds(1));
         await auto.TickAsync();
 
@@ -128,19 +204,10 @@ public sealed partial class AutoUpdaterTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
+    [Trait("Category", "Network")]
     public async Task An_interrupted_signed_install_recovers_when_quiet_without_reusing_its_consumed_departure(bool restart, bool recorded)
     {
-        prefs = prefs with { AutoUpdate = false };
-        processes.OnStart = () => host.Start();
-        await StartAsync();
-        Departs(Committed, new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed));
-        updater.ApplyFails = new OperationCanceledException("fake interruption after departure");
-        await NowAsync();
-        Assert.Equal(Press, auto.State.Request);
-        updater.ApplyFails = null;
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host recovered");
-        if (recorded) { AutoUpdater.Record(() => prefs, p => prefs = p, updater, Press); }
-        if (restart) { RestartInterruptedUpdater(); }
+        await InterruptSignedAsync(restart, recorded);
         await UpsertAndWaitAsync(Make.Session("s1", SessionStatus.Working));
 
         await auto.TickAsync();
@@ -164,17 +231,10 @@ public sealed partial class AutoUpdaterTests
     [InlineData("release", true)]
     [InlineData("read-only", true)]
     [InlineData("expired-after-stop", true)]
+    [Trait("Category", "Network")]
     public async Task A_recovered_signed_install_rechecks_its_release_read_only_and_lifetime(string changed, bool restart)
     {
-        prefs = prefs with { AutoUpdate = false };
-        processes.OnStart = () => host.Start();
-        await StartAsync();
-        Departs(Committed, new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed));
-        updater.ApplyFails = new OperationCanceledException("fake interruption after departure");
-        await NowAsync(life: AutoUpdater.IdleFor + TimeSpan.FromMinutes(1));
-        updater.ApplyFails = null;
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host recovered");
-        if (restart) { RestartInterruptedUpdater(); }
+        await InterruptSignedAsync(restart, life: AutoUpdater.IdleFor + TimeSpan.FromMinutes(1));
         if (changed == "release") { updater.Found = updater.Ready = "0.3.0"; }
         var expired = false;
         preflight = () =>
@@ -209,6 +269,7 @@ public sealed partial class AutoUpdaterTests
     [InlineData(UpdateAskKind.Install, false)]
     [InlineData(UpdateAskKind.Check, true)]
     [InlineData(UpdateAskKind.Install, true)]
+    [Trait("Category", "Network")]
     public async Task A_download_timeout_remains_a_visible_failure_not_an_internal_or_owner_cancellation(UpdateAskKind kind, bool innerTimeout)
     {
         prefs = prefs with { AutoUpdate = false };
@@ -232,16 +293,10 @@ public sealed partial class AutoUpdaterTests
     [InlineData("completed")]
     [InlineData("handed-over")]
     [InlineData("not-taken")]
+    [Trait("Category", "Network")]
     public async Task A_saved_departure_never_replays_a_replaced_completed_or_handed_over_press(string ended)
     {
-        prefs = prefs with { AutoUpdate = false };
-        processes.OnStart = () => host.Start();
-        await StartAsync();
-        Departs(Committed);
-        updater.ApplyFails = new OperationCanceledException("fake interruption after departure");
-        await NowAsync();
-        updater.ApplyFails = null;
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host recovered");
+        await InterruptSignedAsync();
         prefs = prefs with
         {
             UpdateInstallAsked = ended == "replaced" ? Again : Press,
@@ -257,6 +312,27 @@ public sealed partial class AutoUpdaterTests
         Assert.Null(auto.State.Request);
         Assert.Equal([Press], Departed());
         Assert.Null(prefs.UpdateDeparture);
+    }
+
+    async Task StartCancellationAsync()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        processes.OnStart = () => host.Start();
+        await StartAsync();
+    }
+
+    async Task InterruptSignedAsync(bool restart = false, bool recorded = false, TimeSpan? life = null)
+    {
+        await StartCancellationAsync();
+        Departs(Committed, new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed));
+        updater.ApplyFails = new OperationCanceledException("fake interruption after departure");
+        await NowAsync(life: life);
+        Assert.Equal(Press, auto.State.Request);
+        Assert.Null(prefs.LastUpdate);
+        updater.ApplyFails = null;
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host recovered");
+        if (recorded) { AutoUpdater.Record(() => prefs, p => prefs = p, updater, Press); }
+        if (restart) { RestartInterruptedUpdater(); }
     }
 
     void RestartInterruptedUpdater()

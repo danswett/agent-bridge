@@ -752,11 +752,13 @@ public sealed class UpdateService
 
     // The Update purpose's eligibility read now, as the press's code: the switch, read-only (the
     // acting answer) and a sign-in; null while eligible.
-    string? Ineligible(UpdateNowParts parts) =>
+    string? Ineligible(UpdateNowParts parts, Func<string?>? readOnly = null) =>
         !parts.Manage.RemoteManageOn ? ManageReason.Disabled
-        : ReadOnly() is not null ? ManageReason.ReadOnly
+        : (readOnly ?? ReadOnly)() is not null ? ManageReason.ReadOnly
         : parts.Manage.SignInPending ? UpdateCode.SignIn
         : null;
+
+    public bool RecoveryEligible(string? readOnly) => now is { } parts && Ineligible(parts, () => readOnly) is null;
 
     // Under the gate: the exact instant the oldest counted press ages out, or null if allowed.
     DateTimeOffset? Limited(string peer, string kind)

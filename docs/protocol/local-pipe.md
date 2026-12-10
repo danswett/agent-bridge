@@ -85,6 +85,10 @@ transcripts directly.
 
 ## Messages
 
+`host.status` includes `updateRecoveryEligible`: the host's current Update-purpose authority
+(remote management on, not read-only, no agent sign-in). Recovery of a consumed signed
+departure requires `true`; absent/false is not permission and never consumes another departure.
+
 The same shapes as a relay channel (v1-sessions.md, Channel framing):
 
 ```json

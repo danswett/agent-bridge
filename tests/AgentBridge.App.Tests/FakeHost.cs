@@ -89,6 +89,7 @@ sealed class FakeHost : IAsyncDisposable
         SignIn = new SignInStatus(SignInState.Idle),
         Settings = new HostSettingsView(true),
         AgentHaBridge = agentHaBridge,
+        UpdateRecoveryEligible = true,
     };
 
     public void On(string op, Func<JsonElement, object?> answer) => ops[op] = d => Task.FromResult(answer(d));

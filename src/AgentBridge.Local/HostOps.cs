@@ -222,6 +222,8 @@ public sealed record HostStatus
     // Why the host acts on nothing from other devices now (delivery.readOnly, or agent-ha-bridge
     // running), absent when it does: an install a device asked for before is not carried out.
     public string? ReadOnly { get; init; }
+    // Current Update-purpose authority, without consuming another departure; absent on older hosts.
+    public bool? UpdateRecoveryEligible { get; init; }
     // The profile's disk for fleet launches (#2771): "diskLow: ..." under 1 GiB free (the fleet grant and fleet launches are refused), "disk unknown" when
     // free space cannot be read (launches are still allowed), absent when fine.
     public string? Disk { get; init; }

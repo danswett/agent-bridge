@@ -190,6 +190,7 @@ public sealed class HostControl
     HostStatus StatusLocked(bool fresh = false)
     {
         var now = Configured();
+        var readOnly = fresh && options.ReadOnlyNow is { } afresh ? afresh() : options.ReadOnly();
         return new HostStatus
         {
             Version = options.Version,
@@ -211,7 +212,8 @@ public sealed class HostControl
             RestartRequired = NeedsRestart(now) || options.AgentSetup?.RestartRequired == true,
             Log = options.Log,
             UpdateAsks = options.Updates?.Asks is { Count: > 0 } asks ? asks : null,
-            ReadOnly = fresh && options.ReadOnlyNow is { } afresh ? afresh() : options.ReadOnly(),
+            ReadOnly = readOnly,
+            UpdateRecoveryEligible = options.Updates?.RecoveryEligible(readOnly) == true,
             Disk = options.Disk(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,

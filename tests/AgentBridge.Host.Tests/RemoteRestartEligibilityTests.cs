@@ -1,10 +1,33 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #1454: a remote restart is blocked by a sign-in flow that is running, not by the entrypoint being on.
 public sealed class RemoteRestartEligibilityTests
 {
+    [Fact]
+    public async Task Update_recovery_reads_current_remote_management_read_only_and_sign_in_authority()
+    {
+        using var folder = new Fixture();
+        using var key = P256KeyPair.Generate();
+        await using var sessions = folder.Source();
+        var (enabled, signingIn, readOnly) = (true, false, false);
+        var composed = ManageComposition.For(new HostSettings(true), key, folder.Root, new DeliveryGate(),
+            () => readOnly ? "read-only" : null, null, () => { }, null, "fake");
+        composed.Manage.Enabled = () => enabled;
+        composed.Eligibility.BindSignIn(() => signingIn);
+        var updates = new UpdateService("0.1.0") { Now = composed.UpdateNow(sessions, folder.Root), ReadOnly = () => throw new InvalidOperationException("status already sampled read-only") };
+        bool CanRecover() => updates.RecoveryEligible(readOnly ? "read-only" : null);
+        Assert.False(new UpdateService("0.1.0").RecoveryEligible(null));
+        Assert.True(CanRecover());
+        enabled = false; Assert.False(CanRecover());
+        enabled = true; signingIn = true; Assert.False(CanRecover());
+        signingIn = false; readOnly = true; Assert.False(CanRecover());
+        readOnly = false; Assert.True(CanRecover());
+    }
+
     sealed class Flow(Func<bool> running) : IAgentSignInDeparture
     {
         public bool BlocksDeparture => running();

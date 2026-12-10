@@ -1000,6 +1000,9 @@ controls consume that same contract; this extraction does not disable or remove 
     signed terms survive app restart in preferences. Its consumed departure is
     never sent again: recovery waits for the ordinary idle-install checks, without extending the
     signed lifetime or interrupting newly busy sessions.
+    Recovery waits for the initial host snapshot and requires the host's current remote-management,
+    read-only and sign-in eligibility; older hosts that cannot report it refuse recovery.
+    Non-owner holds log `reason=interrupted`, never proof of an owner cancellation.
     After Restart to update is chosen, another profile running from
     the installation is looked for again, since the dialog may have stayed open a while. A turn,
     question or session that comes or goes after the person chose Restart to update does not undo
