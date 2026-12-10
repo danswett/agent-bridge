@@ -1013,6 +1013,22 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(1, injector.Calls);
         Assert.Equal(1, pendingReads); // one git result per request, not one for prepare and another at dispatch
     }
+    // #6392: with restrictions off a nested launch-scoped agent ends a recorded fleet worker as a launch gives it one; "on" refuses it again.
+    [Theory]
+    [InlineData("off", "ended", null)]
+    [InlineData("on", "refused", "policy")]
+    [InlineData("on at dispatch", "refused", "policy")]
+    public async Task A_nested_agent_ends_a_recorded_worker_only_while_restrictions_are_off(string restrictions, string outcome, string? reason)
+    {
+        void On() => File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), File.ReadAllText(Path.Combine(Folder, HostSettings.FileName)).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
+        var checks = 0; // the first worker check is at prepare; "on at dispatch" turns restrictions on after it
+        if (restrictions == "on") { On(); }
+        var token = credentials.Mint(Guid.NewGuid().ToString(), "agent-launch", 101, started, AgentProtocol.ScopeReadReplyLaunch, depth: 1, ["ancestor"]);
+        var nested = credentials.Check(token, new([new PeerProcess(101, started, "agent.exe")], true)).Accepted!;
+        var receipt = await Provenance((_, process) => { if (checks++ == 0 && restrictions == "on at dispatch") { On(); } return process is { Id: 700 }; }).HandleAsync(nested,
+            JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id), ProtocolJson.Options));
+        Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
     [Fact]
     public async Task A_session_a_person_started_or_with_no_launch_record_is_refused_without_typing()
     {

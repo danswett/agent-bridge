@@ -160,7 +160,7 @@ public sealed partial class FleetStopCommands
     (string?, long) Standing(AgentCredential caller, Guid grant)
     {
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller); }
+        try { subject = FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller, grant == Guid.Empty && HostSettings.RestrictionsOff(folder)); }
         catch (FleetLaunchDenied) { return ("caller", 0); }
         var (denied, generation) = ((string?)null, 0L);
         var result = grant == Guid.Empty ? new GrantStoreResult(GrantStoreProblem.None) : store.Transaction(state =>

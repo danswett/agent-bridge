@@ -582,10 +582,15 @@ public sealed partial class FleetStopTests
     [Fact]
     public async Task A_batch_checks_caller_grant_and_kill_switch_before_reserving_and_again_before_replay()
     {
+        var path = Path.Combine(Folder, HostSettings.FileName); // #6392: restrictions "on" refuses a nested or adopted caller here; off, it ends by record
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
         foreach (var ineligible in new[] { caller with { Depth = 1 }, caller with { Kind = "script" },
             caller with { Scope = AgentProtocol.ScopeRead }, caller with { LaunchId = AgentCredentials.AdoptedLaunch } })
         { Assert.Equal("caller", (await Open().HandleBatchAsync(ineligible, new(Guid.NewGuid(), Guid.Empty, [id]))).Reason); }
         Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == FleetEndBatch.Op);
+        Settings();
+        foreach (var nested in new[] { caller with { Depth = 1 }, caller with { LaunchId = AgentCredentials.AdoptedLaunch } })
+        { Assert.Equal("scope", (await Provenance((_, _) => false).HandleBatchAsync(nested, new(Guid.NewGuid(), Guid.Empty, [id]))).Results.Single().Reason); }
         Own();
         var handler = Open();
         var request = new FleetEndBatchRequest(Guid.NewGuid(), grant.Id, [id]);
