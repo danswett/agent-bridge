@@ -228,13 +228,13 @@ public class AttemptLedgerTests
         Assert.Null(new AttemptLedger(path).Claim("first", Guid.NewGuid()));
 
         using var hold = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
-        // A thread of its own: the claim blocks this one, and a busy thread pool (other tests running at
-        // once) can be slow to run a task, which outlasted the retry's whole budget on CI.
-        var letGo = new Thread(() => { Thread.Sleep(100); hold.Dispose(); });
-        letGo.Start();
-        var restarted = new AttemptLedger(path);
+        var retries = 0;
+        var restarted = new AttemptLedger(path)
+        {
+            WaitForRetry = _ => { retries++; hold.Dispose(); }
+        };
         Assert.Null(restarted.Claim("second", request));
-        letGo.Join();
+        Assert.Equal(1, retries);
 
         Assert.Equal(AnswerOutcome.Unconfirmed, new AttemptLedger(path).Outcome(request)!.Outcome);
     }
@@ -247,14 +247,16 @@ public class AttemptLedgerTests
         using var f = new Fixture();
         var path = Path.Combine(f.Root, "profile", "answer-attempts.json");
         var request = Guid.NewGuid();
-        var ledger = new AttemptLedger(path);
-        Assert.Null(ledger.Claim("first", Guid.NewGuid()));
+        Assert.Null(new AttemptLedger(path).Claim("first", Guid.NewGuid()));
 
         using var hold = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None);
-        var letGo = new Thread(() => { Thread.Sleep(100); hold.Dispose(); });
-        letGo.Start();
+        var retries = 0;
+        var ledger = new AttemptLedger(path)
+        {
+            WaitForRetry = _ => { retries++; hold.Dispose(); }
+        };
         Assert.Null(ledger.Claim("second", request));
-        letGo.Join();
+        Assert.Equal(1, retries);
 
         Assert.Equal(AnswerOutcome.Unconfirmed, new AttemptLedger(path).Outcome(request)!.Outcome);
     }

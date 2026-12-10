@@ -1,5 +1,21 @@
 # How the host launches sessions
 
+## .NET first-run PATH protection
+
+Every launch and resume overlays `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0`, regardless of
+the machine's inherited setting. Isolated .NET homes must not append their tools
+directories to the persistent user PATH.
+
+Startup and `host.status` check the inherited process PATH and Windows' combined
+machine/user PATH. More than 30,000 characters or foreign `.dotnet\tools` entries
+produce a **PATH overflow** warning in the log and app host status; a TPM
+`0x80090030` startup error includes the PATH check too. Diagnostics expose only a
+closed startup health code, never PATH contents. Registry-read failures are explicit.
+Nothing repairs PATH automatically: remove stale/duplicate foreign tools entries
+in Windows Environment Variables, preserve `%USERPROFILE%\.dotnet\tools`, set
+the first-run guard for isolated homes, then explicitly restart the host and start
+fresh agent sessions.
+
 ## Showing a session window
 
 `sessions.window.show` advertises `session.window.show { id }`. The local app or a

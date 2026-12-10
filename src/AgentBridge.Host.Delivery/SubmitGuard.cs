@@ -10,8 +10,9 @@ public sealed record SubmitScreen(CopilotInputBox? Box, string? Problem, bool Se
         State is { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal, Content.Length: > 0 } ? false : null;
     public string Footer => State is not { Main: true } ? "unknown" :
         State.BackgroundWait ? "background-wait" : State.BackgroundOnly ? "stop-agents" : State.Working ? "turn" : "idle";
+    // #6307: a turn waiting for background work resumes on its own, redrawing the box mid-paste, so it is not idle here.
     public (bool? Idle, bool? Empty) Readings(Session session) =>
-        (State is null ? null : SubmitGuard.Ready(session, State), Empty);
+        (State is null ? null : SubmitGuard.Ready(session, State, allowWorkingWait: false), Empty);
 }
 
 public static class SubmitGuard
@@ -40,15 +41,18 @@ public static class SubmitGuard
         session is { Agent: AgentKind.Copilot, Question: null, Status: SessionStatus.Idle or SessionStatus.Working } &&
         session.Activity.Background is { Agents: > 0 } or { Shells: > 0 };
 
-    public static bool Ready(Session session, CopilotInputBoxState? screen, bool allowWorkingWait = true) =>
+    public static bool Ready(Session session, CopilotInputBoxState? screen, bool allowWorkingWait = false) =>
         session.Agent == AgentKind.Copilot && session.Question is null && screen is not null &&
-        (session.Status == SessionStatus.Idle && (!screen.Working || BackgroundWaitCandidate(session) && screen.BackgroundOnly) ||
+        (session.Status == SessionStatus.Idle && (!screen.Working || BackgroundWaitCandidate(session) && screen.BackgroundOnly
+            && (allowWorkingWait || !screen.BackgroundWait)) ||
             allowWorkingWait && BackgroundWaitCandidate(session) && screen.BackgroundWait);
 
     // The same evidence admitted before typing must survive up to both the paste and submit key; held: the box holds text.
     public static ScreenRowCheck[] IdleChecks(CopilotInputBoxState? screen, int footer, bool? held = null) =>
         screen?.BackgroundWait == true ? CopilotInputBoxReader.BackgroundWaitChecks(footer, held ?? screen.Content.Length > 0) :
-        screen?.BackgroundOnly == true ? CopilotInputBoxReader.BackgroundOnlyChecks(footer, held ?? screen.Content.Length > 0) :
+        // #6307: an idle stop-agents footer must not resume into a background wait before the keys.
+        screen?.BackgroundOnly == true ? [.. CopilotInputBoxReader.BackgroundOnlyChecks(footer, held ?? screen.Content.Length > 0),
+            new(footer, ScreenCheck.WithNone, ["Waiting for background agents", "Waiting for background commands"])] :
         [new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)];
 
     public static ReplyRefusal? ComposerRefusal(AgentKind agent, Composer box, bool strictClaude = false) =>
