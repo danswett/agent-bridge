@@ -159,7 +159,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var caps = r.Caps;
         // Sanitizing invalid caps or an unknown reason must never manufacture legacy registration proof.
         if (caps is { } c && (c.Hourly is <= 0 or > 1000 || c.Daily is <= 0 or > 5000 || c.Live is <= 0 or > 100)) { return null; }
-        if (r.Registered && caps is null && r.Reason != "policy") { return null; }
+        // Only a granted receipt needs the legacy marker; a grantless Started receipt never carries caps or a reason.
+        if (r.Registered && input.Grant != Guid.Empty && caps is null && r.Reason != "policy") { return null; }
         var usage = r.Usage is { } u && u.Hourly >= 0 && u.Daily >= 0 && u.Live >= 0 ? u : null;
         // A reason outside the fixed refusal codes is never shown: any unknown one becomes the one generic code, "policy".
         var code = r.Reason is null ? null : FleetLaunchCommands.Reasons.Contains(r.Reason, StringComparer.Ordinal) ? r.Reason : "policy";

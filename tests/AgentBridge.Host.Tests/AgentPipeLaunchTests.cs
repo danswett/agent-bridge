@@ -1859,6 +1859,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("mixed-case", 0)]
     [InlineData("zero-usage", 0)]
     [InlineData("legacy-replay", 0)]
+    [InlineData("grantless", 0)]
     [InlineData("no-caps", 7)]
     [InlineData("bad-hourly-cap", 7)]
     [InlineData("bad-daily-cap", 7)]
@@ -1887,6 +1888,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
                 Permissions = null, Usage = null, Caps = null, Reason = "scope" }; }
             if (shape is "legacy-replay" or "no-caps") { peer = peer with { Caps = null, Reason = shape == "legacy-replay" ? "policy" : null }; }
             if (shape == "unknown-legacy-reason") { peer = peer with { Caps = null, Reason = "private peer text" }; }
+            if (shape == "grantless") { peer = peer with { Generation = 0, Usage = null, Caps = null, Reason = null }; }
             if (shape.StartsWith("bad-", StringComparison.Ordinal)) { peer = peer with { Reason = "policy" }; }
             var raw = JsonNode.Parse(JsonSerializer.Serialize(peer, ProtocolJson.Options))!.AsObject();
             if (shape == "bad-hourly-cap") { raw["caps"]!["hourly"] = 0; }
@@ -1916,7 +1918,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             }
             return Task.FromResult(JsonSerializer.SerializeToElement(raw));
         });
-        var input = SenderInput(s.Grant);
+        var input = shape == "grantless" ? SenderInput(s.Grant) with { Grant = Guid.Empty } : SenderInput(s.Grant);
         using var output = new StringWriter();
         using var error = new StringWriter();
         var submissions = 0;
@@ -1945,7 +1947,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(1, submissions);
         Assert.Equal(1, s.Link.Calls);
         Assert.Equal(0, launcher.Launches);
-        if (expected == 0 && shape != "legacy-replay") { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
+        if (expected == 0 && shape is not ("legacy-replay" or "grantless")) { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
         else { Assert.False(result.TryGetProperty("remaining", out _)); }
     }
 
