@@ -2,7 +2,6 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-
 const reasons = new Set(('disposable-azure-vm-required invalid-download-manifest files-remain installer-redirect ' +
   'installer-download installer-size installer-integrity command-failed command-output-limit tasks-remain registry-remains-or-unreadable ' +
   'windows-and-lab-account-required azure-metadata existing-product-process existing-agent manifest-unavailable ' +
