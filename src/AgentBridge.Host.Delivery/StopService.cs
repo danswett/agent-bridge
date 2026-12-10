@@ -62,7 +62,7 @@ public sealed class StopOptions
     // How long a first press waits for the second. agent-ha-bridge: StopConfirmSeconds.
     public TimeSpan ConfirmWindow { get; init; } = TimeSpan.FromSeconds(Stops.ConfirmSeconds);
 
-    // The total graceful budget, including waiting to type and injecting /exit.
+    // Separate bounds for waiting to type and, after acquisition, graceful injection/exit.
     // agent-ha-bridge: Stop-BridgeCopilotSession's GraceSeconds.
     public TimeSpan Grace { get; init; } = TimeSpan.FromSeconds(12);
 
@@ -299,17 +299,21 @@ public sealed class StopService : ISessionStopper
         Task? pendingWorker = null;
         // Whether the handle outlives this stop, until every failed worker is proven gone.
         var hold = false;
-        var began = options.Time.GetTimestamp();
-        using var deadline = new CancellationTokenSource(options.Grace, options.Time);
+        using var typingWait = new CancellationTokenSource(options.Grace, options.Time);
         try
         {
             var typed = false;
             var ownsTyping = false;
-            try { await gate.WaitToTypeAsync(deadline.Token); ownsTyping = true; }
-            catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-            { log($"end of {Short(session.Id)} exhausted its typing budget; continuing without typing"); }
+            try { await gate.WaitToTypeAsync(typingWait.Token); ownsTyping = true; }
+            catch (OperationCanceledException) when (typingWait.IsCancellationRequested)
+            {
+                log($"end of {Short(session.Id)} exhausted its typing queue budget; not terminating");
+                return !personConfirmation && CheckAgent() is { } changed ? changed : Failed("the typing slot stayed busy; the session was not ended");
+            }
             catch (InvalidOperationException e)
             { log($"end of {Short(session.Id)} cannot type; continuing to termination: {e.Message}"); }
+            var began = options.Time.GetTimestamp();
+            using var deadline = new CancellationTokenSource(options.Grace, options.Time);
             try
             {
                 if (probe.Active() is { } active) { return Refused(active); }

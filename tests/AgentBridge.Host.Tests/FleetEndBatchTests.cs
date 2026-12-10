@@ -195,6 +195,24 @@ public sealed class FleetEndBatchTests : IDisposable
     }
 
     [Fact]
+    public async Task A_failed_commit_releases_pending_lease_waiters_without_dispatching_them()
+    {
+        var request = Request() with { Sessions = ids[..2] };
+        var held = await FleetEndGates.SessionAsync(Folder, ids[1]);
+        var failed = new AgentAuditLog(Folder) { OpenAppendStream = (path, options) =>
+            calls.Count > 0 ? throw new IOException("fixture result write") : new(path, options) };
+        var batch = Open(audit: failed).HandleAsync(caller, request);
+        try
+        {
+            var result = await batch.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.All(result.Results, row => Assert.Equal("unproved", row.Outcome));
+            Assert.Single(calls);
+        }
+        finally { held.Dispose(); await batch.WaitAsync(TimeSpan.FromSeconds(10)); }
+        using var reacquired = await FleetEndGates.SessionAsync(Folder, ids[1]).WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Fact]
     public async Task A_failed_intent_or_incomplete_journal_dispatches_nothing()
     {
         var request = Request();

@@ -58,18 +58,23 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 // Bind every target before any stop; missing results on replay are uncertainty, never permission to dispatch again.
                 if (!audit.Append(Entry(input.Request.ToString(), "reserved", digest))) { return Refused("audit-unavailable"); }
             }
-            var recording = 1;
+            using var recording = new CancellationTokenSource();
             var results = await Task.WhenAll(input.Sessions.Select(session => Task.Run(() => EndAsync(session))));
             return new(input.Request, results);
 
             async Task<FleetEndBatchResult> EndAsync(string session)
             {
+                try { return await DispatchAsync(session); }
+                catch (OperationCanceledException) when (recording.IsCancellationRequested) { return Missing(session); }
+            }
+            async Task<FleetEndBatchResult> DispatchAsync(string session)
+            {
                 var child = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{Op}/1|{input.Request}|{session}"))[..16]);
                 // Conflicting waiters must not occupy execution slots needed by independent targets.
-                using var requestLease = await FleetEndGates.RequestAsync(folder, child);
-                using var sessionLease = await FleetEndGates.SessionAsync(folder, session);
-                using var slot = await FleetEndGates.EnterAsync(folder, "end-batch-dispatch", permits: 8);
-                if (Volatile.Read(ref recording) == 0) { return Missing(session); }
+                using var requestLease = await FleetEndGates.RequestAsync(folder, child, recording.Token);
+                using var sessionLease = await FleetEndGates.SessionAsync(folder, session, recording.Token);
+                using var slot = await FleetEndGates.EnterAsync(folder, "end-batch-dispatch", permits: 8, recording.Token);
+                if (recording.IsCancellationRequested) { return Missing(session); }
                 FleetStopReceipt receipt;
                 try { receipt = await stop(caller, new(1, child, input.Grant, session, input.Target)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -91,12 +96,12 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                     using var commit = await FleetEndGates.EnterAsync(folder, "end-batch-binding");
                     using var bindingLock = AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch"));
                     if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? "")))
-                    { Interlocked.Exchange(ref recording, 0); return Missing(session); }
+                    { recording.Cancel(); return Missing(session); }
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
                     audit.Say("fleet end batch session outcome unproved: result commit unavailable");
-                    Interlocked.Exchange(ref recording, 0);
+                    recording.Cancel();
                     return Missing(session);
                 }
                 return result;

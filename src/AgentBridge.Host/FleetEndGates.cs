@@ -11,10 +11,12 @@ internal static class FleetEndGates
     static readonly Dictionary<string, Entry> entries = new(OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
-    internal static Task<IDisposable> RequestAsync(string folder, Guid request) => EnterAsync(folder, $"end-request-{request:D}");
-    internal static Task<IDisposable> SessionAsync(string folder, string session) => EnterAsync(folder, $"end-session-{session.Replace("-", "")[..16]}");
+    internal static Task<IDisposable> RequestAsync(string folder, Guid request, CancellationToken cancellationToken = default) =>
+        EnterAsync(folder, $"end-request-{request:D}", cancellationToken: cancellationToken);
+    internal static Task<IDisposable> SessionAsync(string folder, string session, CancellationToken cancellationToken = default) =>
+        EnterAsync(folder, $"end-session-{session.Replace("-", "")[..16]}", cancellationToken: cancellationToken);
 
-    internal static async Task<IDisposable> EnterAsync(string folder, string domain, int permits = 1)
+    internal static async Task<IDisposable> EnterAsync(string folder, string domain, int permits = 1, CancellationToken cancellationToken = default)
     {
         var key = Path.Combine(Path.GetFullPath(folder), domain);
         Entry entry;
@@ -23,19 +25,21 @@ internal static class FleetEndGates
             if (!entries.TryGetValue(key, out entry!)) { entries.Add(key, entry = new(permits)); }
             entry.Users++;
         }
-        await entry.Semaphore.WaitAsync().ConfigureAwait(false);
+        try { await entry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false); }
+        catch { new Lease(key, entry).Dispose(acquired: false); throw; }
         return new Lease(key, entry);
     }
 
     sealed class Lease(string key, Entry entry) : IDisposable
     {
         int disposed;
-        public void Dispose()
+        public void Dispose() => Dispose(acquired: true);
+        internal void Dispose(bool acquired)
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
             lock (entries)
             {
-                entry.Semaphore.Release();
+                if (acquired) { entry.Semaphore.Release(); }
                 if (--entry.Users == 0)
                 {
                     entries.Remove(key);

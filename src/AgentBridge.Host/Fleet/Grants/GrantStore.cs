@@ -106,11 +106,6 @@ public sealed class GrantStore
     internal GrantStoreResult Transaction(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew = true, bool readOnly = false, Guid? firstGrant = null)
     {
         using var transaction = FleetEndGates.EnterAsync(folder, "grant-transaction").GetAwaiter().GetResult();
-        return TransactionCore(change, allowNew, readOnly, firstGrant);
-    }
-
-    GrantStoreResult TransactionCore(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew, bool readOnly, Guid? firstGrant)
-    {
         GrantStoreResult Failed(GrantStoreProblem problem, string? diagnostic)
         {
             failure = problem; failureDiagnostic = diagnostic;
@@ -124,8 +119,6 @@ public sealed class GrantStore
             if (!readOnly) { PrivateFolder.Ensure(folder); }
             Step("grant-lock");
             using var held = AgentAuditLog.Lock(path, read: readOnly);
-            Step("audit-lock");
-            using var auditHeld = readOnly ? AgentAuditLog.Lock(Path.Combine(folder, "audit"), read: true) : null;
             if (failure != GrantStoreProblem.None) { return new(failure) { Diagnostic = failureDiagnostic }; }
             State state;
             Step("audit-rotation-resume");
@@ -155,7 +148,7 @@ public sealed class GrantStore
             var entry = new AgentAuditEntry("local", intent.Operation.ToString(), "person:local", [], intent.Action,
                 intent.Grant.ToString(), "reserved", Gate: metadata) { Grant = intent.Grant.ToString() };
             Step("audit-intent");
-            if (!audit.Append(entry)) { return Failed(GrantStoreProblem.WriteFailed, $"{step}: AppendFailed"); }
+            if (!audit.Append(entry, retryableLock: true)) { return Failed(GrantStoreProblem.WriteFailed, $"{step}: AppendFailed"); }
             Step("grant-write");
             try { write(path, [.. Mac(body), .. body]); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or System.Security.SecurityException)
@@ -168,7 +161,7 @@ public sealed class GrantStore
         catch (Exception e) when (readOnly && step == "grant-lock" && e is FileNotFoundException or DirectoryNotFoundException)
         { return new(GrantStoreProblem.Missing) { Diagnostic = $"{step}: {e.GetType().Name}" }; }
         // A verified lock collision precedes all reads/effects and can be retried; integrity faults still latch.
-        catch (IOException e) when ((step is "grant-lock" or "audit-lock")
+        catch (IOException e) when ((step is "grant-lock" or "audit-lock" or "audit-intent")
             && (OperatingSystem.IsWindows() ? (e.HResult & 0xffff) is 32 or 33 : e.HResult is 11 or 35))
         { return new(GrantStoreProblem.Unreadable) { Diagnostic = $"{step}: LockContention" }; }
         catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired) { return new(e.Problem) { Diagnostic = e.Diagnostic }; }
@@ -181,10 +174,6 @@ public sealed class GrantStore
 
     State Load(bool allowNew, bool readOnly, Action<string> step)
     {
-        // Keep projection and verification on one snapshot; release before any rotation or append.
-        step("audit-lock");
-        using var auditHeld = readOnly ? null : AgentAuditLog.Lock(
-            PrivateFolder.Ensure(Path.Combine(folder, "audit"), "the agent audit folder", "agent actions are not recorded"), read: true);
         byte[]? body = null;
         State state;
         try
@@ -212,6 +201,10 @@ public sealed class GrantStore
             { throw new StoreFault(GrantStoreProblem.Malformed); }
         }
         catch (FileNotFoundException) { state = new(1, 0, [], [], []); }
+        // Grant-file authentication needs only the grant lock, not the shared audit lock.
+        step("audit-lock");
+        using var auditHeld = AgentAuditLog.Lock(readOnly ? Path.Combine(folder, "audit") :
+            PrivateFolder.Ensure(Path.Combine(folder, "audit"), "the agent audit folder", "agent actions are not recorded"), read: true);
         long retained = 0;
         var adopted = false;
         string? rotation = null;

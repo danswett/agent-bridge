@@ -80,6 +80,34 @@ public sealed class GrantStoreTests : IDisposable
         Assert.True(store.TryGetUsable(grant.Id).Usable);
     }
 
+    [Fact]
+    public void An_audit_intent_lock_timeout_is_retryable_without_changing_grants_or_history()
+    {
+        var grant = Issued();
+        var store = Open();
+        FileStream? held = null;
+        try
+        {
+            var result = store.Transaction(state =>
+            {
+                held = AgentAuditLog.Lock(Path.Combine(Folder, "audit"));
+                return (GrantStore.Next(state, grant.Id, "grant.update"), new(GrantStoreProblem.None));
+            });
+            Assert.Equal(GrantStoreProblem.Unreadable, result.Problem);
+        }
+        finally { held?.Dispose(); }
+        Assert.True(store.TryGetUsable(grant.Id).Usable);
+    }
+
+    [Fact]
+    public void Grant_authentication_precedes_waiting_for_the_audit_snapshot()
+    {
+        var grant = Issued();
+        var bytes = File.ReadAllBytes(PathName); bytes[^1] ^= 1; File.WriteAllBytes(PathName, bytes);
+        using var held = AgentAuditLog.Lock(Path.Combine(Folder, "audit"));
+        Assert.Equal(GrantStoreProblem.BadMac, Open().TryGetUsable(grant.Id).Problem);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

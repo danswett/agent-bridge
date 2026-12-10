@@ -25,8 +25,12 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         await CheckDeadlineAsync(false, faultedProof);
 
     [Fact]
-    public async Task A_stop_waiting_for_another_delivery_forces_termination_without_typing() =>
+    public async Task A_stop_waiting_for_another_delivery_times_out_without_termination() =>
         await CheckDeadlineAsync(false, typingBusy: true);
+
+    [Fact]
+    public async Task A_queued_stop_gets_a_full_grace_period_after_acquiring_the_typing_slot() =>
+        await CheckDeadlineAsync(false, queued: true);
 
     [Theory]
     [InlineData(false)]
@@ -47,7 +51,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         await CheckDeadlineAsync(false, departureBlocked: true, committed: true);
 
     async Task CheckDeadlineAsync(bool agentError, bool? faultedProof = null, bool typingBusy = false, string? otherWorker = null,
-        bool unknownException = false, bool departureBlocked = false, bool committed = false)
+        bool unknownException = false, bool departureBlocked = false, bool committed = false, bool queued = false)
     {
         using var f = new Fixture();
         var events = f.CopilotSession(Id, Pid);
@@ -71,8 +75,10 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         if (faultedProof is not null) { injector.WorkerExited = proof.Task; }
         if (faultedProof == true) { proof.SetException(new IOException("fixture cannot observe worker exit")); }
         var control = new Control(f);
-        var gate = new DeliveryGate();
-        if (typingBusy) { await gate.WaitToTypeAsync(); }
+        var gate = new DeliveryGate { TypingQueued = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var ownsSlot = typingBusy || queued;
+        if (ownsSlot) { await gate.WaitToTypeAsync(); }
+        if (queued) { injector.Exit = () => { control.Exited = true; f.Processes.Exit(AgentKind.Copilot, Pid); }; }
         if (otherWorker is not null) { gate.MarkWorkerUncertain(otherWorker == "tracked" ? other.Task : null); }
         using var exclusion = departureBlocked ? gate.TryExclude(TimeSpan.FromSeconds(30), out _) : null;
         if (departureBlocked) { Assert.NotNull(exclusion); }
@@ -94,8 +100,19 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         var stopping = stopper.StopAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") });
         try
         {
+            if (queued)
+            {
+                await gate.TypingQueued.Task.WaitAsync(Bound);
+                clock.Advance(TimeSpan.FromMilliseconds(15));
+                gate.DoneTyping(); ownsSlot = false;
+            }
             if (!typingBusy && !departureBlocked) { await injector.Entered.Task.WaitAsync(Bound); }
-            if (!committed)
+            if (queued)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(10));
+                injector.Release.TrySetResult();
+            }
+            else if (!committed)
             {
                 await clock.Armed.Task.WaitAsync(Bound);
                 clock.Advance(TimeSpan.FromMilliseconds(20));
@@ -109,12 +126,20 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                 Assert.False(injector.Entered.Task.IsCompleted);
                 return;
             }
-            if (faultedProof is not null || unknownException || otherWorker is not null)
+            if (queued)
+            {
+                Assert.Equal(StopOutcome.Ended, result.Outcome);
+                Assert.NotEqual(true, result.Forced);
+                Assert.Equal(0, control.Terminations);
+                Assert.Null(source.Get(Id));
+                return;
+            }
+            if (typingBusy || faultedProof is not null || unknownException || otherWorker is not null)
             {
                 // Unknown worker proof never permits a kill or an ended result (#2910).
                 Assert.Equal(StopOutcome.Failed, result.Outcome);
                 Assert.Equal(0, control.Terminations);
-                Assert.Equal(1, control.Handles);
+                Assert.Equal(otherWorker is not null || !typingBusy ? 1 : 0, control.Handles);
                 Assert.NotNull(source.Get(Id));
                 if (otherWorker == "tracked")
                 {
@@ -122,7 +147,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                     while (Volatile.Read(ref control.Handles) != 0) { Assert.True(await control.Disposals.WaitAsync(Bound)); }
                     return;
                 }
-                if (otherWorker is not null) { return; }
+                if (typingBusy || otherWorker is not null) { return; }
                 using var wait = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => gate.WaitToTypeAsync(wait.Token));
                 if (faultedProof == false)
@@ -165,7 +190,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
             injector.Release.TrySetResult();
             proof.TrySetResult();
             other.TrySetResult();
-            if (typingBusy) { gate.DoneTyping(); }
+            if (ownsSlot) { gate.DoneTyping(); }
             await stopping.WaitAsync(Bound);
         }
     }
@@ -193,6 +218,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task WorkerExited { get; set; } = Task.CompletedTask;
         public bool UnknownException { get; init; }
+        public Action? Exit { get; set; }
 
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
@@ -203,7 +229,8 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                 if (UnknownException) { throw new IOException("fixture cannot identify its worker"); }
                 throw new InjectorWorkerException(e, WorkerExited);
             }
-            return new InjectionResult(InjectionStatus.NothingTyped, "fixture released without typing");
+            Exit?.Invoke();
+            return new InjectionResult(Exit is null ? InjectionStatus.NothingTyped : InjectionStatus.Typed, "fixture released");
         }
     }
 
@@ -212,6 +239,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         public int Terminations;
         public int Handles;
         public int Opened;
+        public bool Exited;
         public SemaphoreSlim Disposals { get; } = new(0);
 
         public HeldOpen Open(int processId, DateTimeOffset startedAt)
@@ -226,7 +254,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         sealed class Held(Control owner, Fixture fixture) : IHeldProcess
         {
             public int Id => Pid;
-            public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(owner.Terminations > 0);
+            public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(owner.Exited || owner.Terminations > 0);
 
             public string? Terminate()
             {
