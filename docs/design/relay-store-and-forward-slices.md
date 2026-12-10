@@ -220,6 +220,30 @@ to publish over a record the current roster cannot verify, so a hostSign rotatio
 needs that record replaced. `RosterFields.cs`, the production roster adapter and the
 caller are unchanged.
 
+**X2b status ([5662](https://github.com/danswett/agent-bridge/issues/5662)):** issue
+5662 scopes X2b as the agent send path handing a message to the relay sender under a
+stable id, narrower than the X2b row above. An inert `RelayMessageSender` has landed,
+along with an optional `AgentLiteSender.Relay` route. When set, the route takes a
+session caller's normal-priority send to another machine, provided it has no reason,
+topic or sentAt and the host is signed in. It does not read presence or sign. Script
+callers, same-machine sends and other sends keep the lite path. The caller's request
+id, or a new one, becomes the binding request. `RelayMessageOutbox` holds one sealed
+capsule under that id before an `IRelayMessagePut` gets it, so a retry after a restart
+puts the same id and ciphertext without resolving a key. Reuse of an id with another
+binding or text, an oversize or invalid binding, an unresolvable key and an unwritable
+outbox are local refusals that send nothing. As on the lite path, messaging turned off
+or a lapsed caller after custody is taken puts nothing, and messaging turned off during
+or before the answer to the put is unconfirmed. A timeout, lost channel or answer for
+another request is unconfirmed, with no fallback to the lite channel. Queued and
+at-host answers are queued, at-session is delivered, and failed or refused answers
+are refused with the relay's reason. Still open:
+- the plaintext and sender evidence (O1)
+- target-instance pinning
+- X2 composition onto `RelayMessageConnection`
+- pending resume after reconnect
+- outbox retirement
+- the S9/S10/X1 dependencies and the custody owners listed in the row
+
 ## OPEN decisions and completion gates
 
 **O1 - Proof and eligibility:** lead must bind durable authenticated ordinary-message
