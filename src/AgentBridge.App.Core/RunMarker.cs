@@ -8,6 +8,7 @@ public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeO
     string? Crash = null, HangRecord? Hang = null)
 {
     public int? CrashHResult { get; init; }
+    public bool ShutdownCompleted { get; init; }
 }
 
 // Local evidence only. Callers supply diagnostics, never conversation/transcript text.
@@ -116,7 +117,7 @@ public sealed class RunMarker : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             completed = false;
             // Exception messages can contain transcript text; only type and frames belong here.
-            current = current with { Crash = DescribeCrash(error), CrashHResult = error?.HResult };
+            current = current with { Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false };
             Save();
         }
     }
@@ -145,8 +146,13 @@ public sealed class RunMarker : IDisposable
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (completed || current.Crash is not null) { return; }
-            File.Delete(path);
+            if (completed) { return; }
+            if (current.Crash is null) { File.Delete(path); }
+            else
+            {
+                current = current with { ShutdownCompleted = true };
+                Save();
+            }
             completed = true;
         }
     }
