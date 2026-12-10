@@ -117,6 +117,10 @@ retention and per-session capacity limits apply, covering the clients' retry hor
 The host-local state follows the placement and departure rules above. Answers keep
 their separate `AttemptLedger`; mailbox-filed replies retain their mailbox receipt
 authority and are looked up there first, not retyped through this claim.
+Original attempt results retain cleared-draft escrow even after a later refusal
+or failed completion write; that draft is never persisted. Internal lane requests
+skip person history. Other ingress refuses a known person claim but otherwise
+keeps its existing behavior when person history is unavailable.
 
 ## Durable claim contract
 

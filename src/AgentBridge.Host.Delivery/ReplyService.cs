@@ -261,7 +261,7 @@ public sealed partial class ReplyService : ISessionReplier
                 if (Mailbox?.Find(request, person, peer ?? "") is { } mailboxReceipt)
                 { return (mailboxReceipt, mailboxReceipt.Outcome != AnswerOutcome.Refused); }
                 store = "durable reply";
-                var receipt = options.History?.Find(request, peer ?? "", person && !ReplyMailboxRouter.Internal(request));
+                var receipt = ReplyMailboxRouter.Internal(request) ? null : options.History?.Find(request, peer ?? "", person);
                 return receipt is null ? null : (receipt, receipt.Outcome == AnswerOutcome.Delivered);
             }
             catch (Exception e)

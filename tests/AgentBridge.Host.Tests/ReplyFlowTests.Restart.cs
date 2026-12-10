@@ -7,9 +7,9 @@ using Xunit;
 
 public sealed partial class ReplyFlowTests
 {
-    ReplyService DurableReplier(P256KeyPair key, TimeProvider? time = null)
+    ReplyService DurableReplier(P256KeyPair key, TimeProvider? time = null, Action<string>? log = null)
     {
-        var ledger = new ReplyClaimLedger(Path.Combine(f.Root, "person-claims"), key, _ => { }, time);
+        var ledger = new ReplyClaimLedger(Path.Combine(f.Root, "person-claims"), key, log ?? (_ => { }), time);
         Assert.True(ledger.Initialize());
         return Replier(time: time, history: new PersonReplyHistory(ledger));
     }
@@ -20,10 +20,15 @@ public sealed partial class ReplyFlowTests
         IntentSource = () => ReplyIntent.Steer,
     };
 
-    void ServePerson(ReplyService replier)
+    void ServePerson(ReplyService replier, TaskCompletionSource<ReplyResult>? completed = null)
     {
         Serve(null, replier);
-        host.Hub.Handler = (c, op, data) => served.HandleAsync(c, op, data, null, null, replyIntent: () => ReplyIntent.Steer);
+        host.Hub.Handler = async (c, op, data) =>
+        {
+            var result = await served.HandleAsync(c, op, data, null, null, replyIntent: () => ReplyIntent.Steer);
+            if (result is ReplyResult reply) { completed?.TrySetResult(reply); }
+            return result;
+        };
     }
 
     [Theory, InlineData(false), InlineData(true)]
@@ -33,8 +38,21 @@ public sealed partial class ReplyFlowTests
         var time = new FakeTimeProvider(Fixture.T0);
         var replier = DurableReplier(key, time);
         var request = PersonReply();
-        ServePerson(replier);
-        Assert.Equal("delivered", (await ReplyAsync(await OpenAsync(), request.Text!, request.Request)).Outcome);
+        var completed = new TaskCompletionSource<ReplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        injector.Gate = release.Task;
+        ServePerson(replier, completed);
+        using var lost = new CancellationTokenSource();
+        var channel = await OpenAsync();
+        var pending = channel.RequestAsync(Ops.SessionReply, new { id = Id, request = request.Request, text = request.Text }, ct: lost.Token);
+        try
+        {
+            await injector.PlansReached(1).WaitAsync(Patience);
+            lost.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        }
+        finally { release.TrySetResult(); }
+        Assert.Equal(AnswerOutcome.Delivered, (await completed.Task.WaitAsync(Patience)).Outcome);
         time.Advance(TimeSpan.FromMinutes(expireMemory ? 16 : 8));
         using var stopped = await gate.PrepareStopAsync(Patience);
         Assert.NotNull(stopped);
@@ -116,6 +134,42 @@ public sealed partial class ReplyFlowTests
         Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier(history: new PersonReplyHistory(ledger)).ReplyAsync(request, "phone")).Outcome);
         Assert.Equal(AnswerOutcome.Delivered, (await DurableReplier(key).ReplyAsync(request, "phone")).Outcome);
         Assert.Single(injector.Plans);
+    }
+
+    [Theory, InlineData(AnswerOutcome.Refused, false), InlineData(AnswerOutcome.Stale, false), InlineData(AnswerOutcome.Delivered, true)]
+    public async Task Person_reply_history_preserves_a_cleared_draft_even_when_delivery_or_completion_fails(AnswerOutcome outcome, bool failWrite)
+    {
+        using var key = P256KeyPair.Generate();
+        var fail = false;
+        var ledger = new ReplyClaimLedger(Path.Combine(f.Root, "person-claims"), key, _ => { }, null,
+            (path, bytes) => { if (fail) { throw new IOException("fixture marker write failure"); } DeviceMacFile.Write(path, bytes, _ => { }); });
+        Assert.True(ledger.Initialize());
+        var original = new ReplyResult(outcome, "fixture stopped after clearing")
+        { Cleared = new("unfinished draft", []), Input = ComposerInput.From("late draft"), Refusal = ReplyRefusal.Occupied };
+        var result = await new PersonReplyHistory(ledger).DeliverAsync(PersonReply(), "phone",
+            () => { fail = failWrite; return Task.FromResult(original); });
+        Assert.Equal(original.Cleared, result.Cleared);
+        Assert.Equal(failWrite ? AnswerOutcome.Unconfirmed : outcome, result.Outcome);
+        if (!failWrite)
+        {
+            Assert.Equal(original.Reason, result.Reason);
+            Assert.Same(original.Input, result.Input);
+            Assert.Equal(original.Refusal, result.Refusal);
+        }
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Person_reply_non_person_delivery_does_not_depend_on_the_person_ledger(bool internalLane)
+    {
+        using var key = P256KeyPair.Generate();
+        var logs = new List<string>();
+        var replier = DurableReplier(key, log: logs.Add);
+        File.Delete(Path.Combine(f.Root, "person-claims", ReplyClaimLedger.FolderName, ReplyClaimLedger.JournalName));
+        var request = PersonReply() with { IntentSource = () => ReplyIntent.Unknown, ClaimGeneration = internalLane ? Guid.NewGuid() : null };
+        Assert.Equal(AnswerOutcome.Delivered, (await replier.ReplyAsync(request, "agent")).Outcome);
+        Assert.Single(injector.Plans);
+        if (internalLane) { Assert.Empty(logs); }
+        else { Assert.Contains(logs, line => line.Contains("ledger unavailable", StringComparison.Ordinal)); }
     }
 
     [Fact]

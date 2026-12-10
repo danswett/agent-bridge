@@ -16,7 +16,7 @@ internal sealed class PersonReplyHistory(ReplyClaimLedger ledger) : IReplyHistor
     public ReplyResult? Find(ReplyRequest request, string peer, bool person)
     {
         var found = ledger.Find(request.Id, RequestId(request), Binding(request, peer), NoAttachments);
-        if (found.State == ReplyClaimState.Missing) { return null; }
+        if (found.State == ReplyClaimState.Missing || !person && found.State == ReplyClaimState.Unavailable) { return null; }
         return person ? Result(found) : new(AnswerOutcome.Refused, "this UUID belongs to a person's reply; it cannot be replayed by another ingress")
         { KeyDisposition = ReplyKeyDisposition.NoKeysSent };
     }
@@ -33,8 +33,8 @@ internal sealed class PersonReplyHistory(ReplyClaimLedger ledger) : IReplyHistor
             ? ledger.Release(request.Id, id, claim.Generation, noKeysSent: true)
             : ledger.Complete(request.Id, id, claim.Generation, result.Outcome == AnswerOutcome.Delivered);
         return completed.State is ReplyClaimState.Delivered or ReplyClaimState.Released
-            || completed.State == ReplyClaimState.Unconfirmed && result.Outcome == AnswerOutcome.Unconfirmed
-            ? result : Result(completed);
+            || completed.State == ReplyClaimState.Unconfirmed && result.Outcome != AnswerOutcome.Delivered
+            ? result : result with { Outcome = AnswerOutcome.Unconfirmed, Reason = Result(completed).Reason };
     }
 
     static ReplyResult Result(ReplyClaimResult claim) => claim.State switch
