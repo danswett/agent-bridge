@@ -31,7 +31,8 @@ public sealed class AgentAnswerLookupAuditTests : IDisposable
 
     Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(AgentAuditLog? audit, CallerKind kind = CallerKind.Agent) =>
         LocalApi.Handler(null!, null!, new FixedCallerGuard(new Caller(kind, "fixture caller")),
-            credentials: credentials, fleet: new FleetList(credentials, roster), audit: audit);
+            credentials: credentials, fleet: new FleetList(credentials, roster)
+            { LookupRetryDelay = (_, _) => Task.CompletedTask }, audit: audit);
 
     [Theory]
     [InlineData(Ops.SessionAnswer)]
@@ -50,7 +51,7 @@ public sealed class AgentAnswerLookupAuditTests : IDisposable
             Assert.Contains("for the person", refusal.Message);
         }
         else if (op == FleetList.FindOp)
-        { Assert.Contains(Target, (await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, op, Body))).Message); }
+        { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, op, Body))).Message); }
         else { Assert.NotNull(await handle(channel, op, Body)); }
         var entry = Assert.Single(Lines());
         Assert.Equal("agent:machine1/sess-1", entry.GetProperty("principal").GetString());
@@ -63,7 +64,7 @@ public sealed class AgentAnswerLookupAuditTests : IDisposable
         Assert.Equal(JsonValueKind.Null, entry.GetProperty("textLength").ValueKind);
         Assert.DoesNotContain("private", entry.GetRawText());
         Assert.DoesNotContain("owner", entry.GetRawText());
-        Assert.Equal(op == Ops.SessionAnswer ? 0 : 1, roster.Reads);
+        Assert.Equal(op switch { Ops.SessionAnswer => 0, FleetList.FindOp => 4, _ => 1 }, roster.Reads);
     }
 
     [Theory]
