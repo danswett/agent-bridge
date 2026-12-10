@@ -44,6 +44,8 @@ public sealed class AgentLiteSender(
     readonly string instance = Codec.Base64Url(RandomNumberGenerator.GetBytes(12));
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
+    internal RelayMessageSender? Relay { get; init; }
+
     internal static bool ValidRequest(string? request) =>
         Guid.TryParseExact(request, "D", out var id) && id != Guid.Empty && id.ToString("D") == request;
 
@@ -69,6 +71,9 @@ public sealed class AgentLiteSender(
         // One account is read here and held through signing and the opened channel, so a sign-in meanwhile sends nothing.
         var account = link.Account;
         if (!Wire.IsDeviceId(input.Machine)) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, BadMachine, "must be an exact device ID; names never route")); }
+        // X2b: a composed relay route takes another machine's plain agent message whether or not the target is present now.
+        if (Relay is { } relay && !script && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
+        { return await relay.SendAsync(account, machine, caller.Session, input, request, () => mode.On, () => credentialLive(caller), ct).ConfigureAwait(false); }
         var ids = input.Machine == link.Self ? [link.Self]
             : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
         if (string.IsNullOrEmpty(account)) { return Out(LiteKind.Undeliverable, OfflineText); }
