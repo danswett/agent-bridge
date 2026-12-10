@@ -3888,7 +3888,7 @@ public partial class MergeRuleTests
         string Scalar(YamlMappingNode node, string key) => node.Children[new YamlScalarNode(key)].ToString();
         var group = Scalar(admission, "group");
         Assert.StartsWith("merge-rule-admit-${{", group, StringComparison.Ordinal);
-        var cancel = Scalar(admission, "cancel-in-progress");
+        var cancel = Scalar(admission, "cancel-in-progress").Replace("${{", "").Replace("}}", "");
         Assert.Equal("merge-rule", Scalar(writer, "group"));
         Assert.Equal("false", Scalar(writer, "cancel-in-progress"));
         Assert.Equal("max", Scalar(writer, "queue"));
@@ -3904,9 +3904,12 @@ public partial class MergeRuleTests
                 : eventName == "workflow_run" && branch == "main" && headRepo == "danswett/agent-bridge" ? "sweep" : null;
             Assert.Equal(!runs ? "run-" + head : sweep ?? head,
                 IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], github));
-            // Admission replaces waiting duplicates, never a writer promoted to recovery.
+            // Scoped admission cancels queued jobs, while the running writer's job guard survives cancellation.
             Assert.IsType<bool>(IfExpression.Value(cancel, github));
-            Assert.False(IfExpression.Evaluate(cancel, github));
+            Assert.Equal(eventName is "pull_request_target" or "status"
+                || eventName == "check_suite" && branch != "main"
+                || eventName == "workflow_run" && (branch != "main" || headRepo != "danswett/agent-bridge"),
+                IfExpression.Evaluate(cancel, github));
             github["vars.FLEET_MERGERULE"] = "off";
             Assert.IsType<bool>(IfExpression.Value(cancel, github));
             Assert.False(IfExpression.Evaluate(cancel, github));
@@ -3958,7 +3961,7 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void Admission_never_cancels_a_scoped_writer_that_may_have_promoted_itself_to_recovery()
+    public void Cancellation_preserves_a_running_scoped_writer_that_may_have_promoted_itself_to_recovery()
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml"))));
@@ -3970,7 +3973,11 @@ public partial class MergeRuleTests
         Assert.Contains("status) [ -n \"$STATUS_SHA\" ] && scope=(--sha \"$STATUS_SHA\")", script, StringComparison.Ordinal);
         Assert.Contains("workflow_run) [ -n \"$RUN_SHA\" ] && { [ \"$RUN_BRANCH\" != main ] || [ \"$RUN_REPOSITORY\" != \"$GITHUB_REPOSITORY\" ]; } && scope=(--sha \"$RUN_SHA\")", script, StringComparison.Ordinal);
         Assert.Contains("check_suite) [ -n \"$SUITE_SHA\" ] && [ \"$SUITE_BRANCH\" != main ] && scope=(--sha \"$SUITE_SHA\")", script, StringComparison.Ordinal);
-        Assert.Equal("false", ((YamlMappingNode)document["concurrency"])["cancel-in-progress"].ToString());
+        var context = new Dictionary<string, string?> { ["github.event_name"] = "pull_request_target", ["cancelled"] = "true" };
+        Assert.True(IfExpression.EvaluateJob(evaluate["if"].ToString(), context));
+        context["github.event_name"] = "status";
+        context["github.event.context"] = "merge-rule";
+        Assert.False(IfExpression.EvaluateJob(evaluate["if"].ToString(), context));
         var writer = (YamlMappingNode)evaluate["concurrency"];
         Assert.Equal("false", writer["cancel-in-progress"].ToString());
         // One post per head, its verdict: nothing marks the head pending before judging, so a cancel mid-run leaves
@@ -3993,7 +4000,7 @@ public partial class MergeRuleTests
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml"))));
         var admission = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["concurrency"];
         var group = admission["group"].ToString();
-        var cancel = admission["cancel-in-progress"].ToString().Trim();
+        var cancel = admission["cancel-in-progress"].ToString().Replace("${{", "").Replace("}}", "");
         Dictionary<string, string?> Run(string eventName, string id) => new(StringComparer.OrdinalIgnoreCase)
         {
             ["github.repository"] = "danswett/agent-bridge", ["github.event_name"] = eventName, ["github.run_id"] = id,
@@ -4016,7 +4023,7 @@ public partial class MergeRuleTests
     }
     [Theory]
     [InlineData("skipped", false, true)]
-    [InlineData("skipped", true, false)]
+    [InlineData("skipped", true, true)]
     [InlineData("failure", false, true)]
     public void An_event_evaluates_when_the_cron_only_backstop_is_skipped(string result, bool cancelled, bool runs)
     {
@@ -4025,7 +4032,7 @@ public partial class MergeRuleTests
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "merge-rule.yml"))));
         var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
         var condition = ((YamlMappingNode)jobs["evaluate"])["if"].ToString();
-        Assert.Contains("!cancelled()", condition);
+        Assert.Contains("always()", condition);
         var context = new Dictionary<string, string?>
         {
             ["github.event_name"] = "pull_request_target",
@@ -4033,7 +4040,65 @@ public partial class MergeRuleTests
             ["cancelled"] = cancelled ? "true" : "false",
         };
         Assert.Equal(runs, IfExpression.EvaluateJob(condition, context));
-        Assert.False(IfExpression.EvaluateJob(condition.Replace("!cancelled() && ", "", StringComparison.Ordinal), context));
+        Assert.False(IfExpression.EvaluateJob(condition.Replace("always() && ", "", StringComparison.Ordinal), context));
+    }
+
+    [Theory]
+    [InlineData("github-actions", "topic", false)]
+    [InlineData("github-actions", "main", false)]
+    [InlineData("github", "topic", true)]
+    [InlineData("other-policy", "topic", true)]
+    [InlineData(null, "topic", true)]
+    [InlineData("other-policy", "main", false)]
+    public void Only_external_off_main_suites_take_a_writer_slot(string? app, string branch, bool runs)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml"))));
+        var document = (YamlMappingNode)stream.Documents[0].RootNode;
+        var job = (YamlMappingNode)((YamlMappingNode)document["jobs"])["evaluate"];
+        var group = ((YamlMappingNode)document["concurrency"])["group"].ToString();
+        var context = new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "check_suite",
+            ["github.event.check_suite.head_branch"] = branch,
+            ["github.event.check_suite.head_sha"] = Head,
+            ["github.event.check_suite.app.slug"] = app,
+            ["github.run_id"] = "skipped-suite",
+        };
+        Assert.Equal(runs, IfExpression.EvaluateJob(job["if"].ToString(), context));
+        Assert.Equal(runs ? Head : "skipped-suite", IfExpression.Value(group[(group.IndexOf("${{", StringComparison.Ordinal) + 3)..^2], context));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void A_running_writer_keeps_its_steps_on_supersession_but_never_posts_after_a_failed_step(bool off, bool failed)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "merge-rule.yml"))));
+        var job = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"])["evaluate"];
+        var context = new Dictionary<string, string?>
+        {
+            ["cancelled"] = "true",
+            ["failure"] = failed ? "true" : "false",
+            ["github.event_name"] = "pull_request_target",
+            ["vars.FLEET_MERGERULE"] = off ? "off" : null,
+            ["steps.evaluator.outputs.cache-hit"] = "true",
+        };
+        foreach (var step in ((YamlSequenceNode)job["steps"]).Cast<YamlMappingNode>())
+        {
+            var name = step.Children.TryGetValue("name", out var value) ? value.ToString() : "";
+            var expected = !failed && (name switch
+            {
+                "Let a burst of events settle" or "Build main's evaluator" => off,
+                "Restore main's built evaluator" => !off,
+                _ => true,
+            });
+            Assert.True(step.Children.ContainsKey("if"), $"Cancellation must not skip {name} via implicit success().");
+            Assert.Equal(expected, IfExpression.Evaluate(step["if"].ToString(), context));
+        }
     }
 
     [Theory]
@@ -4165,11 +4230,11 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return text is string s && s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
                 }
-                if (token == "cancelled")
+                if (token is "always" or "cancelled" or "failure")
                 {
                     Assert.Equal("(", tokens[position++]);
                     Assert.Equal(")", tokens[position++]);
-                    return context.TryGetValue("cancelled", out var cancelled) && cancelled == "true";
+                    return token == "always" || context.TryGetValue(token, out var state) && state == "true";
                 }
                 if (token.StartsWith('\''))
                     return token[1..^1].Replace("''", "'", StringComparison.Ordinal);
