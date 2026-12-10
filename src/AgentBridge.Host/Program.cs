@@ -1148,14 +1148,10 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
             var offered = await launcher.NewLaunchOptionsAsync(ct);
-            var inbound = current.Agents.InboundLocal.Launch;
+            var (agent, workspace) = FleetAutoLaunch.Admits(query, offered, launcher.Available, current.Agents);
             var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled
-                && grantCredentials.FleetGrant.Disk.Refusal() is null
-                && inbound?.Agents.Contains(query.Agent) == true && FleetAutoLaunch.Offers(query, offered, launcher.Available, inbound);
-            var workspace = offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true)
-                && !current.Agents.ExcludedWorkspaces.Contains(query.Workspace)
-                && inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace));
+                && grantCredentials.FleetGrant.Disk.Refusal() is null && agent;
             var device = Wire.DeviceId(identity.Key.Public);
             var report = load.Current;
             return new(device, settings.LoadEnabled && report is not null
@@ -1207,7 +1203,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
     usageMonitor?.Start();
-    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token);
+    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
+        credentials: agentCredentials, profile: profile);
     reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
     reaper.Start();
     await using var rosterSnapshotJob = new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>

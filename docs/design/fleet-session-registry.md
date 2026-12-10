@@ -1,5 +1,11 @@
 # Fleet session registry and name lookup
 
+**Dec 9 design amendment, not activation:** [Durable partitioned session
+log](durable-partitioned-session-log.md) selects #6406's Option A for lifecycle,
+fields and offline recovery behind replicated relays. It supersedes the
+memory-only/republication recovery target below, not current runtime behavior,
+signature requirements or action authority. The relay remains single-replica.
+
 **Pending split implementation:** Registry recovery, incremental reduction and
 authoritative exact-ID lookup changes below are staged from
 [PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
@@ -378,6 +384,13 @@ rebuild the machine index. The ENG290 baseline recorded in
 (1,249 ms maximum) at 5,000 rows × 100 columns, not a p99 measurement.
 The staged publication design touches only the rows that changed:
 
+The implementation is split: [PR 6451](https://github.com/danswett/agent-bridge/pull/6451)
+prepares the row reader and incremental indexes; it does not change `Refresh` to
+use a memo or the previous index. [PR 6467](https://github.com/danswett/agent-bridge/pull/6467)
+owns that integration, attachment resets, deterministic reuse/presence/freshness
+tests and the opt-in benchmark below. Until that integration lands, publication
+still reparses the roster; this preparatory slice claims no performance improvement.
+
 - **Per-row memo.** Refresh keeps the last `FleetMachine` per registry row with its
   frame. A row whose frame bytes and presence fields (name, live, lastSeen) are
   unchanged reuses that machine. Within a changed row, a session whose bytes match
@@ -398,8 +411,9 @@ The staged publication design touches only the rows that changed:
 - **Cached live ids.** `FleetSessionIndex.LiveIds` is computed once per immutable
   session list.
 
-Tests: `RosterReducerTests` (red-first p99 target, row/session reuse, presence and
-freshness) and an index-equivalence test in `FleetFindTests.Indexed`. The timing
+Tests: this preparatory slice includes index equivalence in `FleetFindTests.Indexed`.
+`RosterReducerTests` (red-first p99 target, row/session reuse, presence and
+freshness) and its selector below belong to PR 6467, not PR 6451. The timing
 benchmark is skipped in ordinary local and CI runs. Only on an approved Azure
 performance worker dedicated to this measurement, set the process-only opt-in
 `AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK=1` and select
@@ -751,6 +765,13 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
 | Storage | Machine blob, 30 s writes | Registry is **not** in the machine blob | Memory, with an azure-backend snapshot blob a restarted relay rehydrates as stale rows until each host puts again ([roster.md](../protocol/roster.md#session-registry-each-machines-sessions), #6420) |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
+
+**Proposed durable replacement (#6406):** the [partitioned log](durable-partitioned-session-log.md#5-retention-privacy-and-bounded-failure)
+persists the existing allow-listed relay-visible fields (including bounded names,
+owner/PR/state) beyond the quiet minute, until authenticated end or authorized
+forget/revocation/deletion. This changes data retention, not diagnostic logging or
+permission to include paths/prompts. Cutover requires the documented purge,
+at-rest protection and account-isolation tests; the table above describes current behavior.
 
 ## Per client change
 

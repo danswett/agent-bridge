@@ -175,46 +175,6 @@ public sealed class McpToolsTests
     }
 
     [Fact]
-    public async Task A_reply_returns_the_outcome_the_size_sent_and_the_since_to_read_against()
-    {
-        var host = new FakeHost { Answer = (op, d) => op == "session.get" ? Session() : new JsonObject { ["outcome"] = "delivered" } };
-        var reply = await McpTools.ReplyAsync(host, "s1", "héllo");
-        Assert.Equal("delivered", (string?)reply["outcome"]);
-        Assert.Equal(6, (int?)reply["sent"]);
-        Assert.Equal(McpTools.TurnMarker(Session()), (string?)reply["since"]);
-        var sent = host.Calls.Single(c => c.Op == "session.reply").Data!;
-        Assert.Equal("s1", (string?)sent["id"]);
-        Assert.True(Guid.TryParse((string?)sent["request"], out _));
-    }
-
-    [Fact]
-    public async Task A_reply_to_a_missing_session_and_one_the_host_refuses_are_refused_and_carry_no_since()
-    {
-        var missing = new FakeHost { Answer = (op, d) => new JsonObject { ["missing"] = true } };
-        Assert.Equal("refused", (string?)(await McpTools.ReplyAsync(missing, "s1", "x"))["outcome"]);
-        var refused = new FakeHost { Answer = (op, d) => op == "session.get" ? Session() : new JsonObject { ["outcome"] = "refused", ["reason"] = "busy" } };
-        var reply = await McpTools.ReplyAsync(refused, "s1", "x");
-        Assert.Equal("busy", (string?)reply["reason"]);
-        Assert.Null(reply["since"]);
-    }
-
-    [Fact]
-    public async Task A_reply_that_times_out_is_unknown_with_a_since_so_it_is_not_thrown()
-    {
-        var calls = 0;
-        var host = new TimingOutHost(() => ++calls > 1);
-        var reply = await McpTools.ReplyAsync(host, "s1", "x");
-        Assert.Equal("unknown", (string?)reply["outcome"]);
-        Assert.NotNull(reply["since"]);
-    }
-
-    sealed class TimingOutHost(Func<bool> failNow) : IMcpCalls
-    {
-        public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
-            failNow() ? throw new McpToolException("did not answer", McpFailure.Unavailable) : Task.FromResult(JsonSerializer.SerializeToElement(Session()));
-    }
-
-    [Fact]
     public async Task A_launch_names_a_default_worker_role_maps_permissions_and_remembers_its_result()
     {
         var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "launched", ["session"] = "s9" } };

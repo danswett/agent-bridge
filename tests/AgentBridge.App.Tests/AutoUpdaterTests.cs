@@ -89,6 +89,9 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         public int? GitHubRemaining { get; set; }
         public DateTimeOffset? GitHubQuotaAt { get; set; }
         public string? PendingNotes => Found is null ? null : $"What {Found} changes";
+        public int Probes;
+        public Func<ReleaseProbe?>? Probe;
+        public Task<ReleaseProbe?> ProbeAsync() { Probes++; return Task.FromResult(Probe?.Invoke()); }
         public async Task<string?> CheckAsync()
         {
             Checks++;
@@ -2343,6 +2346,222 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(checks + 1, updater.Checks);
     }
 
+    void StartWithoutHost()
+    {
+        connection = new(_ => throw new InvalidOperationException("no host connection expected"), new LockedDispatcher());
+        manager = new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
+            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")));
+        auto = new(shared ?? new ObservedUpdater(updater, time), connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+    }
+
+    [Theory]
+    [InlineData(false, false, "changed")]
+    [InlineData(true, false, "unchanged")]
+    [InlineData(false, false, "failed")]
+    [InlineData(false, false, "unavailable")]
+    [InlineData(true, false, "failed")]
+    [InlineData(true, false, "unavailable")]
+    [InlineData(false, true, "changed")]
+    public async Task Probes_keep_freshness_and_retry_failed_checks_without_losing_later_lists_or_crossing_sources(bool scheduled, bool moved, string next)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.Found = null;
+        updater.DiscoveredAt = time.GetUtcNow();
+        StartWithoutHost();
+        await auto.TickAsync();
+        var checkedAt = shared.CheckedAt;
+        Assert.Equal((1, 0), (updater.Checks, updater.Probes));
+        time.Advance(AutoUpdater.PollEvery);
+        var asOf = time.GetUtcNow() - TimeSpan.FromSeconds(5);
+        updater.Probe = () => new(false, asOf);
+        await auto.TickAsync();
+        Assert.Equal((1, 1, asOf, checkedAt), (updater.Checks, updater.Probes, auto.State.CheckedAt, shared.CheckedAt));
+        // A check answered from the same kept copy keeps what the probe confirmed.
+        await shared.CheckAsync(false);
+        Assert.Equal((2, asOf, time.GetUtcNow()), (updater.Checks, shared.FoundAsOf, shared.CheckedAt));
+
+        time.Advance(AutoUpdater.PollEvery / 2);
+        await auto.TickAsync();
+        Assert.Equal(1, updater.Probes);
+
+        time.Advance(AutoUpdater.PollEvery);
+        updater.Probe = () => new(true, null);
+        await auto.TickAsync();
+        Assert.Equal((3, 2), (updater.Checks, updater.Probes));
+        time.Advance(AutoUpdater.CheckEvery - (time.GetUtcNow() - Make.T0));
+        updater.Probe = () => new(false, null);
+        await auto.TickAsync();
+        Assert.Equal((4, 2), (updater.Checks, updater.Probes));
+
+        time.Advance(scheduled ? AutoUpdater.CheckEvery : AutoUpdater.PollEvery);
+        updater.Probe = () => new(true, null);
+        updater.Asks = () => { updater.DiscoveredAt = time.GetUtcNow(); return Task.CompletedTask; };
+        updater.CheckFails = new IOException("channel feed unavailable after list adoption");
+        await auto.TickAsync();
+        Assert.Equal((5, scheduled ? 2 : 3), (updater.Checks, updater.Probes));
+        if (moved)
+        {
+            updater.Source = "other-feed";
+            updater.Probe = () => null;
+            updater.CheckFails = Limited(time.GetUtcNow() + TimeSpan.FromHours(1));
+            await auto.TickAsync();
+            time.Advance(AutoUpdater.PollEvery);
+            await auto.TickAsync();
+            Assert.Equal(6, updater.Checks);
+            return;
+        }
+        updater.CheckFails = null;
+        updater.Found = next == "changed" ? "0.2.0" : "0.3.0";
+        updater.Probe = () =>
+        {
+            if (next == "changed") { updater.Found = "0.3.0"; }
+            return next switch { "failed" => throw new IOException("probe unavailable"), "unavailable" => null, _ => new(next == "changed", null) };
+        };
+        time.Advance(AutoUpdater.PollEvery / 2);
+        await auto.TickAsync();
+        Assert.Equal(5, updater.Checks);
+        time.Advance(AutoUpdater.PollEvery / 2);
+        await auto.TickAsync();
+        Assert.Equal((6, scheduled ? 3 : 4, "0.3.0"), (updater.Checks, updater.Probes, auto.Pending));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task A_channel_feed_limit_holds_unchanged_recovery_until_its_deadline_or_a_new_list(bool scheduled, bool changed)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.Found = null;
+        StartWithoutHost();
+        await auto.TickAsync();
+        time.Advance(scheduled ? AutoUpdater.CheckEvery : AutoUpdater.PollEvery);
+        updater.Probe = () => scheduled ? new(true, null) : new(false, null, true);
+        updater.CheckFails = new HttpRequestException("channel feed limited", null, HttpStatusCode.TooManyRequests);
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        var refused = time.GetUtcNow();
+        updater.Probe = () => new(false, time.GetUtcNow(), true);
+        time.Advance(AutoUpdater.PollEvery);
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        updater.CheckFails = null;
+        updater.Found = "0.3.0";
+        time.Advance(AutoUpdater.PollEvery);
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+        updater.Probe = () => new(changed, null);
+        time.Advance(changed ? AutoUpdater.PollEvery : AutoUpdater.CheckEvery * 2 - (time.GetUtcNow() - refused));
+        updater.DiscoveredAt = time.GetUtcNow();
+        await auto.TickAsync();
+        Assert.Equal((3, "0.3.0"), (updater.Checks, auto.Pending));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_relay_change_probed_as_Install_retries_the_known_download_is_still_checked_at_the_next_tick()
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.DownloadFails = new IOException("the connection was reset");
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        Assert.Equal((1, 1), (updater.Checks, updater.Downloads));
+
+        time.Advance(AutoUpdater.PollEvery);
+        updater.DownloadFails = null;
+        updater.Probe = () => new(true, null);
+        await auto.Ask(UpdateAskKind.Install, Press);
+        await auto.TickAsync();
+        Assert.Equal((2, 1), (updater.Downloads, updater.Probes));
+
+        updater.Probe = () => new(false, null);
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_relay_change_is_checked_during_a_hold_but_an_old_copy_does_not_end_the_hold(bool old)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updater.Found = null;
+        await StartAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.CheckEvery);
+        var refused = time.GetUtcNow();
+        updater.CheckFails = Limited(refused + TimeSpan.FromHours(1));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.PollEvery);
+        updater.Probe = () => new(true, null);
+        await auto.TickAsync();
+        Assert.Single(log, line => line.Contains("checks held until", StringComparison.Ordinal));
+        time.Advance(AutoUpdater.PollEvery);
+        updater.CheckFails = null;
+        updater.Found = "0.3.0";
+        updater.DiscoveredAt = old ? refused - TimeSpan.FromMinutes(1) : time.GetUtcNow();
+        updater.Probe = () => new(true, null);
+        await auto.TickAsync();
+        Assert.Equal((4, "0.3.0"), (updater.Checks, auto.Pending));
+        time.Advance(AutoUpdater.PollEvery);
+        updater.Probe = () => new(false, time.GetUtcNow());
+        await auto.TickAsync();
+        Assert.Equal(time.GetUtcNow(), auto.State.CheckedAt);
+        updater.Probe = () => new(false, null);
+        time.Advance(AutoUpdater.CheckEvery);
+        await auto.TickAsync();
+        Assert.Equal(old ? 4 : 5, updater.Checks);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_relay_change_deferred_by_a_Settings_download_is_checked_before_the_feed_hold_ends()
+    {
+        shared = new ObservedUpdater(updater, time);
+        await StartAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.CheckEvery);
+        updater.CheckFails = Limited(time.GetUtcNow() + TimeSpan.FromHours(1));
+        await auto.TickAsync();
+        Assert.Equal(2, updater.Checks);
+
+        time.Advance(AutoUpdater.PollEvery);
+        updater.CheckFails = null;
+        updater.Ready = null;
+        var gate = updater.DownloadGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? download = null;
+        updater.Probe = () =>
+        {
+            download = shared.DownloadAsync(_ => { });
+            return new(true, null);
+        };
+        var tick = auto.TickAsync();
+        try
+        {
+            await Wait.UntilAsync(() => shared.CheckDeferred, "the check deferred by Settings' download", TimeSpan.FromSeconds(5));
+            Assert.Equal(2, updater.Checks);
+        }
+        finally { gate.TrySetResult(); }
+        await tick;
+        Assert.NotNull(download);
+        await download;
+
+        updater.Probe = () => new(false, null);
+        updater.Found = "0.3.0";
+        updater.CheckDropsReady = true;
+        time.Advance(TimeSpan.FromMinutes(1));
+        updater.DiscoveredAt = time.GetUtcNow();
+        await auto.TickAsync();
+
+        Assert.Equal((3, "0.3.0", false), (updater.Checks, auto.Pending, shared.CheckDeferred));
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(3, updater.Checks);
+    }
+
     sealed class Recording(List<Action> posted) : IUiDispatcher
     {
         public void Post(Action action) { lock (posted) { posted.Add(action); } }
@@ -3760,9 +3979,10 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         {
             if (Interlocked.Increment(ref connects) == 2)
             {
-                using var registered = ct.Register(() => cancelled.TrySetResult());
                 hung.TrySetResult();
-                await Task.Delay(Timeout.Infinite, ct);
+                // A cancelled await can unwind and dispose its registration before that callback runs.
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { cancelled.TrySetResult(); throw; }
             }
             return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
         };
