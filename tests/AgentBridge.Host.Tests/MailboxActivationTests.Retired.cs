@@ -6,8 +6,6 @@ using Xunit;
 
 public sealed partial class MailboxActivationTests
 {
-    (bool? Idle, bool? Empty) laneBox = (true, true);
-
     [Theory, InlineData(false), InlineData(true)]
     public async Task Restart_recovers_a_retired_ring_with_no_mail_or_subsequent_source_change(bool discoveryLate)
     {

@@ -73,6 +73,7 @@ public sealed partial class AgentAuditLog
         { log($"agent audit rotation resume refused: {e.GetType().Name}"); return false; } }
     void Resume(string folder, P256KeyPair? key = null)
     {
+        FinishCompaction(folder);
         if (!File.Exists(JournalFile(folder))) { return; }
         var record = JsonSerializer.Deserialize<RotationRecord>(File.ReadAllBytes(JournalFile(folder)), Strict);
         if ((key ?? DeviceKey) is not { } k || Verified(k, record) is not { } r) { throw new IOException("a pending audit rotation cannot be verified"); }
