@@ -133,6 +133,7 @@ public sealed class FoldStore
 public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
 public sealed record UpdateDeliveryRetry(string Release, string Source, int Attempts, DateTimeOffset RetryAt);
+public sealed record UpdateJournal(UpdatePhase Phase, string? From, string? To, string? Request);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
 // the host may do (that is the host's config.json, changed through host.settings).
@@ -186,6 +187,8 @@ public sealed record AppPreferences
     // Delivery-busy is a safe deferral, not an install failure or permission to resume an old press.
     public UpdateDeliveryRetry? UpdateDeliveryRetry { get; init; }
     public UpdateResult? LastUpdate { get; init; }
+    // Phase boundaries only, never live progress, feed locations or authority to replay a press.
+    public UpdateJournal? UpdateInProgress { get; init; }
     // The last observed return on the recorded target, kept independently of later press results.
     public UpdateBack? UpdateReturned { get; init; }
     // The presses from other devices this app has taken on, the latest last: one the host still
@@ -232,6 +235,17 @@ public sealed record AppPreferences
     public void Save(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, Json));
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(JsonSerializer.SerializeToUtf8Bytes(this, Json));
+                stream.Flush(flushToDisk: true);
+            }
+            if (File.Exists(path)) { File.Replace(temp, path, null); }
+            else { File.Move(temp, path); }
+        }
+        finally { File.Delete(temp); }
     }
 }
