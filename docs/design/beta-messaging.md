@@ -103,7 +103,8 @@ argument before PR5 starts.
   substance (messaging same-person sessions on other machines) points at.
   **As built (#5882):** a separate tool, `send_to_agent_session` (`machine`, `session_id`, `text` up to 4096 characters), not a
   `machine` on `reply_to_agent_session`: that tool needs `sessions.reply`, which an agent connection's hello never offers, while
-  `agent.send` needs only the accepted principal. `reply_to_agent_session` is unchanged ([local-pipe.md](../protocol/local-pipe.md#the-mcp-server-mcp)).
+  `agent.send` needs only the accepted principal. `reply_to_agent_session` is retired from the .NET server (#6401), so agents message only through `send_to_agent_session`
+  ([local-pipe.md](../protocol/local-pipe.md#the-mcp-server-mcp)).
 - `list_agent_sessions` takes the opt-in `scope: "fleet"` already proposed in mcp-fleet-mode.md. That is a read surface with its own
   open owner CHANGE items there (the C6 dependencies #1401 and #55, and `machineName` returned only with `include: "content"`); this design
   does not settle them. Rows are the allowlisted `fleet.list` rows; `name` and `machineName` are untrusted text; no `cwd`.
@@ -145,7 +146,7 @@ mailbox acknowledgement still waits for the MCP result to flush.
 |---|---|---|
 | `list_agent_sessions` | `sessions.list` | cwd hidden by default; `scope: "fleet"` is PR5 |
 | `read_agent_session` | `session.get` | |
-| `reply_to_agent_session` | `session.reply` | `machine` argument is PR5 |
+| `reply_to_agent_session` | `session.reply` | retired from the .NET server (#6401); agents use `send_to_agent_session` |
 | `launch_agent_session` | `session.launch` | omitted role sends `default` (README) |
 | `read_launch_result` | `launch.status` | |
 | `get_launch_options` | `launch.options` | |

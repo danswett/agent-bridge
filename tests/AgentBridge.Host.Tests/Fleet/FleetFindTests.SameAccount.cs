@@ -194,6 +194,25 @@ public sealed partial class FleetFindTests
     }
 
     [Fact]
+    public async Task An_unsupported_registry_lookup_keeps_its_deployment_hint_without_retrying()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reader = new RelayFleetRoster();
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection
+        { AccountId = AccountA, RegistrySnapshot = null, RegistryStreamError = "unsupported" });
+        var delays = 0;
+        var op = new FleetList(store, reader, audit: new AgentAuditLog(root))
+        {
+            LogLookup = _ => { },
+            LookupRetryDelay = (_, _) => { delays++; return Task.CompletedTask; },
+        };
+        var message = await Refusal(op, find: true);
+        Assert.Equal(0, delays);
+        Assert.Equal("refused: local fleet registry unavailable: unsupported: relay does not advertise registryStreamV1; "
+            + "deploy a compatible relay before activating host fleet reads", message);
+    }
+
+    [Fact]
     public async Task A_lookup_retry_after_backoff_that_finds_another_account_refuses_naming_both()
     {
         if (!OperatingSystem.IsWindows()) { return; }
