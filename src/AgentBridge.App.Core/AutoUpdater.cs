@@ -71,6 +71,7 @@ namespace AgentBridge.App.Core;
 public sealed class AutoUpdater
 {
     public static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(30);
+    public static readonly TimeSpan PollEvery = TimeSpan.FromSeconds(50);
     // While the host the last update installed has failed (HostWatch), a fix is looked for this
     // often instead: roll forward only, nothing is downgraded (#568).
     public static readonly TimeSpan CheckAfterFailedHost = TimeSpan.FromMinutes(5);
@@ -165,6 +166,8 @@ public sealed class AutoUpdater
     // (HostManager.StopAndApplyAsync), so an update that cannot replace them stops nothing.
     readonly Func<CancellationToken, string?>? preflight;
     DateTimeOffset? checkedAt;
+    DateTimeOffset? polledAt;
+    bool relayChanged;
     // The last check's end, and its failure if it failed, which a press soon after is answered with.
     DateTimeOffset? lastCheckAt;
     string? lastCheckFailed;
@@ -219,6 +222,7 @@ public sealed class AutoUpdater
     DateTimeOffset? heldAt;
     int rateLimited;
     string? lastProbe;
+    string? deliveryHoldLoggedFor;
     // Held by a tick, and by Restart to update from before it reads the release downloaded until
     // it has installed it or given up: neither changes what the other is working with.
     readonly SemaphoreSlim work = new(1, 1);
@@ -312,7 +316,7 @@ public sealed class AutoUpdater
             nowWaiting = usageHoldSince is not null ? UpdateWaitingCode.UsageCheck : quietCode;
             if (installNow is { } terms) { Expire(terms.Until); }
             log("update: resuming an accepted press; the original host identity and conditions will be checked again");
-            save(p with { UpdateCheckAsked = null });
+            Changed();
             return;
         }
         if (p.UpdateInstallAsked is null && p.UpdateCheckAsked is null) { return; }
@@ -325,7 +329,7 @@ public sealed class AutoUpdater
     }
 
     // The presses being carried out, kept in the preferences for Resume.
-    void Keep(string? take = null)
+    void Keep(string? take = null, bool leaving = false)
     {
         string? install, check;
         AcceptedUpdate? kept;
@@ -333,14 +337,29 @@ public sealed class AutoUpdater
         {
             (install, check) = (installRequest, checkRequest);
             kept = accepted is { } a && a.Request == install
-                ? a with { WaitsForQuiet = nowWaitsForQuiet, QuietCode = quietCode, UsageHoldSince = usageHoldSince,
-                    Departing = departing == a.Request } : null;
+                ? a with
+                {
+                    WaitsForQuiet = nowWaitsForQuiet,
+                    QuietCode = quietCode,
+                    UsageHoldSince = usageHoldSince,
+                    Departing = leaving || departing == a.Request
+                } : null;
         }
+        SaveAsks(install, check, kept, take);
+    }
+
+    void SaveAsks(string? install, string? check, AcceptedUpdate? kept, string? take = null)
+    {
         var p = prefs();
         if (take is not null || p.UpdateInstallAsked != install || p.UpdateCheckAsked != check || p.UpdateAccepted != kept)
         {
-            save(p with { UpdateInstallAsked = install, UpdateCheckAsked = check, UpdateAccepted = kept,
-                UpdateTaken = take is null ? p.UpdateTaken : [.. (p.UpdateTaken ?? []).Append(take).TakeLast(TakenKept)] });
+            save(p with
+            {
+                UpdateInstallAsked = install,
+                UpdateCheckAsked = check,
+                UpdateAccepted = kept,
+                UpdateTaken = take is null ? p.UpdateTaken : [.. (p.UpdateTaken ?? []).Append(take).TakeLast(TakenKept)]
+            });
         }
     }
 
@@ -606,19 +625,25 @@ public sealed class AutoUpdater
                 // many presses replace it; anything else starts afresh, and a press replacing one
                 // that waits for a quiet moment is tried at once (its own confirmation is fresh).
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
+                var incoming = host.Status is { } original ? new AcceptedUpdate(request, now, by, original.Account?.AccountId, original.Relay.Url,
+                    original.Profile, original.Folder, original.Machine.Id, manager.Layout.ProfileFolder, UsageHoldSince: hold) : null;
+                SaveAsks(request, checkRequest, incoming, request);
                 installRequest = request;
-                accepted = host.Status is { } original ? new(request, now, by, original.Account?.AccountId, original.Relay.Url,
-                    original.Profile, original.Folder, original.Machine.Id, manager.Layout.ProfileFolder) : null;
+                accepted = incoming;
                 acceptedHostFailure = null;
                 installVetted = null;
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
-            else { checkRequest = request; }
+            else
+            {
+                Keep();
+                SaveAsks(installRequest, request, prefs().UpdateAccepted, request);
+                checkRequest = request;
+            }
         }
         // Dropped expired at the end of its life wherever it is, a download under way included.
         if (now is not null) { Expire(now.Until); }
-        Keep(request);
         log($"update: {(now is not null ? "update now" : kind == UpdateAskKind.Install ? "install" : "check")} asked for");
         checkNow = true;
         Changed();
@@ -632,7 +657,12 @@ public sealed class AutoUpdater
     public const string Expired = "this Update now was not carried out within 15 minutes of the press; press it again";
     public const string UsageCheckHeld = "a Codex usage check on this machine was still running after 11 minutes, and installing would cut it off; press it again";
 
-    void Changed() { Keep(); StateChanged?.Invoke(); }
+    void Changed()
+    {
+        try { Keep(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"update: preferences state or cleanup not saved; it will be retried: {e.Message}"); }
+        StateChanged?.Invoke();
+    }
 
     // Ends a press, the one that was being carried out (a newer one that came meanwhile is left
     // for the next tick): how it went, kept for the devices, and across the restart an update makes.
@@ -1013,11 +1043,15 @@ public sealed class AutoUpdater
             }
             // Or one put off while a download or an install was under way: a newer release is looked for as soon as it ends.
             else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred; }
+            if (!checkDue) { checkDue = await PolledAsync(now); }
             if (checkNow || checkDue)
             {
+                var previous = (At: checkedAt, Copy: updater.DiscoveredAt, Probed: relayChanged && !checkNow);
                 checkNow = false;
                 checkedAt = now;
                 await CheckAsync(now);
+                // A rejected relay refresh answered by the old shared copy must not postpone the backstop.
+                if (previous.Probed && previous.Copy is not null && updater.DiscoveredAt == previous.Copy) { checkedAt = previous.At; }
             }
             // A download that failed is tried again as soon as its hold ends (ObservedUpdater),
             // rather than at the next check, without asking the feed again (#530).
@@ -1179,6 +1213,20 @@ public sealed class AutoUpdater
         }
     }
 
+    // Keep a relay change pending until a full check succeeds, retrying at most every PollEvery.
+    async Task<bool> PolledAsync(DateTimeOffset now)
+    {
+        if (checkedAt is null || polledAt is { } at && now >= at && now - at < PollEvery) { return false; }
+        polledAt = now;
+        try
+        {
+            var probe = await updater.ProbeAsync();
+            relayChanged |= probe?.Changed == true || probe is { } seen && (updater.CheckIncomplete || seen.RetryCheck) && !(checksHeldUntil is { } until && now < until);
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"auto-update: relay probe failed ({e.GetType().Name})"); }
+        return relayChanged;
+    }
+
     async Task CheckAsync(DateTimeOffset now)
     {
         // The presses this check answers; any that come while it runs get a check of their own.
@@ -1193,30 +1241,38 @@ public sealed class AutoUpdater
                 found = retry;
             }
             // A check a moment ago answers: its release, or its failure, unless one from Settings
-            // has succeeded since.
-            else if (lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
+            // has succeeded since, or the relay's list has moved since.
+            else if (!relayChanged && lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at)) { throw new InvalidOperationException(failed); }
                 found = updater.Found;
             }
             else
             {
-                // Held off after the feed's rate limit: asking again only extends it (#800).
-                if (checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
+                // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
+                if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
-                try { found = await updater.CheckAsync(); }
+                var (changed, copy) = (relayChanged, updater.DiscoveredAt);
+                polledAt = now;
+                try
+                {
+                    found = await updater.CheckAsync();
+                    relayChanged = changed && updater.CheckDeferred;
+                }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
                     if (RateLimited(e, out var retryAt))
                     {
+                        relayChanged = false;
                         var held = HoldChecks(now, retryAt, e.Message);
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);
                     }
+                    relayChanged |= updater.Source == from && updater.DiscoveredAt is { } adopted && adopted != copy;
                     (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, e.Message, from);
                     throw;
                 }
-                (rateLimited, checksHeldUntil, checksHeld) = (0, null, null);
+                if (checksHeldUntil is null || updater.CheckedAsOf > heldAt) { (rateLimited, checksHeldUntil, checksHeld) = (0, null, null); }
                 // As of when it was asked: a press after that, a minute on, asks again.
                 (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, null, from);
             }
@@ -1364,6 +1420,7 @@ public sealed class AutoUpdater
         var now = updater.Source;
         if (seenSource == now) { return; }
         seenSource = now;
+        (relayChanged, polledAt) = (false, null);
         (lastCheckAt, lastCheckFailed, checkedAt, Pending) = (null, null, null, null);
         // A rate-limit hold is the old source's answer too (a feed.txt elsewhere has no such
         // limit); rateLimited stays, so a GitHub source that refuses again is held off longer.
@@ -1438,7 +1495,7 @@ public sealed class AutoUpdater
         reattachWait = reattachWait * 2 < ReattachAtMost ? reattachWait * 2 : ReattachAtMost;
         try
         {
-            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10), time);
             if (host.State == LinkState.Connected)
             {
                 SayReattach("status", "the app's link to the host is connected but has no status from it; asked the host for its status again", now);
@@ -1453,6 +1510,11 @@ public sealed class AutoUpdater
                 return;
             }
             SayReattach("absent", $"the host does not answer on its pipe (the app's link to it: {link}); not starting it, as only the person or the app's own start does", now);
+        }
+        catch (OperationCanceledException)
+        {
+            host.Reconnect();
+            SayReattach("cancelled", "re-attaching to the host was cancelled; reconnecting to read the host's session list again", now);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -1475,6 +1537,8 @@ public sealed class AutoUpdater
     // unless a press is being answered, which ends with it.
     string HoldChecks(DateTimeOffset now, DateTimeOffset? retryAt, string failure)
     {
+        // A relay retry that re-reads the same active hold is not a new refusal.
+        if (checksHeldUntil is { } held && now < held && retryAt == held && checksHeld is { } remembered) { return remembered; }
         rateLimited++;
         var backoff = TimeSpan.FromTicks(CheckEvery.Ticks * (1L << Math.Min(rateLimited, 8)));
         var until = retryAt is { } r && r > now && r - now <= CheckHintAtMost ? r
@@ -1507,7 +1571,7 @@ public sealed class AutoUpdater
     void HoldOverIfCheckedSince()
     {
         if (checksHeldUntil is null || heldAt is not { } failed || updater.CheckedAt is not { } ok || ok <= failed
-            || updater.FoundAsOf is not { } fresh || fresh <= failed) { return; }
+            || updater.CheckedAsOf is not { } fresh || fresh <= failed) { return; }
         (checksHeldUntil, checksHeld, heldAt, rateLimited, lastCheckFailed) = (null, null, null, 0, null);
         (lastCheckAt, checkedAt) = (ok, ok);
     }
@@ -1693,9 +1757,9 @@ public sealed class AutoUpdater
         lock (asks)
         {
             if (installRequest != request || installNow != terms) { return; }
+            Keep(leaving: true);
             departing = request;
         }
-        Keep();
         UpdateDepartResult left;
         try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request), timeout: DepartWait); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -1745,6 +1809,7 @@ public sealed class AutoUpdater
 
     // The person, warned what a restart would interrupt, chose not to: nothing to report.
     public const string NotNow = "not now";
+    public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
 
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
@@ -1778,7 +1843,7 @@ public sealed class AutoUpdater
         var departed = answers is { Departed: true } ? request : null;
         var local = answers is null;
         var asked = !local && request is not null;
-        string? confirmed = null;
+        var accepted = false;
         bool open;
         try { open = WindowOpen(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { open = false; }
@@ -1797,7 +1862,7 @@ public sealed class AutoUpdater
                 {
                     if (confirm is null) { return warning; }
                     if (!await confirm(warning)) { return NotNow; }
-                    confirmed = warning;
+                    accepted = true;
                     vetted = await VetAsync(local: true);
                     if (vetted.Why is { } since) { throw new InstallRefusedException(since, vetted.Code); }
                 }
@@ -1872,6 +1937,21 @@ public sealed class AutoUpdater
             else { End(UpdateOutcome.Refused, e.Message, e.Code); }
             HoldOver(); Changed(); return e.Message;
         }
+        // #6493: the host would not stop while a delivery or typing outlasted its fence, and is still
+        // running. Nothing failed and nothing typing is cut: an install going ahead by itself keeps
+        // its press, starts no backoff and goes at a later tick, so no device has to press again.
+        catch (HostRefusedException e) when (!local && departed is null && e.Message == HostStopRequest.DeliveryBusy)
+        {
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            installing = false;
+            lastProbe = DeliveryHold;
+            if (deliveryHoldLoggedFor != to)
+            {
+                log($"auto-update: waiting to install {to}: {DeliveryHold}");
+                deliveryHoldLoggedFor = to;
+            }
+            HoldOver(); Changed(); return NotNow;
+        }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             // Still this version: nothing to announce. Still offered while the updater has it
@@ -1901,7 +1981,10 @@ public sealed class AutoUpdater
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
-            if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException("the sessions changed after confirmation; choose Restart to update again"); }
+            // #6481 (51 seen): a turn, question or session that came or went after the person chose
+            // Restart to update no longer undoes that install attempt.
+            // With no dialog shown (all idle), a session that became busy was never accepted.
+            if (local && !accepted && WaitingOnYou is not null) { throw new InstallRefusedException("a session became busy before the update started; choose Restart to update again"); }
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while validating the install"); }
         }
 

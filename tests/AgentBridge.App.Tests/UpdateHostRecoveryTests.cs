@@ -20,6 +20,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     FakeTimeProvider clock = new(Make.T0);
     AppPreferences prefs = new();
     bool saveFails;
+    Func<AppPreferences, bool>? refuseSave;
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -33,11 +34,15 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         processes.OnStart = () => throw new IOException("unexpected fake host start");
         manager = new(layout, tasks, processes, _ => throw new HostNotRunningException("fake absent host"), "test", "test")
         {
-            Time = clock, Elevated = () => false, OtherProfiles = () => [], PackageHosts = () => [],
+            Time = clock,
+            Elevated = () => false,
+            OtherProfiles = () => [],
+            PackageHosts = () => [],
         };
         connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Add)
         {
-            Subscribes = false, Time = clock,
+            Subscribes = false,
+            Time = clock,
         };
         connection.Start();
         await connection.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10));
@@ -45,8 +50,11 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     }
 
     void Create() => auto = new(package, connection, manager, () => prefs, p =>
-        { if (saveFails && p.UpdateTaken?.Contains(Other) == true) { throw new IOException("fake preferences write failure"); } prefs = p; },
-        log.Add, _ => null, clock, new LockedDispatcher());
+    {
+        if ((saveFails && p.UpdateTaken?.Contains(Other) == true) || refuseSave?.Invoke(p) == true)
+        { throw new IOException("fake preferences write failure"); }
+        prefs = p;
+    }, log.Add, _ => null, clock, new LockedDispatcher());
     Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0,
         new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
     void Retained()
@@ -150,6 +158,89 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Contains(Other, channel.Reports[^1].Taken ?? []);
         Assert.Contains(Other, prefs.UpdateTaken ?? []);
         Assert.NotNull(prefs.UpdateAccepted);
+    }
+
+    [Fact]
+    public async Task A_failed_replacement_preserves_the_prior_acceptance_even_before_redelivery()
+    {
+        channel.FailAt = 1;
+        await Press();
+        var prior = prefs.UpdateAccepted;
+        saveFails = true;
+        await Assert.ThrowsAsync<IOException>(() => auto.Ask(UpdateAskKind.Install, Other, Make.T0));
+        channel.StatusUnavailable = true;
+        await auto.TickAsync();
+        Assert.Equal(Request, auto.State.Request);
+        Assert.Equal(prior, prefs.UpdateAccepted);
+        Assert.DoesNotContain(Other, prefs.UpdateTaken ?? []);
+        Assert.False(package.Applied);
+        saveFails = false;
+        channel.StatusUnavailable = false;
+        await auto.Ask(UpdateAskKind.Install, Other, Make.T0);
+        Assert.Contains(Other, prefs.UpdateTaken ?? []);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resuming_does_not_require_a_cleanup_write_and_retries_failed_cleanup(bool cleanup)
+    {
+        channel.FailAt = 1;
+        await Press();
+        prefs = prefs with { UpdateCheckAsked = cleanup ? Other : null };
+        channel.StatusUnavailable = true;
+        refuseSave = _ => true;
+        Create();
+        Retained();
+        await auto.TickAsync();
+        Retained();
+        Assert.Equal(cleanup ? Other : null, prefs.UpdateCheckAsked);
+        if (cleanup) { Assert.Contains(log, line => line.Contains("cleanup")); }
+        refuseSave = null;
+        await auto.TickAsync();
+        Assert.Null(prefs.UpdateCheckAsked);
+        Retained();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_departure_write_does_not_suppress_expiry_or_send_authority(bool afterWaiting)
+    {
+        var departed = false;
+        if (afterWaiting) { channel.Departure = new(UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown); }
+        channel.OnDeparture = () => departed = true;
+        refuseSave = p => afterWaiting ? departed && p.UpdateAccepted?.Departing == false : p.UpdateAccepted?.Departing == true;
+        await Press();
+        Assert.Equal(afterWaiting ? 1 : 0, channel.Departures);
+        Assert.Equal(afterWaiting, prefs.UpdateAccepted?.Departing);
+        refuseSave = null;
+        clock.Advance(UpdateProtocol.NowLife);
+        await auto.TickAsync();
+        Assert.Null(auto.State.Request);
+        Assert.Equal(ManageReason.Expired, prefs.LastUpdate?.Code);
+        Assert.False(package.Applied);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Saving_preferences_preserves_a_complete_previous_copy_even_if_replacement_fails(bool blocked)
+    {
+        if (blocked && !OperatingSystem.IsWindows()) { return; } // Unix permits replacing an open file.
+        var path = Path.Combine(folder, "atomic.json");
+        var before = new AppPreferences { UpdateTaken = [Request] };
+        before.Save(path);
+        using var original = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.Read | (blocked ? FileShare.None : FileShare.Delete));
+        var after = before with { UpdateInstallAsked = Other, UpdateTaken = [Request, Other] };
+        if (blocked) { Assert.Throws<IOException>(() => after.Save(path)); }
+        else { after.Save(path); }
+        using var reader = new StreamReader(original);
+        Assert.DoesNotContain(Other, reader.ReadToEnd());
+        Assert.Equal(blocked ? null : Other, AppPreferences.Load(path).UpdateInstallAsked);
+        Assert.Equal(blocked ? [Request] : new[] { Request, Other }, AppPreferences.Load(path).UpdateTaken);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
     }
 
     [Theory]
@@ -268,9 +359,11 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public HostStatus Status = FakeHost.StatusOf() with
         {
-            Account = new("test", "test-account"), Relay = new(RelayState.Connected, "https://relay.invalid"),
+            Account = new("test", "test-account"),
+            Relay = new(RelayState.Connected, "https://relay.invalid"),
         };
         public int? FailAt;
+        public bool StatusUnavailable;
         int reads;
         public int Departures;
         public bool LoseDeparture;
@@ -286,7 +379,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         public ChannelReader<ChannelEvent> Events => events.Reader;
         public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
         {
-            if (op == HostOps.Status && ++reads == FailAt) { throw new IOException("fake transient status loss"); }
+            if (op == HostOps.Status && (++reads == FailAt || StatusUnavailable)) { throw new IOException("fake transient status loss"); }
             if (op == HostOps.UpdateReport) { Reports.Add((UpdateReport)data!); }
             object answer = op switch
             {

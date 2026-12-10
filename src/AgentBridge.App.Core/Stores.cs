@@ -232,7 +232,19 @@ public sealed record AppPreferences
 
     public void Save(string path)
     {
+        path = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, Json));
+        var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(file, this, Json);
+                file.Flush(flushToDisk: true);
+            }
+            if (File.Exists(path)) { File.Replace(staging, path, null); }
+            else { File.Move(staging, path); }
+        }
+        finally { File.Delete(staging); }
     }
 }

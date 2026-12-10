@@ -188,7 +188,10 @@ public static class LocalApi
         if (op == DisplayTitles.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
-            if (caller.Kind is not (CallerKind.App or CallerKind.HostCli) || credentials?.IsCredentialed(channel) == true)
+            var credentialed = credentials?.IsCredentialed(channel) == true;
+            // Phase 1 (#6382): with agents.restrictions off, a session holding a live agent credential may set a title too.
+            if (credentialed ? sessions.RestrictionsOff?.Invoke() != true || credentials!.Of(channel) is not { Kind: "session" } live || !credentials.IsLive(live)
+                : caller.Kind is not (CallerKind.App or CallerKind.HostCli))
             { throw Refuse(op, caller, "only the person in the app or host command line may set a display title", log); }
             return await sessions.HandleAsync(channel, op, data);
         }
@@ -404,7 +407,7 @@ public static class LocalApi
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
-                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability } : [],
+                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
