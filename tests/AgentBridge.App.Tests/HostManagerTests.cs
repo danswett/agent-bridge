@@ -456,7 +456,7 @@ public sealed class HostManagerTests : IAsyncLifetime
             if (pipeDown()) { throw new IOException("the old host's pipe is closed"); }
             return LocalClient.ConnectAsync(endpoint?.Invoke() ?? host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
         }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        { Time = clock, Poll = TimeSpan.FromMilliseconds(1), InstallHostImage = _ => manager.Layout.HostExe };
         Hermetic(m);
         return m;
     }

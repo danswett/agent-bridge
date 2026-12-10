@@ -1032,7 +1032,14 @@ controls consume that same contract; this extraction does not disable or remove 
     starts the host again and keeps the release offered, to be tried again only when the person
     presses again. Then the host is stopped over the pipe, and `Update.exe` started with the
     checked copy and `--background --profile <profile>` (above), whose new version
-    starts the host again. **What the person sees** (#1167): with the window open (on screen,
+    starts the host again. The stop has a flushed, atomically replaced, profile-local
+    `host.update.json` transaction bound to the Windows user, installation, profile,
+    machine and signed-in account. A replacement PID/instance is reidentified through the
+    same user-checked profile pipe, with fresh executable/start-time evidence, and held
+    and stopped again before another file scan. An unrelated or unidentifiable host,
+    changed authority or a later Stop refuses apply. The normal next-app host start
+    clears the transaction; it never replays the install or grants an old press authority.
+    **What the person sees** (#1167): with the window open (on screen,
     neither hidden in the tray nor minimised) as the install begins, its content becomes one
     centred state while the host stops and `Update.exe` takes over: an indeterminate progress ring,
     "Updating to version *v*" (a heading, which takes keyboard focus so a screen reader reads it,

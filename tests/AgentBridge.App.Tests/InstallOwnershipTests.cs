@@ -12,6 +12,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
     readonly string app = Path.Combine(Path.GetTempPath(), "ab-install-" + Guid.NewGuid().ToString("N"));
     string machine = "host-id";
     bool replaced;
+    bool wrongImage;
     int applies;
     string Journal => Path.Combine(host.Folder, "test", "host.update.json");
     string Marker => Path.Combine(host.Folder, "test", HostLauncherContract.StopMarker);
@@ -29,12 +30,13 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         return Task.CompletedTask;
     }
 
-    HostManager Manager(Func<IReadOnlyCollection<int>> package) => new(
+    HostManager Manager(Func<IReadOnlyCollection<int>> package, Func<CancellationToken, Task<LocalChannel>>? connect = null) => new(
         new InstallLayout(app, host.Folder, "test"), tasks, processes,
-        ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(100), ct),
+        connect ?? (ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(100), ct)),
         userId: "test-user", userSid: "test-sid")
     {
         PackageHosts = package,
+        InstallHostImage = _ => wrongImage ? Path.Combine(app + "-other", "agent-bridge-host.exe") : new InstallLayout(app, host.Folder, "test").HostExe,
         OtherProfiles = () => [],
         Elevated = () => false,
         Poll = TimeSpan.FromMilliseconds(5),
@@ -82,6 +84,9 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
     [InlineData("account")]
     [InlineData("profile")]
     [InlineData("read-only")]
+    [InlineData("image")]
+    [InlineData("generation")]
+    [InlineData("peer")]
     public async Task A_replacement_with_changed_authority_is_never_stopped_or_installed(string changed)
     {
         var manager = Manager(() =>
@@ -92,17 +97,22 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
                 if (changed == "account") { host.Status = host.Status with { Account = new HostAccount("other", "other-account") }; }
                 if (changed == "profile") { host.Status = host.Status with { Profile = "other-profile" }; }
                 if (changed == "read-only") { host.Status = host.Status with { ReadOnly = "owner hold" }; }
+                wrongImage = changed == "image";
                 Replace(5151);
+                if (changed == "generation") { processes.StartTimes.Remove(5151); }
             }
             return [host.Status.ProcessId];
-        });
+        }, ct => replaced && changed == "peer" ? throw new LocalRefusedException("another user")
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(100), ct));
 
         await Assert.ThrowsAnyAsync<Exception>(() => manager.StopAndApplyAsync(
             () => { }, () => applies++, abandonUsageProbes: true));
 
         Assert.Equal(0, applies);
         Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Started);
         Assert.Empty(processes.Killed);
+        Assert.False(File.Exists(Journal));
     }
 
     [Fact]
@@ -115,6 +125,9 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
 
         Assert.Contains("host-id", recorded.GetRawText(), StringComparison.Ordinal);
         Assert.True(File.Exists(Journal));
+        var begins = 0;
+        await Assert.ThrowsAsync<UpdateUnderWayException>(() => Manager(() => []).StopAndApplyAsync(() => begins++, () => applies++));
+        Assert.Equal(0, begins);
         processes.OnStart = () => host.Start();
         await Manager(() => []).StartAsync();
 
@@ -124,22 +137,53 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         Assert.False(File.Exists(Marker));
     }
 
-    [Fact]
-    public async Task A_later_stop_fences_the_durable_install_before_apply_and_recovery()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_later_stop_fences_the_durable_install_before_apply_and_recovery(bool duringReplacement)
     {
-        var manager = Manager(() => host.Sent(HostOps.Stop).Count == 0 ? [4242] : []);
+        var manager = Manager(() =>
+        {
+            if (duringReplacement && !replaced && host.Sent(HostOps.Stop).Count == 1) { Replace(5151); }
+            return replaced ? [5151] : host.Sent(HostOps.Stop).Count == 0 ? [4242] : [];
+        });
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            if (replaced) { File.WriteAllText(Marker, "a-later-stop"); throw new InvalidOperationException("probe refused"); }
+            return new ProbeHoldResult(false);
+        });
         string? Scan(CancellationToken _)
         {
-            if (host.Sent(HostOps.Stop).Count > 0) { File.WriteAllText(Marker, "a-later-stop"); }
+            if (!duringReplacement && host.Sent(HostOps.Stop).Count > 0) { File.WriteAllText(Marker, "a-later-stop"); }
             return null;
         }
 
         await Assert.ThrowsAnyAsync<Exception>(() => manager.StopAndApplyAsync(
-            () => { }, () => applies++, Scan, abandonUsageProbes: true));
+            () => { }, () => applies++, Scan, abandonUsageProbes: !duringReplacement));
 
         Assert.Equal(0, applies);
         Assert.Empty(processes.Started);
         Assert.Equal("a-later-stop", File.ReadAllText(Marker));
+    }
+
+    [Theory]
+    [InlineData("User")]
+    [InlineData("Installation")]
+    public async Task A_fresh_app_never_recovers_another_accounts_or_installations_transaction(string field)
+    {
+        await Manager(() => host.Sent(HostOps.Stop).Count == 0 ? [4242] : [])
+            .StopAndApplyAsync(() => { }, () => applies++, abandonUsageProbes: true);
+        var journal = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Journal))!;
+        journal[field] = "another-owner";
+        File.WriteAllText(Journal, journal.ToJsonString());
+        processes.OnStart = () => host.Start();
+
+        await Assert.ThrowsAsync<HostBusyException>(() => Manager(() => []).StartAsync());
+
+        Assert.Equal(1, applies);
+        Assert.Empty(processes.Started);
+        Assert.True(File.Exists(Marker));
+        Assert.True(File.Exists(Journal));
     }
 
     public async Task DisposeAsync()
