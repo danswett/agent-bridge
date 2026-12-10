@@ -6,9 +6,9 @@ namespace AgentBridge.Host.Delivery;
 // Host composition supplies the existing mailbox, never a second store or composer.
 public interface IReplyMailboxSubmit
 {
-    // Sender/target/body-bound durable lookup, including collisions, before checking the mode.
-    // Null means unknown; a failed lookup must throw, never return null: the router reports it Unconfirmed, never typed or refused.
-    // Runs for every reply inside the session claim, OFF mode included: keep it cheap and non-blocking.
+    // Authenticated sender/target/body-bound durable lookup, including collisions.
+    // Null means unknown; a failed lookup must throw, never return null: the caller reports it Unconfirmed, never typed or refused.
+    // Runs before new-delivery gates, OFF mode included: cheap, read-only and non-blocking, with no live-session dependency.
     ReplyResult? Find(ReplyRequest request, string peer);
 
     // Deduplicate by UUID, flush payload and journal, then schedule the existing guarded doorbell.
@@ -22,17 +22,16 @@ public sealed class ReplyMailboxRouter(Func<Session, bool> enabled, IReplyMailbo
 {
     internal static bool Internal(ReplyRequest request) => request.HandoffText is not null || request.ClaimGeneration is not null;
 
-    // person: the caller class captured once at admission, never re-read from the live intent.
+    internal ReplyResult? Find(ReplyRequest request, bool person, string peer)
+    {
+        if (mailbox.Find(request, peer) is not { } known) { return null; }
+        return (person && !Internal(request) && request.Attachments is not { Count: > 0 } && request.Clear is null && request.ClearConfirmation is null ? known : new(AnswerOutcome.Refused, "this request UUID was already filed as a person's mailbox reply; it is not typed again")) with { KeyDisposition = ReplyKeyDisposition.NoKeysSent };
+    }
+
+    // person is captured at admission, not re-read from the live intent. Only new work reaches this path.
     internal ReplyResult? Route(ReplyRequest request, bool person, Session session, string peer, ISessionSource source, ITargetGuard guard)
     {
-        // Previously filed mail cannot become typed after a restart, turning the setting off, losing person intent
-        // or an internal retry. Unreadable history may hide a live acceptance, so it stays Unconfirmed: a refusal would free
-        // a resend under a new UUID. Only a person's retry without added attachments or clear sees the filed receipt.
-        var internalRequest = Internal(request);
-        try { if (mailbox.Find(request, peer) is { } known)
-        { return person && !internalRequest && request.Attachments is not { Count: > 0 } && request.Clear is null && request.ClearConfirmation is null ? known : new(AnswerOutcome.Refused, "this request UUID was already filed as a person's mailbox reply; it is not typed again"); } }
-        catch (Exception e) { return new(AnswerOutcome.Unconfirmed, $"mailbox history could not be checked ({e.GetType().Name}); retry the same request UUID, not a new reply"); }
-        if (!person || internalRequest) { return null; }
+        if (!person || Internal(request)) { return null; }
         // Composition evaluates messageDelivery.mailbox and the existing proven-reader/coverage rules.
         if (!enabled(session)) { return null; }
         if (request.Intent != ReplyIntent.Steer) { return new(AnswerOutcome.Stale, "the reply's person authority changed before mailbox acceptance"); }

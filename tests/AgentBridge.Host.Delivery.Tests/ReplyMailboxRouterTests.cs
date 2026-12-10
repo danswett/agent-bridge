@@ -15,9 +15,7 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     readonly Mailbox mailbox = new();
     readonly List<string> logs = [];
     SessionSource source = null!;
-    bool enabled = true;
-    bool failSettings;
-
+    bool enabled = true, failSettings;
     public async Task InitializeAsync()
     {
         var events = fixture.CopilotSession(Target, 100);
@@ -30,16 +28,16 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
 
     public async Task DisposeAsync() { await source.DisposeAsync(); fixture.Dispose(); }
 
-    ReplyService Replier(bool wired = true, AttachmentStore? attachments = null) => new(new DeliveryGate(), source, fixture.Processes, probe, guard, console, new ReplyOptions
+    ReplyService Replier(AttachmentStore? attachments = null, ISessionSource? sessions = null, DeliveryGate? gate = null, bool supported = true) => new(gate ?? new DeliveryGate(), sessions ?? source, fixture.Processes, probe, guard, console, new ReplyOptions
     {
         CopilotHome = fixture.CopilotHome,
-        PlatformSupported = true,
+        PlatformSupported = supported,
         PreRead = false,
         ConfirmTimeout = TimeSpan.FromMilliseconds(100),
         PollInterval = TimeSpan.FromMilliseconds(10),
     }, logs.Add, attachments)
     {
-        Mailbox = wired ? new(_ => failSettings ? throw new IOException("fixture settings unavailable") : enabled, mailbox) : null,
+        Mailbox = new(_ => failSettings ? throw new IOException("fixture settings unavailable") : enabled, mailbox),
     };
 
     static ReplyRequest Request() => new()
@@ -57,73 +55,45 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         var keys = 0;
         var request = Request() with { KeysGoing = () => keys++ };
         var results = await Task.WhenAll(replier.ReplyAsync(request, Peer), replier.ReplyAsync(request, Peer));
-
-        Assert.All(results, result => Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome));
-        Assert.All(results, result => Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition));
+        Assert.All(results, result => Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.KeyDisposition)));
         Assert.All(results, result => Assert.Null(result.Stage));
-        Assert.Equal(1, mailbox.Submissions);
         Assert.Equal((request, Peer, source.ProcessOf(Target)), mailbox.Last);
-        Assert.Equal(0, console.Calls);
-        Assert.Equal(0, keys);
+        Assert.Equal((1, 0, 0), (mailbox.Submissions, console.Calls, keys));
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Off_or_unwired_keeps_the_existing_typed_reply(bool wired)
+    [InlineData(ReplyIntent.Unknown), InlineData(ReplyIntent.Queueable)]
+    [InlineData(ReplyIntent.IdleOnly), InlineData(ReplyIntent.Steer)]
+    public async Task Other_ingress_remains_typed_and_replays_its_original_outcome_without_a_mailbox_lookup(ReplyIntent intent)
     {
-        enabled = false;
-        var result = await Replier(wired).ReplyAsync(Request(), Peer);
+        var replier = Replier();
+        var request = Request() with { IntentSource = () => intent, ClaimGeneration = intent == ReplyIntent.Steer ? Guid.NewGuid() : null };
+        var result = await replier.ReplyAsync(request, Peer);
         Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(1, console.Calls);
-        Assert.Equal(0, mailbox.Submissions);
+        mailbox.FailLookup = true;
+        Assert.Equal(result, await replier.ReplyAsync(request, Peer));
+        Assert.Equal((1, 0, 1), (mailbox.Lookups, mailbox.Submissions, console.Calls));
     }
 
     [Theory]
-    [InlineData(ReplyIntent.Unknown)]
-    [InlineData(ReplyIntent.Queueable)]
-    [InlineData(ReplyIntent.IdleOnly)]
-    public async Task The_person_router_does_not_intercept_other_ingress_intents(ReplyIntent intent)
-    {
-        var result = await Replier().ReplyAsync(Request() with { IntentSource = () => intent }, Peer);
-        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(1, mailbox.Lookups);
-        Assert.Equal(0, mailbox.Submissions);
-        Assert.Equal(1, console.Calls);
-    }
-
-    [Theory]
-    [InlineData(ReplyIntent.Unknown, false)]
-    [InlineData(ReplyIntent.Unknown, true)]
-    [InlineData(ReplyIntent.Queueable, false)]
-    [InlineData(ReplyIntent.IdleOnly, true)]
-    public async Task A_filed_person_reply_retried_without_person_intent_is_refused_not_retyped(ReplyIntent intent, bool off)
+    [InlineData(ReplyIntent.Unknown, false), InlineData(ReplyIntent.Unknown, true)]
+    [InlineData(ReplyIntent.Queueable, false), InlineData(ReplyIntent.IdleOnly, true)]
+    [InlineData(ReplyIntent.Steer, false, "handoff"), InlineData(ReplyIntent.Steer, false, "claim")]
+    public async Task A_filed_person_reply_retried_from_other_ingress_is_refused_not_retyped(ReplyIntent intent, bool off, string? internalRetry = null)
     {
         var request = Request();
         Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
         enabled = !off;
-        var result = await Replier().ReplyAsync(request with { IntentSource = () => intent }, Peer);
+        var result = await Replier().ReplyAsync(request with
+        {
+            IntentSource = () => intent,
+            HandoffText = internalRetry == "handoff" ? () => "handoff" : null,
+            ClaimGeneration = internalRetry == "claim" ? Guid.NewGuid() : null,
+        }, Peer);
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.DoesNotContain("fixture mailbox accepted", result.Reason);
         Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
-        Assert.Equal(1, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_filed_person_reply_retried_as_an_internal_request_is_refused_not_retyped(bool handoff)
-    {
-        var request = Request();
-        Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
-        var retry = handoff ? request with { HandoffText = () => "handoff" } : request with { ClaimGeneration = Guid.NewGuid() };
-        var result = await Replier().ReplyAsync(retry, Peer);
-        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
-        Assert.DoesNotContain("fixture mailbox accepted", result.Reason);
-        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
-        Assert.Equal(1, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
+        Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
     }
 
     [Fact]
@@ -131,18 +101,14 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     {
         var intent = ReplyIntent.Steer;
         var replier = Replier();
-        // Runs in DeliverCoreAsync after admission and just before the router, as a closing channel would.
         replier.LaunchHeld = _ => { intent = ReplyIntent.Unknown; return null; };
         var result = await replier.ReplyAsync(Request() with { IntentSource = () => intent }, Peer);
         Assert.Equal(AnswerOutcome.Stale, result.Outcome);
         Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
-        Assert.Equal(0, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
+        Assert.Equal((0, 0), (mailbox.Submissions, console.Calls));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public async Task Remembered_mail_is_not_typed_or_refused_by_a_new_replier_when_the_mode_is_now_off_or_history_unreadable(bool unreadable)
     {
         var request = Request();
@@ -150,55 +116,82 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         enabled = false; mailbox.FailLookup = unreadable;
         var retry = await Replier().ReplyAsync(request, Peer);
         Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.NoKeysSent), (retry.Outcome, retry.KeyDisposition));
-        Assert.Equal(1, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
+        Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_durable_lookup_collision_never_discloses_or_retypes_the_original(bool body)
+    [InlineData("question", false), InlineData("question", true)]
+    [InlineData("launch", false), InlineData("launch", true)]
+    [InlineData("ended", false), InlineData("ended", true)]
+    [InlineData("busy", false), InlineData("busy", true)]
+    [InlineData("stop", false), InlineData("stop", true)]
+    [InlineData("read-only", false), InlineData("read-only", true)]
+    [InlineData("platform", false), InlineData("platform", true)]
+    public async Task Accepted_receipts_survive_new_delivery_fences_but_unknown_requests_do_not(string fence, bool committed)
     {
         var request = Request();
         await Replier().ReplyAsync(request, Peer);
-        enabled = false;
-        var result = await Replier().ReplyAsync(body ? request with { Text = "different" } : request, body ? Peer : "other-device");
-        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
-        Assert.Equal("fixture collision", result.Reason);
-        Assert.Equal(1, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
+        mailbox.Delivered = committed;
+        var session = source.Get(Target)!;
+        if (fence == "question") { session = session with { Question = new() { Id = "q", Kind = QuestionKind.Approval, Message = "approve?", AskedAt = Fixture.T0 } }; }
+        var gate = new DeliveryGate();
+        if (fence == "busy") { Assert.True(gate.TryClaim(Target, Guid.NewGuid())); }
+        using var stop = fence == "stop" ? await gate.PrepareStopAsync(TimeSpan.FromSeconds(1)) : null;
+        var replier = Replier(sessions: new ProcessSource(fence == "ended" ? null : session, source.ProcessOf(Target)), gate: gate, supported: fence != "platform");
+        if (fence == "launch") { replier.LaunchHeld = _ => "fixture startup question"; }
+        if (fence == "read-only") { probe.Reason = "fixture read-only"; }
+        var receipt = await replier.ReplyAsync(request, Peer);
+        Assert.Equal((committed ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed, ReplyKeyDisposition.NoKeysSent), (receipt.Outcome, receipt.KeyDisposition));
+        Assert.NotEqual(AnswerOutcome.Unconfirmed, (await replier.ReplyAsync(Request(), Peer)).Outcome);
+        Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    [InlineData(false, "files")]
-    [InlineData(false, "clear")]
-    [InlineData(false, "files", true)]
-    [InlineData(true, "clear", true)]
-    public async Task A_cached_mailbox_reply_refuses_changed_text_or_added_content_without_changing_the_original_outcome(bool turnOff, string change = "text", bool restarted = false)
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Cached_mailbox_uncertainty_promotes_only_after_a_committed_read_and_never_resubmits(bool lostAcknowledgement)
+    {
+        mailbox.FailAfterCommit = lostAcknowledgement;
+        var request = Request();
+        var replier = Replier();
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await replier.ReplyAsync(request, Peer)).Outcome);
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await replier.ReplyAsync(request, Peer)).Outcome);
+        mailbox.Delivered = true;
+        enabled = false; replier.LaunchHeld = _ => "fixture startup question";
+        var delivered = await replier.ReplyAsync(request, Peer);
+        Assert.Equal((AnswerOutcome.Delivered, ReplyKeyDisposition.NoKeysSent), (delivered.Outcome, delivered.KeyDisposition));
+        mailbox.FailLookup = true;
+        Assert.Equal(delivered, await replier.ReplyAsync(request, Peer));
+        Assert.Equal(AnswerOutcome.Refused, (await replier.ReplyAsync(request with { Text = "changed" }, Peer)).Outcome);
+        Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    [InlineData(false, "files"), InlineData(false, "clear")]
+    [InlineData(false, "files", true), InlineData(true, "clear", true)]
+    [InlineData(true, "text", true), InlineData(true, "peer", true)]
+    [InlineData(false, "text", true, true), InlineData(false, "peer", true, true)]
+    public async Task A_cached_mailbox_reply_refuses_changed_text_or_added_content_without_changing_the_original_outcome(bool turnOff, string change = "text", bool restarted = false, bool lookupFails = false)
     {
         using var store = new AttachmentStore(new() { StagingRoot = Path.Combine(fixture.Root, "staging") }, sweep: false);
         var replier = Replier(attachments: store);
         var request = Request();
         var original = await replier.ReplyAsync(request, Peer);
         enabled = !turnOff;
-
-        var collision = await (restarted ? Replier(attachments: store) : replier).ReplyAsync(change switch { "files" => request with { Attachments = [new() { Id = Guid.NewGuid().ToString("D") }] }, "clear" => request with { Clear = new() { Body = "b", By = "d", Mac = "m" } }, _ => request with { Text = "different" } }, Peer);
-
-        Assert.Equal(AnswerOutcome.Refused, collision.Outcome);
+        var retry = restarted ? Replier(attachments: store) : replier;
+        mailbox.FailLookup = lookupFails;
+        var collision = await retry.ReplyAsync(change switch { "files" => request with { Attachments = [new() { Id = Guid.NewGuid().ToString("D") }] }, "clear" => request with { Clear = new() { Body = "b", By = "d", Mac = "m" } }, "peer" => request, _ => request with { Text = "different" } }, change == "peer" ? "other-device" : Peer);
+        Assert.Equal(lookupFails ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, collision.Outcome);
         Assert.DoesNotContain("fixture mailbox accepted", collision.Reason);
+        if (restarted && !lookupFails && change is "text" or "peer") { Assert.Equal("fixture collision", collision.Reason); }
+        mailbox.FailLookup = false;
+        if (restarted) { Assert.Equal(original, await retry.ReplyAsync(request, Peer)); }
         Assert.Equal(original, await replier.ReplyAsync(request, Peer));
-        Assert.Equal(restarted ? 2 : 1, mailbox.Lookups);
-        Assert.Equal(1, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
+        Assert.Equal(restarted ? 4 : 2, mailbox.Lookups);
+        Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
     }
 
     [Theory]
-    [InlineData("submit")]
-    [InlineData("commit")]
-    [InlineData("lookup")]
-    [InlineData("settings")]
+    [InlineData("submit"), InlineData("commit")]
+    [InlineData("lookup"), InlineData("settings")]
     public async Task Mailbox_or_settings_failures_never_fall_back_to_body_typing(string failure)
     {
         mailbox.FailSubmit = failure == "submit";
@@ -216,7 +209,7 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         {
             Assert.Contains(failure == "lookup" ? "mailbox history could not be checked" : "mailbox acceptance could not be confirmed", result.Reason);
             Assert.Equal(result, await replier.ReplyAsync(request, Peer));
-            Assert.Equal(AnswerOutcome.Refused, (await replier.ReplyAsync(request with { Text = "different" }, Peer)).Outcome);
+            Assert.Equal(failure == "lookup" ? AnswerOutcome.Unconfirmed : AnswerOutcome.Refused, (await replier.ReplyAsync(request with { Text = "different" }, Peer)).Outcome);
             Assert.Equal(result, await replier.ReplyAsync(request, Peer));
             Assert.Equal(failure == "lookup" ? 0 : 1, mailbox.Submissions);
         }
@@ -226,33 +219,31 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         {
             enabled = false;
             Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
-            Assert.Equal(1, mailbox.Submissions);
-            Assert.Equal(0, console.Calls);
+            Assert.Equal((1, 0), (mailbox.Submissions, console.Calls));
         }
     }
 
     [Theory]
-    [InlineData("authorization")]
-    [InlineData("target")]
-    [InlineData("launch")]
-    [InlineData("read-only")]
+    [InlineData("authorization"), InlineData("target")]
+    [InlineData("launch"), InlineData("read-only")]
+    [InlineData("missing"), InlineData("pid")]
+    [InlineData("start")]
     public async Task A_fenced_reply_is_not_submitted_or_typed(string fence)
     {
         var request = Request();
-        var replier = Replier();
+        var session = source.Get(Target)!;
+        var process = fence == "missing" ? null : new SessionProcess(fence == "pid" ? 101 : 100, fence == "start" ? null : Fixture.T0);
+        var replier = Replier(sessions: fence is "missing" or "pid" or "start" ? new ProcessSource(session, process) : source);
         if (fence == "authorization") { request = request with { StillCurrent = () => false }; }
         if (fence == "target") { guard.Reason = "fixture target refused"; }
         if (fence == "launch") { replier.LaunchHeld = _ => "fixture startup question"; }
         if (fence == "read-only") { probe.Reason = "fixture read-only"; }
         var result = await replier.ReplyAsync(request, Peer);
-        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(0, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
+        Assert.Equal(fence == "authorization" ? AnswerOutcome.Stale : AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal((0, 0), (mailbox.Submissions, console.Calls));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public async Task Enabled_mailbox_does_not_type_an_attachment_or_a_clear_confirmation(bool files)
     {
         using var store = new AttachmentStore(new() { StagingRoot = Path.Combine(fixture.Root, "staging") }, sweep: false);
@@ -261,42 +252,25 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
         var result = await Replier(attachments: store).ReplyAsync(request, Peer);
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.Contains("mailbox replies", result.Reason);
-        Assert.Equal(0, mailbox.Submissions);
-        Assert.Equal(0, console.Calls);
+        Assert.Equal((0, 0), (mailbox.Submissions, console.Calls));
     }
 
-    [Theory]
-    [InlineData("missing")]
-    [InlineData("pid")]
-    [InlineData("start")]
-    public void The_submit_seam_requires_a_known_matching_process_incarnation(string missing)
-    {
-        var session = source.Get(Target)!;
-        var process = missing == "missing" ? null : new SessionProcess(missing == "pid" ? 101 : 100, missing == "start" ? null : Fixture.T0);
-        var result = new ReplyMailboxRouter(_ => true, mailbox).Route(Request(), true, session, Peer, new ProcessSource(session, process), guard);
-        Assert.Equal(AnswerOutcome.Refused, result?.Outcome);
-        Assert.Equal(0, mailbox.Submissions);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public void Internal_handoffs_cannot_reenter_the_person_mailbox(bool claim)
     {
         var request = claim ? Request() with { ClaimGeneration = Guid.NewGuid() } : Request() with { HandoffText = () => "doorbell pointer" };
         Assert.Null(new ReplyMailboxRouter(_ => true, mailbox).Route(request, true, source.Get(Target)!, Peer, source, guard));
-        Assert.Equal(1, mailbox.Lookups);
-        Assert.Equal(0, mailbox.Submissions);
+        Assert.Equal((0, 0), (mailbox.Lookups, mailbox.Submissions));
     }
 
-    sealed class ProcessSource(Session session, SessionProcess? process) : ISessionSource
+    sealed class ProcessSource(Session? session, SessionProcess? process) : ISessionSource
     {
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public Session? Get(string id) => id == session.Id ? session : null;
+        public Session? Get(string id) => id == session?.Id ? session : null;
         public SessionProcess? ProcessOf(string id) => process;
-        public IReadOnlyList<Session> Snapshot() => [session];
-        public SessionList List(string? cursor = null) => new([session], Revision);
+        public IReadOnlyList<Session> Snapshot() => session is null ? [] : [session];
+        public SessionList List(string? cursor = null) => new(Snapshot(), Revision);
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task StartAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
@@ -307,7 +281,7 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
     {
         readonly Dictionary<string, (ReplyRequest Request, string Peer, ReplyResult Result)> known = [];
         public int Lookups, Submissions;
-        public bool FailLookup, FailSubmit, FailAfterCommit;
+        public bool FailLookup, FailSubmit, FailAfterCommit, Delivered;
         public (ReplyRequest, string, SessionProcess?) Last;
         public ReplyResult? Find(ReplyRequest request, string peer)
         {
@@ -315,7 +289,7 @@ public sealed class ReplyMailboxRouterTests : IAsyncLifetime
             if (FailLookup) { throw new IOException("fixture lookup unavailable"); }
             return known.TryGetValue(request.Request, out var saved)
                 ? saved.Peer == peer && saved.Request.Id == request.Id && saved.Request.Text == request.Text
-                    ? saved.Result : new(AnswerOutcome.Refused, "fixture collision")
+                    ? Delivered ? new(AnswerOutcome.Delivered) : saved.Result : new(AnswerOutcome.Refused, "fixture collision")
                 : null;
         }
         public ReplyResult Submit(ReplyRequest request, string peer, SessionProcess incarnation)

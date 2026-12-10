@@ -54,9 +54,7 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract, end.ToString());
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public async Task An_off_or_unwired_person_mailbox_preserves_the_recorded_typed_outcome_and_replay(bool wired)
     {
         using var fixture = new Fixture();
@@ -67,11 +65,15 @@ public sealed class TypedDeliveryContractTests
         var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
         var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions
         {
-            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
-            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), Time = clock,
-        }) { Mailbox = wired ? new(_ => false, new DisabledMailbox()) : null };
+            CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true,
+            PreRead = false,
+            ConfirmTimeout = TimeSpan.FromSeconds(2),
+            PollInterval = TimeSpan.FromMilliseconds(25),
+            Time = clock,
+        })
+        { Mailbox = wired ? new(_ => false, new DisabledMailbox()) : null };
         var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("D"), Text = Body, IntentSource = () => ReplyIntent.Steer };
-
         var result = await replier.ReplyAsync(request, "person-device");
 
         Assert.Equal((AnswerOutcome.Delivered, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
