@@ -181,6 +181,7 @@ public sealed record AppPreferences
     public DateTimeOffset? UpdateRetryAt { get; init; }
     // The release those failures were of: a different release pending is not held by them.
     public string? UpdateFailedRelease { get; init; }
+    public UpdateDownloadTarget? UpdateDownloadTarget { get; init; }
     public UpdateResult? LastUpdate { get; init; }
     // The last observed return on the recorded target, kept independently of later press results.
     public UpdateBack? UpdateReturned { get; init; }
@@ -228,6 +229,13 @@ public sealed record AppPreferences
     public void Save(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, Json));
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, JsonSerializer.Serialize(this, Json));
+            if (File.Exists(path)) { File.Replace(temporary, path, destinationBackupFileName: null); }
+            else { File.Move(temporary, path); }
+        }
+        finally { File.Delete(temporary); }
     }
 }

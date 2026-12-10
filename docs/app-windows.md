@@ -1263,6 +1263,17 @@ controls consume that same contract; this extraction does not disable or remove 
   takes these presses only through the relay, only from a device listed as a person's (`pwa` or
   `app`, never a machine), and none on a read-only machine (`delivery.readOnly`, or
   agent-ha-bridge running, G5): those rules are #112's for Home Assistant's Install button.
+  Package acquisition keeps its accepted release, source fingerprint, checksum and retry attempt
+  in `updateDownloadTarget` before downloading; preferences replace atomically, and a failed intent
+  write starts no download. Restart retains the ten-minute exponential hold (capped at four hours),
+  revalidates the target through normal discovery, and refuses a same-release checksum change,
+  including a cached Ready package. A normally discovered new release supersedes the old target
+  and hold; a changed source inherits no old hold. A completed journal keeps checksum custody
+  without a failed hold if the cache disappears. Completion-save failures are logged, not
+  reported as download failures; the independently verified download mark still proves Ready.
+  TLS failures name downloading or applying and retain the original exception chain in memory;
+  only exception types/HRESULTs persist, not certificate or endpoint text. Recovery neither
+  replays Install consent nor retries an apply handoff; TLS, halt, digest and handoff checks remain.
 * The host can start an update too: the Home Assistant connector's Install button
   ([ha-connector.md](ha-connector.md), stage 6) for a machine driven from the dashboard. It
   uses the same feed and the app's "Include pre-releases" for its profile

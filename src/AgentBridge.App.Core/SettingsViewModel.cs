@@ -25,6 +25,7 @@ public interface IUpdater
     HaltPolicySnapshot? HaltPolicy => null;
     // The release notes of the release the last check found, when it has any.
     string? PendingNotes => null;
+    PackageDigest? PendingDigest => null;
     Task DownloadAsync(Action<int> progress);
     bool ReportsDownloadFacts => false;
     Task DownloadAsync(Action<int> progress, Action<long, long?> bytes) => DownloadAsync(progress);
