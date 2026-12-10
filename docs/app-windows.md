@@ -646,6 +646,13 @@ controls consume that same contract; this extraction does not disable or remove 
   The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
   and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
   checks still reject tampered bytes before readiness or activation.
+* Update phase boundaries are journaled in the profile's app preferences before reporting
+  to the host, independently of pipe availability; progress ticks do not rewrite the journal.
+  Atomic replacement keeps the previous complete preferences file during a write. After
+  app-process loss, unfinished work becomes a durable failed outcome (an unfinished device
+  press remains refused), with its phase and release, and the reporter retries it on reconnect.
+  Saved phases never restore live progress or authorize an old install press. An actual
+  install's startup announcement takes precedence and clears the phase journal.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
@@ -1208,6 +1215,14 @@ controls consume that same contract; this extraction does not disable or remove 
     `failed` once each time, never over an update made or a press answered in the last day,
     which the devices may not have seen yet. Velopack's `GithubSource` is given
     no token, so the checks are unauthenticated.
+  * A discovery hold for an unreachable, refused or unreadable release list uses that same
+    durable retry deadline too, not a second 30-minute schedule. A queued Install and its
+    downloaded target stay queued while discovery retries; nothing installs on the strength
+    of the failed recheck. A successful fresh check resumes the ordinary download and install
+    guards, and a source change drops the old source's hold. Update now keeps its original
+    expiry, and an app restart still refuses an unfinished press rather than replaying it.
+    Rate-limit refusals still answer a device's press immediately, as above. Discovery's
+    existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
     downloaded is applied (`IUpdater.Ready`), checked again immediately before the host stops: a
     release replaced since (a check from Settings, or "Include pre-releases" or `feed.txt`

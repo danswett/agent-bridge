@@ -230,6 +230,7 @@ public sealed record HostStatus
     // The profile's disk for fleet launches (#2771): "diskLow: ..." under 1 GiB free (the fleet grant and fleet launches are refused), "disk unknown" when
     // free space cannot be read (launches are still allowed), absent when fine.
     public string? Disk { get; init; }
+    public string? PathWarning { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.
