@@ -773,13 +773,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Test-BridgeWorkspacePathApproved has it, or anywhere in a worktree this host made for an
     // isolated one; null when neither. Not a folder below a workspace: approving ~\repos
     // approved resuming every session in every repository under it, which agent-ha-bridge
-    // never offered (found by the shadow comparison, #40).
+    // never offered (found by the shadow comparison, #40). A workspace's start folder is the
+    // workspace's own: a session launched into a folder of repositories ran there.
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         if (!Path.IsPathFullyQualified(folder) || Folders.Physical(folder) is not { } physical || options.IsSystemDirectory(physical)) { return null; }
         ct.ThrowIfCancellationRequested();
-        return Folders.Exactly(Config.Workspaces, physical) ?? Worktrees.Managed(Config.Workspaces, physical, ct)?.Workspace;
+        return Folders.Launched(Config.Workspaces, physical) ?? Worktrees.Managed(Config.Workspaces, physical, ct)?.Workspace;
     }
 
     // ---- session.transfer, the source's half ----
@@ -1374,6 +1375,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             else if (plan.Resume is not null)
             {
                 worktree = (await Task.Run(() => Worktrees.Managed(Config.Workspaces, directory)))?.Worktree;
+            }
+            else if (plan.Transfer is null && plan.Launcher.Kind == AgentKind.Copilot && await Task.Run(() => Folders.HoldsRepositories(directory)))
+            {
+                // See Folders.StartFolder. Unusable, it starts where it always did, in the approved workspace.
+                if (await Task.Run(() => Folders.StartIn(directory)) is { } start) { directory = start; }
+                else { log($"launch {Short(key)}: the workspace's start folder {Folders.StartFolder} is unusable; starting in the workspace"); }
             }
             if (worktree is not null)
             {
