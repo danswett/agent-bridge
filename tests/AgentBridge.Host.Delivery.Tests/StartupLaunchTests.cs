@@ -26,7 +26,8 @@ public sealed class StartupLaunchTests : IDisposable
         using var self = System.Diagnostics.Process.GetCurrentProcess();
         var missing = "Local\\AgentBridge.Startup." + Guid.NewGuid().ToString("N");
         Assert.Null(WindowsStartupTree.Open(new(self.Id, self.StartTime) { Tree = missing }));
-        using var gone = WindowsStartupTree.Open(new(self.Id, self.StartTime.AddTicks(1)) { Tree = missing });
+        Assert.Null(WindowsStartupTree.Open(new(self.Id, self.StartTime.AddTicks(1)) { Tree = missing, Session = self.SessionId + 1 }));
+        using var gone = WindowsStartupTree.Open(new(self.Id, self.StartTime.AddTicks(1)) { Tree = missing, Session = self.SessionId });
         Assert.Equal(0u, gone?.ActiveProcesses());
     }
 

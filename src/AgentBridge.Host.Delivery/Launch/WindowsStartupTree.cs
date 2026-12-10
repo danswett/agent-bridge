@@ -12,7 +12,7 @@ internal sealed class WindowsStartupTree(SafeFileHandle job, SafeFileHandle proc
     {
         if (!StartupLaunches.Valid(identity)) { return null; }
         var job = OpenJobObjectW(0xC, false, identity.Tree!);
-        var missing = job.IsInvalid && Marshal.GetLastWin32Error() == 2;
+        var missing = job.IsInvalid && Marshal.GetLastWin32Error() == 2 && identity.Session == System.Diagnostics.Process.GetCurrentProcess().SessionId;
         var process = OpenProcess(0x101000, false, (uint)identity.ProcessId);
         if (!job.IsInvalid && !process.IsInvalid) { return new WindowsStartupTree(job, process); }
         // A kill-on-close job that no longer exists lost its last handle, which ended every member.

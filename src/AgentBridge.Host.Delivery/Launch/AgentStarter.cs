@@ -59,6 +59,7 @@ internal static class ConsoleStartup
 public sealed record Started(int ProcessId, DateTimeOffset StartedAt)
 {
     public string? Tree { get; init; }
+    public int? Session { get; init; }
 }
 
 internal sealed class AgentNotCreatedException(Exception inner) : IOException("the starter created no process", inner);
@@ -183,7 +184,7 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
                     ? CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child)
                     : CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4 | 0x80000, 0, null, ref extended, out child);
                 if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                return Finish(child) with { Tree = tree };
+                return Finish(child) with { Tree = tree, Session = System.Diagnostics.Process.GetCurrentProcess().SessionId };
             }, () =>
             {
                 if (ResumeThread(child.Thread) == uint.MaxValue) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
