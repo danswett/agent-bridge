@@ -801,6 +801,67 @@ test.describe('one truthful update line', () => {
     });
   }
 
+  for (const interrupted of [false, true]) test(`Update all machines keeps per-machine progress${interrupted ? ' after capability loss and disconnection' : ' through successful sends'}`, async ({ page }) => {
+    await show(page, {});
+    await page.evaluate(async (interrupted) => {
+      const { renderMachines } = await import('/js/ui/views.js');
+      const { UpdateControl, readUpdateState } = await import('/js/update.js');
+      const list = document.createElement('ul');
+      list.id = 'update-all-fixture'; list.className = 'machines';
+      document.getElementById('machines').append(list);
+      const ready = readUpdateState({ current: '0.1.0', installer: true, available: '0.2.0', checkedAt: new Date().toISOString(), phase: 'idle', canUpdateNow: true, busy: { working: 0, waiting: 0 } });
+      const states = new Map([['Workshop', { ...ready, phase: 'waiting', waiting: 'it waits for the update window 02:00-05:00 Pacific Time' }], ['Laptop', ready]]);
+      let release;
+      const first = new Promise((r) => { release = r; });
+      Object.assign(window, { releaseFirst: release, sentTo: [], sentOps: [] });
+      const fleet = {
+        update: (id) => states.get(id) ?? null, noteUpdate: (id, s) => states.set(id, s), watch() {},
+        async call(id, op, make) { window.sentOps.push(op); if (typeof make === 'function') { await make(new Uint8Array([4])); } window.sentTo.push(id); if (id === 'Workshop') { await first; if (interrupted) { throw new Error('connection lost'); } } return { outcome: 'accepted' }; },
+      };
+      const updates = new UpdateControl({ fleet, sign: async () => ({ body: 'b', by: 'y', mac: 'm' }) });
+      const options = { presence: ['Workshop', 'Laptop'].map((name) => ({ id: name, name, kind: 'host' })), me: 'phone', current: 'all', onSelect() {}, updates };
+      const draw = () => renderMachines(list, options);
+      Object.assign(window, { drawAll: draw, allStates: states, allOptions: options });
+      updates.onChange(draw);
+      draw();
+    }, interrupted);
+    const list = page.locator('#update-all-fixture');
+    await expect(list.locator('.machine-update-now')).toHaveCount(0);
+    await expect(list.locator('[data-device-id="Workshop"] .machine-update-line')).toHaveText('Update ready \u00b7 0.2.0 \u00b7 It waits for the update window 02:00-05:00 Pacific Time.');
+    await list.getByRole('button', { name: 'Update all machines now, without waiting for the update window', exact: true }).click();
+    await expect(list.locator('[data-device-id="Laptop"] .machine-update-turn')).toHaveText('Waiting its turn in Update all machines');
+    await expect(list.locator('.machine-update-all-summary')).toHaveText('Update all machines: 1 under way, 1 waiting to go.');
+    const announcement = page.locator('#machines > .machine-update-all-announce');
+    await expect(announcement).toHaveAttribute('aria-live', 'polite');
+    await expect(announcement).toHaveText('Update all machines: 1 under way, 1 waiting to go.');
+    expect(await page.evaluate(() => { const r = document.querySelector('.machine-update-all-announce'), o = new MutationObserver(() => {}); o.observe(r, { childList: true, characterData: true, subtree: true }); window.drawAll(); const changes = o.takeRecords().length; o.disconnect(); return changes; })).toBe(0);
+    await expect(list.locator('.machine-update-all')).toHaveAttribute('aria-disabled', 'true');
+    await expect(list.locator('.machine-check-all')).toHaveAttribute('aria-disabled', 'true');
+    await page.evaluate(() => { window.allStates.get('Laptop').canUpdateNow = false; window.drawAll(); });
+    await expect(list.locator('[data-device-id="Laptop"] .machine-update-check')).toHaveAttribute('aria-disabled', 'true');
+    await expect(list.locator('[data-device-id="Laptop"] .machine-update-install')).toHaveAttribute('aria-disabled', 'true');
+    await list.locator('.machine-check-all').dispatchEvent('click');
+    expect(await page.evaluate(() => window.sentOps)).toEqual(['update.install']);
+    await page.evaluate(() => { window.allStates.get('Laptop').canUpdateNow = true; window.drawAll(); });
+    if (interrupted) {
+      await page.evaluate(() => { window.allStates.delete('Laptop'); window.allOptions.presence.shift(); window.allOptions.known = [{ id: 'Workshop', name: 'Workshop', kind: 'host', lastSeen: new Date().toISOString() }]; window.drawAll(); });
+      await expect(list.locator('[data-device-id="Laptop"] .machine-update-turn')).toHaveText('Waiting its turn in Update all machines');
+      await expect(list.locator('[data-device-id="Workshop"] .machine-update-all-outcome')).toHaveText('In Update all machines: Under way.');
+    }
+    await page.evaluate(() => window.releaseFirst());
+    await expect.poll(() => page.evaluate(() => window.sentTo)).toEqual(interrupted ? ['Workshop'] : ['Workshop', 'Laptop']);
+    const summary = interrupted ? 'Update all machines: 1 not sent, 1 no answer.' : 'Update all machines: 2 under way.';
+    await expect(list.locator('.machine-update-all-summary')).toHaveText(summary);
+    await expect(announcement).toHaveText(summary);
+    if (interrupted) {
+      await expect(list.locator('[data-device-id="Laptop"] .machine-update-all-outcome')).toHaveText('In Update all machines: Not sent.');
+      await expect(list.locator('[data-device-id="Workshop"] .machine-error')).toContainText('No answer from the machine');
+      await expect(list.locator('.machine-update-actions')).toHaveCount(0);
+    }
+    await expect(list.locator('.machine-update-turn')).toHaveCount(0);
+    if (!interrupted) { await expect(list.locator('.machine-check-all')).not.toHaveAttribute('aria-disabled', 'true'); }
+  });
+
   for (const outcome of ['failed', 'refused']) {
     test(`a current machine with a ${outcome} limited check keeps Check now and plain retry wording`, async ({ page }) => {
       await show(page, { last: { outcome, reason: refused, at: now.toISOString() } });
