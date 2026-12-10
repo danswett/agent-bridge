@@ -16,7 +16,14 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 6616, head: bc59426fc03889dbb2234f152414e6aafdd4c94d, reason: "Owner S45 Dec 9 size exception <=620 WHOLE (ENG427 R2), 620 WHOLE, exact head only, void on growth" }
+    - { pr: 6644, head: c6230d7df4cca0d954d8aa6327ab93baf2a0ac35, reason: 'Owner S45 Dec 9 size exception <=560 WHOLE (P0 beta MCP wiring #5880), 527 WHOLE, exact head only, void on growth' }
+    - { pr: 6461, head: f5a47e4d77312e18319c98a74921c735cc133aa3, reason: 'Owner S44 Dec 9 test-guard ceiling 1120 WHOLE (ENG397), 1113 WHOLE, exact head only, void on growth' }
+    - { pr: 6389, head: 4fa849eeba6c0a77b915a3a0cc803abdf79398bb, reason: "Owner Dec 9 12:36 PT size exception <=500 WHOLE (494), exact head only, void on growth" }
+    - { pr: 6458, head: ded3815f6aee77f3a0403fd0a0e40b7e06d59d34, reason: "Owner S45 Dec 9 size exception <=500 WHOLE (496 WHOLE), exact head only, void on growth" }
+    - { pr: 6607, head: 8171b2f358b1b1d30ea9f618010efc8ecad9a5a3, reason: 'Owner S44 14:3x PT Dec 9 fix-round ceiling 800 WHOLE (ENG405), 794 WHOLE, exact head only, void on growth' }
     - { pr: 5309, head: a1a6d621e34795b40bc3c0c3e1479961a496face, reason: 'Chief S34 01:40 PT Dec 5 head-specific size exception, up to 713 WHOLE, exact head only, void on growth' }
+    - { pr: 6612, head: 70270426727748e32a5cd2c40971879c958ac159, reason: 'Owner exact-head size exception 964 WHOLE (owner-queue-20261204.txt, Dec 9 14:0x PT; ENG398 Dispatch.cs consolidation replacing 6599, 6446, 6350), exact head only, void on growth' }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
@@ -98,7 +105,7 @@ codex_waiver:
 # Unknown failing steps, more than one failed step and missing/empty step data hold.
 # Cancellation needs proof tests never ran; a step that failed before it needs its own evidence.
 # A bare name covers a dynamic family: at least one entry, and every present instance green.
-# The aggregate quality-gate waits on installer, so only its test inputs are listed.
+# The required quality-gate excludes packaging; app tests below still hold main independently.
 # Installer, sign and publish jobs do not hold, but their results are printed by the evaluator.
 # A pull request with one of these labels is the fix, and skips this check alone: every
 # other requirement, the independent review included, still applies. Adding a label takes triage

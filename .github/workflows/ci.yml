@@ -75,6 +75,7 @@ jobs:
       pull-requests: read # a run by hand checks its commit is no open pull request's head
       actions: read # main's last passed CI run, the base its plan diffs from
       checks: read # the plan-base annotations of main's passed runs
+      attestations: read # authenticate shadow-only PR-result records
     outputs:
       # 'true' when gated jobs and steps run whatever the selector says, except app and installer:
       # a ready pull request or main's change touches what decides selection, main's base is
@@ -91,6 +92,7 @@ jobs:
       whole-solution: ${{ steps.whole-ring.outputs.whole-ring == 'true' && 'true' || steps.select.outputs.whole-solution }}
       product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
+      product-ref: ${{ steps.reuse-head.outputs.ref }}
     steps:
       # A run by hand is Quality's critical release of main's head and nothing else (the apt fallback
       # proof is full.yml's): a reason is required and is checked here, before checkout, so a run that
@@ -115,9 +117,18 @@ jobs:
           # two commits are enough. Main diffs from its last passed commit, which may be any
           # number of commits back, so it fetches the whole history.
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Use the PR head only when its files equal the merge checkout
+        id: reuse-head
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$PR_HEAD^{tree}")" ]; then
+            echo "ref=$PR_HEAD" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # Before anything from the change runs. A selector, catalog or workflow under change must not
       # choose what tests it: one bug in ChangedFiles, or a line moving quality/** into
       # no_test_paths, once let a change pass a gate that ran nothing (#487). So the paths that
@@ -277,6 +288,15 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      - name: Shadow PR-result reuse (never skips tests)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AB_CI_RESULT_REUSE: ${{ vars.AB_CI_RESULT_REUSE }}
+          AB_CI_RESULT_REUSE_KILL_SWITCH: ${{ vars.AB_CI_RESULT_REUSE_KILL_SWITCH }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll pr-result-reuse --ci-shadow
       # #4465: the silent-revert guard. A warning, never a failure: for every line this pull request deletes against its base it names the merged pull request that last changed it (git blame at the
       # base, which on a pull request is HEAD^1 of the merge commit) and the public or internal test method on the line right after a deleted [Fact] or [Theory] line, static or not (a method whose attribute line the diff keeps, a [Theory] with [InlineData] between, or another attribute between is not named; see quality/README.md). The plan job has no secrets; blame needs history, so the 2-commit checkout is deepened first.
       - name: Silent-revert guard (a warning only, #4465)
@@ -460,6 +480,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.plan.outputs.product-ref || github.sha }}
       # NuGet's folders and MSBuild's nodes for this job alone: on a reused ab-ci machine nothing outlives the job
       # (the runner empties RUNNER_TEMP for each one), and a hosted runner behaves the same (quality/README.md, warm caches).
       - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
@@ -471,7 +492,7 @@ jobs:
           git clean -ffdx
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # The ab-ci runners can't reach nuget.org (run 45277647321, NU1301). On a self-hosted runner only, this job's
       # restores use a config in RUNNER_TEMP (MSBuild reads RestoreConfigFile from the environment; the tool restore
       # below gets --configfile), written by the dependency-free native bootstrap (NuGetMirrorTests): the
@@ -567,7 +588,8 @@ jobs:
         if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
         run: |
-          ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" --of 4 --filter "$env:TEST_FILTER"
+          exit $LASTEXITCODE
         timeout-minutes: 20
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
@@ -576,7 +598,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:PRODUCT_OS -ne 'windows-11-arm') {
-            ./quality/product-test-shards.ps1 -Target $env:DOTNET_TARGET -Shard $env:PRODUCT_SHARD -Of 4 -Filter $env:TEST_FILTER
+            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" --of 4 --filter "$env:TEST_FILTER"
             exit $LASTEXITCODE
           }
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-retry --target "$env:DOTNET_TARGET" --filter "$env:TEST_FILTER"
@@ -588,6 +610,17 @@ jobs:
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+      - name: Inspect reusable head tests
+        id: reuse-proof
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && env.WHOLE_SOLUTION == 'true' && env.TEST_FILTER == ''
+        continue-on-error: true
+        shell: pwsh
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll pr-result-reuse --ci-prove
+      - name: Prove reusable head tests
+        if: steps.reuse-proof.outcome == 'success'
+        run: echo "Full unfiltered first-pass tests on the explicit PR head."
       - name: Coverage and timing report
         # Also after a failure: the slowest tests are most useful then. A fault in the report
         # itself must not fail the build, since nothing is gated on coverage yet.
@@ -752,7 +785,7 @@ jobs:
           path: ${{ runner.temp }}/product-results
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
@@ -811,7 +844,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Start a disposable Home Assistant and Mosquitto
         run: |
           docker network create ha
@@ -876,7 +909,7 @@ jobs:
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
       # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
       - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
@@ -945,7 +978,7 @@ jobs:
       - name: The published app draws the demo's cards and answers one
         id: selftest
         # win-arm64 only (#2026): one self-test flake holds no release; a second failure still fails
-        # the job, so quality-gate's app output and publish-gate are unchanged in what they require.
+        # the job, so app-gate's app output and publish-gate are unchanged in what they require.
         continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
         shell: pwsh
         # build/app-self-test.ps1 says how the app ended when it did not end with 0 (#240).
@@ -1059,7 +1092,7 @@ jobs:
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         continue-on-error: true
         shell: bash
@@ -1136,7 +1169,7 @@ jobs:
           retention-days: 7
 
   publish-gate:
-    # A main run publishes when it built and checked the app (quality-gate's app output): a run
+    # A main run publishes when it built and checked the app (app-gate's app output): a run
     # whose change left the app alone, docs only say, has no packages and publishes nothing; the
     # last release stays the newest build of the app. Release order doesn't rest on the order
     # main's runs start or finish, which GitHub doesn't promise (and an old run can be re-run):
@@ -1151,16 +1184,13 @@ jobs:
     # version over it (#4104). Releases are 15 minutes apart: a run inside that is deferred, and
     # publish-pending.yml re-runs its publish (docs/app-windows.md, "Spacing"). A critical-release
     # dispatch on main, with a reason, is a publish path too.
-    # quality-gate must have passed: every ci.yml check job the plan selected (product, app, the
-    # PWA, Home Assistant and spike jobs, light) ran and succeeded, since a release is what
-    # installed copies take within the half hour. That's this workflow's jobs only; CodeQL, perf
-    # and the relay workflow run apart and don't hold a release. Needing quality-gate, rather than
-    # a second copy of its list, keeps the two from drifting apart (#512); the catalog check fails
-    # if this need goes. !cancelled() replaces the default success(), so the result is checked here.
-    needs: [quality-gate]
+    # Both gates must pass: the shorter product/HA/light path and the app/installer path.
+    # CodeQL, perf and the relay workflow run apart and don't hold a release.
+    # The catalog check pins both links; !cancelled() replaces the implicit success().
+    needs: [quality-gate, app-gate]
     if: >-
       !cancelled() && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
-      && needs.quality-gate.result == 'success' && needs.quality-gate.outputs.app == 'success'
+      && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -1220,7 +1250,7 @@ jobs:
       - if: env.APP_SIGNING == 'true'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         if: env.APP_SIGNING == 'true'
         continue-on-error: true
@@ -1355,7 +1385,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         continue-on-error: true
         shell: bash
@@ -1520,7 +1550,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt')) }}
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: The native receipts publisher refuses bad input and preserves exact status bodies
         # A throwaway key and fake HTTP: nothing reaches GitHub or reads the real key.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt')) }}
@@ -1550,7 +1580,7 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Restore native Quality dependencies from main's product cache
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1734,15 +1764,15 @@ jobs:
     # true. A pull request skips post-merge jobs (PR_OFF below, quality/catalog.yml tiers, #3209), so they aren't
     # selected there. A job the plan skipped isn't selected, so no run waits on it, but any job that failed or was
     # cancelled fails this, and so does a selected job that was skipped (#487). The plan itself is
-    # in needs, since when it fails every other job is skipped. The catalog check fails when any
-    # check job is missing here. publish-gate, sign, publish, attest and relay-image-sarif are
-    # not: they deliver rather than check, and run only on main.
+    # in needs, since when it fails every other job is skipped. App and installer are checked by
+    # app-gate instead, so packaging doesn't delay main's required quality check. merge-rule
+    # still requires all PR checks; publish-gate requires both gates before anything ships.
     # A draft's gate has another name, so the required check, quality-gate, only ever comes from
     # ring 1 or 2. Ready for review reruns this workflow on the same head, and GitHub creates the
     # new gate's check only once every job it needs is done; under the same name, the draft's
     # green gate would stand for the whole head until then, and a merge could go through on it.
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
-    needs: [plan, runner-pool, product, product-complete, ha-integration, app, app-installer, light]
+    needs: [plan, runner-pool, product, product-complete, ha-integration, light]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1750,16 +1780,11 @@ jobs:
       # Only the waiver step reads this run's jobs, which needs can't show: a matrix is one result.
       actions: read
       contents: read
-    outputs:
-      # Whether this run built and checked the app (x64 and its packages): publish-gate publishes only
-      # then. Arm64 legs may be red (#2454), so this is the waiver-adjusted result below; publish-gate
-      # still requires both architectures' package artifacts.
-      app: ${{ steps.app.outputs.result }}
-    steps:
-      # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md §4.7): only app
-      # (win-arm64), app-installer (win-arm64) and product (windows-11-arm) failures count as success
-      # below, on main and PRs, with no switch and no date. Raw jobs stay red; x64, every other failure
-      # and any API error block. publish-gate needs both architectures' package artifacts.
+    # win-arm64 waiver, permanent (owner, Nov 22, #2454; was #2564; quality/README.md §4.7): only app
+    # (win-arm64), app-installer (win-arm64) and product (windows-11-arm) failures count as success
+    # below, on main and PRs, with no switch and no date. Raw jobs stay red; x64, every other failure
+    # and any API error block. publish-gate needs both architectures' package artifacts.
+    steps: &check-gate-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
@@ -1767,7 +1792,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Build the native waiver
         if: ${{ contains(needs.*.result, 'failure') }}
         run: dotnet build tools/AgentBridge.Quality -c Release
@@ -1852,5 +1877,19 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.pull_request.draft
         run: |
           msg="Draft: only the fast ring ran (ring 0 on Linux, in-process tests). Ready for review runs ring 1, everything it selects."
-          echo "::notice title=quality-gate (partial)::$msg"
-          echo "### quality-gate: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=$GITHUB_JOB (partial)::$msg"
+          echo "### $GITHUB_JOB: partial. $msg" >> "$GITHUB_STEP_SUMMARY"
+
+  app-gate:
+    # Keep selected/skipped checks and the exact Arm64 waiver identical in both paths.
+    # This runs on PRs too: the existing merge-rule requires every check to pass.
+    needs: [plan, app, app-installer]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      app: ${{ steps.app.outputs.result }}
+    steps: *check-gate-steps
