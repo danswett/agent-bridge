@@ -356,8 +356,7 @@ export function windowsSteps(options, { children = new Set(), spawnProcess = spa
       const update = path.join(install, 'Update.exe');
       await runUninstallers([async (s) => {
         await Promise.all([...children].map((p) => p.stop(s)));
-        await stopProduct(s);
-      }, async (s) => {
+      }, stopProduct, async (s) => {
         if (await existsPath(update)) { await command(update, ['--uninstall', '--silent'], s, { capture: false }); }
         else if (await existsPath(install)) { throw new Error('uninstall-incomplete'); }
       }, async (s) => {

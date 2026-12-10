@@ -109,7 +109,7 @@ export async function runGate(actions, { now = () => performance.now(), budgetMs
   return result;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+async function main() {
   try {
     const args = process.argv.slice(2), options = {};
     if (args.length === 1 && args[0] === '--help') {
@@ -137,3 +137,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     process.exitCode = 2;
   }
 }
+
+// Finish module evaluation before windows.mjs imports these shared helpers.
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) { void main(); }

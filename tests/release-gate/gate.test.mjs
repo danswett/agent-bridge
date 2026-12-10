@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { bounded, runGate, validateManifest, validateVm, childEnvironment, sessionReachedClient } from './gate.mjs';
 import { assertAbsent, assertRegistryClean, assertShortcutsClean, downloadInstaller, observeSession,
   runUninstallers, startChild, startSession, waitForHost, windowsSteps } from './windows.mjs';
@@ -20,6 +22,27 @@ function fixture(fail, advance = () => {}) {
   }]));
   return { actions, calls };
 }
+
+test('the non-help CLI reaches preflight and writes its refusal evidence', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'release-gate-cli-test-'));
+  try {
+    const out = path.join(dir, 'evidence');
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./gate.mjs', import.meta.url)),
+      '--manifest', 'https://example.invalid/beta-release.json',
+      '--vm-id', '01234567-89ab-cdef-0123-456789abcdef', '--relay-dll', path.join(dir, 'missing.dll'),
+      '--out', out, '--copilot-permissions', 'allow-all'],
+    { env: childEnvironment(process.env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 1, child.stderr);
+    const result = JSON.parse(await readFile(path.join(out, 'result.json'), 'utf8'));
+    assert.deepEqual(JSON.parse(child.stdout), result);
+    assert.equal(result.result, 'FAIL');
+    assert.equal(result.reason, 'windows-and-lab-account-required');
+    assert.equal(result.steps[0].result, 'FAIL');
+    assert.ok(result.steps.slice(1, -1).every((s) => s.result === 'NOT RUN'));
+    assert.equal(result.steps.at(-1).result, 'PASS');
+  } finally { await rm(dir, { recursive: true }); }
+});
 
 test('one result times every step and passes only after uninstall and verification', async () => {
   let time = 0;
@@ -210,7 +233,7 @@ test('cancellation stops owned trees and uninstall waits for the CLI before any 
   }
 });
 
-test('failed or stalled owned shutdown still attempts both uninstallers', async () => {
+test('failed or stalled owned shutdown still attempts product shutdown and both uninstallers', async () => {
   for (const hung of [false, true]) {
     const calls = [], children = new Set([{ stop: () => hung ? new Promise(() => {}) : Promise.reject(new Error('shutdown')) }]);
     const actions = windowsSteps({}, { children, existsPath: async () => true, spawnProcess: (file) => {
@@ -220,7 +243,7 @@ test('failed or stalled owned shutdown still attempts both uninstallers', async 
     await assert.rejects(actions.hook(new AbortController().signal), /command-failed/);
     calls.length = 0;
     await assert.rejects(bounded((s) => actions.uninstall(s, 90), AbortSignal.timeout(1000)), /uninstall-incomplete/);
-    assert.deepEqual(calls, [path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridgeApp', 'Update.exe'), 'winget.exe']);
+    assert.deepEqual(calls, ['tasklist.exe', path.join(process.env.LOCALAPPDATA ?? '', 'AgentBridgeApp', 'Update.exe'), 'winget.exe']);
   }
 });
 
