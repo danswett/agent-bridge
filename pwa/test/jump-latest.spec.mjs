@@ -70,7 +70,7 @@ async function tracksFoot(target, question = false) {
         for (const a of animations) { a.pause(); a.currentTime = a.effect.getTiming().duration * progress; }
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const r = button.getBoundingClientRect();
-        const clear = getComputedStyle(button).visibility === 'hidden' || [...root.querySelectorAll('.question-slot button, .question-slot input, .question-slot textarea')].every((el) => { const c = el.getBoundingClientRect(); return !c.width || !c.height || c.left >= r.right || c.right <= r.left || c.top >= r.bottom || c.bottom <= r.top; });
+        const clear = getComputedStyle(button).visibility !== 'hidden' && [...root.querySelectorAll('.question-slot button, .question-slot input, .question-slot textarea')].every((el) => { const c = el.getBoundingClientRect(); return !c.width || !c.height || c.left >= r.right || c.right <= r.left || c.top >= r.bottom || c.bottom <= r.top; });
         gaps.push([animations.length, slot.getBoundingClientRect().top - r.bottom, clear]);
       }
       for (const a of animations) { a.finish(); }
@@ -80,7 +80,7 @@ async function tracksFoot(target, question = false) {
   for (const [transitions, gap, clear] of gaps) {
     expect(transitions, `the footer and indicator both animate in each direction: ${JSON.stringify(gaps)}`).toBe(2);
     if (!question) { expect(gap, 'the indicator tracks the reply area during and after unfolding and folding').toBeCloseTo(8, 0); }
-    expect(clear, 'the moving indicator never covers an answer').toBe(true);
+    expect(clear, 'spaced answers leave room for a visible indicator clear of every answer').toBe(true);
   }
 }
 const swipes = (target, sequences) => target.evaluate((el, sequences) => sequences.map((events) => {
