@@ -52,7 +52,7 @@ Accepted installs durably retain the original account, relay, profile folder, ma
 expiry and waiting state atomically with de-duplication before ownership is acknowledged. Transient host/status loss retries
 across restart, revalidating identity, read-only and expiry without a second press or starting an absent host.
 Departure-in-flight is saved before sending; only a saved Waiting result allows resumption, never a lost answer.
-Consent and quiet rules are unchanged. Failed apply or quit restores only a host or launcher observed before/during stop.
+Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often
 

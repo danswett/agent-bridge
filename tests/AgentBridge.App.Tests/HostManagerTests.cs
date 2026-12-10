@@ -555,6 +555,7 @@ public sealed class HostManagerTests : IAsyncLifetime
     [InlineData(false, false)]
     [InlineData(true, false, true)]
     [InlineData(true, false, true, true)]
+    [InlineData(false, false, true, true)]
     public async Task Update_recovery_tracks_the_original_process_and_yields_to_a_later_Stop(bool startKnown, bool reusePid, bool stuck = false, bool retryQuit = false)
     {
         var clock = new FakeTimeProvider(Make.T0);

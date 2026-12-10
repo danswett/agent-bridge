@@ -650,7 +650,8 @@ public sealed class HostManager
             if (installing) { throw new UpdateUnderWayException(); }
             begin();
             installing = true;
-            restoreUpdateHost = false;
+            restoreUpdateHost = restoreUpdateHost && updateRestart is { IsCompleted: false };
+            recovery.Stopped = restoreUpdateHost ? updateRecovery?.Stopped : null;
             updateRecovery = recovery;
             updateRestart = null;
             // On the thread pool, so Quit can wait for it from the UI thread.
@@ -659,7 +660,6 @@ public sealed class HostManager
             updateStop = stop = Task.Run(async () =>
             {
                 (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
-                if (own is not null) { restoreUpdateHost = true; }
                 await OthersDoneAsync(own, giveUp, abandonUsageProbes);
                 await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
@@ -787,7 +787,7 @@ public sealed class HostManager
         {
             (starts, startsCancel) = (startsCancel, new CancellationTokenSource());
             generation = startsCancel.Token;
-            if (recovery is not null) { recovery.Stopped = new(null, null, generation); }
+            if (recovery is not null) { recovery.Stopped = new(recovery.Stopped?.Marker, recovery.Stopped?.Host, generation); }
             waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, hold);
             turn = lifecycle.WaitAsync(waiting.Token);
         }
@@ -801,7 +801,7 @@ public sealed class HostManager
         try { await StopNowAsync(probeWait, ct, hold, host); }
         finally
         {
-            if (recovery is not null) { recovery.Stopped = new(stoppedMarker, stopPossiblyAccepted ? stoppingHost : null, generation); }
+            if (recovery is not null) { recovery.Stopped = new(stoppedMarker ?? recovery.Stopped?.Marker, stopPossiblyAccepted ? stoppingHost : recovery.Stopped?.Host, generation); }
             lifecycle.Release();
         }
     }
