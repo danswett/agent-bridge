@@ -7,17 +7,28 @@ using Xunit;
 
 public sealed partial class FleetListTests
 {
+    static readonly (int? Compactions, long? Bytes, string? Unavailable)[] HealthCases =
+    [
+        (null, null, null), (0, 0, null), (int.MaxValue, long.MaxValue, null),
+        (3, null, "access-denied"), (1, null, "path-unavailable"), (1, null, "not-a-file"),
+        (1, null, "not-found"), (1, null, "io-error"), (1, null, "invalid-path"),
+    ];
+
+    public static IEnumerable<object?[]> HealthValues =>
+        HealthCases.Select(value => new object?[] { value.Compactions, value.Bytes, value.Unavailable });
+
     [Theory]
-    [InlineData(null, null, null)]
-    [InlineData(0, 0L, null)]
-    [InlineData(int.MaxValue, long.MaxValue, null)]
-    [InlineData(3, null, "access-denied")]
-    [InlineData(1, null, "path-unavailable")]
-    [InlineData(1, null, "not-a-file")]
-    [InlineData(1, null, "not-found")]
-    [InlineData(1, null, "io-error")]
-    [InlineData(1, null, "invalid-path")]
-    public async Task Health_values_are_admitted_and_reach_cli_without_side_reads(int? compactions, long? bytes, string? unavailable)
+    [MemberData(nameof(HealthValues))]
+    public async Task Health_values_are_admitted_and_reach_roster_without_side_reads(int? compactions, long? bytes, string? unavailable)
+    {
+        var (record, _) = await PublishHealth(compactions, bytes, unavailable);
+        var machine = Assert.Single(RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = Device, online = true, record })]));
+        var session = Assert.Single(machine.Sessions);
+        Assert.Equal("gpt-6.1-sol", session.Model);
+        Assert.Equal(new RosterSessionHealth(compactions, bytes, unavailable, "medium", "long"), session.HealthData);
+    }
+
+    static async Task<(JsonElement Record, Dictionary<string, object?> Fields)> PublishHealth(int? compactions, long? bytes, string? unavailable)
     {
         var fields = new Dictionary<string, object?>
         {
@@ -39,24 +50,34 @@ public sealed partial class FleetListTests
         var publication = new FleetPublication(source, Device, share: true);
         Assert.True(await publication.PollAsync((value, _) => { record = value; return Task.CompletedTask; }, relaySupportsSessionHealth: true));
         Assert.Null(RosterFields.Check(record, Device, out _, out _, out _));
-        roster.Machines = RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = Device, online = true, record })]);
-        var op = Op();
-        var caller = Hello(AgentProtocol.ScopeRead);
-        using var output = new StringWriter();
-        using var error = new StringWriter();
-        var code = await FleetListCommands.ExecuteAsync(["fleet", "list", "--json"], output, error, "fixture-token",
-            async (verb, data) => verb == FleetList.Op
-                ? JsonSerializer.SerializeToElement(await op.HandleAsync(caller, JsonSerializer.SerializeToElement(data)), ProtocolJson.Options)
-                : Body("{}"));
-        Assert.Equal(0, code);
-        Assert.Empty(error.ToString());
-        var row = Assert.Single(Body(output.ToString()).GetProperty("sessions").EnumerateArray());
-        foreach (var field in fields.Where(p => p.Key is not ("id" or "since")))
-        { Assert.Equal(JsonSerializer.Serialize(field.Value), row.GetProperty(field.Key).GetRawText()); }
-        foreach (var field in new[] { "compactions", "transcriptBytes", "transcriptBytesUnavailable" }.Except(fields.Keys))
-        { Assert.False(row.TryGetProperty(field, out _)); }
-        Assert.False(row.TryGetProperty("contextUse", out _));
-        Assert.DoesNotContain("private", output.ToString());
+        return (record, fields);
+    }
+
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task Health_values_reach_cli_without_side_reads()
+    {
+        foreach (var value in HealthCases)
+        {
+            var (record, fields) = await PublishHealth(value.Compactions, value.Bytes, value.Unavailable);
+            roster.Machines = RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = Device, online = true, record })]);
+            var op = Op();
+            var caller = Hello(AgentProtocol.ScopeRead);
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var code = await FleetListCommands.ExecuteAsync(["fleet", "list", "--json"], output, error, "fixture-token",
+                async (verb, data) => verb == FleetList.Op
+                    ? JsonSerializer.SerializeToElement(await op.HandleAsync(caller, JsonSerializer.SerializeToElement(data)), ProtocolJson.Options)
+                    : Body("{}"));
+            Assert.Equal(0, code);
+            Assert.Empty(error.ToString());
+            var row = Assert.Single(Body(output.ToString()).GetProperty("sessions").EnumerateArray());
+            foreach (var field in fields.Where(p => p.Key is not ("id" or "since")))
+            { Assert.Equal(JsonSerializer.Serialize(field.Value), row.GetProperty(field.Key).GetRawText()); }
+            foreach (var field in new[] { "compactions", "transcriptBytes", "transcriptBytesUnavailable" }.Except(fields.Keys))
+            { Assert.False(row.TryGetProperty(field, out _)); }
+            Assert.False(row.TryGetProperty("contextUse", out _));
+            Assert.DoesNotContain("private", output.ToString());
+        }
     }
 
     [Theory]
