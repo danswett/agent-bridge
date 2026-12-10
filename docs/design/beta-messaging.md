@@ -147,7 +147,7 @@ mailbox acknowledgement still waits for the MCP result to flush.
 | `list_agent_sessions` | `sessions.list` | cwd hidden by default; `scope: "fleet"` is PR5 |
 | `read_agent_session` | `session.get` | |
 | `reply_to_agent_session` | `session.reply` | retired from the .NET server (#6401); agents use `send_to_agent_session` |
-| `launch_agent_session` | `session.launch` | omitted role sends `default` (README) |
+| `launch_agent_session` | `session.launch` | .NET sends the native Phase 1 envelope with empty grant, required agent/workspace and optional name; preserves native outcome/registration and exposes `launch_request` for `wait_for_launch`. No HA fallback; role/resume arguments rejected. Legacy Node still sends `default` when role is omitted (README). |
 | `read_launch_result` | `launch.status` | |
 | `get_launch_options` | `launch.options` | |
 | `read_agent_usage` | `usage.get` | only with the exact `usage` capability |

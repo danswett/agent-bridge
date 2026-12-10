@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Host.Mcp;
 using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
@@ -501,6 +502,61 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     JsonElement Ungranted(string permissions = "ask") => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request),
         Guid.Empty, "SG Builder 271", "App", "claude", Permissions: permissions, Prompt: "hello"), ProtocolJson.Options);
+
+    [Theory]
+    [InlineData(false, "123", null)]
+    [InlineData(true, "123", "kill-switch")]
+    [InlineData(false, null, "policy")]
+    public async Task Mcp_launch_uses_the_grantless_native_path_and_keeps_the_callers_identity_and_kill_switch(
+        bool disabled, string? signedInAccount, string? refusal)
+    {
+        account = signedInAccount;
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var parent = Guid.NewGuid().ToString("D");
+        var pipe = Open(session: parent, depth: 1, grantKey: key, source: source, grantOnly: true);
+        RegistrationEvidence(pipe, source);
+        if (disabled)
+        {
+            var config = Path.Combine(folder, HostSettings.FileName);
+            var settings = JsonNode.Parse(File.ReadAllText(config))!;
+            settings["launch"]!["enabled"] = false;
+            File.WriteAllText(config, settings.ToJsonString());
+        }
+        var connection = new McpLaunchConnection(pipe);
+        var call = new { jsonrpc = "2.0", id = 1, method = "tools/call",
+            @params = new { name = "launch_agent_session", arguments = new { request, name = "MCP worker", agent = "claude",
+                workspace = "App", permissions = "Ask permission", prompt = "hello" } } };
+        using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(JsonSerializer.Serialize(call) + "\n"));
+        using var output = new MemoryStream();
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(connection)).RunAsync(input, output);
+        var result = JsonNode.Parse(output.ToArray())!["result"]!;
+        Assert.Null(result["isError"]);
+        var answer = result["structuredContent"]!;
+        Assert.Equal(refusal is null ? "started" : "refused", (string?)answer["outcome"]);
+        Assert.Equal(refusal, (string?)answer["reason"]);
+        Assert.Equal(refusal is null, (bool?)answer["registered"]);
+        var sent = Assert.Single(connection.Calls);
+        Assert.Equal(LaunchProtocol.Launch, sent.Op);
+        Assert.Equal(Guid.Empty.ToString("D"), sent.Data.GetProperty("grant").GetString());
+        Assert.Equal(refusal is null ? 1 : 0, launcher.Launches);
+        Assert.DoesNotContain("home-assistant", launcher.Peers);
+        if (refusal is null) { Assert.Equal($"agent:machine/{parent}", Assert.Single(launcher.Peers)); }
+    }
+
+    sealed class McpLaunchConnection(Pipe pipe) : IMcpConnection
+    {
+        public string? Principal => pipe.Credentials.PrincipalOn(pipe.Channel);
+        public bool IsOpen => true;
+        public bool Has(string capability) => capability == "sessions.launch";
+        public List<(string Op, JsonElement Data)> Calls { get; } = [];
+        public async Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
+        {
+            var payload = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            Calls.Add((op, payload));
+            return JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op, payload), ProtocolJson.Options);
+        }
+    }
 
     [Theory]
     [InlineData("\"launchesPerOriginPerHour\":3", "\"launchesPerOriginPerHour\":1")]
