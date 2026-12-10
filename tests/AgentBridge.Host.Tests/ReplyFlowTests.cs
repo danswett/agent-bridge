@@ -10,6 +10,7 @@ using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Threading.Channels;
 using System.Text.RegularExpressions;
 using Xunit;
 
@@ -2297,6 +2298,165 @@ public sealed class ReplyFlowTests : IAsyncLifetime
         finally
         {
             try { Directory.Delete(profile, recursive: true); } catch (IOException) { }
+        }
+    }
+}
+
+// Direct fake-only replies: no relay, host process, real console or wall-clock patience.
+public sealed partial class ReplyPatienceTests
+{
+    static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
+    static readonly TimeSpan Patience = TimeSpan.FromSeconds(2);
+    static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
+
+    [Fact]
+    public async Task A_permanently_hintless_footer_exhausts_patience_without_typing()
+    {
+        await using var h = await Harness.Create();
+        var reply = h.Reply();
+        await h.Clock.NextTimer();
+        h.Clock.Advance(Patience);
+
+        var result = await reply.WaitAsync(Watchdog);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.StartsWith("Couldn't check Copilot's input box", result.Reason);
+        Assert.Empty(h.Plans);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_timed_out_serialized_retry_refuses_before_the_typing_turn_and_never_reads_or_types_later(bool typingBusy)
+    {
+        await using var h = await Harness.Create();
+        h.StallRetry = true;
+        h.Gate.TypingQueued = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (typingBusy) { await h.Gate.WaitToTypeAsync(); }
+        var reply = h.Reply();
+        try
+        {
+            await h.Clock.NextTimer();
+            h.Clock.Advance(Poll);
+            await h.RetryStarted.Task.WaitAsync(Watchdog);
+            await h.Clock.NextTimer();
+            h.Clock.Advance(Patience - Poll);
+
+            var finished = await Task.WhenAny(reply, h.Gate.TypingQueued.Task, h.ThirdRead.Task).WaitAsync(Watchdog);
+            Assert.Same(reply, finished);
+            var result = await reply;
+            Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+            Assert.Equal(ReplyRefusal.ComposerUnverified, result.Refusal);
+            Assert.StartsWith("Couldn't check Copilot's input box", result.Reason);
+            Assert.Equal(2, h.Reads);
+            Assert.False(h.RetryFinished.Task.IsCompleted);
+            Assert.Empty(h.Plans);
+        }
+        finally
+        {
+            if (typingBusy) { h.Gate.DoneTyping(); }
+            h.ReleaseRetry.TrySetResult();
+            await h.RetryFinished.Task.WaitAsync(Watchdog);
+            await reply.WaitAsync(Watchdog);
+        }
+        Assert.Equal(2, h.Reads);
+        Assert.Empty(h.Plans);
+        Assert.Empty(h.Console.Recorded);
+    }
+
+    sealed class PatienceClock : FakeTimeProvider
+    {
+        readonly Channel<bool> timers = Channel.CreateUnbounded<bool>();
+        public async Task NextTimer() => await timers.Reader.ReadAsync().AsTask().WaitAsync(Watchdog);
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            timers.Writer.TryWrite(true);
+            return timer;
+        }
+    }
+
+    sealed class Harness : IConsoleInjector, IAsyncDisposable
+    {
+        const string Id = "99999999-9999-4999-8999-999999999999";
+        readonly Fixture f = new();
+        readonly SessionSource source;
+        readonly ReplyService replier;
+        readonly SemaphoreSlim one = new(1, 1);
+        public readonly PatienceClock Clock = new();
+        public readonly DeliveryGate Gate = new();
+        public readonly ComposerConsole Console;
+        public readonly List<KeyPlan> Plans = [];
+        public readonly TaskCompletionSource RetryStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource RetryFinished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource ReleaseRetry = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource ThirdRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int HintlessReads = int.MaxValue;
+        public int Reads;
+        public bool StallRetry;
+
+        Harness()
+        {
+            var events = f.CopilotSession(Id, 100);
+            Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+            f.Processes.Run(AgentKind.Copilot, 100);
+            source = f.Source();
+            Console = new(AgentKind.Copilot, events, ComposerFault.None);
+            replier = new(Gate, source, f.Processes, Console, Console, this, new ReplyOptions
+            {
+                CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false,
+                Time = Clock, PollInterval = Poll, UnreadableBoxPatience = Patience,
+            });
+        }
+
+        public static async Task<Harness> Create()
+        {
+            var h = new Harness();
+            await h.source.RefreshAsync();
+            return h;
+        }
+
+        public Task<ReplyResult> Reply() => replier.ReplyAsync(new()
+        {
+            Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on",
+            IntentSource = () => ReplyIntent.Steer,
+        });
+
+        public async Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken ct = default)
+        {
+            var read = Interlocked.Increment(ref Reads);
+            if (read == 3) { ThirdRead.TrySetResult(); }
+            // Like WorkerInjector.One: a timed-out await does not remove its underlying read.
+            await one.WaitAsync(ct);
+            try
+            {
+                if (read == 2 && StallRetry)
+                {
+                    RetryStarted.TrySetResult();
+                    await ReleaseRetry.Task;
+                }
+                var screen = await Console.ReadScreenAsync(pid, ct);
+                var rows = screen.Rows!.ToArray();
+                if (read <= HintlessReads) { rows[Array.FindLastIndex(rows, r => r.Length > 0)] = " \u25CB Working"; }
+                return new(rows, null);
+            }
+            finally
+            {
+                one.Release();
+                if (read == 2 && StallRetry) { RetryFinished.TrySetResult(); }
+            }
+        }
+
+        public Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken ct = default)
+        {
+            Plans.Add(plan);
+            return Console.InjectAsync(pid, plan, ct);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await source.DisposeAsync();
+            one.Dispose();
+            f.Dispose();
         }
     }
 }
