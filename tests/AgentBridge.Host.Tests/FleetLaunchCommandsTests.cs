@@ -581,6 +581,24 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(zeroUsage ? 3 : 2, result.Json.GetProperty("remaining").GetProperty("hour").GetInt32());
     }
 
+    // #6382 Phase 1: a restrictions-off launch has no grant, so its registered receipt has generation 0 and no caps or usage.
+    // The CLI confirms that shape only for the empty grant; a real grant's receipt missing the same proof stays unconfirmed.
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 7)]
+    public async Task A_registered_receipt_without_grant_counters_confirms_only_for_the_empty_grant(bool ungranted, int exit)
+    {
+        var grant = ungranted ? Guid.Empty : Grant;
+        var receipt = Receipt(true) with { Grant = grant, Generation = 0, Caps = null, Usage = null };
+        var result = await Run([.. Flags.Select(f => f == Grant.ToString() ? grant.ToString() : f)], (op, _) => Task.FromResult(
+            JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(ungranted ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal(ungranted, result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(grant.ToString(), result.Json.GetProperty("grant").GetString());
+        Assert.False(result.Json.TryGetProperty("remaining", out _));
+    }
+
     [Theory]
     [InlineData(null, "result")]
     [InlineData("result", "outcome")]

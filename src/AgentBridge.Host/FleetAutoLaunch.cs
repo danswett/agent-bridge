@@ -125,7 +125,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (disposal is not null || shutdown.IsCancellationRequested) { return Refuse("unavailable"); }
             if (!mode.On) { return Refuse("kill-switch"); }
             FleetGrantLaunch.Subject(credentials, link.Account, link.Self, caller, FleetGrantLaunch.Ungranted(input));
-            if (!attempts.CheckRead(credentials.PrincipalOf(caller)).Allowed) { return Refuse("policy"); }
+            if (!FleetGrantLaunch.Ungranted(input) && !attempts.CheckRead(credentials.PrincipalOf(caller)).Allowed) { return Refuse("policy"); }
             if (requests is null) { return Refuse("audit-unavailable"); }
             // Fence the original auto request before observing targets; a repeat never chooses another host.
             var held = requests.Enqueue(key, JsonSerializer.Serialize(input, ProtocolJson.Options));

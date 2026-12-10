@@ -18,6 +18,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     readonly string folder = Directory.CreateTempSubdirectory("ab-pipe-launch-").FullName;
     readonly FakeLauncher launcher = new();
     readonly string request = Guid.NewGuid().ToString("D");
+    Func<int, GrantProcessObservation>? inspect;
+    string? account = "123";
 
     public AgentPipeLaunchTests() => File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """
         {"agents":{"enabled":true,"launch":{"enabled":true},
@@ -37,7 +39,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     Pipe Open(string session = "parent", string scope = AgentProtocol.ScopeReadReplyLaunch, int depth = 0,
         string launch = "person-launch", AgentCredentials? credentials = null, (LaunchRequestStore?, string?)? store = null,
         P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, FleetPublisherTests.Source? source = null, TimeProvider? auditTime = null,
-        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? account = null)
+        FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null)
     {
         credentials ??= new AgentCredentials(folder, "machine");
         launcher.FleetConfig ??= Running();
@@ -51,7 +53,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var audit = new AgentAuditLog(folder) { DeviceKey = grantKey };
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
-            : new FleetGrantLaunch(folder, grantKey, account ?? (() => "123"), new('a', 32), credentials, launcher));
+            : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect));
         launcher.RequestRegistered += agentLaunch.Registered;
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
@@ -228,7 +230,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData(true, true)]
     public async Task Production_grant_watches_recheck_liveness_and_cancel_when_the_channel_closes(bool close, bool ungranted)
     {
-        var pipe = Open(grantOnly: true);
+        using var signingKey = P256KeyPair.Generate();
+        var pipe = Open(grantOnly: true, grantKey: signingKey);
         var caller = pipe.Credentials.Of(pipe.Channel)!;
         var key = AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(caller), request);
         pipe.Launch.Requests!.Enqueue(key, "fixture");
@@ -401,6 +404,86 @@ public sealed class AgentPipeLaunchTests : IDisposable
     static async Task<FleetLaunchReceipt> GrantedLaunch(Pipe pipe, JsonElement body) =>
         Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, LaunchProtocol.Launch, body));
 
+    // Phase 1 (#6382): with agents.restrictions off (the default) even an agent-started caller launches with no grant;
+    // "on" (grant-missing, and the depth check returns), allowAll without the owner's opt-in and the kill switch still refuse.
+    [Theory]
+    [InlineData("", "", "ask", 1, null)]
+    [InlineData("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",", "ask", 0, "grant-missing")]
+    [InlineData("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",", "ask", 1, "policy")]
+    [InlineData("", "", "allowAll", 1, "scope")]
+    [InlineData("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}", "ask", 1, "kill-switch")]
+    public async Task A_launch_with_no_grant_follows_agents_restrictions(string from, string to, string permissions, int depth, string? reason)
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        if (from.Length > 0) { File.WriteAllText(config, File.ReadAllText(config).Replace(from, to)); }
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: depth, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 6382", "App", "claude", Permissions: permissions), ProtocolJson.Options));
+        Assert.Equal((reason is null, reason, Guid.Empty), (receipt.Registered, receipt.Reason, receipt.Grant));
+        Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
+        Assert.Equal(reason is null ? 1 : 0, launcher.Workers);
+    }
+
+    // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", "")]
+    [InlineData("123", "456")]
+    public async Task A_launch_with_no_grant_needs_the_same_signed_in_account_at_prepare_and_dispatch(string? prepared, string? dispatched)
+    {
+        account = prepared;
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.BeforeDispatch = () => account = dispatched;
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 6392", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "policy", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
+    }
+
+    // #6382: an ungranted receipt reports a registered launch only with the audited process evidence a grant's receipt needs.
+    [Fact]
+    public async Task A_launch_with_no_grant_and_no_process_evidence_is_not_reported_registered()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 6382", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
+        Assert.Equal(1, launcher.Launches);
+    }
+
+    // Phase 1 has no live quota, including while a worker's process is still live or cannot be observed.
+    [Theory]
+    [InlineData(GrantProcessStatus.Exited, false)]
+    [InlineData(GrantProcessStatus.Live, true)]
+    [InlineData(GrantProcessStatus.Live, false)]
+    [InlineData(GrantProcessStatus.Unknown, false)]
+    public async Task An_ungranted_worker_does_not_spend_a_live_slot_regardless_of_process_observation(GrantProcessStatus status, bool reused)
+    {
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, File.ReadAllText(config).Replace("\"liveAgentLaunched\":6", "\"liveAgentLaunched\":1"));
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        DateTimeOffset started = default;
+        inspect = pid => new(status, status == GrantProcessStatus.Live ? new(pid, reused ? started.AddSeconds(-5) : started) : null);
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        JsonElement Ungranted(Guid id) => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, id, Guid.Empty,
+            "SG Builder 6392", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        Assert.True((await GrantedLaunch(pipe, Ungranted(Guid.Parse(request)))).Registered);
+        started = source.Binding(Assert.Single(launcher.Statuses, s => s.Request == request).Session!)!.StartedAt!.Value;
+        var second = await GrantedLaunch(pipe, Ungranted(Guid.NewGuid()));
+        Assert.Equal((true, 2), (second.Registered, launcher.Launches));
+    }
+
     [Fact]
     public async Task Production_grant_only_wiring_keeps_ordinary_refusal_and_uses_the_existing_grant_pipe()
     {
@@ -421,13 +504,16 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("\"launchesPerOriginPerHour\":3", "\"launchesPerOriginPerHour\":1")]
     [InlineData("\"launchesPerMachinePerHour\":10", "\"launchesPerMachinePerHour\":1")]
     [InlineData("\"liveAgentLaunched\":6", "\"liveAgentLaunched\":1")]
+    [InlineData("\"workspaces\":[\"App\"]", "\"workspaces\":[\"other\"]")]
     public async Task Phase1_ungranted_launches_are_unmetered_but_request_ids_still_deduplicate(string from, string to)
     {
         var path = Path.Combine(folder, HostSettings.FileName);
         File.WriteAllText(path, File.ReadAllText(path).Replace(from, to));
         using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
         launcher.RegisteredSession = Guid.NewGuid().ToString("D");
-        var pipe = Open(grantKey: key, grantOnly: true);
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
         var first = Ungranted();
         var second = JsonSerializer.SerializeToElement(first.Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Request = Guid.NewGuid() }, ProtocolJson.Options);
         Assert.True((await GrantedLaunch(pipe, first)).Registered);
@@ -455,9 +541,11 @@ public sealed class AgentPipeLaunchTests : IDisposable
         File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true"));
         launcher.RegisteredSession = Guid.NewGuid().ToString("D");
         launcher.LateRegistration = late;
-        var sender = remote ? OpenSender(key) : ((FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller)?)null;
+        var source = new FleetPublisherTests.Source();
+        var sender = remote ? OpenSender(key, source: source) : ((FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller)?)null;
         var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true,
-            credentials: sender?.Pipe.Credentials, remoteLaunch: sender?.Sender, scope: AgentProtocol.ScopeReadReply, depth: 1);
+            credentials: sender?.Pipe.Credentials, remoteLaunch: sender?.Sender, scope: AgentProtocol.ScopeReadReply, depth: 1, source: source);
+        RegistrationEvidence(sender?.Pipe ?? pipe, source);
         var caller = pipe.Credentials.Of(pipe.Channel)!;
         Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Subject(pipe.Credentials, "123", new('a', 32), caller));
         var input = Ungranted(permissions).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Target = remote ? new('a', 32) : null };
@@ -488,10 +576,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
     public async Task Phase1_ungranted_Agency_profiles_follow_machine_policy_at_dispatch(string profile, bool atDispatch, bool allowed)
     {
         using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
         var path = Path.Combine(folder, HostSettings.FileName);
         File.WriteAllText(path, File.ReadAllText(path).Replace("\"agents\":[\"claude\"]", "\"agents\":[\"agency\"],\"profiles\":[\"allowed\"]"));
         launcher.RegisteredSession = Guid.NewGuid().ToString("D");
-        var pipe = Open(grantKey: key, grantOnly: true);
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
         if (atDispatch) { launcher.BeforeDispatch = () => File.WriteAllText(path, File.ReadAllText(path).Replace("\"profiles\":[\"allowed\"]", "\"profiles\":[]")); }
         var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Agent = "agency", LaunchProfile = profile };
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
@@ -860,9 +950,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
             var startedAt = DateTimeOffset.UtcNow;
             source.Sessions.Add(source.Sessions[0] with { Id = session });
             source.Binding = id => id == session ? new(int.MaxValue, startedAt) : null;
-            launcher.Statuses.Add(new(launch.Request, "started", session, "ask", false, DateTimeOffset.UtcNow)
+            launcher.Statuses.Add(new(launch.Request, "started", session, launch.Permissions, false, DateTimeOffset.UtcNow)
             { Principal = principal });
-            launcher.Statuses.Add(new(request, "started", session, "ask", false, DateTimeOffset.UtcNow)
+            launcher.Statuses.Add(new(request, "started", session, launch.Permissions, false, DateTimeOffset.UtcNow)
             { Principal = principal, SourceRequest = launch.Request });
         };
         launcher.AfterTerminal = (launch, _, session) => pipe.Launch.Registered(Guid.Parse(launch.Request), session);
@@ -1112,12 +1202,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
     sealed class Mode(bool on) : ILiteMode
     { public bool On { get; set; } = on; public long KillEpoch => 0; public void TurnOff(string why) { On = false; } public void RaiseEpoch(long epoch) { } }
 
-    Remote OpenRemote(P256KeyPair key, bool trusted = true, string audience = "", bool warm = true, bool? on = null, Func<string?>? account = null)
+    Remote OpenRemote(P256KeyPair key, bool trusted = true, string audience = "", bool warm = true, bool? on = null, Func<string?>? account = null,
+        FleetPublisherTests.Source? source = null)
     {
         var statik = RandomNumberGenerator.GetBytes(32);
         var peer = Wire.DeviceId(statik);
         var (_, grant, subject) = RemoteGrant(key, peer);
-        var pipe = Open(grantKey: key, grantOnly: true, account: account);
+        var pipe = Open(grantKey: key, grantOnly: true, currentAccount: account, source: source);
+        if (source is not null) { RegistrationEvidence(pipe, source); }
         var store = new GrantStore(folder, key, new(folder), new([], [], [], [], [], [], [], []));
         var channel = new LiteChannel(peer, "host", statik, audience == "" ? new('a', 32) : audience, "123", trusted);
         var mode = new Mode(on ?? true);
@@ -1143,7 +1235,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     public async Task Phase1_a_signed_ungranted_remote_launch_starts_under_the_senders_session_and_an_unsigned_subject_is_scope()
     {
         using var key = P256KeyPair.Generate();
-        var r = OpenRemote(key);
+        var r = OpenRemote(key, source: new FleetPublisherTests.Source());
         var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "App", "claude", Permissions: "ask", Prompt: "hello");
         foreach (var bad in new GrantSubject?[] { null, r.Subject with { Session = Guid.NewGuid().ToString("D") } })
         {
@@ -1345,11 +1437,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     (FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller) OpenSender(P256KeyPair key,
         Func<JsonElement, Task<JsonElement>>? serve = null, bool present = true, ILiteMode? mode = null, bool audited = false,
-        Action<AgentCredentials, AgentCredential>? duringSign = null, Func<JsonElement, CancellationToken, Task<JsonElement>>? serveCt = null)
+        Action<AgentCredentials, AgentCredential>? duringSign = null, Func<JsonElement, CancellationToken, Task<JsonElement>>? serveCt = null,
+        FleetPublisherTests.Source? source = null)
     {
         var statik = RandomNumberGenerator.GetBytes(32);
         var self = Wire.DeviceId(statik);
-        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true);
+        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true, source: source);
         var caller = pipe.Credentials.Of(pipe.Channel)!;
         var now = DateTimeOffset.UtcNow;
         var scope = new GrantScope([new('a', 32)], ["App"], ["claude"], ["small"], ["default"], ["medium"], ["default"], ["ask"]);
@@ -1371,6 +1464,30 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
     FleetLaunchInput SenderInput(GrantDocument grant, string? target = null) => new(1, Guid.Parse(request), grant.Id, "SG Builder 266", "App",
         "claude", Target: target ?? new string('a', 32), Model: "small", Effort: "medium", Context: "default", Permissions: "ask", Prompt: "hello");
+
+    [Fact]
+    public async Task A_remote_grantless_watch_cancels_the_relay_request_when_its_CLI_channel_closes()
+    {
+        using var key = P256KeyPair.Generate();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sender = OpenSender(key, serveCt: async (_, ct) =>
+        {
+            using var registration = ct.Register(() => cancelled.TrySetResult());
+            entered.SetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return default;
+        });
+        var pipe = Open(grantKey: key, grantOnly: true, credentials: sender.Pipe.Credentials, remoteLaunch: sender.Sender,
+            scope: AgentProtocol.ScopeReadReply, depth: 1);
+        var input = SenderInput(sender.Grant) with { Grant = Guid.Empty, WatchUntil = DateTimeOffset.UtcNow.AddMinutes(10) };
+        var watching = pipe.Handle(pipe.Channel, FleetLaunchCommands.WatchOp, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        pipe.Channel.Gone.SetResult();
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LaunchOutcome.Unconfirmed, Assert.IsType<FleetLaunchReceipt>(await watching.WaitAsync(TimeSpan.FromSeconds(5))).Result.Outcome);
+        Assert.Equal(1, sender.Link.Calls);
+    }
 
     [Fact]
     public async Task A_sender_host_seals_a_launch_the_receiving_host_verifies_and_starts_once()
@@ -1747,7 +1864,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public Action<LaunchRequest, string, string>? BeforeTerminal, AfterTerminal;
         public bool SkipTerminal;
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new LaunchOptions
-        { Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Models = ["small"], Efforts = ["medium"], Contexts = ["default"] }],
+        { Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Models = ["small"], Efforts = ["medium"], Contexts = ["default"] },
+            new() { Id = "agency", Label = "Agency", Kind = AgentKind.Copilot, Profiles = ["allowed"] }],
             Workspaces = [new() { Label = "App", Path = "unused", Isolate = true }], Defaults = new() { Permissions = "ask" } });
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             Func<string?> dispatch, CancellationToken cancellationToken = default)
@@ -1755,6 +1873,13 @@ public sealed class AgentPipeLaunchTests : IDisposable
             BeforeDispatch?.Invoke();
             return dispatch() is { } denied ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied))
                 : LaunchAuditedAsync(request, peer, prepare, cancellationToken);
+        }
+        public int Workers;
+        public Task<LaunchResult> LaunchWorkerAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
+            Func<string?> dispatch, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Workers);
+            return LaunchAuditedAsync(request, peer, prepare, dispatch, cancellationToken);
         }
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException("only the audited path launches");

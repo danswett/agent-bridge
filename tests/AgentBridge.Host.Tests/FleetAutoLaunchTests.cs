@@ -70,8 +70,9 @@ public sealed class FleetAutoLaunchTests
             (_, _) => throw new Exception("must not observe again"), (_, _) => throw new Exception("must not redispatch"));
         Assert.Equal("duplicate-id", (await restarted.RunAsync(caller, input)).Reason);
         for (var i = 0; i < 4; i++) { Assert.Equal("duplicate-id", (await adapter.RunAsync(caller, input)).Reason); }
-        Assert.Equal("policy", (await adapter.RunAsync(caller, input with { Request = Guid.NewGuid() })).Reason);
-        Assert.Single(requests.All());
+        Assert.Equal(ungranted ? null : "policy", (await adapter.RunAsync(caller, input with { Request = Guid.NewGuid() })).Reason);
+        Assert.Equal(ungranted ? 2 : 1, sends);
+        Assert.Equal(ungranted ? 2 : 1, requests.All().Count);
         var interrupted = input with { Request = Guid.NewGuid() };
         var id = "auto-" + AgentPipeLaunch.Key(credentials.PrincipalOf(caller), interrupted.Request.ToString("D"))[5..];
         requests.Enqueue(id, JsonSerializer.Serialize(interrupted, ProtocolJson.Options));

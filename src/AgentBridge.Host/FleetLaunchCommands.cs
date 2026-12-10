@@ -241,9 +241,8 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
         }
         var confirmed = receipt.Result.Outcome == LaunchOutcome.Started && receipt.Registered;
-        var granted = input.Grant != Guid.Empty;
         if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null
-            || granted && (receipt.Generation <= 0 || receipt.Caps is null || receipt.Usage is null)
+            || input.Grant != Guid.Empty && (receipt.Generation <= 0 || receipt.Caps is null || receipt.Usage is null)
             || input.Permissions is not null && input.Permissions != receipt.Permissions))
         { throw new JsonException("invalid registration"); }
         var outcome = confirmed ? "started" : receipt.Result.Outcome switch

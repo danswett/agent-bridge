@@ -21,7 +21,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     readonly AgentLaunchCallerCheck callers = new(audit, time);
     readonly LocalApi.RefusalAudits refusals = new(time ?? TimeProvider.System);
     readonly TimeProvider clock = time ?? TimeProvider.System;
-    readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet, bool Unmetered)> unconfirmed = [];
+    readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
 
     public const string StatusOp = "launch.status";
     const string Prefix = "pipe-";
@@ -43,9 +43,9 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     }
 
     // Again at dispatch, after the launch service's own waits: the credential, grant and policy as they are now.
-    string? Still(AgentCredential? caller, LaunchRequest r)
+    string? Still(AgentCredential caller, LaunchRequest r)
     {
-        if (caller is not null && !credentials.IsLive(caller)) { return "the credential is no longer live"; }
+        if (!credentials.IsLive(caller)) { return "the credential is no longer live"; }
         var (policy, problem) = HostSettings.CurrentAgents(folder);
         var grant = problem is null && policy.Enabled ? policy.InboundLocal.Launch : null;
         if (grant is null || !grant.Agents.Contains(r.Agent ?? "", StringComparer.Ordinal) || !grant.Workspaces.Contains("approved", StringComparer.Ordinal)
@@ -60,11 +60,11 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
 
     public Task<LaunchResult> LaunchAsync(AgentCredential caller, JsonElement data) => LaunchAsync(Local(caller), data, null);
     public Task<FleetLaunchReceipt> LaunchGrantedAsync(AgentCredential caller, JsonElement data, Task? closed = null) =>
-        GrantedAsync(Local(caller), caller.Session, data, (grants, input) => grants.PrepareAsync(caller, input), closed: closed);
+        GrantedAsync(Local(caller), data, (grants, input) => grants.PrepareAsync(caller, input), closed);
     internal Task<FleetLaunchReceipt> LaunchGrantedRemoteAsync(GrantSubject subject, FleetLaunchInput input, Task? closed = null) =>
-        GrantedAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], null), subject.Session,
+        GrantedAsync(new(AgentProtocol.Principal(subject.SourceHost, subject.Session), [], null),
             JsonSerializer.SerializeToElement(input, ProtocolJson.Options), (grants, parsed) => grants.PrepareRemoteAsync(subject, parsed),
-            () => (fleetGrants ?? throw new FleetLaunchDenied("unavailable")).RemoteSubject(subject), closed);
+            closed);
     // #4170: a refusal the receiver makes after the envelope verified. The caller is the authenticated peer device; its subject is not
     // known to be named by any grant, so the principal says only the device. Uses the same limiter as every other refused launch.
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
@@ -73,17 +73,17 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         catch (InvalidOperationException) { return "audit-unavailable"; }
         return reason;
     }
-    async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, string session, JsonElement data,
-        Func<FleetGrantLaunch, FleetLaunchInput, Task<FleetLaunchContext>> prepare, Action? remote = null, Task? closed = null)
+    async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
+        Func<FleetGrantLaunch, FleetLaunchInput, Task<FleetLaunchContext>> prepare, Task? closed = null)
     {
         FleetLaunchInput? input = null;
         FleetLaunchContext? context = null;
         try
         {
             input = FleetGrantLaunch.Parse(data);
-            if (FleetGrantLaunch.Ungranted(input)) { return await UngrantedAsync(caller, session, input, remote, closed); }
             if (fleetGrants is null) { throw new FleetLaunchDenied("unavailable"); }
             context = await prepare(fleetGrants, input);
+            if (input.WatchUntil is not null) { return await WatchUngrantedAsync(caller, context, closed); }
             if (context.Replay is { } replay) { return replay; }
             var result = await LaunchAsync(caller, JsonSerializer.SerializeToElement(context.Request, ProtocolJson.Options), context);
             return fleetGrants.Finish(context, result);
@@ -98,74 +98,28 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
     }
-    // Phase 1 (#6381, #6384): own-principal launches keep live identity and machine gates, without grant scopes or counters.
-    async Task<FleetLaunchReceipt> UngrantedAsync(LaunchCaller caller, string session, FleetLaunchInput input, Action? remote, Task? closed)
+    async Task<FleetLaunchReceipt> WatchUngrantedAsync(LaunchCaller caller, FleetLaunchContext context, Task? closed)
     {
-        string? Check()
-        {
-            try { remote?.Invoke(); }
-            catch (FleetLaunchDenied e) { return e.Message; }
-            return caller.Credential is { } local && (!credentials.IsLive(local) || local.Kind != "session") ? "policy" : UngrantedGate(session, input);
-        }
-        if (Check() is { } why) { throw new FleetLaunchDenied(why); }
-        if (input.Target is { } target && (fleetGrants?.Device is not { Length: 32 } device
-            || target != device && target != "agent_bridge_" + device[..16])) { throw new FleetLaunchDenied("target-offline"); }
-        if (input.WatchUntil is { } deadline)
-        {
-            var sourceRequest = input.Request.ToString("D");
-            var key = Key(caller.Principal, sourceRequest);
-            if (store is null) { throw new FleetLaunchDenied("unavailable"); }
-            if (store.Get(key) is null) { throw new FleetLaunchDenied("scope"); }
-            // A peer names its own deadline: hold the watch at most 15 minutes (past the CLI's 600 s default), then answer what is recorded.
-            using var stop = new CancellationTokenSource();
-            var watching = store.WatchAsync(key, new[] { deadline, clock.GetUtcNow().AddMinutes(15) }.Min(), stop.Token);
-            await Task.WhenAny(watching, closed ?? watching);
-            if (closed?.IsCompleted == true) { stop.Cancel(); }
-            await watching;
-            if (Check() is { } stopped) { throw new FleetLaunchDenied(stopped); }
-            var watched = Told(store.Get(key) ?? throw new FleetLaunchDenied("scope"));
-            var permissions = watched.Session is { } sessionId
-                ? sessions.AgentLaunchPermissions(LaunchId(caller.Principal, sourceRequest).ToString("D"), caller.Principal, sessionId) : null;
-            var confirmed = watched.Outcome == LaunchOutcome.Started && permissions is not null;
-            return new(input.Request, Guid.Empty, 0, watched.Outcome == LaunchOutcome.Started && !confirmed
-                ? watched with { Outcome = LaunchOutcome.Unconfirmed } : watched, permissions, confirmed, null, null);
-        }
-        var request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent, Workspace = input.Workspace,
-            FleetName = input.Name, Model = input.Model, Effort = input.Effort, Context = input.Context,
-            Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
-            DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle,
-            QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline };
-        LaunchResult result;
-        // Every refusal before dispatch says "refused:"; anything else may come after a process started, so it is unconfirmed.
-        try { result = await LaunchAsync(caller, JsonSerializer.SerializeToElement(request, ProtocolJson.Options), null, fleetPath: true, Check); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or TimeoutException
-            || e is InvalidOperationException && e is not FleetLaunchDenied && !e.Message.StartsWith("refused:", StringComparison.Ordinal))
-        { result = new(LaunchOutcome.Unconfirmed); }
-        var used = result.Launched?.Permissions ?? request.Permissions;
-        var registered = result is { Outcome: LaunchOutcome.Started, Session: not null } && used is "ask" or "allowAll";
-        return new(input.Request, Guid.Empty, 0, new(result.Outcome) { Session = result.Session }, registered ? used : null, registered,
-            null, null, result.Outcome is LaunchOutcome.Started or LaunchOutcome.Unconfirmed ? null : FleetGrantLaunch.Reason(result));
+        var input = context.Input;
+        var key = Key(caller.Principal, input.Request.ToString("D"));
+        if (store is null) { throw new FleetLaunchDenied("unavailable"); }
+        if (store.Get(key) is null) { throw new FleetLaunchDenied("scope"); }
+        // A peer-supplied deadline can hold the watch for at most 15 minutes.
+        using var stop = new CancellationTokenSource();
+        var watching = store.WatchAsync(key, new[] { input.WatchUntil!.Value, clock.GetUtcNow().AddMinutes(15) }.Min(), stop.Token);
+        await Task.WhenAny(watching, closed ?? watching);
+        if (closed?.IsCompleted == true) { stop.Cancel(); }
+        await watching;
+        var denied = caller.Credential is { } local ? fleetGrants!.Check(context, local) : fleetGrants!.CheckRemote(context);
+        if (denied is not null) { throw new FleetLaunchDenied(denied); }
+        return fleetGrants!.Finish(context, Told(store.Get(key) ?? throw new FleetLaunchDenied("scope")));
     }
 
-    string? UngrantedGate(string session, FleetLaunchInput input)
-    {
-        var (settings, problem) = HostSettings.Load(folder);
-        if (problem is not null || settings.SectionProblems.Any()) { return "policy"; }
-        if (settings.ReadOnly || !settings.Launch.Enabled || !settings.Agents.Enabled || !settings.Agents.LaunchEnabled) { return "kill-switch"; }
-        if (credentials.FleetGrant.Disk.Refusal() is not null) { return "diskLow"; }
-        return settings.Agents.Excludes(session) || settings.Agents.ExcludedWorkspaces.Contains(input.Workspace)
-            || input.Agent == "agency" && input.LaunchProfile is { } profile
-                && settings.Agents.InboundLocal.Launch?.Profiles.Contains(profile, StringComparer.Ordinal) != true
-            || input.Permissions == LaunchProtocol.AllowAll && settings.Agents.InboundLocal.Launch?.AllowAllLaunch != true ? "scope" : null;
-    }
-
-    async Task<LaunchResult> LaunchAsync(LaunchCaller caller, JsonElement data, FleetLaunchContext? fleet, bool fleetPath = false, Func<string?>? recheck = null)
+    async Task<LaunchResult> LaunchAsync(LaunchCaller caller, JsonElement data, FleetLaunchContext? fleet)
     {
         // Fleet refusals (granted or Phase 1 ungranted) are audited once by the outer catch, using the same limiter as legacy launches.
-        fleetPath |= fleet is not null;
-        var unmetered = fleetPath && fleet is null;
         InvalidOperationException Refusal(string why) =>
-            fleetPath ? new($"refused: {why}") : Refused(caller.Credential!, data, why);
+            fleet is null ? Refused(caller.Credential!, data, why) : new($"refused: {why}");
         var principal = caller.Principal;
         if (store is null) { throw Refusal($"the launch request record can't be used ({storeProblem ?? "not open"}); no request with an id is launched"); }
         LaunchRequest? request = null;
@@ -177,19 +131,23 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         var (settings, settingsProblem) = HostSettings.Load(folder);
         var (policy, policyProblem) = HostSettings.CurrentAgents(folder);
         if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }
-        if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : [], fleetPath) is { } invalid)
+        if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : [], fleet is not null) is { } invalid)
         { throw Refusal(invalid); }
+        var ungranted = fleet?.Ungranted == true;
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
-        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && grant is not null
-            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
+        var approved = settings.Launch.Workspaces.Where(w => w.Isolate && (ungranted || grant is not null
+            && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal))))
             .Select(w => w.Label).ToArray();
         // A remote subject has no local credential: its source host attested scope/depth, and the grant gate checks the workspace.
-        if (!unmetered && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
+        // Ungranted (restrictions off): FleetGrantLaunch.Subject already checked the credential and dispatch checks the workspace.
+        if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
-        if (fleet is null && !approved.Contains(request.Workspace ?? "", StringComparer.Ordinal))
-        { throw Refusal("the launch must name a workspace this machine lets agents launch in"); }
-        if (grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
-        { throw Refusal("the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)"); }
+        if (ungranted ? request.Agent is null || !approved.Contains(request.Workspace, StringComparer.Ordinal)
+            : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
+        {
+            throw Refusal(ungranted ? "the launch must name an agent and an isolated launch workspace (launch.workspaces)"
+                : "the launch must name an agent this machine lets agents start (agents.inbound.local.launch.agents)");
+        }
 
         var key = Key(principal, request.Request);
         var gate = credentials.LaunchGate;
@@ -209,7 +167,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
                 _ => "busy: too many launch requests are kept on this machine; try again in a moment",
             });
         }
-        var verdict = unmetered ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
+        var verdict = ungranted ? gate.CheckPolicy() : gate.CheckLaunch(principal, request.Request, binding);
         if (!verdict.Allowed)
         {
             Save(() => store.Refuse(key, "refused"));
@@ -228,7 +186,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             catch (FleetLaunchDenied) { gate.LaunchFinished(principal, request.Request); Save(() => store.Refuse(key, "refused")); throw; }
         }
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, new(LaunchOutcome.Unconfirmed));
-        Pending(id, principal, request.Request, key, fleet, unmetered);
+        Pending(id, principal, request.Request, key, fleet);
         // Launching on the record first: a restart from here reads it as unconfirmed, never as one to start.
         try { store.Begin(key); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -239,7 +197,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         // An exception from here leaves the record launching and the slot held: something may have started.
         if (fleet is not null) { fleet.Starting = true; }
         var result = await sessions.LaunchAgentAsync(request with { Request = id.ToString("D") }, principal, audit,
-            () => fleet is null ? recheck?.Invoke() ?? Still(caller.Credential, request)
+            () => fleet is null ? Still(caller.Credential!, request)
                 : caller.Credential is { } local ? fleetGrants!.Check(fleet, local) : fleetGrants!.CheckRemote(fleet), fleet?.Input.Grant.ToString(),
             confirmed: fleet is null ? null : session => Registered(id, session, confirmed: true));
         sessions.PublishLaunchAlias(principal, request.Request, request with { Request = id.ToString("D") }, result);
@@ -298,7 +256,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
     void Registered(Guid id, string session, bool confirmed)
     {
         if (Take(id, unverifiedRegistration: !confirmed) is not { } p) { return; }
-        if (!p.Unmetered)
+        if (p.Fleet?.Ungranted != true)
         { try { credentials.LaunchGate.LaunchStarted(p.Principal, p.Request, session, fleet: p.Fleet is not null); } catch (InvalidOperationException) { } }
         Save(() => store!.Launched(p.Key, session));
         if (p.Fleet is { } fleet) { fleetGrants!.Finish(fleet, new(LaunchOutcome.Started) { Session = session }); }
@@ -319,9 +277,9 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
-    void Pending(Guid id, string principal, string request, string key, FleetLaunchContext? fleet, bool unmetered) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key, fleet, unmetered); } }
+    void Pending(Guid id, string principal, string request, string key, FleetLaunchContext? fleet) { lock (unconfirmed) { unconfirmed[id] = (principal, request, key, fleet); } }
 
-    (string Principal, string Request, string Key, FleetLaunchContext? Fleet, bool Unmetered)? Take(Guid id, bool unverifiedRegistration = false)
+    (string Principal, string Request, string Key, FleetLaunchContext? Fleet)? Take(Guid id, bool unverifiedRegistration = false)
     {
         lock (unconfirmed)
         {

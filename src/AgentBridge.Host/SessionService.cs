@@ -42,6 +42,8 @@ public sealed class SessionService
     public Func<string?>? ReadOnly { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
+    // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
+    internal Func<bool>? RestrictionsOff { get; init; }
 
     // The host's shared G5 check, held for each hello so its readOnly and every capability G5 takes
     // away come from one look (SharedAgentHaBridgeProbe.Hold); null where nothing shares it.
@@ -60,9 +62,6 @@ public sealed class SessionService
     public LoadService? Load { get; init; }
     internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
-    internal string? AgentLaunchPermissions(string request, string principal, string session) =>
-        launcher?.LaunchStatuses().FirstOrDefault(r => (r.Request == request || r.SourceRequest == request)
-            && r.Principal == principal && r.Session == session && r.Outcome == "started")?.Permissions;
     internal object LaunchStatus(JsonElement data, bool list)
     {
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)

@@ -188,7 +188,10 @@ public static class LocalApi
         if (op == DisplayTitles.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
-            if (caller.Kind is not (CallerKind.App or CallerKind.HostCli) || credentials?.IsCredentialed(channel) == true)
+            var credentialed = credentials?.IsCredentialed(channel) == true;
+            // Phase 1 (#6382): with agents.restrictions off, a session holding a live agent credential may set a title too.
+            if (credentialed ? sessions.RestrictionsOff?.Invoke() != true || credentials!.Of(channel) is not { Kind: "session" } live || !credentials.IsLive(live)
+                : caller.Kind is not (CallerKind.App or CallerKind.HostCli))
             { throw Refuse(op, caller, "only the person in the app or host command line may set a display title", log); }
             return await sessions.HandleAsync(channel, op, data);
         }
@@ -323,7 +326,16 @@ public static class LocalApi
             { return await placement.RunAsync(grantee, automatic); }
             // G9c2: a target that is another host goes to the remote sender (one signed send, no HA); anything else stays local.
             if (remoteLaunch is not null && FleetGrantLaunch.TryParse(data) is { } named && remoteLaunch.IsRemote(named.Target))
-            { return await remoteLaunch.SendAsync(grantee, named, CancellationToken.None); }
+            {
+                using var stop = new CancellationTokenSource();
+                var sending = remoteLaunch.SendAsync(grantee, named, stop.Token);
+                if (named.WatchUntil is not null)
+                {
+                    await Task.WhenAny(sending, channel.Closed);
+                    if (channel.Closed.IsCompleted) { stop.Cancel(); }
+                }
+                return await sending;
+            }
             return await grantLaunch.LaunchGrantedAsync(grantee, data, channel.Closed);
         }
         if (op is LaunchProtocol.Launch or LaunchProtocol.Options
