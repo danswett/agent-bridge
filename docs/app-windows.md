@@ -652,6 +652,9 @@ controls consume that same contract; this extraction does not disable or remove 
   carried as instants (`ReleaseDiscoveryException.RetryAt`, `LastSuccess`) and said in the local
   time of the process that shows them. Settings shows that
   as the update status rather than as an error, and a failure is never reported as "up to date".
+  A TLS failure identifies the GitHub release-list phase and retains its inner error for the
+  failing call. Only the fixed TLS reason and existing retry deadline survive restart, not
+  certificate or exception text; a retry never disables certificate validation.
   What the account's other devices are told the app last checked (`UpdateState.CheckedAt`) is
   when GitHub last answered, not when the shared copy was read.
   No static feed is published (no Pages copy of `releases.<channel>.json`, and every release is a
