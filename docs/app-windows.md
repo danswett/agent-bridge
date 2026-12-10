@@ -850,23 +850,25 @@ controls consume that same contract; this extraction does not disable or remove 
     without a word.
   * **Install between turns** (*For a machine agents use*; the owner sets it on dev boxes and VMs
     until a machine role exists, #384): it installs by itself, through the same path as Restart
-    to update, at the first moment no session on this machine has a turn running or a question
-    waiting, over a whole snapshot read in full and settled for five seconds (`SettleFor`), with
-    no two-minute wait: a session going idle sets a tick for then, rather than the next minute's.
-    A machine that never goes quiet installs at the **six-hour backstop** (`WaitAtMost`, and no
-    sooner than 20 minutes after the machine last stopped refusing, `ReturnGrace`), over a turn
-    running. **An update never strands a waiting question:** installing stops the host
+    to update, with a whole snapshot read in full. An idle snapshot settles for five seconds
+    (`SettleFor`), with no two-minute wait: a session going idle sets a tick for then, rather
+    than the next minute's.
+    **Running turns never hold an automatic install** (#6500): with a complete, readable snapshot
+    and no question waiting, it installs at once, including after a prior refusal clears.
+    `WaitAtMost` and `ReturnGrace` govern held-update reminders only, never installation.
+    **An update never strands a waiting question:** installing stops the host
     (`HostManager.StopAndApplyAsync`), and the app can't establish that a question waiting stays
     answerable from the person's other devices through that (its own restart warning says it may
     then have to be answered at the machine), so while a question waits, or whether one does
     can't be told (the host's link down, its sessions not read in full, or one read past a
-    field), the backstop skips. The update state's `waiting` then reads exactly "Update ready ·
+    field), automatic installation waits (question handover is tracked in #6530).
+    After six hours the update state's `waiting` reads exactly "Update ready ·
     waiting for a question to be answered" (for the question; "Needs you: …" for not knowing), its
     phase `waiting` and `automatic` true, and the log says "Needs you: …" at most daily. The PWA's
     update line and the app's machine rows show that line as it is. An Install pressed on another
     device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
-    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): the gap and the backstop
+    **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
     install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
     at the moment from the updater's clock, so daylight saving moves it). Outside it a ready release waits, phase `waiting`, and
     `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A time unset or unreadable is the whole
@@ -1109,7 +1111,7 @@ controls consume that same contract; this extraction does not disable or remove 
     and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
     logged when the refused release changes, not once per retry. Local Restart to update and
     an Update now whose host has already departed still report stop failures. An install going
-    ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
+    ahead by itself (a device's Install, or Install between turns)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
     whether it still goes ahead, and the release, as of then), and the host starts no new probe
@@ -1166,7 +1168,7 @@ controls consume that same contract; this extraction does not disable or remove 
     the phase stays `idle` so the devices keep their Install, and there is no forced install
     after six hours, nor #923's 20-minute grace, since #516 waits for the person's Restart. Set
     to Install between turns, Needs you is said only for what keeps the update from installing:
-    the machine refusing, a download failing, or the backstop unable to tell whether a question
+    the machine refusing, a download failing, or the updater unable to tell whether a question
     waits (above).
     The PWA's update line and the app's rows for other machines show a `waiting` that starts
     with "Needs you" in any phase, in the host's words; acting on it from the phone (Restart to

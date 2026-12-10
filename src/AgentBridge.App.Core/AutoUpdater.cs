@@ -14,10 +14,9 @@ namespace AgentBridge.App.Core;
 //   word.
 // * Install between turns (for a machine agents use): by itself, at the first moment no session
 //   here has a turn running or a question waiting, over a snapshot settled for SettleFor (not
-//   IdleFor's two minutes, which a machine of busy agents never reaches). A machine that never
-//   goes quiet selects an install anyway after WaitAtMost (and ReturnGrace after the machine last
-//   stopped refusing), over a turn running, but only with no question waiting and a complete
-//   snapshot. Once selected, new activity does not revoke the install (#6485).
+//   IdleFor's two minutes, which a machine of busy agents never reaches). A running turn does
+//   not hold the update (#6500): with no question waiting and a complete snapshot, it selects
+//   the install immediately. Once selected, new activity does not revoke the install (#6485).
 //   It says "Needs you" instead. All of it only inside the update window, 02:00-05:00 Pacific Time by default (#4468),
 //   as the host's heal (HealHostAsync); a person's press is never held by the window.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
@@ -27,7 +26,7 @@ namespace AgentBridge.App.Core;
 // here, its status unreadable) or downloaded and simply not restarted into, is told to the owner
 // as "Needs you" (#800), at most daily: a reminder, never an install. Set to Install between
 // turns, only what keeps it from installing is told so: the machine refusing, a download failing,
-// or a question waiting at the backstop.
+// or a question waiting.
 //
 // Installing takes a person's press, unless When an update is ready is Install between turns
 // (above), by the same path every way: the host stopped over the pipe,
@@ -102,9 +101,8 @@ public sealed class AutoUpdater
     // question waiting, over a whole snapshot, before the update installs. Only for the snapshot
     // to settle (a reconnect's upserts arrive within seconds of its sessions.synced).
     public static readonly TimeSpan SettleFor = TimeSpan.FromSeconds(5);
-    // After the machine stops refusing an update held past WaitAtMost (the link back, say), Install
-    // between turns still waits this long for a gap before the backstop installs: devices see
-    // "Needs you" for more than a minute, and a turn under way gets the chance to end (#800 review).
+    // After the machine stops refusing, leave this grace before a question's "Needs you"
+    // reminder. It never delays an install over a running turn (#6500).
     public static readonly TimeSpan ReturnGrace = TimeSpan.FromMinutes(20);
     // Set to Install between turns, an install that failed is not tried by itself again for a
     // while that doubles with each failure up to this (UpdateBackoff, kept in the preferences, as a
@@ -137,7 +135,7 @@ public sealed class AutoUpdater
     // A release found or downloaded that has waited this long, kept from the person by the machine
     // or not restarted into, is told to the owner as "Needs you", in the state the devices see and
     // in the log (#800). Set to Restart to update nothing is forced then; set to Install between
-    // turns it is the backstop, which installs over a turn running, never a question waiting.
+    // turns it is only a reminder for a held update, never an install deadline (#6500).
     public static readonly TimeSpan WaitAtMost = TimeSpan.FromHours(6);
     // The owner is told again this often while it lasts; and an update made, or a press answered,
     // this recently is left for the devices to see, never replaced by a rate-limit hold's failure.
@@ -461,11 +459,11 @@ public sealed class AutoUpdater
     {
         var now = time.GetUtcNow();
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
-        // the backstop's time while every look waited on the probe.
+        // an install deadline while every look waited on the probe.
         return StatusRetryWaiting ?? Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
-    // The update line while the backstop skips for a question waiting: Creative's words on #719
+    // The reminder while an automatic install waits for a question: Creative's words on #719
     // (6674096426), which the devices show as they are. The log says "Needs you" (Refused).
     public const string QuestionLine = "Update ready \u00b7 waiting for a question to be answered";
     // Unasked, an install holds while bad-release protection here is stale or unreadable (#3307).
@@ -473,7 +471,7 @@ public sealed class AutoUpdater
 
     string? Skipping(DateTimeOffset now) =>
         BetweenTurns && Asked(UpdateAskKind.Install) is null && Ready is not null && lastWhyNot is null && foundAt is not null
-            && now >= ForcedAt(now) && InUpdateWindow(now) && BackstopHeld() == QuestionWaits ? QuestionLine : null;
+            && now >= ReminderAt(now) && InUpdateWindow(now) && AutomaticSessionHold() == QuestionWaits ? QuestionLine : null;
 
     string Busyness()
     {
@@ -482,42 +480,39 @@ public sealed class AutoUpdater
             return Idle ? $"no session has been busy for {IdleFor.TotalMinutes:0} minutes yet"
                 : "a session on this machine has a turn running or a question waiting";
         }
-        // Install between turns: the update window, the gap settling, or the backstop's time.
+        // Install between turns: the update window, the gap settling, or a session hold.
         var now = time.GetUtcNow();
         if (!InUpdateWindow(now)) { return Window.Held ? "updates are held on this machine; it waits for your press" : $"it waits for the update window {Window.Label}"; }
         if (FailedRetryAt(now) is not null) { return "update failed; trying again soon, or at Restart to update"; }
         if (PolicyUnchecked) { return PolicyHold; }
-        var at = ForcedAt(now);
-        var until = at > now ? $"; it installs anyway at {at.ToLocalTime():g} unless a question is waiting then" : "";
         return Idle ? "it installs between turns, as soon as this machine's sessions are read and still idle"
-            : $"it installs between turns, and a session on this machine has a turn running or a question waiting{until}";
+            : AutomaticSessionHold() ?? "it installs between turns without waiting for a running turn";
     }
 
     // Set to Install between turns (Settings' "When an update is ready").
     bool BetweenTurns => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
 
     // The update window (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
-    // turns (its gap and its backstop) and the host's heal, goes only inside it; outside it a ready release waits and the
+    // turns and the host's heal, goes only inside it; outside it a ready release waits and the
     // state says so. A person's press (Restart to update, a device's Install, Update now) never waits for it.
     InstallWindow Window => InstallWindow.Of(prefs());
     bool InUpdateWindow(DateTimeOffset now) => Window.IsOpen(now);
 
-    // When the backstop may install over a turn running: WaitAtMost from WaitFrom, and no sooner
-    // than ReturnGrace after the machine last stopped refusing it.
-    DateTimeOffset ForcedAt(DateTimeOffset now)
+    // When to remind the person of a held automatic update, never when to install over a turn.
+    DateTimeOffset ReminderAt(DateTimeOffset now)
     {
         var at = WaitFrom(now) + WaitAtMost;
         return returnedAt is { } back && back + ReturnGrace > at ? back + ReturnGrace : at;
     }
 
-    // Why the backstop may not install now, or null when it may: a question waiting, or not being
+    // Why an automatic install may not begin now, or null when it may: a question waiting, or not being
     // able to tell whether one is (the snapshot not read in full, or a session in it not read).
     // Installing stops the host (HostManager.StopAndApplyAsync), and the app cannot establish
     // that a question waiting stays answerable from the person's other devices through that: its
     // own warning says it may then have to be answered at the machine (RestartWarning). Product's
     // rule on #719 (6674016765, 6674052423): an update never strands a waiting question, and
     // can't-tell skips.
-    string? BackstopHeld()
+    string? AutomaticSessionHold()
     {
         if (host.State != LinkState.Connected || !host.Sessions.Complete || host.Sessions.Unsure) { return CannotTellQuestions; }
         return host.Sessions.All.Any(s => s.Question is not null || s.Status == SessionStatus.Waiting) ? QuestionWaits : null;
@@ -557,9 +552,8 @@ public sealed class AutoUpdater
             // A device's Install held past it by a usage probe on the host (#238) says so, not the
             // sessions it no longer waits for.
             if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
-            // Install between turns: only the backstop held by a question (or not knowing) keeps
-            // it; until then it installs at the first gap, or at ForcedAt.
-            if (BetweenTurns) { return now >= ForcedAt(now) && InUpdateWindow(now) ? BackstopHeld() : null; }
+            // Questions (or not knowing) still hold an automatic install, never a running turn.
+            if (BetweenTurns) { return now >= ReminderAt(now) && InUpdateWindow(now) ? AutomaticSessionHold() : null; }
             return WaitsForRestart;
         }
         // Not offered: a newer release found since, whose download keeps failing, is the reason,
@@ -748,7 +742,7 @@ public sealed class AutoUpdater
     // Why the update goes ahead now, or null while it waits: an Update now at once, or at the next
     // quiet moment once the host sent it back; an Install a device pressed, once the
     // host has been idle for IdleFor; or, unasked and set to Install between turns, a gap settled
-    // for SettleFor, else the backstop at ForcedAt with no question waiting (BackstopHeld).
+    // for SettleFor. A running turn never holds an automatic install; questions still do.
     string? GoAhead(bool asked, DateTimeOffset now, bool admitted = false)
     {
         if (Pending is null) { return null; }
@@ -774,7 +768,7 @@ public sealed class AutoUpdater
         if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
         if (admitted) { return "it installs between turns and its install was already admitted"; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
-        if (now >= ForcedAt(now) && BackstopHeld() is null) { return $"it installs between turns and has waited {WaitAtMost.TotalHours:0} hours with a turn always running"; }
+        if (!Idle && AutomaticSessionHold() is null) { return "it installs between turns without waiting for a running turn"; }
         if (idleSince is not null) { Arm(now); }
         return null;
     }
@@ -1038,7 +1032,7 @@ public sealed class AutoUpdater
                 checkNow = false;
                 checkedAt = now;
                 await CheckAsync(now);
-                // A rejected relay refresh answered by the old shared copy must not postpone the backstop.
+                // A rejected relay refresh answered by the old shared copy must not postpone the reminder.
                 if (previous.Probed && previous.Copy is not null && updater.DiscoveredAt == previous.Copy) { checkedAt = previous.At; }
             }
             // A download that failed is tried again as soon as its hold ends (ObservedUpdater),
@@ -1078,7 +1072,7 @@ public sealed class AutoUpdater
             if (Refused(why)) { idleSince = null; Changed(); return; }
             // Set to Restart to update nothing installs by itself (#516): only an Install a device
             // pressed goes ahead here, and Restart to update at this machine (RestartToUpdateAsync).
-            // Set to Install between turns, a gap does, or the backstop (GoAhead).
+            // Set to Install between turns, a gap does, or a running turn without a question (GoAhead).
             // No longer going ahead (a session busy again): what holds it is that, not a probe from
             // before (#238).
             var pressed = Asked(UpdateAskKind.Install);
@@ -1464,7 +1458,7 @@ public sealed class AutoUpdater
             log($"auto-update: not installing updates: {why}{link} (reason={RefusalCode(why)})");
             saidAt = now;
         }
-        // The machine no longer refusing: ReturnGrace before the backstop (ForcedAt).
+        // The machine no longer refusing: ReturnGrace before the held-update reminder.
         if (why is null && lastWhyNot is { } before && !Chosen(before)) { returnedAt = now; }
         lastWhyNot = why;
         if (why is null) { saidAt = null; }
