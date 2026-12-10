@@ -100,12 +100,11 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
     ProtectedInput Describe()
     {
         var fresh = asks.Count + permissions.Count;
-        if (stale.Count > 0) { return new(fresh == 0 ? ProtectedInputKind.Resumed : ProtectedInputKind.Competing); }
-        if (fresh == 0) { return new(ProtectedInputKind.None); }
-        if (fresh > 1 || permissions.Count > 0)
+        if (fresh == 0) { return new(stale.Count > 0 ? ProtectedInputKind.Resumed : ProtectedInputKind.None); }
+        if (stale.Count > 0 || fresh > 1 || permissions.Count > 0)
         {
             var times = asks.Values.Select(a => a.AskedAt).Concat(permissions.Values);
-            return new(fresh > 1 ? ProtectedInputKind.Competing : ProtectedInputKind.Permission)
+            return new(stale.Count > 0 || fresh > 1 ? ProtectedInputKind.Competing : ProtectedInputKind.Permission)
             {
                 OpenedAt = times.Any(at => at is null) ? null : times.Min(),
             };

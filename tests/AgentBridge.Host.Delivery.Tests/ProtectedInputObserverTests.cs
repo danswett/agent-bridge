@@ -138,6 +138,24 @@ public sealed class ProtectedInputObserverTests : IDisposable
             Replier(source).ObserveProtectedInput(Id, source.Revision, Assert.IsType<SessionProcess>(source.ProcessOf(Id))).Kind);
     }
 
+    [Theory]
+    [InlineData("permission", ProtectedInputKind.Permission)]
+    [InlineData("competing", ProtectedInputKind.Competing)]
+    [InlineData("resumed-competing", ProtectedInputKind.Competing)]
+    public async Task Current_permissions_and_competing_prompts_keep_their_distinct_observer_diagnostic(string shape, ProtectedInputKind expected)
+    {
+        if (shape == "resumed-competing")
+        {
+            Fixture.Append(events, Ask("old", 0, "old-helper"), Copilot.Event("session.resume", new { }, 1));
+        }
+        else { Fixture.Append(events, Copilot.Event("permission.requested", new { requestId = "r1" }, 1)); }
+        if (shape != "permission") { Fixture.Append(events, Ask("fresh", 2, "helper")); }
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Assert.Equal(expected, Replier(source).ObserveProtectedInput(Id, source.Revision, Assert.IsType<SessionProcess>(source.ProcessOf(Id))).Kind);
+    }
+
     ReplyService Replier(ISessionSource source) => new(new DeliveryGate(), source, f.Processes,
         new Probe(), new Guard(), new NoKeys(), new ReplyOptions { CopilotHome = f.CopilotHome, PreRead = false });
     sealed class Probe : IAgentHaBridgeProbe { public string? Active() => null; }
