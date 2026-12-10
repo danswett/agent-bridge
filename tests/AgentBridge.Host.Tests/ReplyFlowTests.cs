@@ -2303,30 +2303,11 @@ public sealed class ReplyFlowTests : IAsyncLifetime
 }
 
 // Direct fake-only replies: no relay, host process, real console or wall-clock patience.
-public sealed class ReplyPatienceTests
+public sealed partial class ReplyPatienceTests
 {
     static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
     static readonly TimeSpan Patience = TimeSpan.FromSeconds(2);
     static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
-
-    [Fact]
-    public async Task A_briefly_hintless_footer_waits_without_keys_then_delivers_once()
-    {
-        await using var h = await Harness.Create();
-        h.HintlessReads = 3;
-        var reply = h.Reply();
-        for (var i = 0; i < 3; i++)
-        {
-            await h.Clock.NextTimer();
-            Assert.Empty(h.Console.Recorded);
-            Assert.Empty(h.Plans);
-            h.Clock.Advance(Poll);
-        }
-
-        Assert.Equal(AnswerOutcome.Delivered, (await reply.WaitAsync(Watchdog)).Outcome);
-        Assert.Equal("go on", Assert.Single(h.Console.Recorded));
-        Assert.Single(h.Plans);
-    }
 
     [Fact]
     public async Task A_permanently_hintless_footer_exhausts_patience_without_typing()
