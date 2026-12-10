@@ -1,5 +1,11 @@
 # Session set from the relay account registry (roaming D1)
 
+**Dec 9 design amendment, not activation:** [Durable partitioned session
+log](durable-partitioned-session-log.md) supplies #6406's stronger service-side
+lifecycle/field recovery target, replacing memory-only recovery assumptions below.
+Recovered offline rows are not live/actionable; this adds no cross-device Ended
+UI, arrangement pruning authority or sync activation. Serving stays single-replica.
+
 **Pending split implementation:** Registry recovery, incremental reduction and
 authoritative exact-ID lookup changes below are staged from
 [PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.

@@ -31,7 +31,7 @@ public sealed class ConversationResponseTests
         Assert.NotNull(root);
         var method = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
             .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "ShowResponse");
-        var correction = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
+        var correction = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Recovery.cs")))
             .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "CorrectAfterLayout");
         var preserve = run == "QueuedUpdate"
             ? CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.History.cs")))
@@ -54,6 +54,7 @@ public sealed class ConversationResponseTests
                 public void Drain() { while (pending.TryDequeue(out var action)) action(); }
             }
             public sealed class Follow { public bool AtEnd; public bool Held; public bool Gripped; }
+            public sealed class DrawTimer { public void Stop() { } }
             public sealed class Scroll { public double VerticalOffset; public double ScrollableHeight = 200; public List<double> Targets = []; }
             public sealed record Row(string Id);
             public sealed class Rows { public object GetOrCreateElement(int index) => new FrameworkElement(); }
@@ -77,13 +78,14 @@ public sealed class ConversationResponseTests
                 string shownHistory = "probe";
                 int pinReleases, responseAnchors;
                 object? restoreReading, navigationPending;
+                DrawTimer? historyDraw = null;
                 readonly HashSet<uint> scrollbarPointers = [];
                 readonly FrameworkElement HistoryColumn = new();
                 readonly List<Row> historyShown = [];
                 readonly Rows HistoryRows = new();
                 (string Id, double Top)? reading;
                 void SetEndPin(bool value) => pinEnd = value;
-                void UpdateConversationLayout(FrameworkElement content) => content.UpdateLayout();
+                bool UpdateConversationLayout(FrameworkElement content) { content.UpdateLayout(); return true; }
                 bool HistoryAtEnd() => atEnd;
                 (string Id, double Top)? ReadingHistory() => reading;
                 double Top(FrameworkElement row, Scroll scroll) => 0;

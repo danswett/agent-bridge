@@ -58,7 +58,11 @@ internal sealed partial class DeliveryLaneScheduler
 
     void Deliver(string session, (DeliveryHeader Header, string Body)[] sent)
     {
-        foreach (var (header, body) in sent) { if (journal.Uncertain) { break; } journal.Write(session, header, body, DeliveryState.Delivered); }
+        foreach (var (header, body) in sent)
+        {
+            if (journal.Uncertain) { break; }
+            if (journal.Write(session, header, body, DeliveryState.Delivered) == DeliveryState.Delivered) { Collect(header.Id); }
+        }
         if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
     }
 

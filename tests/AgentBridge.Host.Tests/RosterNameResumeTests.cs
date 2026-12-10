@@ -62,7 +62,7 @@ public sealed class RosterNameResumeTests : LaunchFlowFixture
         }, "fixture");
         Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
         Assert.NotNull(launcher.HeldForReply(result.Session!));
-        Assert.Null(names.Get(result.Session!));
+        Assert.Equal("Build api", names.Get(result.Session!));
         Fixture.Append(Path.Combine(f.CopilotHome, "session-state", result.Session!, "events.jsonl"),
             Copilot.User("A person typed this", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")));
         Assert.Null(launcher.HeldForReply(result.Session!));
@@ -77,6 +77,8 @@ public sealed class RosterNameResumeTests : LaunchFlowFixture
         screens.Rows = CopilotReady;
         var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(50));
         var names = new FleetNames(f.Root);
+        var observed = 0;
+        launcher.RequestObserved += (_, _) => Interlocked.Increment(ref observed);
         launcher.NamedLaunch = new FleetLaunchNames(launcher, source, names, new RelayFleetRoster(), f.Root, logged.Enqueue).RunAsync;
         var result = await launcher.LaunchAsync(new LaunchRequest
         {
@@ -91,6 +93,7 @@ public sealed class RosterNameResumeTests : LaunchFlowFixture
             return names.Get(result.Session!) is not null || logged.Any(line => line.Contains("not saved", StringComparison.Ordinal));
         });
         Assert.Null(names.Get(result.Session!));
+        Assert.Equal(0, Volatile.Read(ref observed));
         starter.Exit(Assert.Single(starter.Pids));
     }
 }

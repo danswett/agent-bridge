@@ -13,6 +13,8 @@ public interface IUpdater
     string? InstalledVersion { get; }
     Task<string?> CheckAsync();
     Task<string?> CheckAsync(bool pressed) => CheckAsync();
+    // Between checks, whether the feed's list has moved since the last check read it (#6366): null when it can't say.
+    Task<ReleaseProbe?> ProbeAsync() => Task.FromResult<ReleaseProbe?>(null);
     // When the feed itself was last asked, where a check may be answered from the machine's
     // shared copy of it (#530): null when every check asks the feed.
     DateTimeOffset? DiscoveredAt => null;
@@ -147,7 +149,8 @@ public sealed partial class SettingsViewModel : Observable
 
     public string HostState => host.State switch
     {
-        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})",
+        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
+            + (Status?.PathWarning is { } warning ? $" - {warning}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",

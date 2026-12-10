@@ -7,6 +7,25 @@ worker, the agent-ha-bridge guard (G5), the elevation guard, request memory, and
 `DeliveryGate` shared with `AnswerService`, so an answer and a reply can never type into
 one session at once.
 
+## Durable owner text replies (first slice)
+
+Authenticated person-app Copilot text replies now enter the existing durable typed lane,
+including while working or while the composer cannot be read. `outcome: "queued"` means
+the protected payload and journal accepted the reply, not that any key was sent.
+The lane waits for its existing verified-empty safe point; this does not relax a submit guard.
+Retries bind the request UUID to its sender, target and normalized body.
+Restart recovery revalidates the accepted host account, exact process incarnation and
+original person pin generation (or the original local/pins-off admission), not agent grants.
+Revocation, expiry, an account/process change, the kill switch, launch holds and read-only
+checks still prevent keys. Queued owner text never migrates to a mailbox/doorbell.
+Positive drafts keep their existing refusal; attachments and signed clear-and-send keep
+their existing direct path. With the lane unavailable, new replies keep the guarded
+direct path, without claiming queue acceptance; a saved UUID never falls through, including
+one already delivered whose payload was collected (its journal record answers `unconfirmed`;
+an unreadable journal fails closed).
+App/PWA queued wording and bounded redacted screen samples are the separate second slice.
+Older clients conservatively render the new outcome as unconfirmed.
+
 ## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
 
 `serve`'s single `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
@@ -76,6 +95,19 @@ visible-row-cap, footer, authority, question and worker checks; a generating tur
 waits. Nothing is retyped, and the original send stays unconfirmed unless recorded.
 Fake-console tests verify that a following person reply is no longer refused as
 occupied after the owned text is removed; no live-host test or restart is claimed.
+
+**Initial lane submit ([#6694](https://github.com/danswett/agent-bridge/issues/6694), first half).**
+Before either paste or submit, the attached worker repeats the same authority,
+question and process fence as the host. After paste, the whole text must match
+the visible composer, with only plausible full-column/word wrapping and renderer
+padding allowed; added blank rows, premature line breaks and framed leading-space
+edits stop submission. An authority refusal before paste is keyless; a stopped submit leaves the
+paste unconfirmed, never retyped by a repeated request. Recovery keeps its
+stricter ownership rules. This is a legacy compatibility guard, not atomic runtime
+ingestion: a hard newline at a legitimate wrap point or an edit after the last
+screen check remains indistinguishable. No inbox activation, fallback, default or
+route-selection change is made; [the inbox contract](protocol/inbox-contract.md)
+still requires exclusive input ownership and a qualified structured adapter.
 
 Ported from agent-ha-bridge (`hooks/decision-inject.ps1`, `Send-CopilotSessionPrompt`):
 the words as one burst, 300 ms, then a submit key of its own. The CLI takes a burst
@@ -177,8 +209,10 @@ box; reply once the turn ends, or widen it"). With the
   CLI's hints hidden (`hideToggleHelp`), the idle footer is drawn empty and a reply to an
   idle session is refused; a turn being cancelled shows no hints either, and is refused.
 
-Host-originated Copilot agent messages have one background-only wait exception
-([delivery scope](https://github.com/danswett/agent-bridge/issues/2568), Nov 30):
+`ReplyService` keeps one host-only background-only wait exception (`AllowBackgroundWait`;
+[delivery scope](https://github.com/danswett/agent-bridge/issues/2568), Nov 30), but since
+[#6307](https://github.com/danswett/agent-bridge/issues/6307) no agent delivery sets it: that turn resumes on its
+own and redraws the box mid-paste, so agent messages are held until it ends. The exception's checks:
 the session has no question, reports running background agents or shells, and the
 safe empty main box's own footer says `Waiting for background agents` or
 `Waiting for background commands`, with `esc stop agents` or `ctrl+c stop agents`
@@ -636,7 +670,7 @@ tracks legacy lookup reconciliation. The AP5-lite wire target forms and refusal 
 defined by [agent-lite.md](protocol/agent-lite.md#the-plain-limits); that runbook's historical
 HA-fallback wording does not authorize a fallback for ID-first messaging.
 
-`LiteDeliver` types a verified lite message into one idle Copilot session (or one in the guarded [background-only wait](protocol/agent-lite.md#copilot-background-only-wait)) behind a one-line provenance marker (sender machine, session, request id). It refuses, typing nothing, with `notReplyTarget` (not launched here in forced-ask mode; allow-all only while `agentMessaging.allowAllLaunchedTargets` (on when absent, #5884) is on or `agentMessaging.allowAllTargets` is on and the exact target session id is listed in `agentMessaging.allowAllTargetSessions`; text unbound, empty, over 4096 characters or with a request id that is not a UUID), `busy` (not idle, or over 6 messages a minute per session), `composerNotEmpty`, `noSuchSession` or `notSameAccount` (the host's current account is no longer the one the envelope was signed for, checked on admission, after the typing slot is taken and just before typing starts). The target is the full session id or, as the roster and `fleet.find` publish it, the node id `agent_bridge_<16 lowercase hex>` (#3399); a node id is used only when exactly one live session maps to it and discovery is not held (`ISessionSource.Held`, read before and after the scan, and the node id re-resolved after the typing slot is taken and once more just before typing starts), and every later check (gates, allow-all list, rate, typing) uses that session's full id. Zero or several matches are refused as `noSuchSession`. Its host-only `RequireIdle` condition makes `ReplyService` re-check idle (the same guarded background-only wait also counts as ready) after taking the typing slot; a session that became busy while waiting is refused as `busy`; the refusal stays a failure, not permission to retry over HA. A person's reply can still reach a working session. There is no retry; queueing into a working Copilot session (Ctrl+Q, confirmed only by `delivery:"queued"`) happens only on the delivery lane behind `agentMessaging.copilotBusyQueue` ([busy-session delivery](design/busy-session-delivery.md), #6154). Gates (`IReplyTargetGate`) are OR-composed in `LiteComposition`; the log line carries sender, target, request id and outcome, never the text.
+`LiteDeliver` types a verified lite message into one idle Copilot session (never one in the [background-only wait](protocol/agent-lite.md#copilot-background-only-wait), #6307) behind a one-line provenance marker (sender machine, session, request id). It refuses, typing nothing, with `notReplyTarget` (not launched here in forced-ask mode; allow-all only while `agentMessaging.allowAllLaunchedTargets` (on when absent, #5884) is on or `agentMessaging.allowAllTargets` is on and the exact target session id is listed in `agentMessaging.allowAllTargetSessions`; text unbound, empty, over 4096 characters or with a request id that is not a UUID), `busy` (not idle, or over 6 messages a minute per session), `composerNotEmpty`, `noSuchSession` or `notSameAccount` (the host's current account is no longer the one the envelope was signed for, checked on admission, after the typing slot is taken and just before typing starts). The target is the full session id or, as the roster and `fleet.find` publish it, the node id `agent_bridge_<16 lowercase hex>` (#3399); a node id is used only when exactly one live session maps to it and discovery is not held (`ISessionSource.Held`, read before and after the scan, and the node id re-resolved after the typing slot is taken and once more just before typing starts), and every later check (gates, allow-all list, rate, typing) uses that session's full id. Zero or several matches are refused as `noSuchSession`. Its host-only `RequireIdle` condition makes `ReplyService` re-check idle (the background-only wait is not idle) after taking the typing slot; a session that became busy while waiting is refused as `busy`; the refusal stays a failure, not permission to retry over HA. A person's reply can still reach a working session. There is no retry; queueing into a working Copilot session (Ctrl+Q, confirmed only by `delivery:"queued"`) happens only on the delivery lane behind `agentMessaging.copilotBusyQueue` ([busy-session delivery](design/busy-session-delivery.md), #6154). Gates (`IReplyTargetGate`) are OR-composed in `LiteComposition`; the log line carries sender, target, request id and outcome, never the text.
 
 An `ask` launch mode is not verified forced-ask isolation. The current launch log cannot
 provide that proof, so this route now refuses `notReplyTarget` with gate reason
