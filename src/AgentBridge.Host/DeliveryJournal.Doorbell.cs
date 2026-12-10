@@ -12,6 +12,11 @@ public sealed partial class DeliveryJournal
 
     internal DoorbellRing[] Rings(string session) { lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; } }
     internal string[] RingingSessions() { lock (gate) { return [.. rings.Where(p => p.Value.Any(r => r.Pending)).Select(p => p.Key)]; } }
+    internal string[] RetiredSessions(DateTimeOffset now)
+    {
+        lock (gate) { return [.. rings.Where(p => p.Value.Any(r => r.State == "ring-retired" && r.Reason != "not-typed" &&
+            now - r.Closed!.Value < TimeSpan.FromHours(24))).Select(p => p.Key).Take(64)]; }
+    }
 
     // A rejected record may have been a pending ring of any session; doorbells stay parked (recovery is a later leaf).
     internal bool RingsDamaged { get { lock (gate) { return mailboxRejected > 0; } } }

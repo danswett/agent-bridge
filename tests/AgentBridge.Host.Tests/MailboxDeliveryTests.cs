@@ -92,7 +92,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         var gate = new DeliveryGate(time);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
-            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
+            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) { Time = time } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -113,6 +113,29 @@ public sealed class MailboxDeliveryTests : IDisposable
         var item = new DeliveryQueueItem(request, S, S, sender, body, "account",
             new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
         return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget);
+    }
+
+    [Fact]
+    public void Restart_seeds_at_most_64_retired_sessions_and_excludes_expired_untyped_and_settled_rings()
+    {
+        var rig = Open();
+        void Close(string session, string state, string? reason = null)
+        {
+            var ring = rig.Journal.Ring(session, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+            rig.Journal.CloseRing(session, ring, state, reason);
+        }
+        Close(Guid.NewGuid().ToString("D"), "ring-retired", "lane-clear");
+        time.Advance(TimeSpan.FromHours(24));
+        Close(Guid.NewGuid().ToString("D"), "ring-retired", "not-typed");
+        Close(Guid.NewGuid().ToString("D"), "ring-settled");
+        var eligible = Enumerable.Range(0, 65).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
+        foreach (var session in eligible) { Close(session, "ring-retired", "lane-clear"); }
+        var reopened = Open(from: rig);
+        var wakes = reopened.Lane.PendingTargets();
+        Assert.Equal(64, wakes.Length);
+        Assert.All(wakes, session => Assert.Contains(session, eligible));
+        Assert.All(wakes, session => Assert.False(reopened.Lane.HasPending(session)));
+        Assert.Empty(composer.Typed); Assert.Empty(typed);
     }
 
     [Fact]

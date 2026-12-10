@@ -9,6 +9,34 @@ public sealed partial class MailboxActivationTests
     (bool? Idle, bool? Empty) laneBox = (true, true);
 
     [Theory, InlineData(false), InlineData(true)]
+    public async Task Restart_recovers_a_retired_ring_with_no_mail_or_subsequent_source_change(bool discoveryLate)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var records = new List<DeliveryJournalRecord>();
+        using (var saved = new DeliveryJournal(new byte[32],
+            line => records.Add(System.Text.Json.JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!), _ => { }, time: time))
+        {
+            var ring = saved.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow()));
+            saved.CloseRing(S, ring, "ring-retired", "lane-clear");
+        }
+        source.Activity = new() { UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)), TurnCount = 1 };
+        var process = source.Process;
+        if (discoveryLate) { source.Process = null; }
+        var (lane, pump) = Open(reader: false, recovered: records.ToArray()); using var owned = lane; await using var pumping = pump;
+        await pump.WhenIdleAsync();
+        time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
+        if (discoveryLate)
+        {
+            Assert.Equal("ring-retired", Assert.Single(journal!.Rings(S)).State);
+            source.Process = process;
+            time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
+        }
+        Assert.Equal("ring-settled", Assert.Single(journal!.Rings(S)).State);
+        Assert.Empty(journal.Mailbox(S)); Assert.Empty(journal.PendingRecords(S));
+        Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
     public async Task A_late_sighting_settles_only_its_retired_ring_even_without_pending_delivery(bool replacement)
     {
         if (!OperatingSystem.IsWindows()) { return; }

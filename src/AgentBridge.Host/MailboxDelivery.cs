@@ -156,8 +156,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
             start) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or re-ring backoff), so a replaced pump re-arms it.
-    internal IEnumerable<string> Waking() =>
-        journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Union(retired.Keys).Distinct().Where(s => Due(s) is not null).ToArray();
+    internal IEnumerable<string> Waking()
+    {
+        // Discovery may predate the pump: persisted retired rings need a first look even with no unread mail or source change.
+        foreach (var session in journal.RetiredSessions(Time.GetUtcNow()))
+        { if (!retired.ContainsKey(session)) { Retry(session); } }
+        return journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Union(retired.Keys).Distinct().Where(s => Due(s) is not null).ToArray();
+    }
 
     // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
     // then rechecks `paste` before the ring record and the composer runs it again right before paste; `enter` runs before Enter

@@ -461,6 +461,8 @@ remains readable. Without the setting, a proven reader or a Copilot CLI session,
 Fleet mode now uses the launcher's authenticated fleet-worker provenance for the live process, never
 a display name or launch prompt. Source changes observe retired-ring sightings even without pending
 delivery; a valid sighting settles only its own ring, without delivering mail or settling its replacement.
+Restart recovery seeds the same backed-off observations for at most 64 sessions with unexpired
+retired rings (excluding `not-typed`), even without unread mail or a subsequent source change.
 Still to come: `inbox.person` and other CLIs' composers; launch prompt text is tracked under #5942.
 
 ## 6. Person-only inbox commands
