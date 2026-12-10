@@ -368,7 +368,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_a_press_already_gone_refused_changed()
+    public async Task The_apps_departure_op_reanswers_its_committed_transition_without_another_departure_or_slot()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
@@ -378,7 +378,11 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Equal(UpdateDepartOutcome.Committed, left.Outcome);
         Assert.False(string.IsNullOrEmpty(left.Transition));
-        Assert.Equal(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed), await updates.DepartForAppAsync(RequestOf(press)));
+        var cap = File.ReadAllText(Path.Combine(folder, ManageService.FileName));
+        Assert.Equal(left, await updates.DepartForAppAsync(RequestOf(press)));
+        Assert.Equal(cap, File.ReadAllText(Path.Combine(folder, ManageService.FileName)));
+        Assert.Single(notices);
+        Assert.Equal(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed), await updates.DepartForAppAsync(Guid.NewGuid().ToString()));
         // The app's host.stop, which follows, still takes the host's stop fence: the departure's
         // own fence doesn't keep the host from stopping.
         using var stop = await gate.PrepareStopAsync(TimeSpan.FromSeconds(5));
@@ -868,9 +872,23 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Null(gate.TryEnterDelivery());
         await Assert.ThrowsAsync<InvalidOperationException>(gate.WaitToTypeAsync);
-        // Nor does the same press leave twice.
+        // The same press gets the committed answer, not another departure.
         var again = await updates.DepartAsync(request);
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(again));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(again));
+        Assert.Single(notices);
+    }
+
+    [Fact]
+    public async Task A_stuck_departure_never_reanswers_a_stale_committed_result()
+    {
+        var (phone, ch) = await OpenAsync();
+        var request = await UpdateNowAsync(phone, ch);
+        time.Advance(DepartureWatchdog.DefaultBound);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
+        Compose();
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
+        AssertServing();
     }
 
     [Fact]

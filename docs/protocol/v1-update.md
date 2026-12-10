@@ -628,6 +628,13 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    apply to every departure of it, so one an Update now must not meet (#819's "app running", say,
    where the app is what leaves) needs that lane's decision ([host-lifecycle.md](../host-lifecycle.md)).
 
+   **Compatibility note (accepted-press recovery):** the same host process retains the request
+   and transition it actually committed. It may re-answer that identical request `committed`
+   only while its authoritative lifecycle still holds the `Committed` fence, without another
+   departure or restart slot. This replaces the earlier second-call `changed` answer in that
+   one case. The marker is lost on host restart; `Done` alone, an unknown outcome, a refused
+   consumption or `Stuck` never authorizes installation. A watchdog or new host cannot reuse it.
+
    **Built (slice 2):** `host.update.depart` is wired minimally to `DepartAsync` until #870 lands
    the step (`HostControl`, `UpdateService.DepartForAppAsync`): `{ "request" }` in, `{ "outcome":
    committed | waiting | refused, "code"?, "transition"? }` out (an unknown outcome reads as

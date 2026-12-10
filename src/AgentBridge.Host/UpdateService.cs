@@ -76,6 +76,7 @@ public sealed class UpdateService
     UpdateNowParts? now;
     UpdateNowRecord? record;
     int departing;
+    (string Request, UpdateDeparture Result)? committedDeparture;
     string? busySent;
     bool busyPushPending;
     DateTimeOffset busyPushedAt;
@@ -580,6 +581,12 @@ public sealed class UpdateService
         UpdateDeparture result;
         try
         {
+            // Only this process's actual commit can reconcile an app that lost its reply.
+            if (committedDeparture is { } committed && committed.Request == request
+                && parts.Lifecycle.Departure.State == DepartureState.Committed)
+            {
+                return committed.Result;
+            }
             UpdateNowRecord.Entry? entry;
             lock (gate) { entry = record.Find(request, time.GetUtcNow()); }
             if (entry is not { Outcome: "accepted", Command: { } command, Done: false }
@@ -706,13 +713,15 @@ public sealed class UpdateService
                 });
             }
             committed = true;
+            var result = UpdateDeparture.Committed(guard.Transition.ToString());
+            committedDeparture = (press.Signed.Request, result);
             // Legacy sends no planned state, so nothing outside traces this restart to an update:
             // the host's own log does (SRE, settled decision 2).
             log($"restart for update: {state.Current ?? HostVersion} to {press.Release}, asked from {press.Signed.By}{(receipt.Value.Legacy ? "" : " (announced)")}" +
                 $"{(own ? "" : ", a slot of the shared restart cap")}" +
                 $"{(NotChecked(protection) is { } notChecked ? $", bad-release protection {notChecked}: the person pressed through the warning" : "")}");
             _ = parts.Manage.NotifyUpdate(press.Signed, $"was updated now to {press.Release}");
-            return UpdateDeparture.Committed(guard.Transition.ToString());
+            return result;
         }
         finally
         {

@@ -327,11 +327,18 @@ public sealed class AutoUpdater
             return;
         }
         if (p.UpdateInstallAsked is null && p.UpdateCheckAsked is null) { return; }
-        save(p with { UpdateInstallAsked = null, UpdateCheckAsked = null });
-        if (new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request) is { } left)
+        try
         {
-            log("update: a press taken before the app restarted was not carried out");
-            Remember(UpdateOutcome.Refused, Restarted, null, left);
+            save(p with { UpdateInstallAsked = null, UpdateCheckAsked = null });
+            if (new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request) is { } left)
+            {
+                log("update: a press taken before the app restarted was not carried out");
+                Remember(UpdateOutcome.Refused, Restarted, null, left);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"update: legacy startup bookkeeping could not be saved; legacy presses are not replayed: {e.Message}");
         }
     }
 
