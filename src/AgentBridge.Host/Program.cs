@@ -756,6 +756,9 @@ async Task<int> ServeAsync(HostHandover handover)
     // No reply into a session whose launch here has not seen its window ready (a restore at folder
     // trust above all): Enter would answer the question (#780).
     if (replies is ReplyService typist) { typist.LaunchHeld = launcher.HeldForReply; typist.Stopping = stop.Token; }
+    var ownerReplies = laneComposition is null ? null : new OwnerReplyQueue(laneComposition, source, replies,
+        OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => identity.Account?.AccountId,
+        proof => proof.Current(trustedPeers, identity.Account?.AccountId), ServeReadOnly, launcher.HeldForReply, Log);
     // Nor /exit, whose Enter would answer it the same way: such a session is terminated untyped (#855).
     if (stops is StopService stopper) { stopper.LaunchHeld = launcher.HeldForReply; }
     // A Copilot session whose host stopped taking messages (#687) is ended and resumed when that
@@ -903,6 +906,8 @@ async Task<int> ServeAsync(HostHandover handover)
         Load = loadService,
         ShowSessionWindow = OperatingSystem.IsWindows() ? new SessionWindowControl(Log).ShowAsync : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        OwnerReplies = ownerReplies,
+        OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),
         Drivers = drivers,
         ClientOf = channel => PersonDevices.Client(personRoster, channel),
         FleetNames = fleetNames,

@@ -56,6 +56,8 @@ public interface ISessionLauncher
 
     // Also raised when registration succeeds after the initial answer was unconfirmed.
     event Action<Guid, string>? RequestRegistered { add { } remove { } }
+    // Display metadata only: a proven session/process, not necessarily a ready console. May repeat.
+    event Action<Guid, string>? RequestObserved { add { } remove { } }
     // Only a proven failure, including after an initial unconfirmed answer.
     event Action<Guid>? RequestFailed { add { } remove { } }
 
@@ -64,7 +66,7 @@ public interface ISessionLauncher
     IReadOnlyList<Started> LaunchedProcesses() => [];
 
     bool LaunchedSession(string session, SessionProcess? process) => false;
-    // Available while RequestRegistered handlers run, including transcript-confirmed late registration.
+    // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
@@ -217,6 +219,7 @@ public sealed class LaunchServiceOptions
 public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 {
     public event Action<Guid, string>? RequestRegistered;
+    public event Action<Guid, string>? RequestObserved;
     public event Action<Guid>? RequestFailed;
     // Signal-only handlers: durable provenance commits notify under its gate.
     public event Action? RegistryMetadataCommitted;
@@ -2024,9 +2027,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            lock (pendingGate) { registering[p.Key] = p.Started; }
-            try { RequestRegistered?.Invoke(p.Key, id); }
-            finally { lock (pendingGate) { registering.Remove(p.Key); } }
+            WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {
@@ -2046,6 +2047,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    void WithRegistration(Pending p, Action notify)
+    {
+        lock (pendingGate) { registering[p.Key] = p.Started; }
+        try { notify(); }
+        finally { lock (pendingGate) { registering.Remove(p.Key); } }
+    }
+
     // Once the agent has registered the session, whatever the launch's outcome comes to: one whose
     // window is never seen ready (Unconfirmed) is still a session this launch started, with what it
     // was started with. Once per session id.
@@ -2057,6 +2065,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             try { provenance.Bound(p.Key, id, process); }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
+        }
+        // Enroll names even if readiness stays unknown; never promote the launch outcome.
+        if (RequestObserved is not null)
+        {
+            WithRegistration(p, () =>
+            {
+                if (RegisteredLaunch(p.Key, id, process)) { RequestObserved?.Invoke(p.Key, id); }
+            });
         }
         if (p.NotedId == id || (SessionStarted is null && SessionOwned is null && options.RecordOwner is null)) { return; }
         p.NotedId = id;

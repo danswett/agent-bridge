@@ -7,6 +7,25 @@ worker, the agent-ha-bridge guard (G5), the elevation guard, request memory, and
 `DeliveryGate` shared with `AnswerService`, so an answer and a reply can never type into
 one session at once.
 
+## Durable owner text replies (first slice)
+
+Authenticated person-app Copilot text replies now enter the existing durable typed lane,
+including while working or while the composer cannot be read. `outcome: "queued"` means
+the protected payload and journal accepted the reply, not that any key was sent.
+The lane waits for its existing verified-empty safe point; this does not relax a submit guard.
+Retries bind the request UUID to its sender, target and normalized body.
+Restart recovery revalidates the accepted host account, exact process incarnation and
+original person pin generation (or the original local/pins-off admission), not agent grants.
+Revocation, expiry, an account/process change, the kill switch, launch holds and read-only
+checks still prevent keys. Queued owner text never migrates to a mailbox/doorbell.
+Positive drafts keep their existing refusal; attachments and signed clear-and-send keep
+their existing direct path. With the lane unavailable, new replies keep the guarded
+direct path, without claiming queue acceptance; a saved UUID never falls through, including
+one already delivered whose payload was collected (its journal record answers `unconfirmed`;
+an unreadable journal fails closed).
+App/PWA queued wording and bounded redacted screen samples are the separate second slice.
+Older clients conservatively render the new outcome as unconfirmed.
+
 ## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
 
 `serve`'s single `assistant-receipts.jsonl` writer (an exclusive `.lock` lease refuses a second one) stores Copilot main-agent `assistant.message` receipts,
