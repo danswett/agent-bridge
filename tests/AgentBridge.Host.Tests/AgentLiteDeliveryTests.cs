@@ -1484,6 +1484,40 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(handedOff ? 1 : 0, f.Typed.Count);
     }
 
+    sealed class ReceiptMode : ILiteMode
+    {
+        public bool On => true; public long KillEpoch => 0;
+        public void TurnOff(string why) => throw new InvalidOperationException(why);
+        public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected kill");
+    }
+    [Fact]
+    public async Task A_rate_limited_reoffer_after_receiver_restart_cannot_certify_a_delivered_request_refused()
+    {
+        var f = new Fixture { Account = new string('a', 32) }; f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        byte[] stat = new byte[32]; var peer = AgentBridge.Transport.Wire.DeviceId(stat);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256); var q = key.ExportParameters(false).Q;
+        var sender = new LiteSender(f.Account, peer, AgentBridge.Roster.Codec.Base64Url(SHA256.HashData(stat)), "sess-9",
+            AgentBridge.Roster.Codec.Base64Url(new byte[12]), AgentBridge.Roster.Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
+        var target = new LiteTarget("22222222222222222222222222222222", Target, AgentBridge.Roster.Codec.Base64Url(new byte[12]));
+        JsonElement Request(string id, bool probe = false) => JsonSerializer.SerializeToElement(new
+        {
+            envelope = AgentBridge.Roster.Codec.Base64Url(probe ? LiteProfile.SealReceipt(sender, target, id, f.Clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key)) :
+                LiteProfile.Seal(sender, target, id, Encoding.UTF8.GetBytes("hi"), f.Clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key))),
+            text = probe ? "" : "hi", signPoint = AgentBridge.Roster.Codec.Base64Url([0x04, .. q.X!, .. q.Y!])
+        });
+        var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), r.Deliver, f.Clock);
+        Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
+        Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+        receiver = new LiteReceiver(new ReceiptMode(), r.Deliver, f.Clock);
+        for (var i = 0; i < RateCap.PerMinute; i++) { Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Guid.NewGuid().ToString("D")), default)).Status); }
+        var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
+        Assert.Equal(("refused", LiteReceiver.Rate), (refused.Status, refused.Code));
+        var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
+        Assert.Equal(("receipt", "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
+        Assert.Single(f.Typed);
+    }
+
     [Fact]
     public async Task A_failed_enqueue_flush_cannot_acknowledge_a_pending_offer()
     {
