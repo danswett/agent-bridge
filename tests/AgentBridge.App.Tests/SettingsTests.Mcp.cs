@@ -1,9 +1,17 @@
 using AgentBridge.App.Core;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 using Xunit;
 
 public sealed partial class SettingsTests
 {
+    async Task OfferMcpAsync()
+    {
+        host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
+        await host.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => connection.Can(HostOps.AgentMcpSetupCapability), "the MCP setup capability");
+    }
+
     [Fact]
     public void MCP_repair_does_not_replace_hook_readiness_or_reopen_the_hooks_setup_step()
     {
@@ -22,7 +30,8 @@ public sealed partial class SettingsTests
     [InlineData(true, false)]
     public async Task Healthy_Copilot_rows_require_host_support_and_the_consent_shown_before_messaging_changed(bool supported, bool consent)
     {
-        if (supported) { host.Capabilities.Add(HostOps.AgentMcpSetupCapability); }
+        await Connected();
+        if (supported) { await OfferMcpAsync(); }
         await ConnectedWith(FakeHost.StatusOf() with
         {
             Settings = new(true, AgentMessagingScope: consent ? "same-person" : "off"),
@@ -52,7 +61,8 @@ public sealed partial class SettingsTests
     [InlineData(false)]
     public async Task Turning_messaging_on_requires_MCP_consent_and_displays_the_structured_notice(bool consent)
     {
-        host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
+        await Connected();
+        await OfferMcpAsync();
         await ConnectedWith(FakeHost.StatusOf() with { Settings = new(true, AgentMessagingScope: "off") });
         var asked = 0;
         settings.ConfirmAgentMessagingOn = () => { asked++; return Task.FromResult(consent); };
