@@ -69,7 +69,7 @@ static class RunnerPoolPolicy
                   $_.status -eq 'online' -and $_.busy -eq $false -and
                     @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
                 }).Count
-                $ubuntu = @(1..4 | Select-Object -First $counts['ab-ci-linux'])
+                $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
                 $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
                 $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
                 $shards = @($eligible | Select-Object -First $counts[$pool])
@@ -113,7 +113,7 @@ static class RunnerPoolPolicy
                 elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
                 elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
                 elseif ($env:INVENTORY -ne 'success' -or $env:LINUX_COUNT -eq 'unknown' -or !$env:LINUX_COUNT) { 'runner inventory unavailable' }
-                else { $linux = $env:LINUX_COUNT; if ($linux -eq '0') { 'no eligible runners' } elseif (@($env:UBUNTU_SHARDS | ConvertFrom-Json).Count -lt 4) { 'insufficient eligible runners' } else { 'none' } }
+                else { $linux = $env:LINUX_COUNT; if ($linux -eq '0') { 'no eligible runners' } elseif (@($env:UBUNTU_SHARDS | ConvertFrom-Json).Count -lt 3) { 'insufficient eligible runners' } else { 'none' } }
               "Linux pool: ab-ci-linux=$linux; hosted fallback reason: $linuxReason" >> $env:GITHUB_STEP_SUMMARY
         """;
 

@@ -32,7 +32,9 @@ revoke, so it must never share a job with PR code. Only shard lists leave the jo
 The same isolated inventory admits Ubuntu product shards to idle
 `[self-hosted, linux, x64, ab-ci-linux]` runners (#6147), independently of the Windows
 pool switches. It uses the existing master switch, same-repository/non-draft PR admission,
-and at most four idle runners; overflow and unavailable inventory use `ubuntu-latest`.
+and at most three idle runners for shards 2-4; overflow and unavailable inventory use `ubuntu-latest`.
+Shard 1 stays hosted because its relay-container checks leave a named Docker container
+and port binding behind; that state must not survive on a reused Linux host.
 No new switch, credential, provisioning or live enablement is introduced.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire

@@ -1464,7 +1464,8 @@ With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each take
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
 Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
-same isolated inventory, up to four shards, independently of the Windows pool switches.
+same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
+Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
 The master switch and same-repository/non-draft PR guard still apply; overflow, missing
 credentials and unreadable inventory stay on `ubuntu-latest`. No new switch or provisioning
 is introduced. Windows on Arm and the entire `app` job stay hosted.

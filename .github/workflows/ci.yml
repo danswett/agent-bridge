@@ -428,7 +428,7 @@ jobs:
               $_.status -eq 'online' -and $_.busy -eq $false -and
                 @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
             }).Count
-            $ubuntu = @(1..4 | Select-Object -First $counts['ab-ci-linux'])
+            $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
             $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
             $shards = @($eligible | Select-Object -First $counts[$pool])
@@ -473,7 +473,7 @@ jobs:
             elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
             elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
             elseif ($env:INVENTORY -ne 'success' -or $env:LINUX_COUNT -eq 'unknown' -or !$env:LINUX_COUNT) { 'runner inventory unavailable' }
-            else { $linux = $env:LINUX_COUNT; if ($linux -eq '0') { 'no eligible runners' } elseif (@($env:UBUNTU_SHARDS | ConvertFrom-Json).Count -lt 4) { 'insufficient eligible runners' } else { 'none' } }
+            else { $linux = $env:LINUX_COUNT; if ($linux -eq '0') { 'no eligible runners' } elseif (@($env:UBUNTU_SHARDS | ConvertFrom-Json).Count -lt 3) { 'insufficient eligible runners' } else { 'none' } }
           "Linux pool: ab-ci-linux=$linux; hosted fallback reason: $linuxReason" >> $env:GITHUB_STEP_SUMMARY
 
   product:
@@ -498,7 +498,7 @@ jobs:
           - { os: windows-11-arm, shard: 4 }
     # Main and PR pool labels stay disjoint even without inventory admission, so PR work cannot take main's control runners.
     # Same-repo PR shards 3-4 require AB_CI_PR_SHARDS; AB_CI_RUNNER_POOLS additionally admits only idle shards, the rest hosted.
-    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 4's job cap from cancelling its longer test step.

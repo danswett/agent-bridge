@@ -42,11 +42,13 @@ public sealed class CiRunnerRoutingTests
         => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, prShards, fork, os, reserved, idle, "[]"));
 
     [Theory]
-    [InlineData("push", 1, "true", false, "[1,2]", "ab-ci-linux")]
-    [InlineData("push", 3, "true", false, "[1,2]", "ubuntu-latest")]
-    [InlineData("pull_request", 2, "true", false, "[1,2]", "ab-ci-linux")]
-    [InlineData("pull_request", 2, "true", true, "[1,2]", "ubuntu-latest")]
-    [InlineData("push", 1, "false", false, "[1,2]", "ubuntu-latest")]
+    [InlineData("push", 1, "true", false, "[1,2,3,4]", "ubuntu-latest")]
+    [InlineData("pull_request", 1, "true", false, "[1,2,3,4]", "ubuntu-latest")]
+    [InlineData("push", 2, "true", false, "[2,3]", "ab-ci-linux")]
+    [InlineData("push", 4, "true", false, "[2,3]", "ubuntu-latest")]
+    [InlineData("pull_request", 2, "true", false, "[2,3]", "ab-ci-linux")]
+    [InlineData("pull_request", 2, "true", true, "[2,3]", "ubuntu-latest")]
+    [InlineData("push", 1, "false", false, "[2,3]", "ubuntu-latest")]
     [InlineData("push", 1, "true", false, "[]", "ubuntu-latest")]
     [InlineData("workflow_dispatch", 1, "true", false, "[1]", "ubuntu-latest")]
     public void Ubuntu_product_uses_only_admitted_idle_linux_capacity_and_keeps_hosted_overflow(

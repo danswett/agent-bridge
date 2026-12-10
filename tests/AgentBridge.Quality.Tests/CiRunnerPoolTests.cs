@@ -26,9 +26,11 @@ public class CiRunnerPoolTests
 
     [Theory]
     [InlineData(0, "[]")]
-    [InlineData(2, "[1,2]")]
-    [InlineData(6, "[1,2,3,4]")]
-    public void Linux_inventory_admits_only_idle_matching_runners_and_caps_at_four_shards(int count, string expected)
+    [InlineData(1, "[2]")]
+    [InlineData(2, "[2,3]")]
+    [InlineData(3, "[2,3,4]")]
+    [InlineData(6, "[2,3,4]")]
+    public void Linux_inventory_keeps_the_container_shard_hosted_and_admits_at_most_three_idle_shards(int count, string expected)
     {
         var runners = new[] { Runner("ab-ci-linux", busy: true), Runner("ab-ci-linux", status: "offline"),
             Runner("ab-ci-linux", rotated: true), Runner("ab-ci-main") }
@@ -36,7 +38,8 @@ public class CiRunnerPoolTests
         var pages = runners.Chunk(3).Select(page => new { total_count = runners.Length, runners = page });
         var result = RunPool("push", JsonSerializer.Serialize(pages));
         Assert.Equal(expected, result.UbuntuProduct);
-        Assert.Contains($"ab-ci-linux={count};", result.LinuxSummary, StringComparison.Ordinal);
+        var reason = count == 0 ? "no eligible runners" : count < 3 ? "insufficient eligible runners" : "none";
+        Assert.Equal($"Linux pool: ab-ci-linux={count}; hosted fallback reason: {reason}", result.LinuxSummary);
     }
 
     [Theory]
