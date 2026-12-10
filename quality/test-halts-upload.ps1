@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $workflow = Join-Path $root '.github' 'workflows' 'halts-upload.yml'
-if (-not (Test-Path $workflow)) { throw 'The reviewed no-build halt upload workflow is missing.' }
+if (-not (Test-Path $workflow)) { throw 'The reviewed halt upload workflow is missing.' }
 $text = (Get-Content -Raw $workflow) -replace "`r`n", "`n"
 function Require([bool]$ok, [string]$message) { if (-not $ok) { throw $message } }
 
@@ -11,12 +11,14 @@ Require ($text -match '(?m)^    if: github.ref == ''refs/heads/main''$') 'Manual
 Require ($text -match '(?ms)^  push:\r?\n    branches: \[main\]\r?\n    paths: \[ops/halts.json\]\r?\n  workflow_dispatch:') 'Only main policy pushes and manual dispatch may trigger uploads.'
 Require (@([regex]::Matches($text, '(?m)^  [a-z-]+:\r?\n    if:')).Count -eq 1) 'There must be one job.'
 Require ($text -match '(?m)^      contents: write$') 'Only the upload job may have release-write permission.'
-Require ($text -notmatch 'uses:|actions/checkout|git checkout|dotnet |npm |persist-credentials: true') 'The upload must not check out code, persist credentials, or build.'
+Require ($text -notmatch 'npm |persist-credentials: true') 'The upload must not run install scripts or persist credentials.'
 Require ($text -match '(?m)^  cancel-in-progress: false$') 'A later push must not interrupt an upload.'
-$match = [regex]::Match($text, '(?ms)^        run: \|\r?\n(.*)\z')
+$match = [regex]::Matches($text, '(?m)^        run: \|\r?\n((?:          .*(?:\r?\n|\z)|\r?\n)*)')[-1]
 Require $match.Success 'The workflow must expose its upload step for offline execution.'
 $upload = [scriptblock]::Create(($match.Groups[1].Value -replace '(?m)^          ', ''))
-$validator = Get-Content -Raw (Join-Path $root 'build' 'validate-halt-list.ps1')
+$quality = Join-Path $root 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
+Require (Test-Path $quality) 'Build tools/AgentBridge.Quality -c Release before running this suite.'
+$dotnet = (Get-Command dotnet -CommandType Application).Source
 
 # Execute the real workflow body; only GitHub is replaced, and no credentials or network are used.
 function Test-Upload(
@@ -26,8 +28,16 @@ function Test-Upload(
 ) {
     $dir = Join-Path ([IO.Path]::GetTempPath()) "halts-upload-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory $dir | Out-Null
+    New-Item -ItemType Directory (Join-Path $dir 'ops') | Out-Null
+    if ($Failure -ne 'missing') { [IO.File]::WriteAllText((Join-Path $dir 'ops/halts.json'), $Policy) }
     $calls = [System.Collections.Generic.List[string]]::new()
     $state = @{ Lists = 0; Uploaded = $false }
+    function dotnet {
+        Require (($args -join ' ') -eq 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll validate-halt-list --path ops/halts.json') 'The upload must run the built native validator on the checked-out policy.'
+        $PSNativeCommandUseErrorActionPreference = $false
+        $result = & $dotnet $quality validate-halt-list --path ops/halts.json
+        if ($LASTEXITCODE) { throw ($result -join "`n") }
+    }
     function Get-ReleaseFixture([bool]$Authenticated) {
         $state.Lists++
         if ($Failure -eq 'list') { throw 'release list failed' }
@@ -48,13 +58,6 @@ function Test-Upload(
     function gh {
         $command = $args -join ' '
         $calls.Add($command)
-        if ($command -like 'api *git/ref/heads/main*') { return ('a' * 40) }
-        if ($command -like 'api *contents/*') {
-            Require ($command -like "*?ref=$('a' * 40)*") 'Policy and validator must come from the same current main commit.'
-            if ($Failure -eq 'fetch') { throw 'policy fetch failed' }
-            if ($command -like '*contents/build/validate-halt-list.ps1*') { return $validator }
-            if ($command -like '*contents/ops/halts.json*') { return $Policy }
-        }
         if ($command -like 'release list *' -or $command -like 'api *releases?per_page=100') {
             $listed = Get-ReleaseFixture $true
             # Keep the legacy creation-ordered command reproducible: it must fail the backfill case.
@@ -81,7 +84,7 @@ function Test-Upload(
         try { & $upload } catch { $errorMessage = $_.Exception.Message }
         if ($ErrorPattern) { Require ($errorMessage -match $ErrorPattern) "$Name did not fail clearly: $errorMessage" }
         else { Require (-not $errorMessage) "$Name failed: $errorMessage" }
-        if ($Failure -in @('fetch', 'list', 'empty') -or $Name -like 'invalid*') {
+        if ($Failure -in @('missing', 'list', 'empty') -or $Name -like 'invalid*') {
             Require (-not $state.Uploaded) "$Name uploaded despite invalid or unavailable input."
         }
         if ($Name -like 'invalid*') {
@@ -97,8 +100,10 @@ function Test-Upload(
 }
 
 $previousRepo = $env:GITHUB_REPOSITORY
+$previousCommit = $env:POLICY_COMMIT
 try {
     $env:GITHUB_REPOSITORY = 'example/repo'
+    $env:POLICY_COMMIT = 'a' * 40
     Test-Upload 'valid policy replaces the newest published prerelease asset' '{"v":1,"halted":["0.1.42"]}'
     $backfilled = @(
         @{ tag_name = 'v0.1.42'; draft = $false },
@@ -124,11 +129,14 @@ try {
     ) -ErrorPattern 'No published.*release'
     Test-Upload 'invalid extra property prevents any release access' '{"v":1,"halted":[],"extra":true}' -ErrorPattern 'exactly v and halted'
     Test-Upload 'invalid version prevents any release access' '{"v":1,"halted":["0.1.042"]}' -ErrorPattern 'invalid halted version'
-    Test-Upload 'missing source prevents upload' '{"v":1,"halted":[]}' -Failure fetch -ErrorPattern 'policy fetch failed'
+    Test-Upload 'invalid missing policy prevents any release access' '' -Failure missing -ErrorPattern 'Could not find'
     Test-Upload 'no release fails clearly without upload' '{"v":1,"halted":[]}' -Failure empty -ErrorPattern 'No published.*release'
     Test-Upload 'release lookup failure is not an empty success' '{"v":1,"halted":[]}' -Failure list -ErrorPattern 'release list failed'
     Test-Upload 'upload failure is not reported as success' '{"v":1,"halted":[]}' -Failure upload -ErrorPattern 'upload failed'
     Test-Upload 'digest mismatch fails verification' '{"v":1,"halted":[]}' -Failure digest -ErrorPattern 'digest'
     Test-Upload 'a racing publication requires a fresh run' '{"v":1,"halted":[]}' -Failure race -ErrorPattern 'client-selected release changed'
 }
-finally { $env:GITHUB_REPOSITORY = $previousRepo }
+finally {
+    $env:GITHUB_REPOSITORY = $previousRepo
+    $env:POLICY_COMMIT = $previousCommit
+}

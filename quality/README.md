@@ -25,7 +25,10 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
-`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
+`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2).
+`halts-upload.yml` builds and runs this command from the same current-main checkout as the policy.
+The offline upload suite needs a Release Quality build and exercises that native validator with fake GitHub calls.
+`build/validate-halt-list.ps1` remains for the publisher and its regression caller; this cut does not retire them.
 
 ### PowerShell retirement ratchet
 
