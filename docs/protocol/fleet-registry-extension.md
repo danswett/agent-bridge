@@ -11,7 +11,7 @@ remain accepted. No other session field becomes allowed.
 An optional `total` is accepted only with `truncated: true` and must be an integer
 strictly greater than the number of published sessions, not necessarily greater
 than 64. Byte fitting may publish 59 of 64 usable sessions, for example.
-The 64-session limit remains; negotiated limits are now 96 KiB per record and
+The relay's row count is byte-bounded; negotiated limits are now 96 KiB per record and
 128 KiB per registry frame ([negotiation](roster.md#negotiated-registry-caps));
 hosts retain exactly 16 KiB against non-advertising relays.
 Acceptance does not establish verification, enable name selection or authorize deployment.
@@ -202,8 +202,9 @@ These are not a worst case over every optional legacy field or every permitted
 R1 combination. A typical role-only addition is 169 bytes (<=256 target); complete
 all-group enrichment misses that target and the required density. This shortfall
 is blocking evidence, not permission to drop a required group to advertise fit.
-The 16 KiB signed record, 64 sessions, 24 KiB registry frame and 60,000-byte
-list page are UNCHANGED. A frame/page cannot recover unpublished rows.
+The 16 KiB signed record, 24 KiB registry frame and 60,000-byte
+list page are UNCHANGED; the relay no longer caps a record at 64 sessions, and
+admits signed page sets instead (#6127, [roster.md](roster.md)). A frame/page cannot recover unpublished rows.
 Any commissioned density exceeding the measured supported density with all its
 required groups blocks production admission/consumer cutover. Negative oversize
 vectors preserve every row/group and assert the shortfall, never certify a
