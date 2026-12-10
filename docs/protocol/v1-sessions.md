@@ -1152,6 +1152,13 @@ those characters, with no attachments, is `refused` as empty.
 
 Result: `{ "outcome", "reason", "mode", "stage"? }`, the outcomes of `session.answer`,
 with `timings` for a request that asked for progress, and optional `attachments`.
+An authenticated person's Copilot text reply may also return `outcome: "queued"`:
+its protected payload and journal are durable, but no typing is claimed. It waits
+in the existing typed lane for a verified-empty safe point and survives a host restart;
+the same UUID returns its current queue outcome without a second send.
+This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
+Older clients read this new outcome as `unconfirmed`. Attachments and signed clears
+keep their existing direct path; app/PWA wording follows in the second slice.
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.
