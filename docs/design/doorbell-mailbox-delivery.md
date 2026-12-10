@@ -80,7 +80,7 @@ in body text into `(`.
 
 **When it is typed.** A doorbell is one handoff through the existing lane, with every existing
 fence (authority, settings and kill snapshot, process binding, protected prompt, question):
-- **Idle:** at the same idle safe point or guarded Copilot background-only wait used today.
+- **Idle:** at the same idle safe point used today; Copilot's background-only wait is not idle (#6307).
 - **Working (Copilot):** under the Chief's steering admission for #3574
   ([ruling](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7447256250)):
   composer empty or holding only the host's own partial text, no foreign draft, no visible
@@ -145,7 +145,7 @@ Rules:
     A later incarnation rings only after it proves its own reader (section 5).
   - `lane-clear`: for the same bound incarnation, under every handoff fence (authority, settings
     and kill snapshot, process binding, protected prompt, question), the session is positively idle
-    or in the guarded background-only wait, the composer is positively empty (#5527's positive-empty
+    (not in the background-only wait, #6307), the composer is positively empty (#5527's positive-empty
     resolution), the ring's text is absent from the transcript as a consumed user message, and
     all three have held for 120 s since the ring record or its last key (the existing unconfirmed
     window, covering a delayed transcript append). This covers a crash after the flush but before
@@ -335,7 +335,10 @@ With `more=true` the agent reads again for the next unread page.
 then sends `commit <token>` back over the host pipe; the MCP server sends the commit after writing
 and flushing the tool result. Only then does the host write the `read` batch. This proves the
 reader's process emitted the page; downstream receipt by the model is not proven. If the reader
-dies before commit, the messages stay unread and are shown again later. If output is lost after
+dies before commit, the messages stay unread and the host serves them again. Phase 1 chooses **no loss (at-least-once)**, not exactly-once without a recipient ACK.
+Each door durably records emit intent before output and confirms emission only after flush. A crash in between may replay the same message id with `replay=true`, so the recipient can dedupe;
+confirmed emissions are suppressed. No page whose showing could not be recorded is committed (#6400; `docs/protocol/local-pipe.md`). Claim (served, uncommitted), ingested, emitted and
+`read` (committed) are separate states, and none proves the model *processed* the body. A `--page` replay is shown as it is and not logged. If output is lost after
 commit, the messages count as read; recovery is `inbox read --page` (the agent can also ask for
 its last page with `--page last`) or a person's `show`, both only while the blob is retained
 (7 days, or less under the cap). **Q7** accepts this boundary. A committed page survives a host
@@ -574,4 +577,4 @@ Owner answers, about 17:55 PT via Chief S35:
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.
 - **Q6** Accepted: 64 MiB mailbox cap, 1 GiB free-disk floor, spill quotas, 10-minute re-ring.
-- **Q7** The ack boundary is accepted as written.
+- **Q7** Phase 1 accepts no loss (at-least-once): an emit intent without durable post-flush confirmation may replay with the same id, flagged `replay=true` for recipient dedupe (#6400).

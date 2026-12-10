@@ -167,6 +167,13 @@ listed again and its notifications resume.
 
 ## Session registry: each machine's sessions
 
+**Future contract amendment, Dec 9:** [Durable partitioned session
+log](../design/durable-partitioned-session-log.md) specifies #6406's chosen
+service-side lifecycle/field history and offline recovery. It replaces the
+memory-only recovery target, not the wire/runtime rules below: existing Azure
+snapshots remain best effort until durable-commit admission and negotiated
+cursors land. This docs-only change enables nothing; serving stays single-replica.
+
 A host also tells the relay its sessions so one read gives an agent the whole account's picture
 (design: [fleet-session-registry.md](../design/fleet-session-registry.md)).
 
@@ -385,6 +392,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   retries, and neither blocks a put; memory and off backends keep the registry volatile. The
   blob holds account ids and records at rest; at-rest controls are
   [#6406](https://github.com/danswett/agent-bridge/issues/6406).
+  This is today's best-effort recovery; the [durable-log amendment](../design/durable-partitioned-session-log.md#3-projection-freshness-and-replica-failover)
+  replaces quiet-minute session loss only after its cutover gates.
   On an expired read or sweep, relay memory erases session JSON but retains ordering,
   last-seen and completeness metadata; an internal `truncated`-only projection keeps public
   counts conservative. Erased records stay offline until replaced; projections never go on wire.
@@ -423,6 +432,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   not local queries; local parallel read/cache wiring is a separate host change.
   This is additive for old clients. A new revisioned reader requires the advertised capability,
   rather than silently treating an older relay's unordered events as a complete stream.
+  These process-local cursors remain current until the [durable-log cursor contract](../design/durable-partitioned-session-log.md#3-projection-freshness-and-replica-failover)
+  and separately negotiated capability are implemented and activated.
 
 The host subscribes to source events before its first snapshot on each authenticated connection,
 then coalesces source-observed changes, removals, discovery clear and committed host-name/launch-role
@@ -474,6 +485,9 @@ again as they reconnect). With `Relay:Roster:Backend` `azure` the relay keeps on
 per account in its own storage account (`infra/modules/roster-store.bicep`; see
 [relay-deploy.md](../relay-deploy.md#machine-roster)), reached by the app's managed identity
 with no key.
+
+This machine-roster storage is distinct from the proposed [durable session log](../design/durable-partitioned-session-log.md);
+the amendment does not change this backend's current defaults or restart behavior.
 
 * **Names.** `v1/<hex>.json`, where `<hex>` is an HMAC-SHA256 of the account id under a key
   derived from `Relay:TokenKey`, so a name says nothing about whose roster it is. A stored
