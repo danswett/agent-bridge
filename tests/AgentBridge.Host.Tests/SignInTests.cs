@@ -413,6 +413,7 @@ public sealed class SignInTests(ITestOutputHelper output)
         await h.Factory.Started.Task;
         h.Factory.Process.OutputPipe.Put(Frame(h.Time));
         await phone.Code.Task;
+        await h.Factory.Process.OutputPipe.ReadAgain.Task;
         Assert.Empty(observer.Events);
         Assert.Equal(1, h.Service.CodesHeld);
         Assert.DoesNotContain(SyntheticCode, Json(first.Result).GetRawText(), StringComparison.Ordinal);
@@ -1379,6 +1380,7 @@ public sealed class SignInTests(ITestOutputHelper output)
     sealed class Pipe : Stream
     {
         readonly Channel<byte[]> queue = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        public TaskCompletionSource ReadAgain { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         byte[] current = [];
         int at;
         public void Put(JsonElement value) => Put(value.GetRawText() + "\n");
@@ -1389,6 +1391,7 @@ public sealed class SignInTests(ITestOutputHelper output)
         {
             if (at == current.Length)
             {
+                if (current.Length > 0) { ReadAgain.TrySetResult(); }
                 if (!await queue.Reader.WaitToReadAsync(cancellationToken)) { return 0; }
                 current = await queue.Reader.ReadAsync(cancellationToken); at = 0;
             }
