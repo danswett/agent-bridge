@@ -69,7 +69,7 @@ public sealed class HostHealthWatch
             cpuNotices = 0;
         }
 
-        if (fresh && !string.IsNullOrWhiteSpace(pendingVersion) && !updateNoticed && now - pendingSince >= UpdateAfter)
+        if (!string.IsNullOrWhiteSpace(pendingVersion) && !updateNoticed && now - pendingSince >= UpdateAfter)
         {
             notices.Add(new(HostHealthRule.PendingUpdate, now - pendingSince, false));
             updateNoticed = true;
