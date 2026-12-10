@@ -3,11 +3,40 @@
 Contract-only cut 2 of [the roster contract](../design/roster-contract.md#ordered-gap-closing-slices),
 [issue 6126](https://github.com/danswett/agent-bridge/issues/6126).
 Cut 1's [metadata groups and observations](fleet-registry-extension.md) remain
-unchanged. This adds no capability advertisement, relay admission/store, stream,
-publisher, consumer, authorization or deployment. Those are subsequent cuts.
+unchanged. Cut 2 added no capability advertisement, relay admission/store, stream,
+publisher, consumer, authorization or deployment. The partial admission below is a subsequent cut.
 A precursor to cut 3 ([issue 6127](https://github.com/danswett/agent-bridge/issues/6127)) admits pages
 as whole signed records of one revision ([roster.md](roster.md) page sets); it does not yet admit
-this byte-split field-group manifest, tracked in [issue 6463](https://github.com/danswett/agent-bridge/issues/6463).
+the complete incremental byte-split store, tracked in [issue 6463](https://github.com/danswett/agent-bridge/issues/6463).
+
+## Cut-3 envelope-first carrier
+
+The relay now admits a bounded precursor on `registry-put`: the whole-record header
+`v,machine,epoch,seq,at,truncated,page,pages,sig` plus `view,groups,manifest,shards`
+instead of `sessions`. All members are required; legacy `sessions,total,launch,health`
+cannot mix into it. The entire signed carrier must fit 16 KiB, including all shards;
+four descriptors are a maximum, not a promise that four full shards fit.
+The existing canonical whole-record signature covers the header and nested payload;
+the relay requires canonical low-S DER signature framing, while device-key verification
+remains a reader responsibility, as for legacy records. Hashes do not grant authority.
+
+The authenticated connection still selects the account and publishing machine.
+`scope` is opaque projection metadata, never a lookup key or authorization input;
+this carrier creates no caller-chosen cross-account/projection access or continuation API.
+Within a legacy page set, scope, generation, lossless revision, coverage, snapshot and
+group count must agree; the view index/continuation must agree with `page,pages`.
+`truncated` must be the inverse of `view.complete`; each admitted page certifies its
+declared shards. Same-generation/scope revisions must rise independently of transport
+sequence, including while staging and after expiry; recovery permits confirmation of
+the same revision, not rollback. A shard watermark cannot be replaced by a legacy row.
+
+This reuses the existing account/machine staging and its 32-page ceiling, not a second
+store. It does NOT establish assembled group validity, full part/group coverage, minted
+projection cursors, unbounded logical snapshots or incremental backpressure. Those
+remain the next #6463 slice; a retained envelope is not an admitted cut-1 roster row.
+Until cut 4 supplies shard-aware readers, reads and streams refuse with `update-needed`
+even for a single shard page. No shard capability is advertised and sharing defaults
+are unchanged. The unrestricted logical contract and vectors below remain the target.
 
 ## View fence
 

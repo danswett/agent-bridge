@@ -221,6 +221,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `error` null, or `too-large` (over 96 KiB, or `pages` over 32), `bad-record`, `stale` (a sequence not above the
   one held or arriving; a new `epoch` needs a later `at`) or `conflict` (a page that disagrees with its set).
   The socket stays open on every refusal.
+  The transport raises a typed `RegistryPublicationRefusedException` for a refused put.
+  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale` or
+  `conflict`; any other text becomes `unknown`. Host publication status and logs report
+  `refused:<reason>`, never raw relay text or record contents, with the existing retry backoff.
 * **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
   one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,
   same `at`) carrying `page` (0-based) and `pages` (1 to 32), together or not at all. The

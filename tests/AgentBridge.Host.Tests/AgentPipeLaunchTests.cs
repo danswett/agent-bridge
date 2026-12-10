@@ -5,6 +5,7 @@ using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using AgentBridge.Host.Mcp;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Launch;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
@@ -39,7 +40,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     Pipe Open(string session = "parent", string scope = AgentProtocol.ScopeReadReplyLaunch, int depth = 0,
         string launch = "person-launch", AgentCredentials? credentials = null, (LaunchRequestStore?, string?)? store = null,
-        P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, FleetPublisherTests.Source? source = null, TimeProvider? auditTime = null,
+        P256KeyPair? grantKey = null, bool legacy = false, bool grantOnly = false, ISessionSource? source = null, TimeProvider? auditTime = null,
         FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null)
     {
         credentials ??= new AgentCredentials(folder, "machine");
@@ -55,7 +56,6 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var service = new SessionService(source ?? new FleetPublisherTests.Source(), new MachineInfo("machine", "Test", "windows", "0.1.0"), launcher: launcher);
         var agentLaunch = new AgentPipeLaunch(folder, credentials, service, audit, requests, problem, time: auditTime, fleetGrants: grantKey is null ? null
             : new FleetGrantLaunch(folder, grantKey, currentAccount ?? (() => account), new('a', 32), credentials, launcher, inspect: inspect));
-        launcher.RequestRegistered += agentLaunch.Registered;
         return new(LocalApi.Handler(service, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: audit, auditTime: auditTime, agentLaunch: legacy || grantOnly ? null : agentLaunch,
             grantLaunch: grantOnly ? agentLaunch : null, remoteLaunch: remoteLaunch), channel, credentials, agentLaunch);
@@ -329,6 +329,151 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal("failed", failed.State);
         Assert.Equal("failed", failed.Code);
         Assert.NotNull(failed.KeptUntil);
+    }
+
+    [Fact]
+    public async Task An_unconfirmed_launch_no_longer_followed_finishes_its_record_and_releases_its_slot()
+    {
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var pipe = Open();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Launch(pipe, Body())).Outcome);
+
+        launcher.StopFollowingPending!();
+
+        var status = await Status(pipe, StatusBody());
+        Assert.Equal(("failed", "unconfirmed"), (status.State, status.Code));
+        Assert.NotNull(status.KeptUntil);
+        AssertNoLiveSlot(pipe);
+        launcher.RegisterPending!();
+        launcher.StopFollowingPending!();
+        Assert.Equal(status, await Status(pipe, StatusBody()));
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Launch(pipe, Body())).Outcome);
+        Assert.Equal(1, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_session_removed_before_or_after_registration_never_leaves_a_live_slot(bool before)
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Launch(pipe, Body())).Outcome);
+
+        if (before) { source.Remove(); }
+        launcher.RegisterPending!();
+        if (!before) { source.Remove(); }
+
+        Assert.Equal("launched", (await Status(pipe, StatusBody())).State);
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task A_registered_live_session_keeps_its_slot_when_following_ends()
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        await Launch(pipe, Body());
+        launcher.RegisterPending!();
+
+        launcher.StopFollowingPending!();
+
+        Assert.Equal("launched", (await Status(pipe, StatusBody())).State);
+        Assert.True(pipe.Credentials.LaunchGate.SessionEnded(source.Session.Id));
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task An_observed_but_unready_session_finishes_unconfirmed_without_freeing_its_live_slot()
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.ObservedSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        await Launch(pipe, Body());
+
+        launcher.StopFollowingPending!();
+
+        Assert.True(pipe.Credentials.LaunchGate.ObserveSession(source.Session.Id, null, false));
+        var status = await Status(pipe, StatusBody());
+        Assert.Equal(("failed", "unconfirmed"), (status.State, status.Code));
+        source.Remove();
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task Absent_discovery_under_a_hold_does_not_release_a_registered_sessions_slot()
+    {
+        var source = new LifecycleSource();
+        launcher.RegisteredSession = source.Session.Id;
+        launcher.LateRegistration = true;
+        var pipe = Open(source: source);
+        await Launch(pipe, Body());
+        source.Remove();
+        source.Held = new("unavailable", [source.Session.Agent]);
+
+        launcher.RegisterPending!();
+
+        Assert.True(pipe.Credentials.LaunchGate.SessionEnded(source.Session.Id));
+        AssertNoLiveSlot(pipe);
+    }
+
+    [Fact]
+    public async Task Ending_following_preserves_the_uncertain_grants_durable_charge()
+    {
+        using var key = P256KeyPair.Generate();
+        launcher.LateRegistration = true;
+        var (pipe, grant, store) = Granted(key);
+        var body = GrantBody(grant);
+        var input = body.Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, body)).Result.Outcome);
+
+        launcher.StopFollowingPending!();
+
+        var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)));
+        var kept = new GrantCounters(store).Lookup(grant.Id, input.Request, grant.Subjects[0], binding);
+        Assert.Equal(GrantLaunchOutcome.Unconfirmed, kept.Reservation!.Outcome);
+        Assert.Equal(1, kept.Usage!.Live);
+        Assert.Equal("unconfirmed", (await Status(pipe, StatusBody())).Code);
+        AssertNoLiveSlot(pipe);
+    }
+
+    static void AssertNoLiveSlot(Pipe pipe)
+    {
+        var gate = pipe.Credentials.LaunchGate;
+        // Fill every slot: even one leaked reservation makes the final admission fail.
+        for (var i = 0; i < 6; i++)
+        { Assert.True(gate.CheckLaunch($"probe-{i}", "probe", $"binding-{i}").Allowed); }
+        for (var i = 0; i < 6; i++) { Assert.True(gate.LaunchFinished($"probe-{i}", "probe")); }
+    }
+
+    sealed class LifecycleSource : ISessionSource
+    {
+        readonly FleetPublisherTests.Source inner = new();
+        public Session Session { get; } = FleetPublisherTests.NewSession(17);
+        public long Revision => inner.Revision;
+        public DiscoveryHeld? Held { get; set; }
+        public LifecycleSource() => inner.Sessions.Add(Session);
+        public event EventHandler<SessionChange>? Changed;
+        public void Remove()
+        {
+            inner.Sessions.Remove(Session);
+            Changed?.Invoke(this, new(SessionChangeKind.Removed, Session.Id, null, 1));
+        }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public SessionProcess? ProcessOf(string id) => inner.ProcessOf(id);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     [Fact]
@@ -2005,11 +2150,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public LaunchConfig? FleetConfig { get; set; }
         public bool Available => true;
         public Action? BeforeDispatch, BeforePrepare;
-        public string? RegisteredSession;
+        public string? RegisteredSession, ObservedSession;
         public bool LateRegistration;
         public Func<IDisposable>? TerminalFailure;
-        public Action? RegisterPending;
+        public Action? RegisterPending, StopFollowingPending;
         public event Action<Guid, string>? RequestRegistered;
+        public event Action<Guid, string?>? RequestFollowingEnded;
         public List<LaunchStatus> Statuses { get; } = [];
         public LaunchStatusLedger? Ledger;
         public IReadOnlyList<LaunchStatus> LaunchStatuses() => Ledger?.Read() ?? Statuses;
@@ -2061,6 +2207,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             if (LateRegistration)
             {
                 RegisterPending = Register;
+                StopFollowingPending = () => RequestFollowingEnded?.Invoke(Guid.Parse(request.Request), ObservedSession);
                 return Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed));
             }
             Register();
