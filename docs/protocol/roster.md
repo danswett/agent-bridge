@@ -1,5 +1,9 @@
 # Roster: the account's machines, online or not
 
+**Pending split implementation:** Registry recovery, incremental reduction and
+authoritative exact-ID lookup changes below are staged from
+[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
+
 The relay remembers each account's hosts, so a device can list a machine that is offline,
 with when it was last seen, and a person can forget one that is gone (#50; agent-ha-bridge's
 status card did both through Home Assistant). Implemented by `AgentBridge.Relay`
@@ -207,17 +211,42 @@ than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
 proof grants nothing: a deliverer still reads the screen itself before typing.
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
-  one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.
+  `error` null, or `too-large` (over 96 KiB, or `pages` over 32), `bad-record`, `stale` (a sequence not above the
+  one held or arriving; a new `epoch` needs a later `at`) or `conflict` (a page that disagrees with its set).
+  The socket stays open on every refusal.
+* **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
+  one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,
+  same `at`) carrying `page` (0-based) and `pages` (1 to 32), together or not at all. The
+  relay stages pages per account and machine and shows none of them until every page has
+  arrived, then replaces the machine's set at once; a newer revision discards a set still
+  arriving, and an older page never joins it. A page that repeats another with different bytes,
+  `at` or `pages`, or a whole record at the revision of a set still arriving, is a `conflict`; a
+  retry of a committed revision is `stale`, like any record. `pages` is a memory bound, not a row ceiling.
+  Partial sets expire 60 seconds after their first page is received, without retries extending that
+  deadline. Reads, sweeps and later puts erase expired payloads but retain the revision watermark;
+  that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
+  The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
+  assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
+  rather than show one page; the host publisher and reader assembly are #6129.
+  The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
+  24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record, `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
-  record's liveness still takes precedence. Older relays can omit the flag.
-* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
+  record's liveness still takes precedence. Older relays can omit the flag. A reader opts into
+  recovered records with `registry: { stale: true }` in `hello`; the relay advertises support
+  with `registry.stale: true` in `ready`. For such readers, a record rehydrated after a relay
+  restart and not yet confirmed by its host reads `online: true` with `stale: true` (#6420),
+  for display only. Other readers receive `online: false` and `record: null` until the host
+  publishes again, even if it is already present. A missing, false, malformed or duplicate
+  stale capability never opts in. This prevents older hosts that ignore `stale` from
+  promoting unconfirmed sessions or launch metadata during a mixed-version rollout.
+* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`,
+  optionally `page, pages`; a
   session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
-  name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
+  name at most 64 printable ASCII characters; the row count is bounded by record size, not a fixed 64). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
   A pending question form publishes `awaitingAnswer`, with `since` equal to its `askedAt`,
@@ -328,9 +357,23 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
   `startedAt` is the publishing host's bound process start, UTC whole seconds only;
   it remains absent when unknown and is preserved by host peer reads, including stale cached rows.
-* **Same account only; memory only.** Records are never logged, never in the roster blob, and
+* **Same account only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
+  With the `azure` backend the relay also keeps a snapshot (`registry/v1.json` in the roster
+  container, written at most every `FlushEvery` when changed, never while draining) of the
+  last host-confirmed records still within their quiet minute, including recovered rows
+  awaiting confirmation. Each stored row retains its original relay receipt time (`seen`);
+  flushes and repeated restarts never renew it. Legacy rows without `seen` receive one
+  recovery deadline, persisted on the first flush. A restarted relay loads it before it listens and holds
+  each row as stale: shown at once, replaced by the host's next put whatever its order, and
+  gone after 60 quiet seconds since that receipt like any record. Fleet readers retain recovered sessions as
+  offline, non-actionable history until confirmed; expiry is persisted even without subscribers.
+  Forgetting the machine drops it, and public
+  counts skip it until confirmed. A failed read starts empty, a failed write
+  retries, and neither blocks a put; memory and off backends keep the registry volatile. The
+  blob holds account ids and records at rest; at-rest controls are
+  [#6406](https://github.com/danswett/agent-bridge/issues/6406).
   On an expired read or sweep, relay memory erases session JSON but retains ordering,
   last-seen and completeness metadata; an internal `truncated`-only projection keeps public
   counts conservative. Erased records stay offline until replaced; projections never go on wire.
@@ -375,7 +418,8 @@ then coalesces source-observed changes, removals, discovery clear and committed 
 changes within a fixed 75 ms window (failed saves do not wake publication),
 with a 20-second unchanged-content heartbeat. Pending failed-put backoff is retained across
 reconnects before that first publication; retries wake at their deadline even if the source is quiet.
-Discovery holds publish nothing; `fleet.share=false` explicitly
+A discovery hold still publishes and heartbeats: held agents' rows are omitted and the record is
+marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
 On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.

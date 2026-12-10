@@ -24,6 +24,10 @@ type only a small pointer and let the agent read the queued messages from the ho
 
 ## Summary
 
+**Convergence invariant:** Exactly one path types into a session; everything else goes through the mailbox.
+Quality rejects PRs that break it. `InjectorArchitectureTests` enforces the composer
+boundary with an explicit, shrinking allow-list of legacy callers tracked to their removal slices.
+
 - The host types a short fixed-format **doorbell** (about 130 ASCII characters: a ring tag, counts,
   sequence numbers and the session's own id; no sender or content).
 - Message bodies stay in a host-owned **mailbox**: the existing protected queue store, new
@@ -59,6 +63,11 @@ is 149 characters; the hard maximum is 150, and a formatter that would exceed it
 types nothing. The doorbell carries no sender, sender class, body, path or token. The session
 id is not a secret (the roster already shows it) and grants nothing alone: the read also checks
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
+
+**Narrow consoles (#6412).** Submit proves only one composer row, so the pointer plus cursor must
+fit that row. When a fresh read shows it cannot (a 120-column console), the host types and
+journals nothing, returns `doorbell-width` and logs `doorbell refused: reason=width` once per
+pointer text; the mail stays readable. A wider console or the next pointer rings as usual.
 
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
@@ -227,6 +236,15 @@ journal fault: an offer is refused before its payload is saved, the lane is not 
 rejected record named is uncounted, so the 1 GiB disk floor bounds it. The person's `inbox` repair
 verb is wired with the person gate.
 
+**Torn tail (#6403).** Power loss, a full disk or an interrupted write can leave the journal's
+last append without its newline. Append flushes only after the newline and nothing is acknowledged
+before that, so on open the host drops just the bytes after the last newline (logged with their
+count), only after every complete line has parsed and replayed, and keeps every complete record; a
+cut terminal after a handoff replays as unconfirmed, never as dropped or delivered. A complete line
+that does not parse or that replay refuses, or an unterminated tail longer than one record (64 KiB),
+still refuses the open and leaves the file as found; MAC and batch damage keep the handling above. A
+tail found while running still refuses further appends for that run.
+
 ## 3. The read path
 
 Two doors, one host operation:
@@ -253,7 +271,14 @@ incarnation, that the blob's owner flag matches the journal class under admissio
 authority. A changed binding's unread message that no page holds and whose recorded incarnation is known and not newer
 than the reader's is dropped once, under the session lock, as `account-changed` (another account) or
 `target-ended`, logged by id; one bound to a newer or unknown pid or start is held. Revoked bindings stay
-held for now; anything unverifiable is held, logged by id, and not shown.
+held for now; anything unverifiable is held, logged by id, and not shown. A page counts the held messages
+it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authority`) in one host line,
+`[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,
+after the sections; a page of only held messages starts with it, never with `No unread messages.`
+(#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
+holds only an unread message whose authority is unknown (its payload cannot be loaded): the rest still
+rings, and the reader never shows it. A known message whose authority is not current holds the whole
+ring, since session-wide fences (account, binding, question, status) live in that authority.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
@@ -369,8 +394,10 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 
 ## 5. Fallback and migration
 
-**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off` (default), `fleet` or `all`.
-Fleet enables it by config. It covers every sender class at once; there is no per-class switch.
+**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off`, `fleet` or `all` (default
+since #6344, so a release update alone turns the doorbell on; a person sets `off` at the machine
+to keep typed delivery, and a section the host cannot read is `off`).
+It covers every sender class at once; there is no per-class switch.
 Copilot CLI sessions first: Claude sessions keep the typed route under any value until a later
 leaf qualifies Claude's reader and adds it.
 
@@ -395,7 +422,7 @@ when the setting is off, the session lacks a proven reader, or only the mailbox-
 unavailable (index folder, lock). If the shared payload store or journal fails, or `storeFull`
 applies, both routes refuse or hold exactly as today; fallback never bypasses a cap or a closed
 journal. Typed fallback is today's typed path with today's limits and framing, owner messages
-included. Its backlog policy (fyi/normal TTL, per-sender topic supersede and a summary line) is the
+included. Its backlog policy (fyi TTL, per-sender topic supersede and a summary line) is the
 typed route's own (#6158, [message-delivery.md](../message-delivery.md) Hygiene); #3574 rules 1-2 remain
 a prerequisite for fallback-heavy fleets beyond that. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.

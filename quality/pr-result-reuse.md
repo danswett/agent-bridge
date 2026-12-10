@@ -1,11 +1,19 @@
-# PR-result reuse: decision-only preparation
+# PR-result reuse: shadow attestation wiring
 
-Proposal for Quality approval, not enabled CI. Part of
+T4 adds a protected `workflow_run` producer and `--ci-shadow` main adapter, default OFF.
+Collection requires `AB_CI_RESULT_REUSE=shadow` and `AB_CI_RESULT_REUSE_KILL_SWITCH=clear`; neither setting changes.
+**No tests or required checks are skipped; ENFORCE remains unsupported.**
+
+The producer pins its protected workflow SHA, never PR code, and signs a one-day artifact.
+The verifier pins repository, workflow/main ref, signer/source SHA and hosted issuer;
+every signed field must match fresh API/git facts, with incomplete reads failing closed.
+All eight x64 shards need full-solution, unfiltered first-pass TRX at the explicit
+head matching the synthetic merge tree. Main's optional lookup times out after one minute.
+Per-job enforcement/revalidation, race/window approval and Quality's 50-main-SHA
+comparison remain required. Caches never establish result evidence.
+Shadow only, with no latency or deployed-reuse claim. Part of
 [caching slice 4](https://github.com/danswett/agent-bridge/issues/6330) and
 [CI throughput](https://github.com/danswett/agent-bridge/issues/4104).
-Workflow wiring is **T4, after T2 and T3**. This cut changes no workflow,
-required checks, merge rule, permissions, cache, artifact producer or verifier.
-It makes no latency or deployed-reuse claim.
 
 ## Trust boundary
 

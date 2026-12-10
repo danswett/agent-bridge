@@ -55,6 +55,17 @@ public sealed partial class MainViewModel : Observable
         restoreSelection = recovery is not null;
         Usage = usage;
         Settings = settings;
+        if (settings is not null)
+        {
+            settings.SendHistory.Roster = () => machines.SelectMany(m =>
+            {
+                var id = Reader(m)?.Id ?? m.Key;
+                return new[] { new SendHistoryIdentity(id, "", "", m.Name) }
+                    .Concat(m.Host.Sessions.All.Select(s => new SendHistoryIdentity(id,
+                        s.Id, !string.IsNullOrWhiteSpace(s.DisplayTitle) ? s.DisplayTitle
+                            : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, m.Name)));
+            }).Concat(OfflineMachines.Select(m => new SendHistoryIdentity(m.Id, "", "", m.Name)));
+        }
         Order = order ?? new SessionOrder(null);
         toldSort = Order.Sort;
         Machines.Add(new MachineChoice(null, "All machines"));
@@ -203,7 +214,8 @@ public sealed partial class MainViewModel : Observable
     void SyncUpdate(Machine m)
     {
         var row = MachineUpdates.FirstOrDefault(u => u.Key == m.Key);
-        var shown = !m.IsLocal && machines.Contains(m) && m.Host.State == LinkState.Connected && m.Host.Can(UpdateProtocol.Capability) && m.Host.Update is not null;
+        var shown = !m.IsLocal && !m.Offline && machines.Contains(m) && m.Host.State == LinkState.Connected && m.Host.Can(UpdateProtocol.Capability) && m.Host.Update is not null;
+        if (updateNote?.Key == m.Key && (shown || !machines.Contains(m))) { SetUpdateNote(null); }
         if (!shown)
         {
             if (row is null) { return; }
@@ -212,7 +224,11 @@ public sealed partial class MainViewModel : Observable
         }
         else if (row is null)
         {
-            MachineUpdates.Add(new MachineUpdateViewModel(m, Time));
+            MachineUpdates.Add(new MachineUpdateViewModel(m, Time)
+            {
+                SignNow = (choice, request) => fleet?.SignUpdateNow(m.Host.PeerKey, m.Key, choice.Release,
+                    choice.Accept, request, choice.Unchecked),
+            });
         }
         else { row.Changed(); }
         Raise(nameof(ShowMachineUpdates));
@@ -221,8 +237,20 @@ public sealed partial class MainViewModel : Observable
     }
 
     // What the Sessions page says about the account's other machines, when there is something.
-    public string? FleetNote => fleet?.Note;
+    (string Key, string Text)? updateNote;
+    public string? FleetNote => updateNote is { } note ? $"{fleet?.Note} {note.Text}".Trim() : fleet?.Note;
+    public string? UpdateAnnouncement => updateNote?.Text;
     public bool HasFleetNote => FleetNote is not null;
+    void SetUpdateNote((string Key, string Text)? value)
+    {
+        updateNote = value;
+        Raise(nameof(FleetNote)); Raise(nameof(HasFleetNote)); Raise(nameof(UpdateAnnouncement));
+    }
+    public async Task InstallMachineUpdateNowAsync(MachineUpdateViewModel update, Func<MachineUpdateNowPrompt, Task<bool>> confirm)
+    {
+        await update.InstallNowAsync(confirm);
+        if (!MachineRows.Any(r => r.Update == update && r.Status != "Offline") && machines.Any(m => m.Key == update.Key) && update.Note is { } note) { SetUpdateNote((update.Key, $"{update.Name}: {note}")); }
+    }
 
     // Raised on the UI thread when a machine comes or goes, or what one offers may have changed.
     public event Action? MachinesUpdated;
@@ -237,6 +265,7 @@ public sealed partial class MainViewModel : Observable
     internal void AttachFleet(Fleet f)
     {
         fleet = f;
+        SetUpdateNote(null);
         void Note()
         {
             Raise(nameof(FleetNote));

@@ -1,11 +1,10 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using AgentBridge.Host.Core;
-using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Copilot;
 using AgentBridge.Protocol;
 
-namespace AgentBridge.Host;
+namespace AgentBridge.Host.Delivery;
 
 // #5865: Copilot doorbell keys: paste only into an empty composer the reply path would type into; Enter only on a fresh exact read.
 internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Func<string, SessionProcess?> process, IConsoleInjector injector, Func<bool>? live = null,
@@ -30,6 +29,10 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
         && text.Length + 5 <= box.Rows[^1].Text.TrimEnd().Length && CopilotInputBoxReader.Fit(box)?.Invoke(text) == true ? (p, screen) : null;
 
     public bool CanType(string session, string text) => Ready(session, text) is not null;
+
+    // #6412: Ready's width rule alone, on a fresh read of the bound incarnation; unknown without one. Never types or relaxes Ready.
+    public bool? Fits(string session, string text) =>
+        Bound(session) is (_, { } p) && Read(p.Id) is { Box: { } box } ? text.Length + 5 <= box.Rows[^1].Text.TrimEnd().Length : null;
 
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {

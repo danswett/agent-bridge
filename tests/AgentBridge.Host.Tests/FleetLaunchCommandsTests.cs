@@ -479,6 +479,42 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Claim_and_display_role_flags_or_json_submit_the_metadata_once(bool json)
+    {
+        var input = Input with { Claim = "assigned-slice", DisplayRole = "builder" };
+        var launches = 0;
+        var result = await Run(json ? ["fleet", "launch", "--json", "-"]
+            : [.. Flags, "--claim", input.Claim, "--display-role", input.DisplayRole], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(input, Assert.IsType<FleetLaunchInput>(data));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+        }, input: JsonSerializer.Serialize(input, ProtocolJson.Options));
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_claim_without_a_display_role_refuses_before_contacting_the_host(bool json)
+    {
+        var result = await Run(json ? ["fleet", "launch", "--json", "-"] : [.. Flags, "--claim", "assigned-slice"],
+            (_, _) => throw new Exception("must not connect"),
+            input: JsonSerializer.Serialize(Input with { Claim = "assigned-slice" }, ProtocolJson.Options));
+        Assert.Equal(2, result.Exit);
+        Assert.Equal("refused", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+        Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+    }
+
+    [Theory]
     [InlineData("version")]
     [InlineData("permissions")]
     [InlineData("resume")]
@@ -510,6 +546,24 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(Session.ToString("N")[..16], result.Json.GetProperty("session").GetString());
         Assert.Equal(registered ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
         Assert.Equal(zeroUsage ? 3 : 2, result.Json.GetProperty("remaining").GetProperty("hour").GetInt32());
+    }
+
+    // #6382 Phase 1: a restrictions-off launch has no grant, so its registered receipt has generation 0 and no caps or usage.
+    // The CLI confirms that shape only for the empty grant; a real grant's receipt missing the same proof stays unconfirmed.
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 7)]
+    public async Task A_registered_receipt_without_grant_counters_confirms_only_for_the_empty_grant(bool ungranted, int exit)
+    {
+        var grant = ungranted ? Guid.Empty : Grant;
+        var receipt = Receipt(true) with { Grant = grant, Generation = 0, Caps = null, Usage = null };
+        var result = await Run([.. Flags.Select(f => f == Grant.ToString() ? grant.ToString() : f)], (op, _) => Task.FromResult(
+            JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(ungranted ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal(ungranted, result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(grant.ToString(), result.Json.GetProperty("grant").GetString());
+        Assert.False(result.Json.TryGetProperty("remaining", out _));
     }
 
     [Theory]

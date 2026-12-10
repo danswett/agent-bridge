@@ -39,7 +39,7 @@ public sealed class ProductTestRetryTests : IDisposable
                 new XAttribute("error", 0), new XAttribute("aborted", 0), new XAttribute("timeout", 0))))
             .Save(Path.Combine(directory, assembly + ".trx"));
     }
-    int Run(string scenario, Dictionary<string, string>? environment = null)
+    int Run(string scenario, Dictionary<string, string>? environment = null, Func<bool>? windowsArm64 = null)
     {
         Setup();
         if (scenario == "stale") Directory.CreateDirectory(Results);
@@ -75,7 +75,7 @@ public sealed class ProductTestRetryTests : IDisposable
                     _ => Failed with { Outcome = "Passed" }
                 }, Passed with { Outcome = scenario == "sibling-failed" ? "Failed" : "Passed" });
             return (scenario == "twice-red" ? 1 : 0, "");
-        }, () => 32);
+        }, () => 32, windowsArm64);
     }
     [Fact]
     public void One_failed_method_retries_once_with_coverage_diagnostics_and_an_escaped_ledger()
@@ -134,6 +134,17 @@ public sealed class ProductTestRetryTests : IDisposable
             if (expected is not null) Assert.Equal(expected, call.Environment["DOTNET_PROCESSOR_COUNT"]);
             Assert.Equal(expected is not null, call.ArgumentList.Any(a => a == "-m:" + expected || a.Contains("\"-m:" + expected + "\"", StringComparison.Ordinal)));
         }
+    }
+    [Theory]
+    [InlineData(true, "12m")]
+    [InlineData(false, "5m")]
+    public void The_Windows_ARM_watchdog_outlasts_the_ten_minute_listing_on_both_attempts(bool windowsArm64, string timeout)
+    {
+        Assert.Equal(0, Run("recovered", windowsArm64: () => windowsArm64));
+        Assert.Equal(2, calls.Count);
+        Assert.Contains($"\"--blame-hang-timeout\" \"{timeout}\"", calls[0].ArgumentList[^1], StringComparison.Ordinal);
+        var retry = calls[1].ArgumentList.ToList();
+        Assert.Equal(timeout, retry[retry.IndexOf("--blame-hang-timeout") + 1]);
     }
     [Fact]
     public void Bad_caps_and_unknown_or_duplicate_options_fail_before_execution()

@@ -238,8 +238,8 @@
                 <ComboBox Header="Agency profile" ItemsSource="{x:Bind ViewModel.VerificationProfiles, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.VerificationProfile, Mode=TwoWay}" DisplayMemberPath="Label" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowVerificationProfiles), Mode=OneWay}" HorizontalAlignment="Stretch" />
                 <Button Content="Run new test session..." Click="OnRunVerification" IsEnabled="{x:Bind ViewModel.CanRunVerification, Mode=OneWay}" AutomationProperties.AutomationId="RunVerification" />
                 <TextBlock Text="{x:Bind ViewModel.VerificationActionStatus, Mode=OneWay}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
-                <ItemsControl ItemsSource="{x:Bind ViewModel.Verifications, Mode=OneWay}" AutomationProperties.AutomationId="AgentVerifications">
-                    <ItemsControl.ItemTemplate>
+                <local:SettingsListView Title="Agent verification results" Summary="{x:Bind ViewModel.VerificationSummary, Mode=OneWay}" ItemsSource="{x:Bind ViewModel.Verifications, Mode=OneWay}" AutomationProperties.AutomationId="AgentVerifications">
+                    <local:SettingsListView.ItemTemplate>
                         <DataTemplate x:DataType="core:AgentVerificationRow">
                             <Border Background="{ThemeResource AbSubtle}" CornerRadius="{StaticResource AbRadiusCard}" Padding="16" Margin="0,0,0,8">
                                 <StackPanel Spacing="4">
@@ -252,8 +252,8 @@
                                 </StackPanel>
                             </Border>
                         </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                    </local:SettingsListView.ItemTemplate>
+                </local:SettingsListView>
 
                 <!-- The relay: how this machine reaches the person's other devices. -->
                 <TextBlock Style="{StaticResource AbSectionTitle}" Text="Your devices" />
@@ -327,6 +327,8 @@
                     TextWrapping="Wrap"
                     AutomationProperties.AutomationId="AgentMessagingStatus"
                     Text="{x:Bind ViewModel.AgentMessagingStatus, Mode=OneWay}" />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                    Text="{x:Bind ViewModel.AgentMessagingMcpNotice, Mode=OneWay}" />
                 <TextBlock
                     Style="{StaticResource AbSecondaryText}"
                     TextWrapping="Wrap"
@@ -353,16 +355,16 @@
                      No Add or Remove yet, and no disabled button for either. -->
                 <StackPanel Spacing="4" AutomationProperties.AutomationId="SignInDevices" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowSignInDevices), Mode=OneWay}">
                     <TextBlock Style="{StaticResource BodyStrongTextBlockStyle}" Text="Devices that can sign Copilot in" />
-                    <ItemsControl ItemsSource="{x:Bind ViewModel.SignInDevices, Mode=OneWay}">
-                        <ItemsControl.ItemTemplate>
+                    <local:SettingsListView Title="Devices that can sign Copilot in" ItemsSource="{x:Bind ViewModel.SignInDevices, Mode=OneWay}">
+                        <local:SettingsListView.ItemTemplate>
                             <DataTemplate x:DataType="core:SignInDeviceRow">
                                 <StackPanel Margin="0,0,0,4">
                                     <TextBlock AutomationProperties.AutomationId="SignInDevice" TextWrapping="Wrap" Text="{x:Bind Name}" />
                                     <TextBlock Style="{StaticResource AbSecondaryText}" Text="{x:Bind Detail}" />
                                 </StackPanel>
                             </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                        </local:SettingsListView.ItemTemplate>
+                    </local:SettingsListView>
                     <TextBlock
                         TextWrapping="Wrap"
                         AutomationProperties.AutomationId="SignInDevicesEmpty"
@@ -381,19 +383,19 @@
                 <TextBlock
                     Style="{StaticResource AbSecondaryText}"
                     Text="When an agent launched from a device asks whether to trust its folder, Trust or Quit can be answered from the devices approved below. Trusting a folder lets the agent run what is in it. Off: it is answered only at this machine. Applies at once." />
-                <ItemsControl
+                <local:SettingsListView Title="Folder-trust devices"
                     AutomationProperties.AutomationId="TrustDevices"
                     ItemsSource="{x:Bind ViewModel.TrustDevices, Mode=OneWay}"
                     Visibility="{x:Bind local:Ui.Show(ViewModel.ShowTrustDevices), Mode=OneWay}">
-                    <ItemsControl.ItemTemplate>
+                    <local:SettingsListView.ItemTemplate>
                         <DataTemplate x:DataType="core:TrustDevice">
                             <CheckBox
                                 AutomationProperties.AutomationId="TrustDevice"
                                 Content="{x:Bind Label}"
                                 IsChecked="{x:Bind Approved, Mode=TwoWay}" />
                         </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                    </local:SettingsListView.ItemTemplate>
+                </local:SettingsListView>
                 <TextBlock
                     Style="{StaticResource AbSecondaryText}"
                     AutomationProperties.AutomationId="EscapedApprovalDevices"

@@ -289,6 +289,7 @@ static partial class MergeRuleCommand
         /// <summary>The catalog's post-merge job names (quality/README.md §4.9): shown, never counted.</summary>
         public IReadOnlySet<string> PostMerge { get; init; } = new HashSet<string>();
         public HashSet<string> MainEvidence { get; } = [];
+        public HashSet<string> MainPlanFallbacks { get; } = [];
         readonly object gate = new();
         public int GraphQLPoints { get; private set; }
         public int? GraphQLRemaining { get; private set; }
@@ -387,20 +388,41 @@ static partial class MergeRuleCommand
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
         var counted = new GitHubApiCallCounter(github);
+        var drainFailures = new List<Exception>();
+        Exception? failure = null;
         try
         {
             var result = 0;
             var widened = false;
             bool dirty;
-            do { result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, ref widened, out dirty); } while (dirty);
+            do { result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty); } while (dirty);
             return result;
         }
-        finally { output.WriteLine($"GitHub API calls: {counted.Calls}."); }
+        catch (Exception error)
+        {
+            failure = error;
+            throw;
+        }
+        finally
+        {
+            if (failure is not null && drainFailures.Count > 0)
+                failure.Data["MergeRule drain failures"] = new AggregateException(drainFailures);
+            try
+            {
+                foreach (var error in drainFailures)
+                    output.WriteLine($"Read failures while draining merge-rule assessments: {error}");
+                output.WriteLine($"GitHub API calls: {counted.Calls}.");
+            }
+            catch (Exception error) when (failure is not null)
+            {
+                failure.Data["MergeRule diagnostic output failure"] = error;
+            }
+        }
     }
 
     static int RunPass(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout,
         Func<DateTimeOffset>? utcNow, Func<string, string?>? variable,
-        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, ref bool widened, out bool dirty)
+        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, List<Exception> drainFailures, ref bool widened, out bool dirty)
     {
         dirty = false;
         var clock = Stopwatch.StartNew();
@@ -447,6 +469,7 @@ static partial class MergeRuleCommand
 
         session.Main = ReadMain(session, out var mainLog);
         output.WriteLine(mainLog);
+        foreach (var fallback in session.MainPlanFallbacks) { output.WriteLine(fallback); }
         output.WriteLine($"Timing main-ready elapsed_ms={clock.ElapsedMilliseconds} state={session.Main.State}");
         if (session.Main.State == "error")
             problems++;
@@ -585,15 +608,9 @@ static partial class MergeRuleCommand
         }
         output.WriteLine($"Timing open-list elapsed_ms={clock.ElapsedMilliseconds} complete={listCut is null} prs={prs.Count}");
 
-        // With the open list cut short, a held pull request on any head may be among the unread,
-        // so no pull request gets success from this run, in what's posted or what's shown.
-        List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged(IEnumerable<(PullRequestFacts Pr, MergeVerdict? Verdict)> assessed, string sha) =>
-            assessed.Where(j => j.Verdict is not null && SameSha(j.Pr.HeadSha, sha))
-                .Select(j => (j.Pr, Verdict: listCut is not null && j.Verdict!.State == "success" ? MergeRule.ListCut(sha, listCut) : j.Verdict!))
-                .ToList();
-
         var rows = new List<string>();
         var drained = listCut is null;
+        var publicationCancelled = false;
         var heads = prs.GroupBy(p => p.HeadSha.ToLowerInvariant()).ToList();
         var scoped = sweep ? heads.FindIndex(h => options.TryGetValue("sha", out var sha) && SameSha(h.Key, sha)
             || options.TryGetValue("pr", out var pr) && h.Any(p => p.Number.ToString(CultureInfo.InvariantCulture) == pr)) : -1;
@@ -604,9 +621,9 @@ static partial class MergeRuleCommand
             heads.Insert(0, first);
         }
         // Finish the shared scoped head before starting the rest, regardless of read completion order.
-        var assessments = scoped < 0 ? AssessCompleted(session, heads, clock, output)
-            : AssessCompleted(session, heads.Take(1).ToList(), clock, output)
-                .Concat(AssessCompleted(session, heads.Skip(1).ToList(), clock, output));
+        var assessments = scoped < 0 ? AssessCompleted(session, heads, clock, drainFailures)
+            : AssessCompleted(session, heads.Take(1).ToList(), clock, drainFailures)
+                .Concat(AssessCompleted(session, heads.Skip(1).ToList(), clock, drainFailures));
         foreach (var answer in assessments)
         {
             if (sweep && session.Now() - probedAt >= TimeSpan.FromSeconds(20) && EvidenceChanged())
@@ -622,65 +639,25 @@ static partial class MergeRuleCommand
                 output.WriteLine($"Timing head={sha} assessment_ready_ms={answer.ReadyMs} consume_ms={consumedAt} action_done_ms={doneAt} ready_to_action_ms={doneAt - answer.ReadyMs} state={state} action={action}");
             }
             drained &= answer.Facts.All(f => f.Verdict is not null && SameSha(f.Pr.HeadSha, sha));
-            var judged = Judged(answer.Facts, sha);
+            var judged = Judged(answer.Facts, sha, listCut);
             if (judged.Count == 0)
             {
                 Timing("not judged");
                 continue;
             }
-            var combined = MergeRule.Combine(judged);
-            if (post && !Unchanged(config, judged[0].Pr, combined))
+            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, options.GetValueOrDefault("target-url"));
+            dirty = publication.MainChanged;
+            if (dirty) break;
+            drained &= publication.Drained;
+            judged = publication.Judged;
+            if (judged.Count == 0)
             {
-                // Probe main before final PR revalidation, so late holds/receipts aren't overwritten.
-                // If revalidation first enables success, probe and revalidate once more.
-                var probed = false;
-                do
-                {
-                    if (combined.State == "success" && invalidated && !probed)
-                    {
-                        if (EvidenceChanged()) { dirty = true; break; }
-                        probed = true;
-                    }
-                    var reread = judged.Select(j => Reread(session, j.Pr)).ToList();
-                    drained &= reread.All(f => f.Verdict is not null && SameSha(f.Pr.HeadSha, sha));
-                    judged = Judged(reread, sha);
-                    if (judged.Count > 0) combined = MergeRule.Combine(judged);
-                } while (judged.Count > 0 && combined.State == "success" && invalidated && !probed);
-                if (dirty) break;
-                if (judged.Count == 0)
-                {
-                    Timing("head moved or no longer judged");
-                    continue;
-                }
+                Timing("head moved or no longer judged");
+                continue;
             }
-            if (judged.Any(j => j.Verdict.State == "error"))
-                problems++;
-            // Main's CI unreadable for now (a rate limit, a 5xx) mustn't error every open pull request: a head keeps its
-            // earlier verdict, an earlier success is held as pending (still not mergeable), and only a head with none gets the error.
-            var kept = false;
-            if (combined.State == "error" && session.Main is { State: "error", Transient: true } && Previous(config, judged[0].Pr) is { } earlier)
-            {
-                if (earlier.State == "success") combined = combined with { State = "pending" };
-                else kept = true;
-            }
-            var unchanged = kept || Unchanged(config, judged[0].Pr, combined);
-            var action = !post ? "dry run, not posted" : kept ? "kept the earlier verdict: main's CI is unreadable for now"
-                : unchanged ? "unchanged, not posted again" : "posted";
-            if (post && !unchanged)
-            {
-                if (combined.State == "success" && !invalidated)
-                    action = "NOT posted: generation checkpoint not invalidated";
-                else try
-                {
-                    github.PostStatus(slug, judged[0].Pr.HeadSha, combined.State, MergeRule.StatusContext, combined.Description, options.GetValueOrDefault("target-url"));
-                }
-                catch (InvalidOperationException e)
-                {
-                    // One head's failed post mustn't stop the others being judged.
-                    problems++;
-                    action = "NOT posted: " + e.Message;
-                }
-            }
+            problems += publication.Problems;
+            var combined = publication.Combined;
+            var action = publication.Action;
             Timing(action, combined.State);
             foreach (var (pr, verdict) in judged)
             {
@@ -693,8 +670,9 @@ static partial class MergeRuleCommand
             }
             if (judged.Count > 1)
                 output.WriteLine($"    {judged.Count} pull requests share {MergeRule.Short(sha)}; its status is the worst verdict, {combined.State}: {combined.Description}");
+            if (publication.Cancelled) { publicationCancelled = true; break; }
         }
-        if (post && (options.ContainsKey("all") || widened))
+        if (post && !publicationCancelled && (options.ContainsKey("all") || widened))
         {
             dirty = dirty || EvidenceChanged();
             dirty |= sweep && !drained && listCut is null && problems == 0;
@@ -743,7 +721,7 @@ static partial class MergeRuleCommand
     /// Refill only after the caller's fresh reread/post, reserving that finished read's slot
     /// for the single writer so assessment plus revalidation never exceeds HeadsAtOnce.
     /// </summary>
-    static IEnumerable<HeadAssessment> AssessCompleted(Session session, List<IGrouping<string, PullRequestFacts>> heads, Stopwatch clock, TextWriter output)
+    static IEnumerable<HeadAssessment> AssessCompleted(Session session, List<IGrouping<string, PullRequestFacts>> heads, Stopwatch clock, List<Exception> drainFailures)
     {
         var pending = new List<Task<HeadAssessment>>();
         var next = 0;
@@ -761,19 +739,19 @@ static partial class MergeRuleCommand
                     }));
                 }
                 var done = Task.WhenAny(pending).GetAwaiter().GetResult();
-                var answer = done.GetAwaiter().GetResult();
                 pending.Remove(done);
+                var answer = done.GetAwaiter().GetResult();
                 yield return answer;
             }
         }
         finally
         {
             // No reads or counter writes may outlive Run, even if a reader or the writer throws.
-            // Report drain failures without replacing the reader/writer exception already propagating.
+            // Defer diagnostics until Run can preserve both the primary failure and any output failure.
             Task drain = Task.WhenAll(pending);
             drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
             if (drain.Exception is { } error)
-                output.WriteLine($"Read failures while draining merge-rule assessments: {error.Flatten()}");
+                drainFailures.AddRange(error.Flatten().InnerExceptions);
         }
     }
 
@@ -1313,6 +1291,10 @@ static partial class MergeRuleCommand
     {
         var config = session.Config;
         var seen = 0;
+        HashSet<string>? planCommits = null;
+        string? missingPlan = null;
+        var yielded = false;
+        const int PlanLookback = 10;
         for (var page = 1; ; page++)
         {
             var doc = session.RestOnce($"repos/{session.Slug}/actions/workflows/{Uri.EscapeDataString(config.MainGreen.Workflow)}/runs?branch={Uri.EscapeDataString(config.Base)}&event=push&per_page=20&page={page}", RunsCompleted);
@@ -1326,9 +1308,12 @@ static partial class MergeRuleCommand
             var ahead = new JobsRead?[ordered.Count];
             for (var at = 0; at < ordered.Count; at++)
             {
+                if (planCommits is not null && !planCommits.Contains(ordered[at].GetProperty("head_sha").GetString() ?? ""))
+                    throw new InvalidOperationException("CI job list has no plan");
                 if (ahead[at] is null)
                     for (var next = at; next < Math.Min(ordered.Count, at + (at == 0 ? 1 : RunsAtOnce)); next++)
                     {
+                        if (planCommits is not null && !planCommits.Contains(ordered[next].GetProperty("head_sha").GetString() ?? "")) { break; }
                         started.Add(ahead[next] = RunJobsTask(session, ordered[next]));
                     }
                 var run = ordered[at];
@@ -1337,6 +1322,35 @@ static partial class MergeRuleCommand
                 if (unreadable)
                 {
                     skipped?.Add(id);
+                    continue;
+                }
+                // A startup failure can create no jobs at all. Bound discovery by actual commits,
+                // not runs: commits without a CI run must consume the lookback too.
+                if (!yielded && jobs.Count == 0
+                    && run.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String && status.GetString() == "completed"
+                    && run.TryGetProperty("conclusion", out var conclusion) && conclusion.ValueKind == JsonValueKind.String
+                    && conclusion.GetString() is "startup_failure" or "success")
+                {
+                    if (!run.TryGetProperty("created_at", out var created) || created.ValueKind != JsonValueKind.String
+                        || !DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _))
+                        throw new InvalidOperationException("CI job list has no plan");
+                    if (planCommits is null)
+                    {
+                        // The newest run can trail main: newer commits may have no run or only a skipped one.
+                        var tip = session.RestOnce($"repos/{session.Slug}/git/ref/heads/{Uri.EscapeDataString(config.Base)}", _ => true);
+                        var sha = tip.GetProperty("object").GetProperty("sha").GetString();
+                        if (!IsCommitSha(sha)) { throw new InvalidOperationException("Main branch has no valid commit SHA"); }
+                        var commits = session.RestOnce($"repos/{session.Slug}/commits?sha={sha}&per_page={PlanLookback}", _ => true);
+                        if (commits.ValueKind != JsonValueKind.Array || commits.GetArrayLength() is 0 or > PlanLookback)
+                            throw new InvalidOperationException("CI job list has no plan");
+                        var shas = commits.EnumerateArray().Select(c => c.GetProperty("sha").GetString()).ToArray();
+                        if (shas.Any(s => !IsCommitSha(s)) || shas[0] != sha || shas.Distinct(StringComparer.Ordinal).Count() != shas.Length)
+                            throw new InvalidOperationException("CI job list has no plan");
+                        planCommits = shas.Select(s => s!).ToHashSet(StringComparer.Ordinal);
+                        missingPlan = run.GetProperty("head_sha").GetString();
+                    }
+                    if (!planCommits.Contains(run.GetProperty("head_sha").GetString() ?? ""))
+                        throw new InvalidOperationException("CI job list has no plan");
                     continue;
                 }
                 if (jobs.Any(j => !j.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
@@ -1353,6 +1367,14 @@ static partial class MergeRuleCommand
                         latest.Remove(placeholder.Key);
                 if (!latest.TryGetValue("plan", out var plan))
                     throw new InvalidOperationException("CI job list has no plan");
+                if (missingPlan is not null)
+                {
+                    var sha = run.GetProperty("head_sha").GetString();
+                    session.MainPlanFallbacks.Add($"Main: no plan on commit {missingPlan}; using CI plan from commit {sha} ({PlanLookback}-commit lookback).");
+                    session.MainEvidence.Add(JsonSerializer.Serialize(new { PlanFallbackFrom = missingPlan, PlanFallbackTo = sha }));
+                    missingPlan = null;
+                    planCommits = null;
+                }
                 var planPending = Incomplete(plan);
                 var planConclusion = plan.GetProperty("conclusion").GetString();
                 if (!planPending && planConclusion is null)
@@ -1374,11 +1396,15 @@ static partial class MergeRuleCommand
                 usable = usable && !latest.Any(j => (config.MainGreen.Jobs.Any(n => n.Split(" (", StringSplitOptions.None)[0] == j.Key.Split(" (", StringSplitOptions.None)[0])
                     || config.MainGreen.LegFamilies.Any(f => f.Contains(j.Key, StringComparer.Ordinal)))
                     && Incomplete(j.Value) && !session.PostMerge.Contains(j.Key));
+                yielded = true;
                 yield return (run.Clone(), latest, jobs, usable);
             }
             seen += runs.GetArrayLength();
             if (seen >= doc.GetProperty("total_count").GetInt32())
+            {
+                if (missingPlan is not null) { throw new InvalidOperationException("CI job list has no plan"); }
                 yield break;
+            }
             if (runs.GetArrayLength() == 0 || page >= 5)
                 throw new InvalidOperationException("CI run history is incomplete (100-run window)");
         }
