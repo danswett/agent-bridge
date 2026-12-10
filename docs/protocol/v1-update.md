@@ -9,7 +9,7 @@ The Windows app on that machine does the work, as it does its own background upd
 ([app-windows.md](../app-windows.md#updates-velopack-one-version-for-app-and-host)): it finds the release on the machine's own
 update feed (never agent-ha-bridge's, design G2) and downloads it. A person's Install goes at
 once, over running turns and waiting questions; unasked "Install between turns" keeps its
-gap, question and six-hour backstop rules below. The app stops the host and restarts both on
+gap and question rules below. The app stops the host and restarts both on
 the new release. Older apps may still wait for idle, with the pre-#516 exception below. The host only carries what its app
 reports to the devices, and their presses to its app. It decides who may press. Test vectors for
 the records are in [`vectors/update.json`](vectors/README.md); [v1-sessions.md](v1-sessions.md#test-vectors)
@@ -28,15 +28,23 @@ says how to regenerate them.
 Set to "Restart to update" (the default), the app never installs a release by itself (#516): it
 downloads it in the background ("Download updates automatically") and waits for a person, Restart
 to update at the machine or Install here. Set to "Install between turns" (#689, a machine agents
-use), it installs at the first gap with no turn running and no question waiting, or at a six-hour
-backstop that never installs while a question waits; its state says so (`automatic` true, phase
-`waiting`), and while the backstop skips for a question `waiting` reads "Update ready · waiting for
-a question to be answered". Both go only inside the update window, 02:00-05:00 Pacific Time by default (#4468):
+use), running turns never hold automatic installation (#6500). A complete readable snapshot with
+no waiting question admits it promptly; idle snapshots settle for five seconds. Questions and
+unread snapshots still hold initial admission (#6530). Its state says so (`automatic` true, phase
+`waiting`); after six hours, a held question's reminder reads "Update ready · waiting for
+a question to be answered". Automatic installs go only inside the update window, 02:00-05:00 Pacific Time by default (#4468):
 outside it `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A press (Restart to update,
 Install, Update now) is never held by the window.
 Being asked stands in for that switch, for that release: an asked install goes ahead with the
 switch off. It goes at once, over turns running and questions waiting, which are re-attached after
 the update (owner, Dec 9, #6362; #6504, #6496); only a snapshot of its sessions still being read holds it.
+Once a plain Install or automatic install is selected,
+turns or questions arriving during status/probe vetting, file checks or just before stopping
+the host do not send it back to a quiet-time wait (#6485), including an install selected over a running turn.
+The original request stays in the app's kept intent and is recorded for handoff.
+A replacement session snapshot must still be read in full. Current owner policy,
+read-only/other-profile refusals, probe holds and package integrity/source checks remain gates.
+This does not change signed Update now's host departure checks or startup replay.
 
 Supporting hosts transfer their hook-intake cursor on the app's planned replacement stop.
 The replacement claims it once, before renewing the unchanged heartbeat, within its existing
@@ -125,7 +133,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `progress` | int? | 0–100 while downloading |
 | `waiting` | string? | While waiting: for what (a session busy, another profile running). Also, in any phase, once a release has waited more than six hours (held by the machine, or downloaded and not restarted into): "Needs you: the update to X has waited since T because Y" (#800, a reminder; nothing installs because of it) |
 | `request` | string? | The press being carried out now, if one is |
-| `automatic` | bool | Whether the app installs updates without being asked. From #516 on, `true` only on a machine set to "Install between turns" (#689), whose phase is then `waiting` while a release waits for a gap between turns, or for the update window (#4468) |
+| `automatic` | bool | Whether the app installs updates without being asked. From #516 on, `true` only on a machine set to "Install between turns" (#689), whose phase is then `waiting` while a release waits for idle-snapshot settling, a question/readable snapshot or the update window (#4468). Running turns never hold it (#6500) |
 | `last` | `UpdateResult`? | How the last update asked for, or installed by itself, ended |
 | `canUpdateNow` | bool | **#1159, the host's.** Whether Update now can be pressed here: the app running, installed and new enough to carry it out (it says so in `host.update.report`'s `carriesUpdateNow`), `permissions.remoteManage` on, the machine not read-only, no agent sign-in under way, no other Update now downloading or leaving, and a restart slot free (its own allowance or the shared cap, settled Q7). Absent reads as false. Whatever the app puts here is dropped |
 | `updateNowWhy` | string? | **#1159, the host's.** With `available` set and `canUpdateNow` false: why, as a code (`disabled`, `read-only`, `old-app`, `unavailable`, `sign-in`, `busy`, `restart-cap`), which a client words itself ([What the person sees](#what-the-person-sees)). A read-only machine serves no `update.*` at all; `read-only` is for a state a client already holds when the machine turns read-only, or one served in the moment before it notices |
@@ -213,6 +221,11 @@ answered `accepted` by then. A press the app has not taken within ten minutes la
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
 `last` saying so, rather than carrying it out late.
 
+An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
+Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
+installation, with rechecks while sessions are busy. Update now keeps its expiry; after an app
+restart, the interrupted press is refused, never replayed or reported successful.
+
 ## Update now (#1159)
 
 **Where it stands.** Slice 1, the host and the protocol, is built: the press, its signed-command
@@ -249,7 +262,6 @@ update path with #819 (fleet convergence) and #801 (remote host management).
 **What it is.** Install, without the app's wait for a quiet machine. It skips:
 
 * the two-minute idle wait a device's Install then waited for, however long (removed Dec 9, #6496);
-* Install between turns' six-hour backstop, which skips while a question waits;
 * the "Restart to update now?" dialog at the machine: nobody is there, and the phone's
   confirmation stands in for it.
 
@@ -375,7 +387,7 @@ Update now interrupts what Install would wait for.
 | A Codex usage check still running after the 11 minutes signed Update now still waits for it (#238) | `usage-check` (the app's, in `last`) | This signed path retains its probe check (settled Q5). Local Restart to update skips the app-side wait; older hosts' shutdown-drain limitation is documented in [app-windows.md](../app-windows.md) |
 | An agent sign-in (#800) running now, not merely the entrypoint switched on (#1454) | `sign-in` | A restart cancels a running sign-in, as for `manage.restart` (Connection, Q-C8) |
 | More than 3 presses of Update now from one device in 10 minutes; 8 presses waiting already; another Update now downloading or leaving on the machine | `rate-limited`, `busy` | As today. Update now is its own kind for the per-device limit, so Install stays usable. An Update now **waiting for a quiet moment**, or in its usage-check hold, is not "under way": a new press replaces it, keeping its download (decision 3) |
-| Update now's **own allowance** (1 committed restart per machine in 6 hours) **and** the **shared cap** (2 committed restarts in 6 hours, counted together with `manage.restart`; 6 an hour once #55's roster is enforced) both used | `restart-cap` at departure | At the press, an otherwise eligible signed Update becomes one ordinary Install (Update when idle), with `now` absent from the app's ask and no slot spent. The signed release, device, lifetime, busy/queue guards and replay checks still apply; a carried waiting press is replaced by the app's ordinary Install path, keeping its download. A slot lost later, at departure, still refuses `restart-cap`. The counters and settled Q7's own-first rule are unchanged |
+| Update now's **own allowance** (1 committed restart per machine in 6 hours) **and** the **shared cap** (2 committed restarts in 6 hours, counted together with `manage.restart`; 6 an hour once #55's roster is enforced) both used | `restart-cap` at departure | At the press, an otherwise eligible signed Update becomes one ordinary Install, with `now` absent from the app's ask and no slot spent. The signed release, device, lifetime, busy/queue guards and replay checks still apply; a carried waiting press is replaced by the app's ordinary Install path, keeping its download. A slot lost later, at departure, still refuses `restart-cap`. The counters and settled Q7's own-first rule are unchanged |
 | The same press sent again | (none) | The same-press rule: one request is one press. The host's durable record of verified `request`s, kept 15 minutes from `issuedAt` plus `Skew` across its own restart ([The press](#the-press)), decides it; the app's record of its last 32 is a second line |
 | The release offered is no longer `args.release` | `release-changed` | The person confirmed one version |
 | Busy without a person's confirmation (`accept` absent) | (outcome `confirm`) | [The confirmation](#the-confirmation) |
@@ -456,8 +468,8 @@ waiting. A quiet machine updates on one press.
   busyness. In that case the app **keeps the download and
   does not install**: the phase is `waiting` with `waitingCode` `turn-running`,
   `question-waiting` or `unknown`, and the release installs at the **next quiet moment** (no
-  turn running, no question waiting, its sessions known, settled for five seconds: Install
-  between turns' gap, never the two-minute wait or a backstop), through the same lease. Or the
+  turn running, no question waiting, its sessions known, settled for five seconds,
+  never the two-minute wait), through the same lease. Or the
   person presses Update now again, sees the confirmation again with what is busy now, and that
   press replaces the waiting one, with no second download. Nothing is downloaded twice.
 * **A press lives 15 minutes from its `issuedAt`** (security review, Medium 1), whatever it is
@@ -926,7 +938,7 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    cancelling no sign-in"; "a committed update departure
    refuses new deliveries until the host exits".
 2. **App.** `AutoUpdater` takes a `now` ask: refuses another profile or a build folder at once,
-   downloads and checks, holds the probes, skips the backstop (using the settled
+   downloads and checks, holds the probes, skips the idle wait (using the settled
    gap only while waiting for a quiet moment), leaves through the departure op, and reports
    `last` with its code, and `waitingCode` while it waits, through `host.update.report`. It reports that it
    can carry Update now. Tests: "an Update now ask installs without waiting for the machine to be

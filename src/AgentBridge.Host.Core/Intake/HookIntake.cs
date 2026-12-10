@@ -120,11 +120,12 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
     public void PrepareForReplacement() => _replacement = true;
 
     // Transfer observation, never approval bytes: missing/changed markers and queued terminal
-    // events still win. No renewal during absence: an expired transfer is a real gap.
+    // events still win; a pending withdrawal or an undeleted handled event refuses it (in-memory state
+    // the replacement would lack). No renewal during absence: an expired transfer is a real gap.
     bool SaveHandover()
     {
         var age = _time.GetUtcNow() - _beatAt;
-        if (!_replacement || !_reconciled || _gap || !_heartbeatOwned || _claim is null || _settled is not { } settled || age < TimeSpan.Zero || age >= SpoolContract.HeartbeatMaxAge) { return false; }
+        if (!_replacement || !_reconciled || _gap || _handlers.WithdrawalsPending || !_undeleted.IsEmpty || !_heartbeatOwned || _claim is null || _settled is not { } settled || age < TimeSpan.Zero || age >= SpoolContract.HeartbeatMaxAge) { return false; }
         try
         {
             using var stream = new FileStream(HandoverPath, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough);

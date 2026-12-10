@@ -16,6 +16,8 @@ public sealed partial class AgentAnswerFlowTests
     [InlineData("terminal")]
     [InlineData("unheard")]
     [InlineData("attempted")]
+    [InlineData("withheld")]
+    [InlineData("replayed")]
     public async Task Replacement_preserves_only_a_continuously_observed_unanswered_approval(string departure)
     {
         HookIntake Intake(TimeProvider? time = null) => new(new HookIntakeOptions
@@ -34,8 +36,15 @@ public sealed partial class AgentAnswerFlowTests
         {
             Assert.Equal(AnswerOutcome.Unconfirmed, (await Answerer().AnswerAsync(Request(CodexId, original.Question!.Id, new { decision = "approve" }))).Outcome);
         }
+        // A withdrawal a reader blocks, or a handled event's file a reader keeps (only Windows refuses that delete), is never handed over as settled.
+        if (departure == "replayed" && !OperatingSystem.IsWindows()) { await first.DisposeAsync(); return; }
+        var hook = departure switch { "withheld" => "PreToolUse", "replayed" => "PermissionRequest", _ => null };
+        var spooled = hook is null ? null : SpoolContract.Write(f.Runtime, "codex", "hook", JsonSerializer.SerializeToUtf8Bytes(new { session_id = CodexId, hook_event_name = hook }), [400], f.Time.GetUtcNow(), 42);
+        var held = spooled is null ? null : new FileStream(departure == "withheld" ? SpoolContract.ApprovalMarkerPath(f.Runtime, CodexId) : spooled, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (held is not null) { first.Pass(); }
         if (departure != "ordinary") { first.PrepareForReplacement(); }
         await first.DisposeAsync();
+        held?.Dispose();
         if (departure == "expired") { f.Time.Advance(SpoolContract.HeartbeatMaxAge); }
         if (departure is "terminal" or "old-permission")
         {

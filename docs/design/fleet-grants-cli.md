@@ -45,6 +45,14 @@ They do not replace the person `stop <session> [--confirm <token>]` verb, which 
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
 
+Explicit remote launches refresh the same account-scoped native roster used by
+`fleet list` before sending. An offline or missing machine refuses `target-offline`;
+an unavailable or invalidated roster refuses `unavailable`, with no cached-presence
+fallback. The source rechecks its account, credential, kill switch and current host
+presence after the read; the native peer request then checks the live connection.
+No Home Assistant sensor or connection participates in availability. Existing
+receiver-side launch admission, trust and uncertainty handling remain unchanged.
+
 For an Error or Not responding session, recovery requires both a person-issued
 grant and the host's exact-process launch record (fleet origin or explicit persisted
 agent origin). Credential depth alone is not origin evidence: a person resuming a session

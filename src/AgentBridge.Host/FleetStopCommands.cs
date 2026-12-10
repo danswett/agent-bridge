@@ -154,7 +154,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 var observed = source.GetForStop(session) ?? (rootExited ? recoverySession : null);
                 var agent = observed?.Agent.ToString().ToLowerInvariant();
                 var approved = observed?.Cwd is { } cwd && Path.IsPathFullyQualified(cwd)
-                    ? Folders.Exactly(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
+                    ? Folders.Launched(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
                 if (approved is null || agent is null || !LaunchProtocol.Agents.Contains(agent) || workspace is not null && workspace != approved
                     || settings.Agents.ExcludedWorkspaces.Contains(approved.Label)) { return ("scope", null, null); }
                 workspace = approved;
@@ -259,7 +259,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             if (intent is null) { return Refused(reason); }
             if (recovery && outcome == "ended" && (!sessions.HoldRecoveryTree(target!, false)
                 || !store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target!, false, DateTimeOffset.UtcNow), input.Grant, "grant.update"),
-                    new(GrantStoreProblem.None)), allowNew: false).Usable))
+                    new(GrantStoreProblem.None)), allowNew: false, priorEffects: true).Usable))
             { return Receipt("unconfirmed", "audit-unavailable"); }
             if (!audit.Append(intent with { Outcome = outcome, Gate = intent.Gate! with
                 { Phase = "terminal", ReasonCode = reason == "none" ? "none" : outcome == "unconfirmed" ? "unconfirmed" : "refused" } }))

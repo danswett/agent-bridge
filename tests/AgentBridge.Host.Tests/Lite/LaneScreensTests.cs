@@ -232,4 +232,108 @@ public sealed class LaneScreensTests
         var read = LaneScreens.Map(session, rows);
         Assert.False(read.Idle == true && read.Empty == true);
     }
+
+    // #6307 requirement 3: an unanchored box holding a person's words, a token and a path with a user name.
+    static readonly string[] Unchecked = [.. Box[..3], "\u2503 deploy ghp_Secret123 from C:\\Users\\alice\\notes  Shell", .. Box[4..], " \u25B8 src/notes.md  Plan"];
+
+    [Fact]
+    public async Task A_failed_composer_check_keeps_one_redacted_sample_a_minute_without_the_reply_or_secrets()
+    {
+        var folder = Directory.CreateTempSubdirectory("composer-samples-");
+        try
+        {
+            var id = Guid.NewGuid().ToString("D");
+            var transcript = Directory.CreateDirectory(Path.Combine(folder.FullName, "home", "session-state", id)).FullName;
+            File.WriteAllText(Path.Combine(transcript, "events.jsonl"), """{"type":"session.start","data":{"copilotVersion":"1.0.122"}}""" + "\n");
+            var source = new FleetPublisherTests.Source { Sessions = [FleetPublisherTests.NewSession(1) with { Id = id, ProcessId = 100 }] };
+            source.Binding = _ => new(100, clock.GetUtcNow());
+            var rows = Unchecked;
+            var samples = new ComposerSamples(Path.Combine(folder.FullName, "samples"), clock, Path.Combine(folder.FullName, "home"));
+            var screens = LaneScreens.Create(source, new Screen(() => Task.FromResult(new ConsoleScreen(rows, null))), clock, samples: samples);
+            string[] Kept() => Directory.Exists(Path.Combine(folder.FullName, "samples")) ? Directory.GetFiles(Path.Combine(folder.FullName, "samples")) : [];
+
+            await screens.RefreshAsync(id);
+            clock.Advance(TimeSpan.FromSeconds(59));
+            await screens.RefreshAsync(id);
+            var text = File.ReadAllText(Assert.Single(Kept()));
+            foreach (var secret in new[] { "deploy", "Secret", "123", "alice", "notes", "Done", "Plan" }) { Assert.DoesNotContain(secret, text, StringComparison.OrdinalIgnoreCase); }
+            Assert.Contains("cli=1.0.122", text);
+            Assert.Contains("anchor=unknown anchor=rowsBelow", text);
+            Assert.Contains($"rowsRead=7 longestRow={Unchecked.Max(r => r.Length)} rowsKept=7", text);
+            Assert.Contains("\u2503 xxxxxx xxx_xxxxxx999 xxxx x:\\xxxxx\\xxxxx\\xxxxx  xxxxx\n", text);
+            Assert.Contains(" \u2190 open sidebar \u00B7 Interactive \u00B7 xxxxx xxx \u00B7 / commands \u00B7 ? help \u00B7 xxx xxxx xxx", text);
+
+            rows = Box;
+            clock.Advance(TimeSpan.FromSeconds(1));
+            await screens.RefreshAsync(id);
+            Assert.Single(Kept());
+            rows = Unchecked;
+            await screens.RefreshAsync(id);
+            Assert.Equal(2, Kept().Length);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void Composer_samples_are_bounded_in_rows_row_length_and_files_dropping_the_oldest()
+    {
+        var folder = Directory.CreateTempSubdirectory("composer-samples-");
+        try
+        {
+            var samples = new ComposerSamples(folder.FullName, clock);
+            var tall = Enumerable.Range(0, 500).Select(i => i == 499 ? "last " + new string('\u2500', 1000) : $"row {i}").ToArray();
+            var ids = Enumerable.Range(0, ComposerSamples.MaxFiles + 5).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
+            foreach (var id in ids) { samples.Note(id, tall, "unknown"); clock.Advance(TimeSpan.FromMilliseconds(10)); }
+            var kept = Directory.GetFiles(folder.FullName).Order(StringComparer.Ordinal).ToArray();
+            Assert.Equal(ComposerSamples.MaxFiles, kept.Length);
+            Assert.EndsWith($"-{ids[5]}.txt", kept[0]);
+            var lines = File.ReadAllLines(kept[^1]);
+            Assert.Contains("rowsRead=500 longestRow=1005 rowsKept=80", lines);
+            var body = lines.SkipWhile(l => l != "---").Skip(1).ToArray();
+            Assert.Equal(ComposerSamples.MaxRows, body.Length);
+            Assert.Equal("xxx 999", body[0]);
+            Assert.Equal(ComposerSamples.MaxRowChars, body[^1].Length);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void Composer_samples_keep_no_session_name_or_odd_cli_version_and_stop_when_the_oldest_cannot_be_deleted()
+    {
+        var folder = Directory.CreateTempSubdirectory("composer-samples-");
+        try
+        {
+            var id = Guid.NewGuid().ToString("D");
+            var transcript = Directory.CreateDirectory(Path.Combine(folder.FullName, "home", "session-state", id)).FullName;
+            File.WriteAllText(Path.Combine(transcript, "events.jsonl"), """{"type":"session.start","data":{"copilotVersion":"privateToken123"}}""" + "\n");
+            var dir = Path.Combine(folder.FullName, "samples");
+            var samples = new ComposerSamples(dir, clock, Path.Combine(folder.FullName, "home"));
+            samples.Note("alice-private-session", Unchecked, "unknown");
+            samples.Note(id, Unchecked, "unknown");
+            var all = string.Join("\n", Directory.GetFiles(dir).Select(f => f + "\n" + File.ReadAllText(f)));
+            Assert.DoesNotContain("alice", all, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("privateToken", all, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("cli=unknown", all);
+
+            // A rule over a prompt, someone's words under a rule, or a prompt-like row under a whole box: no row there keeps a label.
+            foreach (var screen in new[] { new[] { "\u2500\u2500\u2500\u2500", "\u276F private  Shell" }, new[] { "question text", "\u2500\u2500\u2500\u2500", "Plan" },
+                new[] { "\u257B\u2584\u2584", "\u2503", "\u2579\u2580\u2580", "\u276F private  Plan" } })
+            {
+                var other = Guid.NewGuid().ToString("D");
+                samples.Note(other, screen, "unknown");
+                var kept = File.ReadAllText(Directory.GetFiles(dir, $"*-{other}.txt").Single());
+                Assert.DoesNotContain("Shell", kept);
+                Assert.DoesNotContain("Plan", kept);
+            }
+
+            for (var i = 0; i < ComposerSamples.MaxFiles; i++) { clock.Advance(TimeSpan.FromMilliseconds(10)); samples.Note(Guid.NewGuid().ToString("D"), Unchecked, "unknown"); }
+            // A file another process holds open: on Windows it cannot be deleted, and the cap must still hold.
+            using (new FileStream(Directory.GetFiles(dir).Order(StringComparer.Ordinal).First(), FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                for (var i = 0; i < 5; i++) { clock.Advance(TimeSpan.FromMilliseconds(10)); samples.Note(Guid.NewGuid().ToString("D"), Unchecked, "unknown"); }
+                Assert.True(Directory.GetFiles(dir).Length <= ComposerSamples.MaxFiles);
+            }
+        }
+        finally { folder.Delete(recursive: true); }
+    }
 }

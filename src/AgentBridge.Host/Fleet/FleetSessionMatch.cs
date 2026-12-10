@@ -17,6 +17,9 @@ internal static class FleetSessionMatch
 
     public static bool Matches(FleetSession session, string id) =>
         IsId(id) && Active(session.State)
-        && !(session.Evidence?.Copy().TryGetValue("stale", out var stale) == true && stale.ValueKind == System.Text.Json.JsonValueKind.True)
+        && !IsStale(session)
         && MatchesId(session.Node, session.SessionId, id);
+
+    public static bool IsStale(FleetSession session) =>
+        session.Evidence?.Copy().TryGetValue("stale", out var stale) == true && stale.ValueKind == System.Text.Json.JsonValueKind.True;
 }

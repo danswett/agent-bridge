@@ -108,7 +108,7 @@ test('a reply goes as session.reply with a fresh request, one at a time per sess
 
 test('unlike an answer, any outcome leaves the session open to the next reply, as a new request', async () => {
   const { conn, service, submit } = setup();
-  for (const [k, outcome] of ['delivered', 'unconfirmed', 'stale', 'busy', 'refused'].entries()) {
+  for (const [k, outcome] of ['delivered', 'queued', 'unconfirmed', 'stale', 'busy', 'refused'].entries()) {
     submit(`reply ${k}`);
     assert.equal(conn.client.calls.length, k + 1);
     assert.deepEqual(conn.client.last().data, { id: 's1', request: `r${k + 1}`, text: `reply ${k}` });
@@ -161,6 +161,24 @@ test('the client sends session.reply, waits longer for it than for anything else
   const p = client.reply({ id: 's1', request: 'r1', text: 'go' });
   await new Promise((r) => setTimeout(r, 60));
   assert.deepEqual(sent[0], { id: 1, op: 'session.reply', data: { id: 's1', request: 'r1', text: 'go' } });
-  t.onmessage({ re: 1, ok: true, result: { outcome: 'queued' } });
+  t.onmessage({ re: 1, ok: true, result: { outcome: 'future' } });
   assert.deepEqual(await p, { outcome: 'unconfirmed', reason: null, stage: null });
+});
+
+test('a queued host reply reaches the service without becoming unconfirmed or a native queue stage', async () => {
+  const sent = [];
+  const t = { send(m) { sent.push(m); return Promise.resolve(); }, close() {}, onmessage: null, onclose: null };
+  const client = new HostClient(t);
+  const service = new ReplyService({ current: () => ({ client, hostId: 'h1' }), uuid: () => REQUEST });
+  const entry = service.submit({ hostId: 'h1', sessionId: 's1', text: 'carry on' });
+  await flush();
+  t.onmessage({ re: sent[0].id, ok: true, result: { outcome: 'queued', stage: 'queued' } });
+  await flush();
+  assert.equal(service.get('h1', 's1').outcome, 'queued');
+  assert.equal(service.get('h1', 's1').state, 'done');
+  assert.equal(service.get('h1', 's1').stage, null);
+  assert.equal(service.get('h1', 's1').request, entry.request);
+  service.ready();
+  await flush();
+  assert.equal(sent.length, 1);
 });
