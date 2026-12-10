@@ -178,7 +178,7 @@ marks it handled. A cycle in the reading-position restore
 drops the restore, including when drawing an older saved turn, and posts end-follow on a fresh dispatcher turn
 through the same deferred, storm-guarded path, even after its second pass and without another layout event.
 A cycle in history layout stops background drawing until changed history or reader input resumes it,
-before prepending rows or using unsettled geometry;
+whether before or after prepending rows, without using unsettled geometry;
 if rows were already prepended, the owed correction retries once at low priority, unless navigation takes over.
 A second cycle drops the retry. `app.log` records each dropped correction.
 If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and

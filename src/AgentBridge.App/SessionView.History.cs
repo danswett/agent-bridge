@@ -234,6 +234,7 @@ public sealed partial class SessionView
         bool LayoutReady()
         {
             if (UpdateConversationLayout(HistoryColumn)) { return true; }
+            historyDraw?.Stop();
             // Rows already inserted still owe a correction, but a persistent cycle must not feed itself.
             if (earlierExtent is not null && !retried)
             {

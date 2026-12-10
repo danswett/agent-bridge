@@ -54,6 +54,7 @@ public sealed class ConversationResponseTests
                 public void Drain() { while (pending.TryDequeue(out var action)) action(); }
             }
             public sealed class Follow { public bool AtEnd; public bool Held; public bool Gripped; }
+            public sealed class DrawTimer { public void Stop() { } }
             public sealed class Scroll { public double VerticalOffset; public double ScrollableHeight = 200; public List<double> Targets = []; }
             public sealed record Row(string Id);
             public sealed class Rows { public object GetOrCreateElement(int index) => new FrameworkElement(); }
@@ -77,6 +78,7 @@ public sealed class ConversationResponseTests
                 string shownHistory = "probe";
                 int pinReleases, responseAnchors;
                 object? restoreReading, navigationPending;
+                DrawTimer? historyDraw = null;
                 readonly HashSet<uint> scrollbarPointers = [];
                 readonly FrameworkElement HistoryColumn = new();
                 readonly List<Row> historyShown = [];

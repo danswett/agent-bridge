@@ -206,8 +206,10 @@ namespace AgentBridge.App
 
         internal void A_cycle_after_a_prepend_retries_the_owed_correction_once_unless_the_reader_takes_over(int failOn, string outcome)
         {
-            PrepareHistoryForProbe();
+            PrepareHistoryForProbe(olderTurns: 3);
             ReleasePin();
+            FirstFrameForProbe();
+            Assert.True(HistoryDrawing);
             Scroller.VerticalOffset = 40;
             HistoryRows.Realize = _ => new Microsoft.UI.Xaml.FrameworkElement { Top = historyShown.Count == 1 ? 50 : 150 };
             var layouts = 0;
@@ -217,12 +219,26 @@ namespace AgentBridge.App
                 { throw new System.Runtime.InteropServices.COMException("cycle", unchecked((int)0x802B0014)); }
             };
             DrawEarlier();
-            Assert.Equal(["older", "newer"], historyShown.Select(row => row.Id));
+            Assert.Equal(["older1", "older", "newer"], historyShown.Select(row => row.Id));
             Assert.Empty(Scroller.Targets);
+            Assert.False(HistoryDrawing);
             if (outcome == "navigation") { ReleasePin(); }
             DispatcherQueue.Drain();
             Assert.Equal(outcome == "recover" ? [140.0] : [], Scroller.Targets);
-            if (outcome == "repeat") { Assert.Equal(failOn + 1, layouts); }
+            if (outcome == "repeat")
+            {
+                Assert.Equal(failOn + 1, layouts);
+                historyDraw!.Elapse();
+                DispatcherQueue.Drain();
+                Assert.Equal(failOn + 1, layouts);
+                Assert.Equal(3, historyShown.Count);
+                LayoutDuringMeasure = null;
+                ReleasePin();
+                Assert.True(HistoryDrawing);
+                historyDraw.Elapse();
+                DispatcherQueue.Drain();
+                Assert.Equal(5, historyShown.Count);
+            }
         }
 
         internal void A_history_cycle_stops_timer_work_until_the_reader_resumes_it()
