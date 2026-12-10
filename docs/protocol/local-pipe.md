@@ -470,6 +470,17 @@ it is never launched again. A pipe launch that was launching when the host stopp
 is `failed` with code `restarted`, and one still queued is `failed` with code `unconfirmed`
 (`AgentPipeLaunch.Restore`, at host start), so neither is ever launched again.
 
+While the launcher follows an unconfirmed start, its record stays pending and its live slot
+stays reserved. When following ends without registration or proven failure, the record finishes
+as `failed` / `unconfirmed` without claiming the process exited. Its slot is released unless a
+session was observed: an observed session whose window was never seen ready stays charged until
+removal. A removed session releases its slot even when removal precedes registration binding.
+Neither settlement allows the same request to launch again. A refused id likewise remains refused throughout
+retention (currently 24 hours, not the original 15-minute window); changing its payload is not a retry.
+
+Remaining #3421 follow-up: exclude pipe-originated records from the HA recent-launch sensor
+and card restore/sweep path; record the lifecycle prerequisite on #2769 before adding issuance.
+
 ### `launch.watch`
 
 After `agent.hello`, `{ "request": UUID, "deadline": timestamp }` waits on the same
