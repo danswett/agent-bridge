@@ -30,4 +30,37 @@ public sealed class LaunchLifecycleFlowTests : LaunchFlowFixture
         Assert.Equal(0, failures);
         Assert.Single(launcher.LaunchedProcesses());
     }
+
+    [Fact]
+    public async Task Transcript_proven_registration_stays_observed_while_its_callback_overlaps_follower_expiry()
+    {
+        starter.Registers = false;
+        screens.Rows = null;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromSeconds(1), follow: TimeSpan.FromSeconds(10));
+        var ended = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        launcher.RequestFollowingEnded += (_, session) => ended.TrySetResult(session);
+        launcher.RequestRegistered += (_, _) =>
+        {
+            registering.TrySetResult();
+            Assert.True(release.Wait(Patience));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest
+        { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App" }, "fixture");
+        clock.Freeze();
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        var session = Assert.IsType<string>(result.Session);
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", session, "events.jsonl"),
+            Copilot.User("a turn at the machine", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")));
+        var replying = Task.Run(() => launcher.HeldForReply(session));
+        try
+        {
+            await registering.Task.WaitAsync(Patience);
+            clock.Run();
+            Assert.Equal(session, await ended.Task.WaitAsync(Patience));
+        }
+        finally { release.Set(); }
+        Assert.Null(await replying.WaitAsync(Patience));
+    }
 }

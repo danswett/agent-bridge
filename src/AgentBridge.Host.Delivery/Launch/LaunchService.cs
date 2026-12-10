@@ -1825,7 +1825,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed, $"{label} in {p.Where} was not seen to start; check its window") { Launched = p.Launched });
-            RequestFollowingEnded?.Invoke(p.Key, p.RegisteredAt is not null ? p.LiveId ?? p.SessionId : null);
+            RequestFollowingEnded?.Invoke(p.Key, p.RegisteredAt is not null || p.RegisteredLate ? p.LiveId ?? p.SessionId : null);
         }
     }
 
