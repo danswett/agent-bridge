@@ -155,6 +155,8 @@ public sealed partial class AgentAuditLog
                 var launch = entry.Action is "session.launch" or "fleet.role.accounting";
                 var required = JsonSerializer.SerializeToUtf8Bytes(line, Json).Length + 256L;
                 if (!launch && PayloadBytes(folder, false) > maxBytes - required)
+                { Retain(folder, now, ageOnly: true); }
+                if (!launch && PayloadBytes(folder, false) > maxBytes - required)
                 { Compact(folder, now, required); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
@@ -831,7 +833,7 @@ public sealed partial class AgentAuditLog
         return new(active.Length, active.Count(r => now - newest[r] > AbandonedAfter), held);
     }
 
-    int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0)
+    int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0, bool ageOnly = false)
     {
         var expected = ReadHead(folder, false);
         if (expected is not null && (HeadFault(folder, false) == "coverage-break"
@@ -855,7 +857,7 @@ public sealed partial class AgentAuditLog
         foreach (var (day, info) in files)
         {
             if (day >= today) { break; }
-            if (day > anchor.AddDays(-KeepDays) && (archive || total <= maxBytes)) { break; }
+            if (day > anchor.AddDays(-KeepDays) && (ageOnly || archive || total <= maxBytes)) { break; }
             if (batchDays.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds batch replay evidence"); break; }
             if (expected is not null && !archive && !ClassifiedDay(info.FullName))
             {
@@ -876,7 +878,8 @@ public sealed partial class AgentAuditLog
             }
             if (expected is not null)
             {
-                var next = files.First(f => f.Day > day).Info;
+                var next = files.Where(f => f.Day > day).Select(f => f.Info).FirstOrDefault();
+                if (next is null) { break; }
                 var removed = LastGateSequence(folder, false, info.FullName);
                 var nextHash = Hash(Encoding.UTF8.GetBytes(File.ReadLines(next.FullName).First()));
                 expected = expected with { Root = next.Name, RootSha256 = nextHash,

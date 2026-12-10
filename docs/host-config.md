@@ -853,17 +853,22 @@ characters, every other field at 256, and the chain at 16 entries.
 Person host-CLI management actions use `person:local` with direction `local` in this same stream.
 
 The agents payload budget is 64 MiB across all days, including future days, archives and
-retired copies. A device-key authenticated coverage checkpoint can compact optional `agent.send`, `agent.reply` and
-`send` rows; all control, grant, batch and unknown records retain their order and sequences.
+retired copies. A device-key authenticated coverage checkpoint can compact optional `agent.send`, `agent.reply`,
+`send`, `fleet.list`, `agent.renew` and `lookup` rows without gate, grant or role-authorization metadata;
+all control, grant, batch and unknown records retain their order and sequences.
 Compaction keeps the original root, signs the source digest and new prefix, and uses a
 durable recovery plan. Interrupted replacement refuses readers until recovery completes;
 changed recovery images and stale plans refuse recovery. Orphan images are removed on
 the next write. Two fixed working-image paths (`compaction.image` and its `.new`) can temporarily
 add twice the agents budget. No compaction bypasses broken or unverifiable evidence.
 Closed days still target 30 days; unknown actions, incomplete rows and active-run evidence
-are not expired. Only optional messaging and stop/answer/gate-control days are classified
-for deletion; other known actions are conservatively retained too. Held-day classification
-is cached until its length or write time changes. Quota-driven settled-day retirement and
+are not expired. Optional messaging/read/renewal and known stop/answer/gate-control, push,
+audit-failure, fleet resume/limit, script-management and grant-control days are classified for deletion,
+subject to active-run and batch-evidence holds. Held-day classification
+is cached until its length or write time changes. Admission first tries eligible age retirement
+under pressure, preserving a successor as the anchored root and never expiring recent days.
+Retiring grant-control coverage causes grant operations to refuse with `AuditIncomplete`.
+Quota-driven settled-day retirement and
 completion reservations are separate follow-up work.
 If retained evidence cannot fit, appending refuses the audited action
 instead of growing past the budget. Sticky `audit-incomplete` still refuses launches.

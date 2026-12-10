@@ -85,6 +85,64 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         Assert.Equal(before, Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length));
     }
 
+    [Theory]
+    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup")]
+    [InlineData("push"), InlineData("audit_write_failed"), InlineData("fleet.resume")]
+    [InlineData("fleet.limit.raise"), InlineData("fleet.launch.cap")]
+    [InlineData("scripts.admit"), InlineData("scripts.finished"), InlineData("scripts.add")]
+    [InlineData("scripts.revoke"), InlineData("scripts.grant-fleet"), InlineData("scripts.revoke-fleet")]
+    public void Routine_anchored_days_expire_after_the_retention_window(string action)
+    {
+        var settled = Intent(); settled = settled with { Gate = settled.Gate! with { Run = Guid.Empty } };
+        var writer = Writer(64000);
+        Assert.True(writer.Append(settled)); Assert.True(writer.Append(Terminal(settled)));
+        clock.Advance(TimeSpan.FromDays(1));
+        Assert.True(writer.Append(Lookup with { Action = action }));
+        var old = Directory.GetFiles(Audit, "agents-*.jsonl").Order().Last();
+        for (var i = 0; i < 3; i++)
+        {
+            clock.Advance(TimeSpan.FromDays(31));
+            Assert.True(writer.Append(Lookup));
+        }
+        Assert.False(File.Exists(old), string.Join("\n", messages));
+        Assert.True(writer.Verify().Intact);
+    }
+
+    [Theory]
+    [InlineData("fleet.list"), InlineData("agent.renew"), InlineData("lookup")]
+    public void Routine_rows_compact_under_pressure_without_expiring_an_unresolved_run(string action)
+    {
+        var writer = Writer(16000);
+        var intent = Intent();
+        Assert.True(writer.Append(intent));
+        for (var i = 0; i < 6; i++)
+        {
+            clock.Advance(TimeSpan.FromDays(1));
+            Assert.True(writer.Append(Optional() with { Action = action }), string.Join("\n", messages));
+        }
+        Assert.True(writer.Verify().Intact);
+        Assert.Single(GateAuditProjection.Load(Profile).Rows, row => row.Gate?.Operation == intent.Gate!.Operation);
+        Assert.True(Directory.GetFiles(Audit, "agents-*.jsonl").Sum(file => new FileInfo(file).Length) <= 16000);
+    }
+
+    [Fact]
+    public void A_full_anchored_log_retires_aged_control_days_before_refusing_the_next_append()
+    {
+        var push = Lookup with { Action = "push" };
+        var writer = Writer(64000);
+        Assert.True(writer.Append(push));
+        var old = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        clock.Advance(TimeSpan.FromDays(1)); Assert.True(writer.Append(push));
+        clock.Advance(TimeSpan.FromDays(34)); Assert.True(writer.Append(push));
+        var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(file => new FileInfo(file).Length) + 100;
+        writer = Writer(budget);
+        clock.Advance(TimeSpan.FromDays(1));
+        Assert.True(writer.Append(push), string.Join("\n", messages));
+        Assert.False(File.Exists(old));
+        Assert.True(writer.Verify().Intact);
+        Assert.True(Directory.GetFiles(Audit, "agents-*.jsonl").Sum(file => new FileInfo(file).Length) <= budget);
+    }
+
     [Fact]
     public void Unknown_prior_day_actions_are_preserved_under_quota_pressure()
     {

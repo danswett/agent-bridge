@@ -32,7 +32,7 @@ public sealed partial class AgentAuditLog
 
     static bool Optional(JsonObject row) => Known(row) && !Gated(row) &&
         row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
-        (name is "agent.send" or "agent.reply" or "send" && row["coverage"] is null ||
+        (name is "agent.send" or "agent.reply" or "send" or "fleet.list" or "agent.renew" or "lookup" && row["coverage"] is null ||
             name == CheckpointAction && row["coverage"] is JsonObject);
 
     readonly Dictionary<string, (long Length, DateTime Write)> unclassifiedDays = [];
@@ -47,7 +47,11 @@ public sealed partial class AgentAuditLog
             classified = File.ReadLines(file).Skip(1).All(raw =>
                 JsonNode.Parse(raw) is JsonObject row && Known(row) && (Optional(row) ||
                     row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
-                    name is "session.stop" or "session.answer" or "gate.start" or "gate.pause" or "gate.reset" or "gate.seal"));
+                    name is "session.stop" or "session.answer" or "gate.start" or "gate.pause" or "gate.reset" or "gate.seal" or
+                        "push" or "audit_write_failed" or "fleet.resume" or "fleet.limit.raise" or "fleet.launch.cap" or
+                        "scripts.admit" or "scripts.finished" or "scripts.add" or "scripts.revoke" or
+                        "scripts.grant-fleet" or "scripts.revoke-fleet" or
+                        "grant.issue" or "grant.revoke" or "grant.reserve" or "grant.update"));
         }
         catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException) { classified = false; }
         if (!classified) { unclassifiedDays[file] = stamp; }
