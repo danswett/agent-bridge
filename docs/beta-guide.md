@@ -271,7 +271,10 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    grant pin, including from an agent-started session. The .NET MCP `launch_agent_session`
    uses that same path, not Home Assistant. The signed-in own-account boundary,
    workspace/provider/trust checks, exclusions and launch kill switches still apply.
-   `launch.enabled`, `agents.enabled` and `agents.launch.enabled` must remain enabled;
+   `agents.enabled` and `agents.launch.enabled` default off. Before using agent launches,
+   the owner must personally set both to `true` in the existing `agents` object of
+   `config.json` on that machine; `config set` cannot change these keys. Agents must not
+   make this opt-in themselves. `launch.enabled` defaults on but must stay enabled;
    read-only mode also refuses launches. Never widen policy or retry around a refusal.
 
    Select `agent` and `workspace` from `get_launch_options`; both are required by the
@@ -279,7 +282,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    arguments are rejected, not silently dropped. The result preserves the native
    `started`, `refused` or `unconfirmed` outcome, registration and refusal reason.
    `request` is the MCP lookup key; `launch_request` is the native UUID accepted by
-   `wait_for_launch`. An unconfirmed launch may have started: do not retry with a new key.
+   `wait_for_launch` when that tool is available (`read+reply+launch` scope).
+   Other accepted scopes can use `read_launch_result` for this server's remembered result.
+   An unconfirmed launch may have started: do not retry with a new key.
    The older Node MCP server still uses its legacy launch request, not this native path.
 
    Grants and hourly/live grant caps belong to the restrictions-on path (Phase 2,
