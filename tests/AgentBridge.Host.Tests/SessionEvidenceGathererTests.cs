@@ -223,6 +223,95 @@ public sealed class SessionEvidenceGathererTests
     }
 
     [Fact]
+    public async Task Failed_discovery_invalidates_current_health_without_claiming_sessions_ended()
+    {
+        var fail = false;
+        var error = new IOException("fixture discovery unavailable");
+        var gatherer = new SessionEvidenceGatherer(() => fail ? throw error : listed.ToArray(),
+            (id, _) => Task.FromResult<SessionHealthObservation?>(Idle(id, 1)), Budget, clock);
+        var first = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        fail = true;
+
+        Assert.Same(error, await Assert.ThrowsAsync<IOException>(() => gatherer.TickAsync(CancellationToken.None)));
+        Assert.Equal(first.Tick, gatherer.Current.Tick);
+        Assert.Equal(first.At, gatherer.Current.At);
+        Assert.All(listed, id =>
+        {
+            var state = gatherer.Current.Sessions[id];
+            Assert.Equal(SessionHealthKind.Idle, state.Kind);
+            Assert.Equal(SessionHealthEvidence.Unknown, state.Evidence);
+            Assert.Null(state.Age);
+            Assert.Equal(first.Sessions[id].LastVerifiedAt, state.LastVerifiedAt);
+            Assert.Equal(SessionHealthEvidence.Current, first.Sessions[id].Evidence);
+        });
+        fail = false;
+        var recovered = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.All(listed, id => Assert.Equal(SessionHealthEvidence.Current, recovered.Sessions[id].Evidence));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancelled_ticks_invalidate_the_last_snapshot_and_do_not_publish_late_health(bool beforeTick)
+    {
+        var gatherer = Gatherer();
+        var first = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<SessionHealthObservation?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        special = (id, _) =>
+        {
+            if (id != listed[0]) return null;
+            entered.TrySetResult();
+            return release.Task;
+        };
+        using var caller = new CancellationTokenSource();
+        if (beforeTick) caller.Cancel();
+        var tick = gatherer.TickAsync(caller.Token);
+        try
+        {
+            if (!beforeTick)
+            {
+                await entered.Task.WaitAsync(Wait);
+                caller.Cancel();
+            }
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tick.WaitAsync(Wait));
+            Assert.Equal(first.Tick, gatherer.Current.Tick);
+            if (beforeTick) Assert.False(entered.Task.IsCompleted);
+            Assert.All(listed, id =>
+            {
+                Assert.Equal(SessionHealthEvidence.Unknown, gatherer.Current.Sessions[id].Evidence);
+                Assert.Equal(SessionHealthKind.Idle, gatherer.Current.Sessions[id].Kind);
+                Assert.Null(gatherer.Current.Sessions[id].Age);
+            });
+        }
+        finally
+        {
+            release.TrySetResult(Idle(listed[0], 2));
+            await WaitUntil(() => gatherer.PendingReads == 0);
+        }
+        Assert.All(listed, id => Assert.Equal(SessionHealthEvidence.Unknown, gatherer.Current.Sessions[id].Evidence));
+    }
+
+    [Fact]
+    public async Task Stopping_between_ticks_invalidates_health_without_starting_another_read()
+    {
+        var gatherer = Gatherer();
+        using var stop = new CancellationTokenSource();
+        var run = gatherer.RunAsync(Budget, stop.Token);
+        clock.Advance(Budget);
+        await WaitUntil(() => gatherer.Current.Tick == 1);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(Wait));
+        Assert.Equal(1, gatherer.Current.Tick);
+        Assert.All(listed, id =>
+        {
+            Assert.Equal(1, reads[id]);
+            Assert.Equal(SessionHealthEvidence.Unknown, gatherer.Current.Sessions[id].Evidence);
+            Assert.Null(gatherer.Current.Sessions[id].Age);
+        });
+    }
+
+    [Fact]
     public async Task The_run_loop_reads_every_session_once_per_shared_interval()
     {
         var gatherer = Gatherer();

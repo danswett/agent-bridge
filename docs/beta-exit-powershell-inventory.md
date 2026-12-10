@@ -169,7 +169,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/lab/test-run.ps1` | Draft runner refuses effects | `test-scripts.ps1` | QL native nonexecution tests | [4956][i4956] | not started |
 | `quality/lab/test-scripts.ps1` | Aggregate offline lab fixtures | CI and Quality catalog | QL native test-suite entry point | [4956][i4956] | not started |
 | `quality/main-red.ps1` | Read CI failure evidence and maintain main-red issue | `main-red.yml`, fixtures, revert helper | Pure evaluator [PR 5188][p5188]; native read/publish/caller parity remains | [4956][i4956] | not started |
-| `quality/merge-rule-backstop.ps1` | Detect stuck writer queue before judging | `merge-rule.yml` | `merge-rule-backstop` [PR 5173][p5173]; workflow/helper cutover remains | [4956][i4956] | not started |
+| `quality/merge-rule-backstop.ps1` | Detect stuck writer queue before judging | Offline parity fixtures only | `merge-rule-backstop` [PR 5173][p5173]; native workflow caller in [5722](https://github.com/danswett/agent-bridge/issues/5722); source removal remains | [4956][i4956] | source retained; caller cutover in this cut, merged receipt pending |
 | `quality/merge-rule-sweep.ps1` | Cancel only stuck merge-rule runs | `merge-rule-sweep.yml` | QA native sweep with same bounded cancellation policy | [4956][i4956] | not started |
 | `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | `ci.yml`, `quality/run.ps1` use the package-free native bootstrap; `ab-ci-smoke.yml` uses the signed exact-commit tool | `nuget-mirror-config` [PR 5010][p5010]; native output/policy and bootstrap byte-parity tests | [4956][i4956] | source deleted in [5811](https://github.com/danswett/agent-bridge/issues/5811); merged receipt pending |
 | `quality/pages-candidate.ps1` | Pick exact-set green FAST/FULL Pages cut | `pages.yml`, gate fixtures | QA native candidate selection; FULL lookup alone is insufficient | [4956][i4956] | not started |
@@ -296,7 +296,7 @@ non-PowerShell wiring; it is not migration of CI/review policy into the engine.
 | `workflows/lab-release-verify.yml` | 2 / 0 | Held release gate and outcome binding | QL native gate/verdict wrappers, keep all holds | [4956][i4956] | not started |
 | `workflows/main-red.yml` | 1 / 0 | Read/record failed main CI | QA native evidence and issue publication; evaluator-only [PR 5188][p5188] | [4956][i4956] | not started |
 | `workflows/merge-rule-sweep.yml` | 1 / 0 | Cancel bounded stuck merge-rule runs | QA native sweep and caller | [4956][i4956] | not started |
-| `workflows/merge-rule.yml` | 1 / 0 | Backstop before native merge evaluator | `merge-rule-backstop` [PR 5173][p5173], wrapper cutover remains | [4956][i4956] | not started |
+| `workflows/merge-rule.yml` | 1 / 0 at baseline; 0 / 0 this cut | Native backstop before native merge evaluator | `merge-rule-backstop` [PR 5173][p5173]; bash/native caller in [5722](https://github.com/danswett/agent-bridge/issues/5722) | [4956][i4956] | caller cutover in this cut; merged receipt pending |
 | `workflows/ops-probe.yml` | 3 / 0 | Probe, publish native result, propagate failure | QO probe A2 parity in linked PR; wrapper/source removal still separate | [4956][i4956] | in flight ([PR 5067][p5067], parity only) |
 | `workflows/pages.yml` | 2 / 0 | Candidate/gate evaluation and manual rerun refusal | QA native candidate/gate plus caller guards | [4956][i4956] | not started |
 | `workflows/perf.yml` | 2 / 0 | Native hook and microbenchmark command orchestration | QA native argument/result driver | [4956][i4956] | not started |

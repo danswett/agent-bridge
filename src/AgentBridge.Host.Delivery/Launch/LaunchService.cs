@@ -31,6 +31,11 @@ public interface ISessionLauncher
     Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         Func<string?> dispatch, CancellationToken cancellationToken = default) =>
         Task.FromResult(new LaunchResult(LaunchOutcome.Refused, "This launcher cannot fence grant dispatch."));
+    // #6382: an ungranted agent launch (agents.restrictions off), fenced like a grant's and recorded as a fleet worker, so the
+    // local by-record end covers it. No fleet-route reservation or fleet credential: only the record's marker differs.
+    Task<LaunchResult> LaunchWorkerAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
+        Func<string?> dispatch, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new LaunchResult(LaunchOutcome.Refused, "This launcher cannot record an ungranted fleet worker."));
 
     Task<LaunchResult>? ReplayAsync(LaunchRequest request, string principal) => null;
     Task<LaunchResult> LaunchFleetAsync(LaunchRequest request, string principal, Func<Guid, Action<string>?> prepare,
@@ -51,6 +56,8 @@ public interface ISessionLauncher
 
     // Also raised when registration succeeds after the initial answer was unconfirmed.
     event Action<Guid, string>? RequestRegistered { add { } remove { } }
+    // Display metadata only: a proven session/process, not necessarily a ready console. May repeat.
+    event Action<Guid, string>? RequestObserved { add { } remove { } }
     // Only a proven failure, including after an initial unconfirmed answer.
     event Action<Guid>? RequestFailed { add { } remove { } }
 
@@ -59,7 +66,7 @@ public interface ISessionLauncher
     IReadOnlyList<Started> LaunchedProcesses() => [];
 
     bool LaunchedSession(string session, SessionProcess? process) => false;
-    // Available while RequestRegistered handlers run, including transcript-confirmed late registration.
+    // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
@@ -187,6 +194,7 @@ public sealed class LaunchServiceOptions
     public string? ProvenanceFile { get; init; }
     public string? StatusFolder { get; init; }
     internal Func<Started, IStartupProcessTree?>? StartupTreeOpener { get; init; }
+    public Action<string, string, DateTimeOffset>? RecordOwner { get; init; }
 }
 
 // Launches and resumes agent sessions as agent-ha-bridge's Launch button does
@@ -212,6 +220,7 @@ public sealed class LaunchServiceOptions
 public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 {
     public event Action<Guid, string>? RequestRegistered;
+    public event Action<Guid, string>? RequestObserved;
     public event Action<Guid>? RequestFailed;
     // Signal-only handlers: durable provenance commits notify under its gate.
     public event Action? RegistryMetadataCommitted;
@@ -896,12 +905,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
     public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         Func<string?> dispatch, CancellationToken cancellationToken = default) => LaunchOnceAsync(request, peer, prepare, dispatch: dispatch);
+    public Task<LaunchResult> LaunchWorkerAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
+        Func<string?> dispatch, CancellationToken cancellationToken = default) => LaunchOnceAsync(request, peer, prepare, dispatch: dispatch, worker: true);
 
-    Task<LaunchResult> LaunchOnceAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?>? prepare, bool fleet = false, Func<string?>? dispatch = null)
+    Task<LaunchResult> LaunchOnceAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?>? prepare, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
-        return requests.Once(key, () => request.FleetName is null ? RunAsync(request, key, peer, prepare: prepare, fleet: fleet, dispatch: dispatch)
-            : NamedLaunch is { } policy ? policy(request, peer, () => RunAsync(request, key, peer, prepare: prepare, fleet: fleet, dispatch: dispatch))
+        return requests.Once(key, () => request.FleetName is null ? RunAsync(request, key, peer, prepare: prepare, fleet: fleet, dispatch: dispatch, worker: worker)
+            : NamedLaunch is { } policy ? policy(request, peer, () => RunAsync(request, key, peer, prepare: prepare, fleet: fleet, dispatch: dispatch, worker: worker))
             : Task.FromResult(Refused("fleetName is not supported by this host")), result =>
             Settled(request, result, $"launch {Short(key)}", peer),
             owner: prepare is null ? Owner(request, peer) : new LaunchOwner(peer, RequestBinding(request)),
@@ -983,7 +994,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
     async Task<LaunchResult> RunAsync(LaunchRequest request, Guid key, string peer, bool restoring = false, CancellationToken ct = default,
-        Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null)
+        Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
         PublishStatus(peer, key, "starting");
         try
@@ -1070,7 +1081,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     }
                 }
                 return await StartAsync(plan, claim, key, peer, handed, fetched, ct, restoring,
-                    fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null, prepare: prepare, fleet: fleet, dispatch: dispatch, mcpProfiles: request.McpProfiles);
+                    fleet || peer.StartsWith("agent:", StringComparison.Ordinal) ? peer : null, prepare: prepare, fleet: fleet, dispatch: dispatch, mcpProfiles: request.McpProfiles, worker: worker);
             }
             finally
             {
@@ -1258,7 +1269,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     async Task<LaunchResult> StartAsync(Plan plan, Claim? claim, Guid key, string principal, StrongBox<bool> handed, FetchedBundle? fetched, CancellationToken ct = default, bool restoring = false, string? agentPrincipal = null,
-        Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, IReadOnlyList<string>? mcpProfiles = null)
+        Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, IReadOnlyList<string>? mcpProfiles = null, bool worker = false)
     {
         Pending follow = null!;
         Pending? preparing = null;
@@ -1494,7 +1505,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             else
             {
-                provenance.Preparing(key, sessionId, fleet ? "fleet" : null,
+                provenance.Preparing(key, sessionId, fleet || worker ? "fleet" : null,
                     provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
@@ -2030,9 +2041,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            lock (pendingGate) { registering[p.Key] = p.Started; }
-            try { RequestRegistered?.Invoke(p.Key, id); }
-            finally { lock (pendingGate) { registering.Remove(p.Key); } }
+            WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));
         }
         if (result.Outcome == LaunchOutcome.Failed && result.Code != "abort-unverified")
         {
@@ -2052,19 +2061,37 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    void WithRegistration(Pending p, Action notify)
+    {
+        lock (pendingGate) { registering[p.Key] = p.Started; }
+        try { notify(); }
+        finally { lock (pendingGate) { registering.Remove(p.Key); } }
+    }
+
     // Once the agent has registered the session, whatever the launch's outcome comes to: one whose
     // window is never seen ready (Unconfirmed) is still a session this launch started, with what it
     // was started with. Once per session id.
     void Noted(Pending p, string id)
     {
-        if (source.ProcessOf(id) is { StartedAt: not null } process)
+        var process = source.ProcessOf(id);
+        if (process is { StartedAt: not null })
         {
             try { provenance.Bound(p.Key, id, process); Startup?.ReleaseHandle(p.Key); }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }
-        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null)) { return; }
+        // Enroll names even if readiness stays unknown; never promote the launch outcome.
+        if (RequestObserved is not null)
+        {
+            WithRegistration(p, () =>
+            {
+                if (RegisteredLaunch(p.Key, id, process)) { RequestObserved?.Invoke(p.Key, id); }
+            });
+        }
+        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null && options.RecordOwner is null)) { return; }
         p.NotedId = id;
+        try { options.RecordOwner?.Invoke(id, p.Principal, process?.StartedAt ?? p.Started.StartedAt); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record writer could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         try { SessionStarted?.Invoke(id, p.Launched); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         try { SessionOwned?.Invoke(id, p.Principal); }

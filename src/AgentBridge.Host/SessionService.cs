@@ -42,6 +42,8 @@ public sealed class SessionService
     public Func<string?>? ReadOnly { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
+    // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
+    internal Func<bool>? RestrictionsOff { get; init; }
 
     // The host's shared G5 check, held for each hello so its readOnly and every capability G5 takes
     // away come from one look (SharedAgentHaBridgeProbe.Hold); null where nothing shares it.
@@ -55,6 +57,8 @@ public sealed class SessionService
     public Fleet.FleetNames? FleetNames { get; init; }
     public Fleet.SessionTitles? SessionTitles { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    internal OwnerReplyQueue? OwnerReplies { get; init; }
+    internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
@@ -146,7 +150,7 @@ public sealed class SessionService
             : running.Workspaces.Any(w => w.Isolate && w.Label == request.Workspace) ? null : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
-            refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget);
+            refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget, dispatch: Dispatch);
         return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
@@ -343,7 +347,7 @@ public sealed class SessionService
             case Lite.LiteReceiver.Op when LiteReceiver is not null && channel is SecureChannel secure:
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
             case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
-                return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
+                return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
@@ -841,8 +845,11 @@ public sealed class SessionService
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
-        var result = ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
-        if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
+        var authority = OwnerAuthority?.Invoke(channel, request.Intent);
+        var queued = OwnerReplies is not null && authority is not null
+            ? await OwnerReplies.OfferAsync(request, authority, () => OwnerAuthority?.Invoke(channel, request.Intent) == authority) : null;
+        var result = ReplyClearWiring.Offer(queued ?? await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
+        if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed or AnswerOutcome.Queued)
         {
             push?.Replied(channel.PeerId, request.Id);
             TakeBack(takeBack, answer: false);

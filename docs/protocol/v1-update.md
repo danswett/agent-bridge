@@ -54,6 +54,7 @@ longer, and the caveat stays until no such app is left.
 | Presses waiting | At most 8 wait for the machine's app at once; a new one is then refused (`"this machine has too many presses waiting for its app already; try again in a few minutes"`), never one already accepted dropped |
 | The same press | A request sent again is the same press, before and for ten minutes after the app took it, and the app remembers the last 32 it took across restarts: none is carried out twice |
 | The feed | A press within a minute of the app's last check is answered from that check (its release, or its failure) without asking the feed again |
+| Between checks (#6366) | After a successful check of the release list, the app asks the relay with `If-None-Match` at most every 50 seconds (`PollEvery`), never GitHub, including during rate-limit holds. A changed list (the releases' tags, ids, prerelease/draft flags and asset names/ids/URLs; download counts ignored) requests one full validated check; failed-check retries stay pending across unchanged or failed probes. A channel-feed rate limit consumes that pending retry; unchanged-list recovery waits for the hold to end, while a later different list can still request a validated check. A failed scheduled check is retried too, even if discovery already adopted its list; a source change clears the old source's pending work. Once a new list reaches the relay, an eligible running app normally sees it within about one to two minutes when the channel feed is not limiting requests. Publish-to-seen latency also includes relay freshness (60 seconds with its GitHub token, 300 without); the 30-minute check stays the backstop. Relay validation/grace and GitHub's shared freshness/backoff still apply, including to matching-list confirmations. A valid matching list moves the card's `checkedAt` to the relay copy's time, including body-read age; only a successful check of a copy newer than the refusal ends a hold, never probe-only display freshness |
 | Downloads | After a failed download, Checks, Settings and background downloads wait ten minutes, doubling after each further failure in a row up to four hours. An explicit Install (Try again now, including Update now) retries the known download once without asking the feed again or clearing the background hold or its failure count. That retry is bound to the release selected: if it changes before downloading, the press fails without downloading another release. A successful download ends the hold; another failure extends it as usual. Replaying a taken request starts nothing. The app retries in the background when the hold ends, without asking the feed again |
 
 ## Capability
@@ -482,6 +483,20 @@ host's own text (#826). "Bridge", never "host".
   is available again at *time*" (`updateNowAt`, in the viewer's
   local time). A read-only machine already says "View only", and offers neither. Install keeps
   its words and its wait.
+* **Update all machines** (#6365). Where two or more listed machines could take Update now, the
+  machine list has one primary **Update all machines** instead of each row's Update now: it
+  presses Update now on each of them in turn, as the person's own press (so past the update
+  window), with a busy machine's confirmation in its turn; Cancel there skips that machine.
+  Checks cannot interrupt the selected machines' turns: Check all is unavailable during the
+  run, and an earlier check finishes before its machine's turn, which waits 30 seconds at most and
+  then goes (a machine still checking cannot take it: not sent); a changed release is refused.
+  A lost acknowledgement stays "no answer", its row's note too, until a terminal result names
+  that press's request; one replaced by a newer Update now, once seen, is not updated. Each row
+  keeps how its update there ended, past a later check's result; a machine waiting for its turn
+  says "Waiting its turn in Update all machines"; and one politely announced line under the
+  button counts: "Update all machines: *N* updated, *N* under way, *N* not updated, *N* not
+  sent, *N* no answer, *N* waiting to go" (counts of 0 left out). A row whose update waits reads
+  "Update ready · *release* · *why*", the why being `waiting` as a sentence.
 * **One press on a quiet machine** (owner): nothing working, no question or approval waiting,
   and its sessions known. No dialog.
 * **Otherwise one confirmation**, the same dialog as the confirm before a more expensive model
@@ -1022,6 +1037,13 @@ the app may send the report. A report from an older app, or none, leaves the dev
 app is not running. For an Update now the app also sends `host.update.depart` with the press's
 `request` once it is ready to go ([Going](#going-the-lease-and-the-departure), step 3); only the
 app may send that either.
+
+An unacknowledged progress report lost to a transport error is retried after five seconds,
+using the updater's latest phase and its already-persisted outcome, even without another
+state change. Reconnection still sends the current state at once. A host refusal is not a
+transport failure and does not start this retry timer. Reporting never starts an install or
+turns a failed send into an installed/healthy outcome. This does not yet add a durable
+phase journal across app-process loss.
 
 ## Clients
 

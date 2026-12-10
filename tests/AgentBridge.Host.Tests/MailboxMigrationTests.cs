@@ -30,8 +30,8 @@ public sealed class MailboxMigrationTests : IDisposable
     DeliveryLaneScheduler Lane(DeliveryJournal j) => new(j, new DeliveryGate(time), _ => (true, true),
         (_, _, _) => throw new InvalidOperationException("typed"), _ => { }, time) { Dispatch = (_, _) => throw new InvalidOperationException("typed") };
 
-    MailboxStore Store(MailboxCaps? caps = null, DeliveryJournal? j = null) => new(folder, j ?? journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
-        blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, logs.Add, time, caps);
+    MailboxStore Store(MailboxCaps? caps = null, DeliveryJournal? j = null, TimeProvider? clock = null) => new(folder, j ?? journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
+        blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, logs.Add, clock ?? time, caps);
 
     DeliveryJournal Replayed() => new(new byte[32], _ => { }, _ => { },
         lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
@@ -98,6 +98,21 @@ public sealed class MailboxMigrationTests : IDisposable
     }
 
     [Fact]
+    public void A_queued_owner_reply_stays_typed_while_plain_messages_migrate_even_after_restart()
+    {
+        var reply = Typed(new("me", Owner: true), "owner reply");
+        blobs[reply.Request] = reply with { Owner = new("me", Local: true) };
+        var message = Typed(new("peer"), "agent words");
+        Assert.Equal(1, Migrate(Store()));
+        Assert.Equal([message.Request], journal.Mailbox(S).Select(e => e.Id));
+        Assert.Equal([reply.Request], Pending(journal));
+        using var replayed = Replayed();
+        Assert.Equal(0, Restored(replayed).MigrateToMailbox(S, Store(j: replayed), id => blobs.GetValueOrDefault(id)));
+        Assert.Equal([reply.Request], Pending(replayed));
+        Assert.Equal([message.Request], replayed.Mailbox(S).Select(e => e.Id));
+    }
+
+    [Fact]
     public void An_agent_posing_as_the_owner_moves_as_agent_and_a_lane_class_its_sender_lacks_stays_typed()
     {
         var store = Store();
@@ -151,6 +166,28 @@ public sealed class MailboxMigrationTests : IDisposable
         { Assert.Equal([("dropped", "ttl"), ("mailboxed", null), ("dropped", "ttl"), ("dropped", "ttl")], j.Mailbox(S).Select(e => (e.State, e.Reason))); }
         Assert.Equal([("host", 1), ("peer", 2)], store.ExpiredSummary(S).Senders.OrderBy(s => s.Sender));
         Assert.Equal(0, store.Expire(S));
+    }
+
+    [Fact]
+    public void A_refused_mailbox_expiry_defers_migration_even_when_the_clock_ticks_before_the_resample()
+    {
+        var store = Store();
+        var first = Item(new("peer"), "first"); var held = Item(new("peer"), "held");
+        store.Accept(first, "agent", "normal"); store.Accept(held, "agent", "normal");
+        Typed(new("peer"), "typed");
+        time.Advance(TimeSpan.FromMinutes(61));
+        store.Served = _ => new HashSet<Guid> { held.Request };
+        Assert.Equal(1, store.Expire(S));
+        Assert.Equal(0, lane.MigrateToMailbox(S, Store(clock: new TickAfterExpiry(time)), id => blobs.GetValueOrDefault(id), out var deferred));
+        Assert.True(deferred);
+        Assert.Single(journal.PendingRecords(S));
+        Assert.Equal("mailboxed", journal.Mailbox(S).Single(e => e.Id == held.Request).State);
+    }
+
+    sealed class TickAfterExpiry(TimeProvider clock) : TimeProvider
+    {
+        int reads;
+        public override DateTimeOffset GetUtcNow() => clock.GetUtcNow().AddMilliseconds(++reads > 2 ? 1 : 0);
     }
 
     [Fact]

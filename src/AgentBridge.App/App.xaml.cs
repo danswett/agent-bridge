@@ -97,6 +97,8 @@ public partial class App : Application
         }
 
         var prefsFile = Path.Combine(appData, $"{options.Profile}-settings.json");
+        // Before anything loads the saved layout: one a layout cycle ended the last run with would crash every start (#3782).
+        if (options.SelfTest is null && !options.Demo && Program.Marker?.Previous is { } lastRun) { LayoutReset.Apply(lastRun, appData, options.Profile, AppLog.Write); }
         var firstInstall = installed && !options.Demo && options.SelfTest is null && AppPreferences.IsFirstRun(prefsFile);
         var prefs = AppPreferences.Load(prefsFile);
         if (firstInstall) { prefs = prefs with { GuidePending = true }; }
