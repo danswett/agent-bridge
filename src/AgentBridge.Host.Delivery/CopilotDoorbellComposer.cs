@@ -7,7 +7,7 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host.Delivery;
 
 // #5865: Copilot doorbell keys: paste only into an empty composer the reply path would type into; Enter only on a fresh exact read.
-internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Func<string, SessionProcess?> process, IConsoleInjector injector, Func<bool>? live = null,
+internal sealed partial class CopilotDoorbellComposer(Func<string, Session?> target, Func<string, SessionProcess?> process, IConsoleInjector injector, Func<bool>? live = null,
     Func<string, SessionProcess, bool, bool>? effect = null) : IDoorbellComposer
 {
     static readonly InjectionResult Unheld = new(InjectionStatus.NothingTyped, "composer-unverified") { SubmitWritten = false };

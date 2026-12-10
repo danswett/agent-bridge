@@ -349,73 +349,33 @@ public sealed class StopService : ISessionStopper
                         { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
                         return fenceRefusal is null ? null : "agent-stop-refused";
                     }
-                    async Task<InjectionResult> InjectAsync(KeyPlan keys)
+                    InjectionResult InjectionFailed(Exception e)
                     {
-                        try { return await injector.InjectAsync(pid, keys, deadline.Token); }
-                        catch (InjectorWorkerException e) when (e.Unstarted)
+                        if (e is InjectorWorkerException { Unstarted: true })
                         { return new InjectionResult(InjectionStatus.NothingTyped, e.Message); }
-                        catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
+                        if (e is InjectorWorkerException { Exited.IsCompletedSuccessfully: true })
                         { return new InjectionResult(InjectionStatus.Interrupted, e.Message); }
-                        catch (Exception e)
+                        pendingWorker = e is InjectorWorkerException worker ? worker.Exited : Task.FromException(e);
+                        hold = true;
+                        log($"end of {Short(session.Id)} retains its injector fence and PID handle: {e.Message}");
+                        return new InjectionResult(InjectionStatus.Interrupted, e.Message);
+                    }
+                    if (stillAllowed is null)
+                    {
+                        var plan = personConfirmation ? ExitKeys : ExitKeys with { Proceed = Proceed };
+                        try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
+                        catch (Exception e) { typing = InjectionFailed(e); }
+                    }
+                    else
+                    {
+                        var selfEnd = await CopilotDoorbellComposer.EndSelfAsync(injector, session.Agent, pid, Proceed, InjectionFailed, deadline.Token);
+                        typing = selfEnd.Typing;
+                        uncertainEnter = selfEnd.UncertainEnter;
+                        if (selfEnd.Refusal is { } selfEndRefusal)
                         {
-                            pendingWorker = e is InjectorWorkerException worker ? worker.Exited : Task.FromException(e);
-                            hold = true;
-                            log($"end of {Short(session.Id)} retains its injector fence and PID handle: {e.Message}");
-                            return new InjectionResult(InjectionStatus.Interrupted, e.Message);
+                            log($"self-end of {Short(session.Id)} (pid {pid}) stopped: {selfEndRefusal}");
+                            return Refused(selfEndRefusal);
                         }
-                    }
-                    async Task<(CopilotInputBox? Box, CopilotInputBoxState? State)> ReadBoxAsync()
-                    {
-                        ConsoleScreen? screen = null;
-                        // Only the deadline cancels this keyless read, before any Enter: an unreadable box, so refused (#6202 review).
-                        try { screen = session.Agent == AgentKind.Copilot ? await injector.ReadScreenAsync(pid, deadline.Token) : null; }
-                        catch (Exception e) when (e is not OperationCanceledException || deadline.IsCancellationRequested) { }
-                        // The read honours the deadline only while waiting for the slot, so rows it returns after the
-                        // deadline are no evidence: an Enter planned on them would fail unstarted and read as uncertain.
-                        if (deadline.IsCancellationRequested) { return default; }
-                        return screen?.Rows is { } rows && CopilotInputBoxReader.Read(rows) is var read ? (read.Box, read.State) : default;
-                    }
-                    // The footer under a box must still show a mode a typed key or Enter is safe in, and still be the bottom.
-                    static ScreenRowCheck[] Mode(CopilotInputBox box)
-                    {
-                        var footer = box.Rows[^1].Row + 1;
-                        return
-                        [
-                            new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
-                            new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
-                            .. CopilotInputBoxReader.Narrow(box) ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
-                            new(footer + 1, ScreenCheck.BlankFrom, []),
-                        ];
-                    }
-                    // Screen reads share the injector's slot, so the earlier check can be stale.
-                    var plan = personConfirmation && stillAllowed is null ? ExitKeys : ExitKeys with { Proceed = Proceed };
-                    CopilotInputBox? box = null;
-                    if (stillAllowed is not null)
-                    {
-                        // A self-end types only into an empty Copilot box, held to its rows and footer mode so a person's draft
-                        // or shell mode is never submitted.
-                        if ((await ReadBoxAsync()).Box is not { Empty: true } read)
-                        { return Refused("the session's input box is not empty or could not be read; nothing was done"); }
-                        box = read;
-                        plan = new KeyPlan([new KeySend("/exit", false, 0, CopilotPlanner.ReplyEnterDelayMs, box.Rows, Mode(box))]) { Proceed = Proceed, Final = Proceed };
-                    }
-                    typing = await InjectAsync(plan);
-                    if (box is not null && typing.Status == InjectionStatus.Typed && pendingWorker is null)
-                    {
-                        // The command menu "/exit" opens can move the box, so it is read again: the Enter holds the whole box
-                        // as read, holding only "/exit", and its footer's mode, or it is never pressed (#6202 review).
-                        // Content drops the spaces around a row, so a typed leading space is caught on the raw row instead.
-                        if ((await ReadBoxAsync()).State is not { Lines: 1, Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal } state
-                            || !ReplyService.Exact(state, "/exit"))
-                        {
-                            log($"self-end of {Short(session.Id)} (pid {pid}) stopped: the box no longer read as /exit alone");
-                            return Refused("the session's input box changed or could not be read after /exit was typed, so it was not submitted; nothing was ended");
-                        }
-                        var exit = new CopilotInputBox(state.Rows, state.Content);
-                        typing = await InjectAsync(new KeyPlan(
-                            [new KeySend("", true, 0, 0, exit.Rows, [.. Mode(exit), new(exit.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)])])
-                            { Proceed = Proceed, Final = Proceed });
-                        uncertainEnter = typing.Status == InjectionStatus.Interrupted;
                     }
                     if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
                     // A self-end whose /exit did not go through whole is never turned into a termination;
