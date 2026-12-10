@@ -177,7 +177,8 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!HostRunning || !host.Can(HostOps.AgentReadinessCapability) || Status?.Agents is not { } report) { return []; }
             AgentReadinessRow[] rows = [.. report.Agents.Select(a => new AgentReadinessRow(a, CanManageAgents, CanInstallAgents, agentNotes.GetValueOrDefault(a.Id),
-                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents))];
+                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents,
+                mcpSetup: host.Can(HostOps.AgentMcpSetupCapability) && AgentMessagingSamePerson))];
             // Never on a host that is read-only or beside agent-ha-bridge: the row's own words say why
             // there (Review migration, Read-only), and the card would offer what can't be done.
             var mayOffer = Status?.ReadOnly is null && Status?.AgentHaBridge is null;
@@ -382,6 +383,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Asked before turning messaging off, which cuts every agent's messages at once; null where nothing can ask (tests).
     public Func<Task<bool>>? ConfirmAgentMessagingOff { get; set; }
+    public Func<Task<bool>>? ConfirmAgentMessagingOn { get; set; }
+    public string AgentMessagingMcpNotice => AgentWords.McpNotice(Status?.McpRegistration);
     public bool AgentMessagingSamePerson
     {
         get => Status?.Settings.AgentMessagingScope == "same-person";
@@ -391,12 +394,14 @@ public sealed partial class SettingsViewModel : Observable
             var scope = value ? "same-person" : "off";
             _ = RunAsync(async () =>
             {
+                var registerMcp = value && host.Can(HostOps.AgentMcpSetupCapability) && ConfirmAgentMessagingOn is not null;
+                if (registerMcp && !await ConfirmAgentMessagingOn!()) { Raise(nameof(AgentMessagingSamePerson)); return; }
                 if (!value && ConfirmAgentMessagingOff is { } confirm && !await confirm())
                 {
                     Raise(nameof(AgentMessagingSamePerson));
                     return;
                 }
-                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope));
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: registerMcp));
                 if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
             });
@@ -999,6 +1004,9 @@ public sealed partial class SettingsViewModel : Observable
         }
         // Agency's removal takes Copilot CLI's hooks, whose card it is that must not come back.
         var offered = AgentReadinessRow.HooksOf(agent);
+        var registerMcp = !remove && offered == "copilot" && AgentMessagingSamePerson;
+        if (registerMcp && !host.Can(HostOps.AgentMcpSetupCapability))
+            throw new InvalidOperationException("Update the app and restart the host before setting up the messaging MCP server.");
         var version = Agents.FirstOrDefault(a => a.Id == offered)?.Version;
         var gone = hostsGone;
         Note(agent, new(remove ? "Removing…" : verb == "Repair" ? "Repairing…" : "Setting up…", Tone.Progress));
@@ -1006,7 +1014,7 @@ public sealed partial class SettingsViewModel : Observable
         try
         {
             result = await host.CallAsync<AgentSetupResult>(HostOps.AgentsSetup,
-                new AgentSetupRequest(agent, remove ? "remove" : "install"), SetupTimeout);
+                new AgentSetupRequest(agent, remove ? "remove" : "install", RegisterMcp: registerMcp), SetupTimeout);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {

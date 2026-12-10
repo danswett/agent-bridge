@@ -26,7 +26,7 @@ public sealed partial class SettingsView : UserControl
         {
             if (viewModel is not null) { viewModel.UpdateStatusAnnounced -= AnnounceUpdate; viewModel.PropertyChanged -= OnViewModelChanged; }
             viewModel = value;
-            if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; }
+            if (viewModel is not null) { viewModel.UpdateStatusAnnounced += AnnounceUpdate; viewModel.PropertyChanged += OnViewModelChanged; viewModel.ConfirmAgentMessagingOff = ConfirmMessagingOff; viewModel.ConfirmAgentMessagingOn = ConfirmMessagingOn; }
             ScriptsSection.Attach(viewModel);
             SendHistorySection.Attach(viewModel);
             Bindings.Update();
@@ -136,6 +136,13 @@ public sealed partial class SettingsView : UserControl
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
+    async Task<bool> ConfirmMessagingOn() => await new ContentDialog
+    {
+        XamlRoot = XamlRoot, Title = "Turn on messaging between your agents?",
+        Content = AgentWords.McpConsent, PrimaryButtonText = "Turn on and register MCP",
+        CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+    }.ShowAsync() == ContentDialogResult.Primary;
+
     async void OnRunVerification(object sender, RoutedEventArgs e)
     {
         if (viewModel is not { CanRunVerification: true } v) { return; }
@@ -191,8 +198,9 @@ public sealed partial class SettingsView : UserControl
             XamlRoot = XamlRoot,
             Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
             Content = remove
-                ? "Remove only this installation's hook registrations and owned guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
-                : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically.",
+                ? "Remove only this installation's hooks, owned MCP registration and guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
+                : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically."
+                    + (AgentReadinessRow.HooksOf(id) == "copilot" && v.AgentMessagingSamePerson ? " " + AgentWords.McpConsent : ""),
             PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
