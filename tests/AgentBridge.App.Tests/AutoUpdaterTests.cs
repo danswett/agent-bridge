@@ -3458,6 +3458,54 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Stop));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_TPM_fault_during_the_last_file_scan_defers_the_accepted_install_but_other_refusals_end_it(bool tpm)
+    {
+        string? refusal = null;
+        linkConnect = ct => refusal is { } why
+            ? Task.FromException<LocalChannel>(new LocalRefusedException(why))
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
+        await StartAsync();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.IdleFor);
+        var scanned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var scans = 0;
+        preflight = () =>
+        {
+            if (Interlocked.Increment(ref scans) == 2)
+            {
+                scanned.TrySetResult();
+                if (!release.Wait(FakeHost.Patience)) { throw new TimeoutException("the held file scan was not released"); }
+            }
+            return null;
+        };
+        var press = PressAsync();
+        try
+        {
+            await scanned.Task.WaitAsync(FakeHost.Patience);
+            refusal = tpm ? DeviceKeyNotReadyException.StatusDetail : "the host refused this account";
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the link failed during the last scan");
+        }
+        finally { release.Set(); }
+        await press;
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal(tpm ? Press : null, prefs.UpdateInstallAsked);
+        if (tpm) { Assert.Null(auto.State.Last); }
+        else { Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request)); }
+        refusal = null;
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the trusted link recovered after the scan");
+        await TwoIdleTicksAsync();
+        Assert.Equal(tpm, updater.Applied);
+        Assert.Equal(tpm ? 1 : 0, host.Sent(HostOps.Stop).Count());
+    }
+
     async Task<TaskCompletionSource<string?>> HoldTpmReconnectAsync(bool updateNow = false)
     {
         var refused = false;

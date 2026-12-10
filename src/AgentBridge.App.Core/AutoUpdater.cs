@@ -1902,7 +1902,15 @@ public sealed class AutoUpdater
             if (departed is not null) { return; }
             if (!local && (Asked(UpdateAskKind.Install) != request || NowPress)) { throw new InstallRefusedException(NotNow); }
             if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
-            if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { throw new InstallRefusedException(why, ManageReason.Unavailable); }
+            if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
+            {
+                if (asked && why == HostGone && DeferInstallForTpm())
+                {
+                    Refused(why);
+                    throw new InstallRefusedException(NotNow, hold: true);
+                }
+                throw new InstallRefusedException(why, ManageReason.Unavailable);
+            }
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
