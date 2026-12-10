@@ -246,25 +246,30 @@ public sealed class StandaloneHooksTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Codex_MCP_refusal_or_CLI_failure_is_not_completed_and_preserves_prior_config(bool foreign)
+    [InlineData("foreign")]
+    [InlineData("add")]
+    [InlineData("migration")]
+    public async Task Codex_MCP_failure_keeps_prior_config_or_a_private_recoverable_backup(string mode)
     {
         codex.McpConfig = Path.Combine(Homes.Codex, "config.toml");
-        const string original = "# unchanged fixture\n";
+        const string personal = "# unchanged fixture\n";
+        var foreign = mode == "foreign";
+        var original = personal + (mode == "migration" ? "[mcp_servers.agent-bridge]\n" : "");
         Write(codex.McpConfig, original);
-        if (foreign) { codex.LegacyMcp(Path.Combine(root, "foreign.exe")); }
-        else { codex.FailMcpAdd = true; }
+        if (mode != "add") { codex.LegacyMcp(foreign ? Path.Combine(root, "foreign.exe") : McpHost); }
+        codex.FailMcpAdd = !foreign;
         var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("codex", "install", true));
         Assert.False(result.Completed);
         Assert.Null(result.Mcp);
-        Assert.Equal(original, File.ReadAllText(codex.McpConfig));
+        Assert.Equal(mode == "migration" ? personal : original, File.ReadAllText(codex.McpConfig));
         Assert.DoesNotContain("private fixture output", result.Detail);
         Assert.Equal(!foreign, File.Exists(Owner("codex")));
         if (!foreign)
         {
+            Assert.NotEqual(true, (bool?)Read(Owner("codex"))["setupCompleted"]);
             var backup = Assert.Single(Directory.GetFiles(Homes.Codex, "*.bak"));
             Assert.Equal(original, File.ReadAllText(backup));
+            Assert.True(DeviceMacFile.IsPrivate(backup));
             Assert.Contains(backup, result.Detail);
         }
     }
@@ -2088,13 +2093,6 @@ public sealed class StandaloneHooksTests : IDisposable
             Calls.Add(arguments.ToArray());
             if (arguments[0] == "mcp")
             {
-                if (arguments[1] == "get")
-                {
-                    var detail = Mcp!.DeepClone().AsObject();
-                    foreach (var field in new[] { "disabled_reason", "enabled_tools", "disabled_tools", "startup_timeout_sec", "tool_timeout_sec" })
-                        if (!detail.ContainsKey(field)) { detail[field] = null; }
-                    return new(true, false, 0, detail.ToJsonString());
-                }
                 if (arguments[1] == "list")
                 {
                     var entry = Mcp?.DeepClone().AsObject();
@@ -2102,7 +2100,12 @@ public sealed class StandaloneHooksTests : IDisposable
                     entry?.Remove("disabled_tools");
                     return new(true, false, 0, (entry == null ? new JsonArray() : new JsonArray(entry)).ToJsonString());
                 }
-                if (arguments[1] == "remove") { Mcp = null; return new(true, false, 0, ""); }
+                if (arguments[1] == "remove")
+                {
+                    Mcp = null;
+                    File.WriteAllText(McpConfig!, File.ReadAllText(McpConfig!).Replace("[mcp_servers.agent-bridge]\n", "", StringComparison.Ordinal));
+                    return new(true, false, 0, "");
+                }
                 if (FailMcpAdd) { return new(true, false, 1, "private fixture output"); }
                 var env = new JsonObject();
                 for (var i = 3; i < arguments.Count && arguments[i] == "--env"; i += 2)
