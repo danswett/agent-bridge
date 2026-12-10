@@ -228,11 +228,13 @@ public class AttemptLedgerTests
         Assert.Null(new AttemptLedger(path).Claim("first", Guid.NewGuid()));
 
         using var hold = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
-        // Release at the retry boundary, not on a thread whose scheduling can outlast the retry budget.
         var retries = 0;
-        var restarted = new AttemptLedger(path) { RetryWait = _ => { retries++; hold.Dispose(); } };
+        var restarted = new AttemptLedger(path)
+        {
+            WaitForRetry = _ => { retries++; hold.Dispose(); }
+        };
         Assert.Null(restarted.Claim("second", request));
-        if (OperatingSystem.IsWindows()) { Assert.Equal(1, retries); }
+        Assert.Equal(1, retries);
 
         Assert.Equal(AnswerOutcome.Unconfirmed, new AttemptLedger(path).Outcome(request)!.Outcome);
     }
@@ -245,14 +247,16 @@ public class AttemptLedgerTests
         using var f = new Fixture();
         var path = Path.Combine(f.Root, "profile", "answer-attempts.json");
         var request = Guid.NewGuid();
-        var ledger = new AttemptLedger(path);
-        Assert.Null(ledger.Claim("first", Guid.NewGuid()));
+        Assert.Null(new AttemptLedger(path).Claim("first", Guid.NewGuid()));
 
         using var hold = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None);
         var retries = 0;
-        var restarted = new AttemptLedger(path) { RetryWait = _ => { retries++; hold.Dispose(); } };
-        Assert.Null(restarted.Claim("second", request));
-        if (OperatingSystem.IsWindows()) { Assert.Equal(1, retries); }
+        var ledger = new AttemptLedger(path)
+        {
+            WaitForRetry = _ => { retries++; hold.Dispose(); }
+        };
+        Assert.Null(ledger.Claim("second", request));
+        Assert.Equal(1, retries);
 
         Assert.Equal(AnswerOutcome.Unconfirmed, new AttemptLedger(path).Outcome(request)!.Outcome);
     }

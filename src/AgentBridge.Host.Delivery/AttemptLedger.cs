@@ -64,7 +64,6 @@ public sealed class AttemptLedger
     bool unverified;
 
     public event Action? Changed;
-    internal Action<TimeSpan> RetryWait { get; init; } = Thread.Sleep;
 
     public AttemptLedger(string? path, TimeProvider? time = null, Action<string>? log = null) : this(path, time, log, expire: true) { }
 
@@ -78,6 +77,8 @@ public sealed class AttemptLedger
         this.expire = expire;
         words = new AnswerWords(path, this.log);
     }
+
+    internal Action<TimeSpan> WaitForRetry { private get; init; } = Thread.Sleep;
 
     // The words kept for unconfirmed answers (tests).
     internal AnswerWords WordsStore => words;
@@ -482,7 +483,7 @@ public sealed class AttemptLedger
     {
         try
         {
-            using var stream = Transient(() => new FileStream(path!, FileMode.Open, FileAccess.Read, FileShare.Read), RetryWait);
+            using var stream = Transient(() => new FileStream(path!, FileMode.Open, FileAccess.Read, FileShare.Read), WaitForRetry);
             using var doc = JsonDocument.Parse(stream);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) { throw new JsonException("ledger is not an object"); }
@@ -569,12 +570,12 @@ public sealed class AttemptLedger
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)) ?? ".");
             // The temporary file too: a scanner that has just seen it written holds it as it does the
             // ledger (#1237), and a refused save leaves the next request to a failed read.
-            using (var stream = Transient(() => new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough), RetryWait))
+            using (var stream = Transient(() => new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough), WaitForRetry))
             {
                 JsonSerializer.Serialize(stream, new FileData(Version, claims, receipts));
                 stream.Flush(flushToDisk: true);
             }
-            Transient(() => { File.Move(temp, path, overwrite: true); return 0; }, RetryWait);
+            Transient(() => { File.Move(temp, path, overwrite: true); return 0; }, WaitForRetry);
             return null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

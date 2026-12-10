@@ -83,9 +83,9 @@ public sealed partial class RelayFleetRoster
                 publicationError = null;
                 Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines, published?.Index), seen, Volatile.Read(ref invalidationEpoch)));
             }
-            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException)
+            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException or ArgumentException)
             {
-                publicationError = new(connection, registry, e.Message);
+                publicationError = new(connection, registry, e is ArgumentException ? "invalid registry publication" : e.Message);
                 InvalidatePublication();
             }
         }
@@ -210,8 +210,11 @@ public sealed partial class RelayFleetRoster
                 || !ReferenceEquals(view.Connection, current) || stream is null || stream.Generation != view.Registry.Generation)
             {
                 var error = Volatile.Read(ref publicationError) is { } p && ReferenceEquals(p.Connection, current) && ReferenceEquals(p.Registry, stream) ? p.Message : null;
+                var reason = error ?? current.RegistryStreamError ?? "not-ready";
+                if (reason == "unsupported")
+                { reason += ": relay does not advertise registryStreamV1; deploy a compatible relay before activating host fleet reads"; }
                 Refuse(error is null ? RosterReadMiss.Unavailable : RosterReadMiss.InvalidRecord,
-                    "refused: local fleet registry unavailable: " + (error ?? current.RegistryStreamError ?? "not-ready"));
+                    "refused: local fleet registry unavailable: " + reason);
             }
             if (RegistryReads.FreshRequested && (!ReferenceEquals(stream, view.Registry) || !ReferenceEquals(current.Snapshot, view.Presence)))
             { Refuse(RosterReadMiss.PublicationPending, "refused: local fleet registry update is still being published"); }

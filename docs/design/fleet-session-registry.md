@@ -369,8 +369,17 @@ refuse with `unsupported`; there is no per-query registry-get fallback.
 Phase 1 of [6308](https://github.com/danswett/agent-bridge/issues/6308), implementing
 [6440](https://github.com/danswett/agent-bridge/issues/6440). A
 registry or presence change used to parse every row, reserialize every frame and
-rebuild the machine index. ENG290 measured p99 710 ms at 5,000 rows × 100 columns.
-The publication now touches only the rows that changed:
+rebuild the machine index. The ENG290 baseline recorded in
+[6440](https://github.com/danswett/agent-bridge/issues/6440) is 599 ms mean
+(1,249 ms maximum) at 5,000 rows × 100 columns, not a p99 measurement.
+The staged publication design touches only the rows that changed:
+
+The implementation is split: [PR 6451](https://github.com/danswett/agent-bridge/pull/6451)
+prepares the row reader and incremental indexes; it does not change `Refresh` to
+use a memo or the previous index. [PR 6467](https://github.com/danswett/agent-bridge/pull/6467)
+owns that integration, attachment resets, deterministic reuse/presence/freshness
+tests and the opt-in benchmark below. Until that integration lands, publication
+still reparses the roster; this preparatory slice claims no performance improvement.
 
 - **Per-row memo.** Refresh keeps the last `FleetMachine` per registry row with its
   frame. A row whose frame bytes and presence fields (name, live, lastSeen) are
@@ -392,8 +401,9 @@ The publication now touches only the rows that changed:
 - **Cached live ids.** `FleetSessionIndex.LiveIds` is computed once per immutable
   session list.
 
-Tests: `RosterReducerTests` (red-first p99 target, row/session reuse, presence and
-freshness) and an index-equivalence test in `FleetFindTests.Indexed`. The timing
+Tests: this preparatory slice includes index equivalence in `FleetFindTests.Indexed`.
+`RosterReducerTests` (red-first p99 target, row/session reuse, presence and
+freshness) and its selector below belong to PR 6467, not PR 6451. The timing
 benchmark is skipped in ordinary local and CI runs. Only on an approved Azure
 performance worker dedicated to this measurement, set the process-only opt-in
 `AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK=1` and select
@@ -404,8 +414,8 @@ xunit collection prevents same-process contention, not contention from other
 processes. Deterministic reuse, presence, freshness and index-equivalence tests
 remain in the default suite.
 
-Historical measurements carried from [PR 6467](https://github.com/danswett/agent-bridge/pull/6467),
-not rerun or claimed as new consolidation-head performance evidence:
+Separate historical measurements carried from [PR 6467](https://github.com/danswett/agent-bridge/pull/6467),
+not the ENG290 baseline above, not rerun or claimed as new consolidation-head performance evidence:
 
 | 5,000 × 100, one-field update | p50 | p95 | p99 | bytes/op |
 |---|---|---|---|---|
@@ -735,11 +745,11 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Item | Before | After | Mitigation |
 |---|---|---|---|
 | Machine names, last seen | Relay sees | Same | Unchanged |
-| Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not stored, not logged |
+| Session name | Never | Relay sees (cap 64, optional) | Only person-set names; filter; per-machine off switch (Decision 2); not logged; held in memory and, with the azure backend, in the registry snapshot blob (#6420; [at-rest controls #6406](https://github.com/danswett/agent-bridge/issues/6406)) |
 | Session state and since | Never | Relay sees | Coarse enum only |
 | Session role (`sessionRole`, #4745) | Never | Relay sees, only when recorded | `one-shot` or `lead`; absent means unknown |
 | Process startedAt (#2360, planned) | Never | Relay sees | Optional process time only; signed before ranking |
-| Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not stored, not logged |
+| Session owner principal, PR number, finished flag (#2643) | Never | Relay sees, only once known | Bounded closed shapes; unknown sent as absent; not logged; held in memory and, with the azure backend, in the registry snapshot blob (#6420; [at-rest controls #6406](https://github.com/danswett/agent-bridge/issues/6406)) |
 | Count of sessions per machine | Never | Relay sees | Capped at 64, `total` when more |
 | Attention kind, open-ask count, observed time (owner decision A1) | Never | Relay sees, and agents with read scope through `fleet.list` | Closed shapes from existing state only; no question text, composer length or keyed hash; negotiated with `rosterEvidence` |
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
