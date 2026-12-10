@@ -822,15 +822,11 @@ public sealed partial class SettingsTests : IAsyncLifetime
         await OfferMcpAsync(multiAgent: supported);
         await WithAgents([Agent(agent, agent, ReadinessState.Unknown, setup: HookSetupState.Completed)]);
         Assert.Equal(supported, settings.Agents.Single().CanSetUpMcp);
-        host.On(HostOps.AgentsSetup, data =>
-        {
-            Assert.True(data.GetProperty("registerMcp").GetBoolean());
-            return new AgentSetupResult(true, "Registered", restart, new("fixture-config", "fixture-backup", true));
-        });
+        host.On(HostOps.AgentsSetup, _ => new AgentSetupResult(true, "Registered", restart, new("fixture-config", "fixture-backup", true)));
         await settings.SetUpAgentAsync(agent, mcpConsent: true);
         if (supported)
         {
-            Assert.Single(host.Sent(HostOps.AgentsSetup));
+            Assert.True(Assert.Single(host.Sent(HostOps.AgentsSetup)).GetProperty("registerMcp").GetBoolean());
             Assert.Contains("fixture-backup", settings.Agents.Single().Status);
             Assert.Contains("agent-bridge to slipgates", settings.Agents.Single().Status);
         }

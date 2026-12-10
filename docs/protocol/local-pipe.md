@@ -991,7 +991,7 @@ capability instead of presenting its agents as not installed.
 
 ## Copilot MCP registration
 
-The local app alone receives `host.agents.setup.mcp` when the setup backend is available.
+The local app alone receives `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex when the setup backend is available.
 `host.agents.setup` accepts optional `registerMcp` (default false); remote hooks-only repair
 and older apps never implicitly opt in. `host.settings` accepts the same explicit consent
 when messaging is on. Messaging off removes only this profile's owned Copilot MCP entry.
