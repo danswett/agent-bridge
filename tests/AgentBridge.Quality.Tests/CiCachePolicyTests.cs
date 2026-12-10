@@ -1,4 +1,5 @@
 using Xunit;
+using YamlDotNet.RepresentationModel;
 
 namespace AgentBridge.Quality.Tests;
 
@@ -55,6 +56,19 @@ public sealed class CiCachePolicyTests
         => CachePolicy.Violations(yaml, path => actions is not null && actions.TryGetValue(path, out var text) ? text : null);
 
     static string Composite(string steps) => "name: x\nruns:\n  using: composite\n  steps:\n" + steps.Replace("\n      ", "\n    ", StringComparison.Ordinal).Replace("      - ", "    - ", StringComparison.Ordinal);
+
+    static string Planning(string? command = null)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"))));
+        var root = (YamlMappingNode)stream.Documents[0].RootNode;
+        var plan = (YamlMappingNode)((YamlMappingNode)root["jobs"])["plan"];
+        root.Children[new YamlScalarNode("jobs")] = new YamlMappingNode { { "plan", plan } };
+        if (command is not null) ((YamlSequenceNode)plan["steps"]).Add(new YamlMappingNode { { "run", command } });
+        using var writer = new StringWriter();
+        stream.Save(writer, false);
+        return writer.ToString();
+    }
 
     // #3831 on the fixed resolver (B421): a job is held to the reused-machine rules whenever its runner may be anything but
     // a known hosted label, including a part of the pool's label set or a label built from pieces.
@@ -167,6 +181,76 @@ public sealed class CiCachePolicyTests
         => Assert.NotEmpty(Check(Ci("product", PerJob + "\n" + Shutdown + "\n      - run: echo after\n", Guarded)));
 
     [Fact]
+    public void Planning_can_disable_build_servers_without_stopping_colocated_jobs()
+    {
+        var yaml = Planning();
+        Assert.Empty(Check(yaml));
+        foreach (var command in new[] { "run --project tools/AgentBridge.QualityBootstrap -c Release", "build tools/AgentBridge.Quality -c Release --nologo -v q" })
+            Assert.Contains(Check(yaml.Replace(command + " --disable-build-servers", command, StringComparison.Ordinal)),
+                problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("shell: pwsh", "shell: dotnet run {0}")]
+    [InlineData("name: CI", "defaults: { run: { shell: 'dotnet run {0}' } }\nname: CI")]
+    [InlineData("  plan:", "  plan:\n    defaults: { run: { shell: 'dotnet run {0}' } }")]
+    public void Planning_scripts_cannot_change_shells(string before, string after)
+        => Assert.Contains(Check(Planning().Replace(before, after, StringComparison.Ordinal)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+
+    [Theory]
+    [InlineData("dotnet.exe build x")]
+    [InlineData("DOTNET BUILD x")]
+    [InlineData("DoTnEt TeSt x")]
+    [InlineData("./dotnet build x")]
+    [InlineData(@".\dotnet.exe build x")]
+    [InlineData("& dotnet.exe build x")]
+    [InlineData("& './dotnet' build x")]
+    [InlineData("& \"C:\\Program Files\\dotnet\\dotnet.exe\" build x")]
+    [InlineData("dotnet --diagnostics build x")]
+    [InlineData("dotnet -d build x")]
+    [InlineData("dotnet `\nbuild x")]
+    [InlineData("dotnet \\\nbuild x")]
+    [InlineData("dotnet`\nbuild x")]
+    [InlineData("dotnet\\\nbuild x")]
+    [InlineData("dotnet @buildArgs")]
+    [InlineData("dotnet build @args --disable-build-servers")]
+    [InlineData("dotnet run @args --disable-build-servers -- config")]
+    [InlineData("dotnet $cmd")]
+    [InlineData("dotnet $tool plan")]
+    [InlineData("$d = 'dotnet'\n& $d build x")]
+    [InlineData("& $env:SDK build x")]
+    [InlineData("d=dotnet\n\"$d\" build x")]
+    [InlineData("dotnet workload restore")]
+    [InlineData("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan; dotnet @buildArgs")]
+    public void Every_planning_build_must_be_recognized_even_beside_a_flagged_command(string command)
+    {
+        Assert.Contains(Check(Planning(command)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("dotnet build x # --disable-build-servers")]
+    [InlineData("dotnet build x > --disable-build-servers")]
+    [InlineData("dotnet build x >> --disable-build-servers")]
+    [InlineData("dotnet build x 2> --disable-build-servers")]
+    [InlineData("dotnet build x < --disable-build-servers")]
+    [InlineData("dotnet run --project x -- --disable-build-servers")]
+    [InlineData("dotnet build x; echo --disable-build-servers")]
+    [InlineData("dotnet msbuild x --disable-build-servers")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config; dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config && dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config | dotnet build y")]
+    [InlineData("dotnet run --project x --disable-build-servers -- $(dotnet build y)")]
+    [InlineData("dotnet run --project x --disable-build-servers -- `dotnet build y`")]
+    [InlineData("dotnet run --project x --disable-build-servers -- ${{ inputs.command }}")]
+    [InlineData("dotnet run --project x --disable-build-servers -- $cfg.Invoke()")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config <(dotnet build y)")]
+    [InlineData("dotnet run --project x --disable-build-servers -- config >(dotnet build y)")]
+    public void A_comment_application_argument_or_another_command_cannot_disable_build_servers(string command)
+    {
+        Assert.Contains(Check(Planning(command)), problem => problem.Contains("build servers", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void Only_artifact_uploads_may_follow_build_server_shutdown()
     {
         var upload = "\n      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n";
@@ -201,6 +285,7 @@ public sealed class CiCachePolicyTests
         => Assert.Single(Check(Ci("product", Cache("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", condition: MainPush))));
 
     [Theory]
+    [InlineData("app-pack")]
     [InlineData("app")]
     [InlineData("app-installer")]
     [InlineData("sign")]
