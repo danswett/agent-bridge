@@ -206,17 +206,10 @@ answered `accepted` by then. A press the app has not taken within ten minutes la
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
 `last` saying so, rather than carrying it out late.
 
-The specific temporary local-link refusal `TPM not ready (0x80090030)` does not
-discard an Install the app already accepted. Its existing preference record stays
-pending while the ordinary trusted connection retries, including its reconnecting
-state. This deferral belongs only to that accepted request, not a replacement,
-and does not cover unrelated reconnects after that connection recovers.
-Nothing is stopped or installed until that connection succeeds and all normal
-checks pass again. That request is rechecked while sessions hold it, too, so
-other refusals still end the press rather than waiting for an idle gap. An Update
-now keeps its original expiry. If the app itself exits first, its next start reports the
-interrupted press as refused, as before, rather than silently carrying out an old
-press or claiming success.
+An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
+Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
+installation, with rechecks while sessions are busy. Update now keeps its expiry; after an app
+restart, the interrupted press is refused, never replayed or reported successful.
 
 ## Update now (#1159)
 

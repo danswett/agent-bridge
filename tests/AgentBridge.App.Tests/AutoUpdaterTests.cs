@@ -3348,14 +3348,13 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     sealed class TpmChannel : IClientChannel
     {
         readonly System.Threading.Channels.Channel<ChannelEvent> events = System.Threading.Channels.Channel.CreateUnbounded<ChannelEvent>();
-        readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Func<Task<object>>? ReadStatus;
         public readonly System.Collections.Concurrent.ConcurrentQueue<string> Calls = new();
         public string PeerId => "fake";
         public string PeerName => "fake";
         public string PeerKind => "windows";
-        public bool IsOpen => !closed.Task.IsCompleted;
-        public Task Closed => closed.Task;
+        public bool IsOpen => !Closed.IsCompleted;
+        public Task Closed => events.Reader.Completion;
         public Exception? CloseReason => null;
         public System.Threading.Channels.ChannelReader<ChannelEvent> Events => events.Reader;
         public async Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
@@ -3374,24 +3373,25 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         public async Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
             (await RequestAsync(op, data, timeout, ct, progress), -1);
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask DisposeAsync() { events.Writer.TryComplete(); closed.TrySetResult(); return ValueTask.CompletedTask; }
+        public ValueTask DisposeAsync() { events.Writer.TryComplete(); return ValueTask.CompletedTask; }
     }
 
     [Theory]
     [InlineData(0, false)]
+    [InlineData(0, true)]
     [InlineData(1, false)]
     [InlineData(1, true)]
     [InlineData(2, false)]
     [InlineData(2, true)]
     [InlineData(3, false)]
-    // Boundaries: accepted/busy, held status, Update-now files, files then original expiry.
     public async Task Accepted_installs_retain_TPM_intent_at_each_async_boundary_without_replaying_departure(int boundary, bool permanent)
     {
         string? refusal = null;
+        Func<CancellationToken, Task<IClientChannel>>? blocked = null;
         var channel = new TpmChannel();
-        connection = new HostConnection(_ => refusal is { } why
+        connection = new HostConnection(ct => blocked?.Invoke(ct) ?? (refusal is { } why
             ? Task.FromException<IClientChannel>(new LocalRefusedException(why))
-            : Task.FromResult<IClientChannel>(channel = new()), InlineDispatcher.Instance)
+            : Task.FromResult<IClientChannel>(channel = new())), InlineDispatcher.Instance)
         { Subscribes = false, RetryDelay = TimeSpan.FromMilliseconds(100) };
         connection.Start();
         await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
@@ -3411,16 +3411,27 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         {
             if (boundary != 0) { await entered.Task.WaitAsync(FakeHost.Patience); }
             else { await press; }
-            refusal = permanent ? "the host refused this account" : DeviceKeyNotReadyException.StatusDetail;
+            refusal = permanent && boundary != 0 ? "the host refused this account" : DeviceKeyNotReadyException.StatusDetail;
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the fake trusted link refused");
         }
         finally { release.Set(); status.TrySetException(new IOException("the status read lost its link")); }
         await press;
+        if (boundary == 0 && permanent)
+        {
+            refusal = "the host refused this account";
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.StateDetail == refusal, "permanent denial before another tick");
+            blocked = ct => { entered.TrySetResult(); return new TaskCompletionSource<IClientChannel>().Task.WaitAsync(ct); };
+            connection.Reconnect();
+            await entered.Task.WaitAsync(FakeHost.Patience);
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the denial is masked by reconnect");
+            await auto.TickAsync();
+        }
         Assert.Equal(permanent ? null : Press, prefs.UpdateInstallAsked);
         Assert.False(updater.Applied);
-        Assert.DoesNotContain(HostOps.Stop, channel.Calls);
-        Assert.DoesNotContain(HostOps.UpdateDepart, channel.Calls);
+        Assert.DoesNotContain(channel.Calls, op => op is HostOps.Stop or HostOps.UpdateDepart);
         if (!permanent)
         {
             if (boundary == 3) { time.Advance(TimeSpan.FromMinutes(1)); }

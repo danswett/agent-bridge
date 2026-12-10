@@ -296,7 +296,7 @@ public sealed class AutoUpdater
         host.Sessions.Synced += () => { idleSince = null; Gap(); };
         host.Changed += () =>
         {
-            lock (asks) { if (host.State == LinkState.Connected) { installTpmDeferred = null; } else { DeferInstallForTpm(); } }
+            lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -593,8 +593,7 @@ public sealed class AutoUpdater
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
                 installRequest = request;
                 installVetted = null;
-                installTpmDeferred = null;
-                installNeedsRevet = false;
+                (installTpmDeferred, installNeedsRevet) = (null, false);
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
@@ -630,8 +629,7 @@ public sealed class AutoUpdater
             if (request == installRequest)
             {
                 now = installNow is not null;
-                installTpmDeferred = null;
-                installNeedsRevet = false;
+                (installTpmDeferred, installNeedsRevet) = (null, false);
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
             field = null;
@@ -1293,9 +1291,7 @@ public sealed class AutoUpdater
                 || expected is not null && expected != request
                 || !(host.State == LinkState.Refused && host.StateDetail == DeviceKeyNotReadyException.StatusDetail
                     || host.State == LinkState.Connecting && installTpmDeferred == request)) { return false; }
-            // Reconnect can replace the TPM refusal with Connecting before the next tick.
             installTpmDeferred = request;
-            // A recovered link may fail permanently while sessions still hold the install.
             installNeedsRevet = true;
             return true;
         }
