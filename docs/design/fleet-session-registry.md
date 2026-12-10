@@ -1,5 +1,11 @@
 # Fleet session registry and name lookup
 
+**Dec 9 design amendment, not activation:** [Durable partitioned session
+log](durable-partitioned-session-log.md) selects #6406's Option A for lifecycle,
+fields and offline recovery behind replicated relays. It supersedes the
+memory-only/republication recovery target below, not current runtime behavior,
+signature requirements or action authority. The relay remains single-replica.
+
 **Pending split implementation:** Registry recovery, incremental reduction and
 authoritative exact-ID lookup changes below are staged from
 [PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
@@ -759,6 +765,13 @@ alone, observe mode or roster library support is not evidence those gates are de
 | Prompts, questions, paths, repo, branch, model, first message, folder | Never | Never | Allow-list test on host and relay |
 | Storage | Machine blob, 30 s writes | Registry is **not** in the machine blob | Memory, with an azure-backend snapshot blob a restarted relay rehydrates as stale rows until each host puts again ([roster.md](../protocol/roster.md#session-registry-each-machines-sessions), #6420) |
 | Logs and metrics | No account, device or name | Same | A test greps for a seeded name |
+
+**Proposed durable replacement (#6406):** the [partitioned log](durable-partitioned-session-log.md#5-retention-privacy-and-bounded-failure)
+persists the existing allow-listed relay-visible fields (including bounded names,
+owner/PR/state) beyond the quiet minute, until authenticated end or authorized
+forget/revocation/deletion. This changes data retention, not diagnostic logging or
+permission to include paths/prompts. Cutover requires the documented purge,
+at-rest protection and account-isolation tests; the table above describes current behavior.
 
 ## Per client change
 
