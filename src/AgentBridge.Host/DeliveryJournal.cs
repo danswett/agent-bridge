@@ -92,7 +92,7 @@ public sealed partial class DeliveryJournal : IDisposable
                 continue;
             }
             if (r.Mailbox is not null) { ReplayMailbox(r); continue; }
-            var modern = r.ScratchHmac is { } proof && Matches(r with { Hmac = proof }, ScratchDomain);
+            var modern = r.ScratchHmac is { } proof && Matches(r with { Hmac = proof }, "", scratch: true);
             if (!(r.Header.N == 0 && Matches(r, "") || modern || Authentic(r)))
             {
                 scratchHistory.Add(r);
@@ -360,8 +360,8 @@ public sealed partial class DeliveryJournal : IDisposable
             record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
             if (state is DeliveryState.Delivered or DeliveryState.Dropped or DeliveryState.Refused)
             { record = record with { TerminalHmac = Convert.ToBase64String(TerminalMac(record)) }; }
-            // Separate metadata proof lets collection verify UUIDs after the typed payload has been removed.
-            record = record with { ScratchHmac = Convert.ToBase64String(Mac(record with { Hmac = "", TerminalHmac = null }, ScratchDomain)) };
+            // Domain-separated metadata proof verifies UUIDs after the typed payload has been removed.
+            record = record with { ScratchHmac = Convert.ToBase64String(Mac(record with { Hmac = "", TerminalHmac = null }, "", scratch: true)) };
             try { append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -397,7 +397,7 @@ public sealed partial class DeliveryJournal : IDisposable
         }
     }
 
-    bool Matches(DeliveryJournalRecord record, string body)
+    bool Matches(DeliveryJournalRecord record, string body, bool scratch = false)
     {
         // JSON can deliver a null MAC; that is unverifiable evidence, not an exception that drops the whole journal.
         if (record.Hmac is null)
@@ -408,7 +408,7 @@ public sealed partial class DeliveryJournal : IDisposable
         try
         {
             return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac),
-                Mac(record with { Hmac = "", TerminalHmac = null, ScratchHmac = null }, body));
+                Mac(record with { Hmac = "", TerminalHmac = null, ScratchHmac = null }, body, scratch));
         }
         catch (EncoderFallbackException)
         {
@@ -419,8 +419,9 @@ public sealed partial class DeliveryJournal : IDisposable
         { log("delivery journal verification refused (invalid MAC); no success acknowledgement"); return false; }
     }
 
-    byte[] Mac(DeliveryJournalRecord record, string body) =>
-        hmac.ComputeHash(StrictUtf8.GetBytes(JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
+    byte[] Mac(DeliveryJournalRecord record, string body, bool scratch = false) =>
+        hmac.ComputeHash(StrictUtf8.GetBytes((scratch ? ScratchDomain + "\0" : "") +
+            JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
 
     static void Append(string file, byte[] bytes)
     {

@@ -227,7 +227,7 @@ is not staged; its logged failure leaves the journal authoritative.
 Startup collects only recognized legacy UUID-suffixed or new owned scratch, never final
 payloads, unrelated files, links or active transactions. Queue collection additionally needs
 present, replayed, certain journal history proving the UUID is unreferenced. Typed records
-carry a separate metadata-only `scratchHmac`, not delivery authority, so their UUIDs remain
+carry a domain-separated metadata-only `scratchHmac`, not delivery authority, so their UUIDs remain
 verifiable after their bodies are removed. Legacy body-bound records are verified against
 available queued bodies. Before a one-time legacy upgrade boundary is appended, startup
 durably holds every existing pending body and recognized queue scratch independently of

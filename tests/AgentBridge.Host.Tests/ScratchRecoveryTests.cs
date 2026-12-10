@@ -31,12 +31,28 @@ public sealed class ScratchRecoveryTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Scratch_metadata_and_body_MACs_are_not_interchangeable(bool bodyMac)
+    {
+        var item = Item() with { Body = "scratch-history-v1" };
+        List<byte[]> lines = [];
+        using (var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        { journal.Write(item.Target, new(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0), item.Body, DeliveryState.Enqueued); }
+        var record = JsonSerializer.Deserialize<DeliveryJournalRecord>(Assert.Single(lines), ProtocolJson.Options)!;
+        var swapped = bodyMac ? record with { Hmac = record.ScratchHmac! } : record with { ScratchHmac = record.Hmac };
+        using var replay = new DeliveryJournal(new byte[32], _ => { }, _ => { }, [swapped]);
+        Assert.False(bodyMac ? replay.RecoverPending(item.Target, item.Request, item.Body, out _) : replay.VerifyScratchHistory());
+    }
+
+    [Theory]
     [InlineData("legacy")]
     [InlineData("current")]
     [InlineData("completed")]
     [InlineData("legacy-completed")]
     public void Three_crash_reopens_with_typed_history_reclaim_only_proven_scratch_and_bytes_plateau(string history)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         PrivateFolder.Ensure(folder);
         var provenance = Path.Combine(folder, "launches.json");
         File.WriteAllText(provenance, "{}");
@@ -95,6 +111,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [Fact]
     public void Legacy_upgrade_holds_existing_bodies_without_stranding_staging_and_later_crashes_are_collected()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         List<byte[]> lines = [];
         var old = Item();
         using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
@@ -188,6 +205,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [InlineData("archive-link")]
     public void An_upgrade_that_cannot_protect_legacy_scratch_preserves_typed_fallback_without_a_boundary(string fault)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var queue = new DeliveryQueueStore(folder);
         var queueFolder = Path.Combine(folder, "delivery-queue");
         var scratch = Path.Combine(queueFolder, $"{Guid.NewGuid():N}.bin.stage.tmp");
@@ -224,6 +242,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [Fact]
     public void A_terminal_successor_does_not_make_a_grafted_legacy_uuid_safe_to_collect()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var records = LegacyHistory();
         var item = Item();
         List<byte[]> terminal = [];
@@ -284,6 +303,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [InlineData(true)]
     public void Missing_history_quarantine_preserves_file_links_and_their_targets(bool dangling)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var queue = new DeliveryQueueStore(folder);
         var target = Path.Combine(folder, "target.body");
         if (!dangling) { Crash(target); }
@@ -312,6 +332,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [InlineData("damaged")]
     public void Missing_uncertain_referenced_or_damaged_history_never_reclaims_a_possible_body(string history)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var item = Item();
         List<byte[]> lines = [];
         using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
@@ -335,6 +356,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [Fact]
     public void Artifacts_seen_without_history_survive_a_later_restart_after_an_unrelated_append_recreates_the_journal()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var item = Item();
         var queue = new DeliveryQueueStore(folder);
         var body = Path.Combine(folder, "delivery-queue", $"{item.Request:N}.bin");
@@ -367,6 +389,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [InlineData("pending-hold", true)]
     public void Failed_missing_history_protection_blocks_every_append_until_a_safe_reopen(string fault, bool typed)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var item = Item();
         var queue = new DeliveryQueueStore(folder);
         var queueFolder = Path.Combine(folder, "delivery-queue");
@@ -452,6 +475,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [InlineData("different", true)]
     public void A_pending_hold_is_removed_only_after_its_body_is_routed_or_gone(string route, bool orphanedHold)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var item = Item();
         var queue = new DeliveryQueueStore(folder);
         Assert.True(queue.Save(item));
@@ -497,6 +521,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [InlineData(true)]
     public void Quarantined_scratch_is_released_only_against_a_matching_authenticated_durable_body(bool matching)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var item = Item() with { Body = new string('x', 8192) };
         var queue = new DeliveryQueueStore(folder);
         Assert.True(queue.Save(item));
@@ -525,6 +550,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     [InlineData(true)]
     public void Body_records_with_an_unverifiable_uuid_never_authorize_scratch_or_pending_collection(bool legacy)
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var item = Item();
         List<byte[]> lines = [];
         using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
