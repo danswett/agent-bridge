@@ -1375,6 +1375,16 @@ public sealed class AutoUpdater
         }
     }
 
+    async Task<HostStatus> ReadInstallStatusAsync()
+    {
+        try { return await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
+        catch (Exception e) when (e is IOException and not LocalRefusedException or TimeoutException)
+        {
+            log($"update status: {e.GetType().Name}; reconciling on a fresh local pipe");
+            return await manager.ReadStatusForUpdateAsync();
+        }
+    }
+
     // Why not now, with it as an Update now's code (UpdateResult.Code): another profile running from
     // this installation other-profile, a machine read-only for other devices now read-only, and
     // anything else (a development copy, the host gone or its status unreadable) unavailable.
@@ -1406,7 +1416,7 @@ public sealed class AutoUpdater
         var request = asked ? Asked(UpdateAskKind.Install) : null;
         if (host.State == LinkState.Connected)
         {
-            try { fresh = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
+            try { fresh = await ReadInstallStatusAsync(); }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
                 if (request is not null && DeferInstallForTpm(request))

@@ -1057,6 +1057,13 @@ transport failure and does not start this retry timer. Reporting never starts an
 turns a failed send into an installed/healthy outcome. This does not yet add a durable
 phase journal across app-process loss.
 
+Before native handoff, a lost status response is reconciled on a fresh, same-profile local
+pipe. Fresh-pipe handshake/status queries have at most three attempts within one probe-call
+deadline; explicit host or peer-policy refusals are not retried. The accepted press and its
+original expiry stay unchanged, and fresh read-only and process/start-time checks still gate
+the update. Probe holds, departure, Stop and apply are never replayed by this status retry.
+An exhausted read refuses the update through the existing rollback path, not a guessed stop.
+
 ## Clients
 
 The PWA follows `update.subscribe` on each machine shown and reads `update.get` with its
