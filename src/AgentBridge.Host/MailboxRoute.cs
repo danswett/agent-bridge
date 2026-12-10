@@ -6,7 +6,7 @@ namespace AgentBridge.Host;
 
 // Leaf 7 of the doorbell + mailbox design (docs/design/doorbell-mailbox-delivery.md, section 5): which route a
 // message takes, decided once. Live lane delivery calls it (#5865, LiteComposition); a successful inbox read or
-// a live MCP registration proves the reader. The migration batch is a later slice.
+// a live MCP registration proves the reader; #6192 also gates the live migration batch.
 internal enum MessageRoute { Typed, Mailbox, Refused }
 
 // Healthy; MailboxUnavailable when only mailbox-specific parts fail (typed is still safe); SharedRefuses when the
