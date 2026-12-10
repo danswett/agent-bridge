@@ -309,6 +309,14 @@ internal sealed partial class DeliveryLaneScheduler
             try { ringing.Settle(session, TargetFailure?.Invoke(session) is not null, seen.Idle, seen.Empty, () => Fenced(() => true)); }
             finally { lock (sync) { LatchJournalUncertainty(); } }
         }
+        // #6415: an ended target's unread mail is dropped as target-ended, as its typed queue is below; never retargeted.
+        // Under sync, so no offer files mail between the end proof and the drop.
+        if (Mailbox is { } ended && !cancellation.IsCancellationRequested)
+        {
+            try { lock (sync) { using (BeginFence?.Invoke()) { if (TargetFailure?.Invoke(session) is not null) { ended.End(session); } } } }
+            catch (Exception x) when (x is InvalidOperationException or IOException) { }
+            finally { lock (sync) { LatchJournalUncertainty(); } }
+        }
         if (CanResume(session)) { return await ResumeParkedAsync(session); }
         using var admission = gate.TryEnterDelivery();
         if (Mailbox is { } mail && RingReady(session, mail, admission is not null && !cancellation.IsCancellationRequested) is { } doorbell)
