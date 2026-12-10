@@ -1116,11 +1116,14 @@ public sealed class PushNotifierTests : IDisposable
             })!;
     }
 
-    [Fact]
-    public async Task Finished_offers_reach_the_person_as_one_push_without_ending_or_replying_to_sessions()
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("?host=old&session=old&question=old", "")]
+    [InlineData("?theme=dark&%68ost=old&session=old&question=old#stale", "theme=dark&")]
+    public async Task Finished_offers_reach_the_person_as_one_push_without_ending_or_replying_to_sessions(string route, string kept)
     {
         Start();
-        Subscribe(Phone);
+        Subscribe(Phone, app: "https://danswett.github.io/agent-bridge/app/" + route);
         var sessions = Enumerable.Range(0, 150).Select(i =>
             S($"done-{i:000}", SessionStatus.Idle, response: "Delivered.", title: "private title")).ToArray();
         await QueueFinishedWatch(sessions);
@@ -1130,7 +1133,7 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("150 sessions need you", notice.GetProperty("title").GetString());
         Assert.Equal("150 finished and idle (end them?): " +
             string.Join(", ", sessions.Take(10).Select(s => s.Id)) + " and 140 more", notice.GetProperty("body").GetString());
-        Assert.Equal(PushNotice.Navigate("https://danswett.github.io/agent-bridge/app/", Machine, sessions[0].Id, null), notice.GetProperty("navigate").GetString());
+        Assert.Equal($"https://danswett.github.io/agent-bridge/app/?{kept}host={Machine}&session={sessions[0].Id}", notice.GetProperty("navigate").GetString());
         Assert.DoesNotContain("private", notice.GetRawText());
         Assert.Equal(sessions, source.Sessions);
         Assert.DoesNotContain(logs, l => l.StartsWith("session watch:", StringComparison.Ordinal));

@@ -395,7 +395,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             Title = title,
             Body = body,
             Navigate = notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) is { } finished
-                ? PushNotice.Navigate(sub.App, machine.Id, finished.Session, null)
+                ? PushNotice.NavigateMachine(sub.App, machine.Id) + $"&session={Uri.EscapeDataString(finished.Session)}"
                 : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, WatchKey),
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
