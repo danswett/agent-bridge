@@ -35,7 +35,7 @@ public sealed partial class DeliveryJournal
             // An out-of-range or non-integer count is a damaged head: quarantine, never throw out of the constructor.
             if (!doc.RootElement.GetProperty("n").TryGetInt32(out var n) || n < 1 || priorityRecords.Count < n ||
                 priorityRecords[n - 1].Hmac != tail) { RefuseAnchor("stale or mismatching"); }
-            else if (priorityRecords.Count > n && !readOnly) { SealAnchor(); }
+            else if (priorityRecords.Count > n) { SealAnchor(); }
         }
         catch (Exception e) when (e is CryptographicException or JsonException or KeyNotFoundException or InvalidOperationException or
             IOException or UnauthorizedAccessException)

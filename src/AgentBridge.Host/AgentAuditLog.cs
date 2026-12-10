@@ -153,11 +153,9 @@ public sealed partial class AgentAuditLog
                     line = line with { Gate = metadata, Reason = metadata.ReasonCode, DataSha256 = null, TextLength = null };
                 }
                 var launch = entry.Action is "session.launch" or "fleet.role.accounting";
-                var reserve = CompletionReserve(folder, line);
-                var required = JsonSerializer.SerializeToUtf8Bytes(line, Json).Length + 256L + reserve;
-                var grant = line.Grant is not null || line.Action.StartsWith("grant.", StringComparison.OrdinalIgnoreCase);
+                var required = JsonSerializer.SerializeToUtf8Bytes(line, Json).Length + 256L;
                 if (!launch && PayloadBytes(folder, false) > maxBytes - required)
-                { Compact(folder, now, required, grant); reserve = CompletionReserve(folder, line); }
+                { Compact(folder, now, required); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
@@ -176,8 +174,6 @@ public sealed partial class AgentAuditLog
                 line = line with { PreviousTailIncomplete = torn };
                 var header = tail.HasLine ? "" : JsonSerializer.Serialize(new { v = 1, previousSha256 = previous }, Json) + "\n";
                 line = line with { PreviousSha256 = header.Length == 0 ? previous : Hash(Encoding.UTF8.GetBytes(header[..^1])) };
-                // Reserve from the row as written, the size a rescan or this writer's cache later charges.
-                reserve = CompletionReserve(folder, line);
                 var data = Encoding.UTF8.GetBytes(header + JsonSerializer.Serialize(line, Json) + "\n");
                 // Include a separator after a torn line, and refuse before creating or changing any file.
                 var used = PayloadBytes(folder, launch);
@@ -187,7 +183,7 @@ public sealed partial class AgentAuditLog
                     Retain(folder, now, incoming: data.Length + (torn ? 1 : 0));
                     used = PayloadBytes(folder, false);
                 }
-                if (used > limit - data.Length - (torn ? 1 : 0) - reserve) { throw new IOException("the agent audit quota is full"); }
+                if (used > limit - data.Length - (torn ? 1 : 0)) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
                 using (var stream = OpenForAppend(file, options))
@@ -200,7 +196,6 @@ public sealed partial class AgentAuditLog
                 if (OperatingSystem.IsWindows()) { NarrowFileWindows(file); }
                 else { File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); }
                 if (anchored) { WriteHead(folder, launch, expected, line.Gate?.Sequence ?? expected?.Sequence ?? 0, fault); }
-                RememberReservation(folder, line);
                 if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
                 if (failing) { failing = false; log("agent audit log is writing again"); }
                 // The line is already written: a retention fault is its own problem, not a lost event.
@@ -217,8 +212,6 @@ public sealed partial class AgentAuditLog
         {
             lock (gate)
             {
-                // Bytes may be durable without their head or cached reservation: rescan before the next admission.
-                reservations = null;
                 if (!failing || e is IOException)
                 {
                     log($"agent audit log could not write, so agent actions are not recorded until it can: {e.GetType().Name}"
@@ -859,7 +852,6 @@ public sealed partial class AgentAuditLog
         var count = 0;
         // Read only once a day is a candidate: most appends have nothing to retire.
         ActiveRuns? scanned = null;
-        Dictionary<string, System.Text.Json.Nodes.JsonObject[]>? days = null;
         foreach (var (day, info) in files)
         {
             if (day >= today) { break; }
@@ -871,9 +863,8 @@ public sealed partial class AgentAuditLog
             if (runs.Held.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds rows of an active gate run or unreadable/batch replay evidence ({runs.Active} active, {runs.Abandoned} abandoned)"); break; }
             if (expected is not null)
             {
-                days ??= Rows(files.Select(f => f.Info.FullName).ToArray());
-                if (!Retirable(info.FullName, days[info.FullName], days.Values.SelectMany(r => r).Any(GrantRow), runs.Held, now))
-                { SayOnce($"agent audit retention kept {info.Name}: it holds required or unknown evidence"); break; }
+                SayOnce($"agent audit retention kept {info.Name}: anchored evidence requires authenticated compaction");
+                break;
             }
             var size = info.Length;
             string? destination = null;
@@ -898,7 +889,6 @@ public sealed partial class AgentAuditLog
             else { File.Move(info.FullName, destination); }
             if (expected is not null) { expected = expected with { RetiringRoot = null }; SaveHead(folder, false, expected); }
             total -= size;
-            reservations = null;
             count++;
         }
         return count;

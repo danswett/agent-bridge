@@ -42,23 +42,6 @@ public sealed partial class DeliveryJournal
     bool priorityQuarantined;
     readonly IPriorityAnchor? anchor;
     string priorityTail = "";
-    internal bool RetiredPrioritySettled(DeliveryJournal delivery) => !Uncertain && !priorityQuarantined && latest.Count == 0 &&
-        priorityRecords.Where(r => r.Reason == "requested").All(r =>
-            priorityRecords.Last(p => p.Header.Id == r.Header.Id).Reason is "lane-full" or "missing-reason" or "invalid-priority" ||
-            delivery.PriorityDependencySettled(r));
-
-    bool PriorityDependencySettled(DeliveryJournalRecord request)
-    {
-        lock (gate)
-        {
-            if (Uncertain || !Guid.TryParse(request.Header.Id, out var id)) { return false; }
-            if (Find(id) is { TerminalHmac: not null } terminal &&
-                terminal.Session == request.Session && terminal.Header.From == request.Header.From) { return true; }
-            return !mailboxDamaged && !held.Contains(request.Header.Id) && mailbox.TryGetValue(request.Header.Id, out var entry) &&
-                entry.State is "read" or "dropped" && entry.Accepted.Session == request.Session &&
-                entry.Accepted.Header.From == request.Header.From;
-        }
-    }
     // The admission callback runs after the authority and quota decision is computed. A nested priority call
     // (the lock is reentrant) could spend that quota or revoke the capability and leave the outer grant stale.
     bool admitting;

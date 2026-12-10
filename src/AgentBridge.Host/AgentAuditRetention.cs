@@ -14,13 +14,6 @@ public sealed partial class AgentAuditLog
     static string CompactionFile(string folder) => Path.Combine(folder, "compaction.pending");
     static string CompactionImage(string folder) => Path.Combine(folder, "compaction.image");
     internal Action<int>? CompactionStep { get; init; }
-    internal int ReservationScans { get; private set; }
-    Dictionary<(string, Guid), long>? reservations;
-    string? reservationStamp;
-    // Tail lengths count too: a durable row whose head update failed must not hide behind an unchanged sequence.
-    static string ReservationStamp(string folder) => string.Join("|", Streams.Select(s => $"{ReadHead(folder, s)?.Sequence}:" +
-        string.Join(",", Files(folder, s).Select(f => $"{Path.GetFileName(f)}={new FileInfo(f).Length}"))));
-
     static long PayloadBytes(string folder, bool launch) => new DirectoryInfo(folder)
         .EnumerateFiles((launch ? "launches-" : "agents-") + "*.jsonl", SearchOption.AllDirectories).Sum(f => f.Length);
 
@@ -33,17 +26,6 @@ public sealed partial class AgentAuditLog
 
     static bool Has(JsonObject row, string name) => row.Any(p => p.Value is not null && p.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
     static bool Gated(JsonObject row) => Has(row, "gate") || Has(row, "grant") || Has(row, "roleAuthorization");
-    static bool GrantRow(JsonObject row) => Has(row, "grant") || row.Any(p => p.Key.Equals("action", StringComparison.OrdinalIgnoreCase) &&
-        p.Value is JsonValue v && v.TryGetValue<string>(out var a) && a.StartsWith("grant.", StringComparison.OrdinalIgnoreCase));
-
-    // GrantStore needs every gated row since genesis once grant history exists, so then no gated day may retire.
-    bool Retirable(string file, JsonObject[] rows, bool grants, HashSet<string> held, DateTimeOffset now) =>
-        reservations is not null && !reservations.Keys.Any(k => !LaunchAction(k.Item1)) && TryDay(Path.GetFileName(file), out var day) &&
-        day < now.UtcDateTime.Date && !held.Contains(Path.GetFileName(file)) && !batchDays.Contains(Path.GetFileName(file)) &&
-        rows.All(row => Known(row) && (Optional(row) || row["gate"] is JsonObject &&
-            row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
-            name is "session.stop" or "session.answer" or "gate.start" or "gate.pause" or "gate.reset" or "gate.seal")) &&
-        !(grants && rows.Any(Gated));
 
     static Dictionary<string, JsonObject[]> Rows(string[] files) => files.ToDictionary(file => file, file => File.ReadLines(file).Skip(1)
         .Select(raw => JsonNode.Parse(raw) as JsonObject ?? throw new JsonException("invalid audit row")).ToArray());
@@ -52,52 +34,6 @@ public sealed partial class AgentAuditLog
         row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
         (name is "agent.send" or "agent.reply" or "send" && row["coverage"] is null ||
             name == CheckpointAction && row["coverage"] is JsonObject);
-
-    static bool LaunchAction(string action) => action is "session.launch" or "fleet.role.accounting";
-
-    long CompletionReserve(string folder, Line incoming)
-    {
-        var stamp = ReservationStamp(folder);
-        if (reservations is null || stamp != reservationStamp)
-        {
-            ReservationScans++;
-            var found = new Dictionary<(string, Guid), long>();
-            foreach (var raw in HasHeads(folder) ? Streams.SelectMany(s => Files(folder, s)).SelectMany(File.ReadLines) : [])
-            {
-                JsonDocument doc;
-                try { doc = JsonDocument.Parse(raw); }
-                catch (JsonException) { log("audit reservations skipped a fragment; evidence remains incomplete"); continue; }
-                using (doc)
-                {
-                    if (doc.RootElement.ValueKind != JsonValueKind.Object ||
-                        !Member(doc.RootElement, "gate", out var value) || value.ValueKind != JsonValueKind.Object) { continue; }
-                    var metadata = value.Deserialize<GateAuditMetadata>(Json) ?? throw new IOException("invalid audit reservation");
-                    if (!Member(doc.RootElement, "action", out var action) || !Member(doc.RootElement, "outcome", out var outcome))
-                    { throw new IOException("invalid audit reservation"); }
-                    Reserve(found, action.GetString()!, metadata, outcome.GetString()!, Encoding.UTF8.GetByteCount(raw));
-                }
-            }
-            reservations = found; reservationStamp = stamp;
-        }
-        var unresolved = new Dictionary<(string, Guid), long>(reservations);
-        Reserve(unresolved, incoming.Action, incoming.Gate, incoming.Outcome, JsonSerializer.SerializeToUtf8Bytes(incoming, Json).Length);
-        return unresolved.Where(p => LaunchAction(p.Key.Item1) == LaunchAction(incoming.Action)).Sum(p => p.Value);
-    }
-
-    static void Reserve(Dictionary<(string, Guid), long> into, string action, GateAuditMetadata? gate, string outcome, long bytes)
-    {
-        if (gate is { Phase: "intent" }) { into[(action, gate.Operation)] = bytes * 2 + 4096; }
-        // An unconfirmed terminal spends its own reservation; the rest stays for the still-unresolved operation.
-        else if (gate is { Phase: "terminal" } && into.TryGetValue((action, gate.Operation), out var left))
-        { if (outcome == "unconfirmed") { into[(action, gate.Operation)] = Math.Max(0, left - bytes - 1); } else { into.Remove((action, gate.Operation)); } }
-    }
-
-    void RememberReservation(string folder, Line line)
-    {
-        if (reservations is null) { return; }
-        if (line.Gate is { } metadata) { Reserve(reservations, line.Action, metadata, line.Outcome, JsonSerializer.SerializeToUtf8Bytes(line, Json).Length); }
-        reservationStamp = ReservationStamp(folder);
-    }
 
     string Mac<T>(T value, string domain) => DeviceKey is { } key
         ? Convert.ToHexString(DeviceMacFile.Mac(JsonSerializer.SerializeToUtf8Bytes(value, Json), key, Encoding.UTF8.GetBytes(domain)))
@@ -113,8 +49,7 @@ public sealed partial class AgentAuditLog
             CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(proof.Mac));
     }
 
-    // An incoming grant row counts as grant history: the first grant needs every gated row before it too.
-    void Compact(string folder, DateTimeOffset now, long required, bool grant)
+    void Compact(string folder, DateTimeOffset now, long required)
     {
         if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head ||
             VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return; }
@@ -127,9 +62,6 @@ public sealed partial class AgentAuditLog
         Dictionary<string, JsonObject[]> days;
         try { days = Rows(files); }
         catch (JsonException) { log("audit compaction skipped: partial evidence"); return; }
-        var grants = grant || days.Values.SelectMany(r => r).Any(GrantRow);
-        var retired = new HashSet<string>(StringComparer.Ordinal);
-        var held = ScanRuns(folder, now).Held;
         var source = Measure(files);
         var otherBytes = PayloadBytes(folder, false) - source.Length;
         var rootHash = Hash(Encoding.UTF8.GetBytes(header));
@@ -139,7 +71,7 @@ public sealed partial class AgentAuditLog
             using var image = new MemoryStream();
             void Write(string line) { image.Write(Encoding.UTF8.GetBytes(line + "\n")); }
             Write(header);
-            foreach (var row in files.Where(f => !retired.Contains(f)).SelectMany(f => days[f]).Where(row => !Optional(row)))
+            foreach (var row in files.SelectMany(f => days[f]).Where(row => !Optional(row)))
             {
                 row["previousSha256"] = previous;
                 if (row["coverage"] is JsonObject covered)
@@ -159,17 +91,11 @@ public sealed partial class AgentAuditLog
                 "profile", "compacted", "", null, null, PreviousSha256: previous, Coverage: proof);
             var last = JsonSerializer.Serialize(checkpoint, Json);
             Write(last);
-            if (image.Length > maxBytes - otherBytes - required)
-            {
-                var file = files.FirstOrDefault(f => !retired.Contains(f));
-                if (file is null || !Retirable(file, days[file], grants, held, now)) { return; }
-                retired.Add(file); continue;
-            }
+            if (image.Length > maxBytes - otherBytes - required) { return; }
             if (image.Length >= source.Length) { return; }
             var data = image.ToArray();
             var next = head with { Root = name, RootSha256 = rootHash, Tail = name,
                 TailSha256 = Hash(Encoding.UTF8.GetBytes(last)), Length = data.Length, RetiringRoot = null,
-                RetainedThrough = retired.Select(f => LastGateSequence(folder, false, f)).Append(head.RetainedThrough).Max(),
                 AdoptedPrefix = emptyAdoption ? new("", "", "", "", 0, 0, Empty: true) : head.AdoptedPrefix };
             var plan = new Compaction(name, Hash(data), next, head, "");
             plan = plan with { Mac = Mac(plan, "agent-bridge audit compaction v1") };
@@ -178,7 +104,6 @@ public sealed partial class AgentAuditLog
             Durable(CompactionFile(folder), stream => stream.Write(JsonSerializer.SerializeToUtf8Bytes(plan, Json)));
             CompactionStep?.Invoke(1);
             FinishCompaction(folder);
-            reservations = null;
             return;
         }
     }
