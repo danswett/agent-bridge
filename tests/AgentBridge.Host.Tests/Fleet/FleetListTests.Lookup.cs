@@ -22,6 +22,19 @@ public sealed partial class FleetListTests
         public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await read()).Machines;
     }
 
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task An_unsupported_registry_refuses_lookup_without_backoff_and_keeps_the_deployment_fix()
+    {
+        var reader = new RelayFleetRoster();
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection { RegistrySnapshot = null, RegistryStreamError = "unsupported" });
+        var delays = new List<TimeSpan>();
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => Lookup(reader, delays, [])
+            .FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}"}""")));
+        Assert.Contains("unsupported: relay does not advertise registryStreamV1", failure.Message);
+        Assert.Contains("deploy a compatible relay", failure.Message);
+        Assert.Empty(delays);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -38,10 +51,8 @@ public sealed partial class FleetListTests
         var caller = Hello(AgentProtocol.ScopeRead);
         using var output = new StringWriter();
         using var error = new StringWriter();
-        Task<JsonElement> Request(string method, object? data) => method == FleetList.FindOp
-            ? Find() : Task.FromResult(Body("{}"));
-        async Task<JsonElement> Find() => JsonSerializer.SerializeToElement(await op.FindAsync(caller,
-            JsonSerializer.SerializeToElement(new { sessionId = Node })), Web);
+        async Task<JsonElement> Request(string method, object? data) => method == FleetList.FindOp
+            ? JsonSerializer.SerializeToElement(await op.FindAsync(caller, JsonSerializer.SerializeToElement(new { sessionId = Node })), Web) : Body("{}");
         var exit = send
             ? await SendCommands.RunAsync(["send", "--session-id", Node, "--text", "private-message"],
                 "unused", output, error, "fixture-token", Request)
