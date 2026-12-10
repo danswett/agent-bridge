@@ -188,8 +188,8 @@ public sealed class LiteDeliver(
         var composer = await ComposerAsync(session, pid, busyQueue, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
-            // Preserve legacy status-based wire codes: an idle target's screen refusal forbids HA fallback.
-            return Refused(session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
+            // A proven-empty busy screen is not a dirty composer; unknown/occupied idle targets still forbid HA fallback.
+            return Refused(composer is { Idle: false, Empty: true } || session is { Agent: AgentKind.Copilot, Status: SessionStatus.Working } ? LiteCodes.Busy : LiteCodes.ComposerNotEmpty,
                 composer.Idle == false ? LiteRefusalCause.State : composer.Empty == false ? LiteRefusalCause.Composer : LiteRefusalCause.Other);
         }
         // Check before handing off; RequireIdle also rechecks once the replier holds the typing slot.
@@ -228,7 +228,6 @@ public sealed class LiteDeliver(
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = busyQueue,
-            AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             StillCurrent = byNode || stillAllowed is not null || account is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) : null,
             KeysGoing = () =>
