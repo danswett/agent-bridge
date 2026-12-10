@@ -72,16 +72,22 @@ internal sealed partial class DeliveryLaneScheduler
 
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
     // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.
-    readonly Dictionary<string, (string Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
+    // Since is the ringer's park time, not this first read's: a late first look must not understate the stall.
+    readonly Dictionary<string, ((string Id, DateTimeOffset Since) Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
     QueueDeferral? RingParked(string session)
     {
         if (dispatching.Contains(session) || Mailbox?.ParkedRing(session) is not { } ring) { ringParked.Remove(session); return null; }
         if (ringParked.TryGetValue(session, out var known) && known.Ring == ring) { return known.Deferral; }
-        var now = time.GetUtcNow();
         // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
-        ringParked[session] = (ring, new("doorbell-parked", now, now, 0, false) { LaneError = "composer-unverified" });
+        ringParked[session] = (ring, new("doorbell-parked", ring.Since, ring.Since, 0, false) { LaneError = "composer-unverified" });
         return ringParked[session].Deferral;
     }
+
+    // #6191: with no mailbox open, dispatch still stops at a journaled pending ring before any readiness verdict, and nothing can
+    // settle it; diagnostics name it from its record time. Status only: pending work and wakes stay as they were. Under sync.
+    QueueDeferral? RingDeferral(string session) => RingParked(session) ??
+        (Mailbox is null && journal.Rings(session).FirstOrDefault(r => r.Pending) is { } pending
+            ? new("doorbell-parked", pending.At, pending.At, 0, false) { LaneError = "composer-unverified" } : null);
 
     // #5865: the doorbell's safe point, under the same fences as a typed handoff: typed items first, then only an idle,
     // positively empty composer of the same live target. Claims the session's dispatch slot for the ring.

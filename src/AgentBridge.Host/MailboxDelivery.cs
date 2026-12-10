@@ -35,7 +35,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // A ring whose keys are unconfirmed fences every typed handoff into that composer until it settles.
     internal bool Ringing(string session) => journal.Rings(session).Any(r => r.Pending);
-    internal string? ParkedRing(string session) => ringer.ParkedRing(session);
+    internal (string Id, DateTimeOffset Since)? ParkedRing(string session) => ringer.ParkedRing(session);
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session);
     // The pump's next look: the ringer's, or a retired ring's retry while its incarnation or transcript is still unknown.
     // One sample of the ringer's: a second could see a different (or no) wake and return the later of two looks (#6350 review).

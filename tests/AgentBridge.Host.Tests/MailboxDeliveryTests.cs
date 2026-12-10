@@ -422,6 +422,19 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     [Fact]
+    public async Task Filed_mail_keeps_its_mailbox_receipt_with_no_typed_deferral_however_long_it_waits()
+    {
+        var rig = Open();
+        var id = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
+        box = (false, true);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(5));
+        var status = rig.Lane.Query(id, S, new("peer"));
+        Assert.Equal((DeliveryOfferState.Queued, "Mailbox: queued.", false, null), (status.State, status.Reason, status.Overdue, status.Deferral));
+    }
+
+    [Fact]
     public void A_retry_of_filed_mail_is_answered_from_the_mailbox_after_the_proof_closes_and_a_changed_body_is_refused()
     {
         var rig = Open();
@@ -573,7 +586,10 @@ public sealed class MailboxDeliveryTests : IDisposable
         Offer(rig);
         composer.RefuseEnter = true;
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        var keyed = time.GetUtcNow();
+        time.Advance(TimeSpan.FromSeconds(5));
         Parked(rig);
+        Assert.Equal(keyed, rig.Lane.ReadDeferral(S)!.Since);
         Assert.True(rig.Lane.HasPending(S));
         Assert.Contains(S, rig.Lane.PendingTargets());
         (composer.RefuseEnter, composer.Holding) = (false, false);
@@ -675,6 +691,29 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(typed);
+    }
+
+    // Audit item 6: typed work behind a ringing doorbell never gets a readiness verdict, so once the ring parks its overdue status
+    // must name the park; before, it read "accepted" with no deferral for as long as the ring stayed parked.
+    [Fact]
+    public async Task Typed_work_overdue_behind_a_parked_doorbell_names_lane_parked_since_the_ring_parked()
+    {
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        doors.Close(target);
+        var id = Guid.NewGuid();
+        Offer(rig, id: id);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        // Its proof window closed at +10 s; nothing looks until +31 s, and the status still names when it parked.
+        var parkedAt = time.GetUtcNow().AddSeconds(10);
+        time.Advance(TimeSpan.FromSeconds(31));
+        var status = rig.Lane.Query(id, S, new("peer"));
+        Assert.True(status.Overdue);
+        Assert.Equal(new DeliveryDeferral("lane-parked", parkedAt), status.Deferral);
+        Parked(rig);
+        Assert.Equal(parkedAt, rig.Lane.ReadDeferral(S)!.Since);
+        Assert.Empty(typed);
     }
 
     // #5968 P1: a doorbell runs outside delivery admission, so a prepared stop must fence its keys and its own-prefix Enter.
