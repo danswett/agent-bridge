@@ -1070,15 +1070,17 @@ public sealed class HostManager
         for (var attempt = 0; ; attempt++)
         {
             var keep = false;
+            var connected = false;
             try
             {
                 if (attempt > 0) { channel = await reconnect(linked.Token); }
+                connected = true;
                 await channel.HelloAsync(linked.Token);
                 var status = await channel.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: linked.Token);
                 keep = true;
                 return (channel, status);
             }
-            catch (Exception e) when (e is IOException and not LocalRefusedException or TimeoutException)
+            catch (Exception e) when (connected && e is (IOException and not LocalRefusedException or TimeoutException))
             {
                 if (attempt >= 2) { throw new HostBusyException("the host's status remained unreadable after reconnecting; nothing was stopped", e); }
                 Log($"update status: {e.GetType().Name}; reconnecting for read {attempt + 2}/3");

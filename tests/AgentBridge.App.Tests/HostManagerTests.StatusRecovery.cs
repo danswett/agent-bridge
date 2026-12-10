@@ -157,4 +157,45 @@ public sealed partial class HostManagerTests
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.False(File.Exists(StopMarker));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_host_that_exits_during_status_recovery_can_still_be_stopped_on_purpose(bool update)
+    {
+        var answering = true;
+        var m = new HostManager(manager.Layout, tasks, processes, ct => answering
+            ? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct)
+            : throw new HostNotRunningException("the host exited"),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            PackageHosts = () => processes.Alive.ToArray(),
+            OtherProfiles = () => [],
+            Elevated = () => false,
+        };
+        processes.Alive.Add(4242);
+        processes.StartTimes[4242] = Make.T0;
+        var reads = 0;
+        host.OnAsync(HostOps.Status, async _ =>
+        {
+            if (++reads == (update ? 2 : 1))
+            {
+                answering = false;
+                processes.Alive.Remove(4242);
+                foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct()) { await channel.DisposeAsync(); }
+            }
+            return host.Status;
+        });
+        host.Start();
+        var applied = false;
+
+        if (update) { await m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false); }
+        else { await m.StopAsync(); }
+
+        Assert.Equal(update, applied);
+        Assert.True(File.Exists(StopMarker));
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+    }
 }

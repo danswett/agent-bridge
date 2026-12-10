@@ -78,4 +78,62 @@ public sealed partial class AutoUpdaterTests
         Assert.Empty(Departed());
         Assert.Empty(host.Sent(HostOps.Stop));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_late_status_closure_keeps_the_accepted_install_until_its_main_link_reconnects(bool peerRefuses)
+    {
+        var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connects = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Increment(ref connects) > 1)
+            {
+                await reconnect.Task.WaitAsync(ct);
+                if (peerRefuses) { throw new LocalRefusedException("peer refused"); }
+            }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+        await StartAsync();
+        var reads = 0;
+        host.OnAsync(HostOps.Status, async _ =>
+        {
+            if (++reads == 3)
+            {
+                foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct()) { await channel.DisposeAsync(); }
+                await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the closed main link");
+            }
+            return host.Status;
+        });
+
+        await PressAsync();
+        await TwoIdleTicksAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        await auto.TickAsync();
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        reconnect.TrySetResult();
+        await Wait.UntilAsync(() => peerRefuses ? connection.State == LinkState.Refused
+            : connection.State == LinkState.Connected && connection.Sessions.Complete, "the main link");
+        await TwoIdleTicksAsync();
+
+        Assert.Null(prefs.UpdateRetryAt);
+        if (peerRefuses)
+        {
+            Assert.False(updater.Applied);
+            Assert.NotNull(auto.State.Last);
+            Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+            Assert.Empty(host.Sent(HostOps.Stop));
+        }
+        else
+        {
+            Assert.True(updater.Applied);
+            Assert.Equal(Press, prefs.UpdateRequest);
+            Assert.Single(host.Sent(HostOps.Stop));
+        }
+    }
 }

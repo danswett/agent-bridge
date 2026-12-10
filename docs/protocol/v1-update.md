@@ -1063,6 +1063,8 @@ deadline; explicit host or peer-policy refusals are not retried. The accepted pr
 original expiry stay unchanged, and fresh read-only and process/start-time checks still gate
 the update. Probe holds, departure, Stop and apply are never replayed by this status retry.
 An exhausted read refuses the update through the existing rollback path, not a guessed stop.
+A recovered press waits for its main link to reconnect and be vetted again; an exited host
+still follows the existing no-host/process-fence path rather than looking like a busy host.
 
 ## Clients
 
