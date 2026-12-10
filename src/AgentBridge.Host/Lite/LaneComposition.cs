@@ -315,8 +315,20 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool Saved(Guid request)
     {
         try { _ = File.GetAttributes(Path.Combine(folder, "delivery-queue", request.ToString("N") + ".bin")); return true; }
-        catch (FileNotFoundException) { return false; }
-        catch (DirectoryNotFoundException) { return false; }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        // Delivery collects the payload, leaving only the journal's record (#6679 review): any mention of the UUID there
+        // means the lane took it, and a journal that cannot be read fails closed rather than risk a second send.
+        try
+        {
+            using var reader = new StreamReader(new FileStream(Path.Combine(folder, "delivery.jsonl"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+            var id = request.ToString("D");
+            for (var line = reader.ReadLine(); line is not null; line = reader.ReadLine())
+            { if (line.Contains(id, StringComparison.OrdinalIgnoreCase)) { return true; } }
+            return false;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
     }
 
     // Typed while the mailbox is unwired, failed to open, or lane delivery or the mailbox setting is off (6191's behavior, unchanged),

@@ -21,6 +21,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData(true, "draft")]
     [InlineData(true, "off")]
     [InlineData(true, "off-at-restart")]
+    [InlineData(false, "delivered-off")]
     public async Task An_owner_reply_to_an_unreadable_working_box_is_durable_and_types_once_only_when_safe(bool restart, string revoke)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -42,7 +43,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "owner queued words", IntentSource = () => ReplyIntent.Steer };
         var folder = Path.Combine(fixture.Root, "profile");
         var settings = new AgentMessagingSettings { LaneDelivery = true };
-        OwnerReplyQueue? owner = null;
+        OwnerReplyQueue? owner = null; ReplyService? typist = null;
         LaneComposition Open()
         {
             var gate = new DeliveryGate();
@@ -52,6 +53,7 @@ public sealed partial class DeliveryLaneSchedulerTests
             var lane = new LaneComposition(() => settings, () => true, gate, replier,
                 LaneScreens.Create(source, console, fixture.Time), folder, _ => { }, fixture.Time,
                 recovery: _ => (() => false, () => true));
+            typist = replier;
             owner = new(lane, source, replier, console, () => account, _ => authorized, () => null, _ => null);
             return lane;
         }
@@ -109,8 +111,17 @@ public sealed partial class DeliveryLaneSchedulerTests
                 Assert.Equal(AnswerOutcome.Delivered, again?.Outcome);
                 Assert.Equal(1, console.Submits);
             }
+            if (revoke == "delivered-off")
+            {
+                // Delivery collects the payload; a restart with the lane off must still never retype the same UUID.
+                settings = settings with { LaneDelivery = false };
+                lane.Dispose(); lane = Open(); console.Text = "";
+                var retried = await owner!.OfferAsync(request, proof, () => true) ?? await typist!.ReplyAsync(request);
+                Assert.Equal(AnswerOutcome.Unconfirmed, retried.Outcome);
+                Assert.Equal(1, console.Submits);
+            }
         }
-        finally { if (restart) { lane.Dispose(); } }
+        finally { if (lane != first) { lane.Dispose(); } }
     }
 
     [Theory]

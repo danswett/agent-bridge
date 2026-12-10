@@ -20,7 +20,9 @@ Revocation, expiry, an account/process change, the kill switch, launch holds and
 checks still prevent keys. Queued owner text never migrates to a mailbox/doorbell.
 Positive drafts keep their existing refusal; attachments and signed clear-and-send keep
 their existing direct path. With the lane unavailable, new replies keep the guarded
-direct path, without claiming queue acceptance; a saved UUID never falls through.
+direct path, without claiming queue acceptance; a saved UUID never falls through, including
+one already delivered whose payload was collected (its journal record answers `unconfirmed`;
+an unreadable journal fails closed).
 App/PWA queued wording and bounded redacted screen samples are the separate second slice.
 Older clients conservatively render the new outcome as unconfirmed.
 
