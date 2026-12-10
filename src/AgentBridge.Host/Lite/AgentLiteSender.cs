@@ -206,7 +206,12 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
         {
             var c = LiteChannel.Of(ch);
             if ((c.Account != account ? LiteReceiver.NotSameAccount : c.Untrusted) is { } why) { throw new LitePeerNotTrustedException($"not a present host of this account ({why})"); }
-            var response = await ch.RequestAsync(op, request, TimeSpan.FromSeconds(30), ct);
+            var until = op == FleetRemoteLaunch.Op && request.TryGetProperty("launch", out var launch)
+                && launch.TryGetProperty("watchUntil", out var watch) && watch.TryGetDateTimeOffset(out var deadline)
+                ? deadline + AgentBridge.Protocol.LaunchWatch.ReplyMargin : (DateTimeOffset?)null;
+            var responseTask = ch.RequestAsync(op, request, until is null ? TimeSpan.FromSeconds(30) : Timeout.InfiniteTimeSpan, ct);
+            var response = until is { } at
+                ? await AgentBridge.Protocol.LaunchWatch.UntilAsync(responseTask, at, TimeProvider.System, ct) : await responseTask;
             // The channel wraps a served reply as { ok, result }; the sender reads the bare result. Anything else is a lost answer.
             if (!response.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True || !response.TryGetProperty("result", out var result))
             { throw new IOException("the peer did not answer the launch"); }

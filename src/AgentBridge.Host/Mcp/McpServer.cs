@@ -16,7 +16,8 @@ public interface IMcpConnection : IMcpCalls
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
 // speaks it. It lists only the tools the connection's effective capabilities name, and the acting ones only for an accepted agent principal; it sends the
 // host only the agent ops of those tools, and the host decides everything else (it classes this process by ancestry as the agent).
-public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
+// ingest: the profile folder of read_inbox's ingest log (#6400); empty when there is none, so read_inbox is unavailable; null only in tests.
+public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
 
@@ -29,10 +30,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     [
         ("list_agent_sessions", "sessions.read", true, "List all authorized agent sessions on this machine, following every page with no session-count cutoff: status, title, repository and branch (no working folder). include \"content\" adds cwd, latest response and question. discoveryHeld preserves the host's discovery hold: absence is not proof a held agent's session is gone. A failed or inconsistent page is a tool error, never a successful partial list.",
             """{"type":"object","properties":{"include":{"type":"string","enum":["content"],"description":"Add each session's latest response and question. Default: status only."}}}"""),
-        ("read_agent_session", "sessions.read", true, "Read a session's latest answer. Pass the since from reply_to_agent_session to never get a stale answer.",
-            """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" reply_to_agent_session returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
-        ("reply_to_agent_session", "sessions.reply", false, "Send a message to another agent session on this machine.",
-            """{"type":"object","required":["session_id","text"],"properties":{"session_id":{"type":"string","description":"Session id."},"text":{"type":"string","description":"The whole message, up to 16 KiB. It arrives as one line."}}}"""),
+        ("read_agent_session", "sessions.read", true, "Read a session's latest answer. Pass the since an earlier read returned to wait for a newer turn rather than get a stale answer.",
+            """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send.",
             """{"type":"object","required":["session_id","text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false}}}"""),
         ("launch_agent_session", "sessions.launch", false, "Start (or resume) an agent session on this machine.",
@@ -58,8 +57,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     ];
 
     readonly McpTools.LaunchLedger ledger = new();
-    // The page of the result being written, committed only once that write has flushed (read = ack).
-    (IMcpConnection Conn, string Session, string Page)? commit;
+    // The page of the result being written, committed only once that write has flushed (read = ack), and the frames it emits.
+    (IMcpConnection Conn, string Session, string Page, InboxIngestLog? Log, string[] Keys)? commit;
 
     // The `agent-bridge-host mcp` command: the server on stdio, finding its host lazily and again after the host goes. Nothing but
     // protocol lines goes to stdout.
@@ -74,7 +73,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             try { current = await McpHost.OpenAsync(where, McpHost.TokenFrom(env), ct: ct); } catch (McpToolException) { current = null; }
             return current;
         }
-        await new McpServer(Ensure).RunAsync(input, output, ct);
+        await new McpServer(Ensure, McpEndpoint.ProfileFolder(env) ?? "").RunAsync(input, output, ct);
         if (current is not null) { await current.DisposeAsync(); }
         return 0;
     }
@@ -92,8 +91,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             if (string.IsNullOrWhiteSpace(line)) { continue; }
             commit = null;
             var reply = await HandleAsync(line, ct);
+            using var log = commit?.Log; // released however this line ends, a failed write included (the session's log stays readable)
             if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); await writer.FlushAsync(ct); }
-            if (commit is { } c) { commit = null; await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct); }
+            if (commit is { } c)
+            {
+                commit = null;
+                // A crash before the mark replays these frames flagged with the same ids; an unrecorded showing is not committed.
+                try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
+            }
         }
     }
 
@@ -141,6 +147,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
 
     static JsonObject Failure(string text) => new() { ["isError"] = true, ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }) };
 
+    static McpToolException Unrecorded() => new("read_inbox could not record the page before showing it; it was not shown or committed.", McpFailure.Unavailable);
+
+    // An empty folder: the profile names none, so there is no ingest log and nothing may be shown.
+    static InboxIngestLog OpenLog(string folder, string session)
+    {
+        try { return folder.Length == 0 ? throw new IOException("no profile folder") : new InboxIngestLog(folder, session); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
+    }
+
     async Task<JsonObject> CallAsync(JsonObject? parameters, CancellationToken ct)
     {
         try
@@ -155,15 +170,27 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             if (name == "read_inbox")
             {
                 var session = McpInbox.SessionOf(conn.Principal)!;
-                var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
-                if (page is not null) { commit = (conn, session, page); }
-                return result;
+                // Held from before the page is requested until its commit, so reads of one session fetch, show and commit in turn.
+                var log = ingest is null || a["page"] is JsonValue ? null : OpenLog(ingest, session);
+                try
+                {
+                    var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
+                    if (page is null) { return result; }
+                    string[] keys = [];
+                    if (log is not null && result["content"]![0]!["text"] is JsonValue shown)
+                    {
+                        try { (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
+                    }
+                    (commit, log) = ((conn, session, page, log, keys), null);
+                    return result;
+                }
+                finally { log?.Dispose(); }
             }
             JsonObject value = name switch
             {
                 "list_agent_sessions" => await McpTools.ListSessionsAsync(conn, (string?)a["include"] == "content", ct),
                 "read_agent_session" => await McpTools.ReadSessionAsync(conn, (string)a["session_id"]!, (string?)a["since"], Math.Min(600, a["wait_seconds"] is JsonValue w && w.TryGetValue<double>(out var d) ? d : 0), ct: ct),
-                "reply_to_agent_session" => await McpTools.ReplyAsync(conn, (string)a["session_id"]!, (string)a["text"]!, ct),
                 "send_to_agent_session" => await McpTools.SendAsync(conn, (string?)a["machine"], (string)a["session_id"]!, (string)a["text"]!, ct,
                     (string?)a["priority"] ?? "normal", (string?)a["reason"], (bool?)a["expects_reply"] ?? false),
                 "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct),
@@ -214,7 +241,6 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
                 Str("session_id"); Str("since", optional: true);
                 if (a.ContainsKey("wait_seconds") && !(a["wait_seconds"] is JsonValue w && w.TryGetValue<double>(out var d) && double.IsFinite(d))) { throw new McpToolException("wait_seconds must be a number."); }
                 break;
-            case "reply_to_agent_session": Str("session_id"); Str("text", MaxText); break;
             case "send_to_agent_session":
                 Str("machine", optional: true); Str("session_id");
                 // The shared validator caps reason at 256 characters; allow their worst-case UTF-8 size so MCP accepts what the CLI does.

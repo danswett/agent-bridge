@@ -22,7 +22,7 @@ public sealed class FleetLaunchCommandsTests
         new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", registered, new(1, 2, 1), new(3, 10, 6));
     static MemoryStream PromptStream(string prompt, bool bom = false) =>
         new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
-    static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
+    internal static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
         Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
         Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null)
     {
@@ -71,6 +71,39 @@ public sealed class FleetLaunchCommandsTests
         if (state is "launched" or "waiting-on-person")
         { Assert.Equal(Session.ToString("D"), result.Json.GetProperty("sessionId").GetString()); }
         if (code is not null) { Assert.Equal(code, result.Json.GetProperty("reason").GetString()); }
+    }
+
+    [Theory]
+    [InlineData("ask", false, 0)]
+    [InlineData("ask", true, 0)]
+    [InlineData(null, true, 7)]
+    [InlineData("invalid", true, 7)]
+    [InlineData("allowAll", true, 7)]
+    [InlineData("ask", true, 0, null, true)]
+    [InlineData(null, true, 5, "recorded", true)]
+    [InlineData(null, true, 7, "scope", true)]
+    public async Task Phase1_wait_checks_permissions_and_preserves_placement_and_recorded_refusals(
+        string? permissions, bool wait, int expected, string? refusal = null, bool auto = false)
+    {
+        var target = auto ? new string('a', 32) : null;
+        string[] flags = [.. Flags, "--permissions", "ask", .. wait ? new[] { "--wait" } : [], .. auto ? new[] { "--target", "auto" } : []];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var operations = new List<string>();
+        var result = await Run(flags, (op, data) =>
+        {
+            operations.Add(op);
+            if (op == FleetLaunchCommands.WatchOp) { Assert.Equal(target, Assert.IsType<FleetLaunchInput>(data).Target); }
+            var pending = op == LaunchProtocol.Launch && wait;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(pending ? LaunchOutcome.Unconfirmed : refusal is null ? LaunchOutcome.Started : LaunchOutcome.Refused) { Session = pending || refusal is not null ? null : Session.ToString("D") },
+                pending ? null : permissions, !pending && refusal is null, null, null, pending || refusal == "recorded" ? null : refusal)
+                { Target = target, PlacementReason = auto && op == LaunchProtocol.Launch ? "Recommendation only." : null };
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal((expected, expected == 0 ? "started" : refusal == "recorded" ? "refused" : "pending", expected == 0, expected == 7),
+            (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean(), result.Json.GetProperty("uncertain").GetBoolean()));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch }.Concat(wait ? [FleetLaunchCommands.WatchOp] : []), operations);
+        if (auto) { Assert.Equal((target, "Recommendation only."), (result.Json.GetProperty("target").GetString(), result.Json.GetProperty("placementReason").GetString())); }
     }
 
     [Theory]
@@ -546,6 +579,24 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(Session.ToString("N")[..16], result.Json.GetProperty("session").GetString());
         Assert.Equal(registered ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
         Assert.Equal(zeroUsage ? 3 : 2, result.Json.GetProperty("remaining").GetProperty("hour").GetInt32());
+    }
+
+    // #6382 Phase 1: a restrictions-off launch has no grant, so its registered receipt has generation 0 and no caps or usage.
+    // The CLI confirms that shape only for the empty grant; a real grant's receipt missing the same proof stays unconfirmed.
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 7)]
+    public async Task A_registered_receipt_without_grant_counters_confirms_only_for_the_empty_grant(bool ungranted, int exit)
+    {
+        var grant = ungranted ? Guid.Empty : Grant;
+        var receipt = Receipt(true) with { Grant = grant, Generation = 0, Caps = null, Usage = null };
+        var result = await Run([.. Flags.Select(f => f == Grant.ToString() ? grant.ToString() : f)], (op, _) => Task.FromResult(
+            JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(ungranted ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal(ungranted, result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(grant.ToString(), result.Json.GetProperty("grant").GetString());
+        Assert.False(result.Json.TryGetProperty("remaining", out _));
     }
 
     [Theory]

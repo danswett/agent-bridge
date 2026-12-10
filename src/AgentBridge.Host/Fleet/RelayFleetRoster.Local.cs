@@ -83,9 +83,9 @@ public sealed partial class RelayFleetRoster
                 publicationError = null;
                 Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines, published?.Index), seen, Volatile.Read(ref invalidationEpoch)));
             }
-            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException)
+            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException or ArgumentException)
             {
-                publicationError = new(connection, registry, e.Message);
+                publicationError = new(connection, registry, e is ArgumentException ? "invalid registry publication" : e.Message);
                 InvalidatePublication();
             }
         }
@@ -105,8 +105,8 @@ public sealed partial class RelayFleetRoster
     // #6440: the last parse of each registry row, reused while its frame bytes and presence fields are unchanged,
     // so a single-row update parses only that row. Within a changed row, a session whose bytes match the same
     // index of the last parse keeps its FleetSession (ReadSession is pure). Rows are held from the registry
-    // cache's own merged rows, which are never disposed. Membership is checked before the memo, so a roster
-    // change needs no reset. Guarded by the cache lock.
+    // cache's own merged rows, which are never disposed; retained session fields own session-sized documents.
+    // Membership is checked before the memo, so a roster change needs no reset. Guarded by the cache lock.
     sealed record Reduced(JsonElement Source, string? Name, bool Live, DateTimeOffset? LastSeen, FleetMachine Machine, JsonElement[] Rows);
     Dictionary<string, Reduced> reduced = new(StringComparer.Ordinal);
 
@@ -115,8 +115,10 @@ public sealed partial class RelayFleetRoster
         var rec = input.Record;
         var rows = rec is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("sessions", out var list)
             && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().ToArray() : [];
+        // Clone() on the registry's non-disposable elements would retain the entire historical machine frame.
         var machine = ReadMachine(input.Id, input.Header(), rec, null, healthRoster,
-            prior is null ? null : (i, s) => i < prior.Rows.Length && SameBytes(prior.Rows[i], s) ? prior.Machine.Sessions[i] : null);
+            (i, s) => prior is not null && i < prior.Rows.Length && SameBytes(prior.Rows[i], s)
+                ? prior.Machine.Sessions[i] : ReadSession(JsonSerializer.SerializeToElement(s)));
         // An unchanged list keeps its instance, so its cached session index is reused too.
         if (prior is not null && machine.Sessions.Count == prior.Machine.Sessions.Count
             && machine.Sessions.Zip(prior.Machine.Sessions).All(p => ReferenceEquals(p.First, p.Second)))
@@ -209,8 +211,11 @@ public sealed partial class RelayFleetRoster
                 || !ReferenceEquals(view.Connection, current) || stream is null || stream.Generation != view.Registry.Generation)
             {
                 var error = Volatile.Read(ref publicationError) is { } p && ReferenceEquals(p.Connection, current) && ReferenceEquals(p.Registry, stream) ? p.Message : null;
+                var reason = error ?? current.RegistryStreamError ?? "not-ready";
+                if (reason == "unsupported")
+                { reason += ": relay does not advertise registryStreamV1; deploy a compatible relay before activating host fleet reads"; }
                 Refuse(error is null ? RosterReadMiss.Unavailable : RosterReadMiss.InvalidRecord,
-                    "refused: local fleet registry unavailable: " + (error ?? current.RegistryStreamError ?? "not-ready"));
+                    "refused: local fleet registry unavailable: " + reason);
             }
             if (RegistryReads.FreshRequested && (!ReferenceEquals(stream, view.Registry) || !ReferenceEquals(current.Snapshot, view.Presence)))
             { Refuse(RosterReadMiss.PublicationPending, "refused: local fleet registry update is still being published"); }

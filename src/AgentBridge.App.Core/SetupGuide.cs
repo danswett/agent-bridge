@@ -32,7 +32,7 @@ public static class SetupGuide
         selection ??= new([.. agents.Where(a => a.IsInstalled).Select(a => a.Id)]);
         var chosen = agents.Where(a => selection.Agents.Contains(a.Id, StringComparer.Ordinal)).ToList();
         var installed = chosen.Where(a => a.IsInstalled).ToList();
-        var toSetUp = installed.Where(a => a.ShowSetUp || a.Offered).ToList();
+        var toSetUp = installed.Where(a => a.NeedsHookSetup && (a.ShowSetUp || a.Offered)).ToList();
         var allInstalled = selection.Agents.Count > 0 && selection.Agents.All(id => installed.Any(a => a.Id == id));
         var connected = allInstalled && installed.All(a => a.Setup == HookSetup.Completed || a.HooksWorking);
         var readiness = SetupReadinessReducer.Reduce(selection, hostRunning, agents, verifications ?? [], now ?? DateTimeOffset.UtcNow, unavailable);

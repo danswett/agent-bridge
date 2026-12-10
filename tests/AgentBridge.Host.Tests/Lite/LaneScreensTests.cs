@@ -168,6 +168,17 @@ public sealed class LaneScreensTests
     }
 
     [Fact]
+    public void An_unknown_footer_names_the_row_that_kept_the_box_from_reading_as_copilots_own()
+    {
+        Assert.Equal("idle", LaneScreens.CopilotFooter(Box));
+        Assert.Equal("unknown anchor=notFooter", LaneScreens.CopilotFooter([.. Box[..^1], " \u25B8 src/notes.md"]));
+        Assert.Equal("unknown anchor=blankFooter", LaneScreens.CopilotFooter([.. Box[..^1], " "]));
+        Assert.Equal("unknown anchor=noFooterRow", LaneScreens.CopilotFooter(Box[..^1]));
+        Assert.Equal("unknown anchor=rowsBelow", LaneScreens.CopilotFooter([.. Box, " a notice"]));
+        Assert.Equal("unknown", LaneScreens.CopilotFooter(["nothing here"]));
+    }
+
+    [Fact]
     public void Deferral_logs_are_closed_readings_and_keep_the_minute_budget_across_recovery_and_reason_changes()
     {
         var lines = new List<string>();
