@@ -900,6 +900,17 @@ described above, without prompt text or paths. The caller must refuse the action
 The date and record timestamp use one UTC clock read. Send retention cannot delete launch
 evidence; launch pruning and launch-handler wiring remain in later #1401 slices.
 
+Priority run journals share a 4 MiB payload budget, 8 KiB recovery headroom and 128 run
+directories. Active leases, unknown files, malformed or uncertain history and unresolved
+delivery dependencies prevent retirement. Settled runs use an authenticated retirement
+marker before deletion so interruption can resume without trusting partially deleted history.
+Authenticated mailbox read/drop outcomes settle matching priority dependencies too;
+acceptance alone, damaged history and mismatched sender/target evidence do not.
+If protected evidence fills either cap, new lane delivery is refused for that host
+run; it does not fall back to unaudited messaging or delete uncertain evidence.
+Opening the shared run lock retries only sharing/lock contention for up to 30 seconds.
+Writes and flushes are never retried; exhausted contention still fails closed.
+
 `agent.send` now writes one outbound `agent.send` attempt after caller and input validation,
 before invoking the sender (#1985, #1401 A1). Its principal and chain come from the credential,
 not the request. The outcome is `attempted`, never proof of delivery, and `request` is a local
