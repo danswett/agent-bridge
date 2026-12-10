@@ -41,8 +41,15 @@ internal sealed class SessionEvidenceGatherer
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(interval, budget);
         using var timer = new PeriodicTimer(interval, clock);
-        while (await timer.WaitForNextTickAsync(cancel))
-            await TickAsync(cancel);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancel))
+                await TickAsync(cancel);
+        }
+        finally
+        {
+            InvalidateCurrent();
+        }
     }
 
     public async Task<SessionEvidenceSnapshot> TickAsync(CancellationToken cancel)
@@ -50,8 +57,10 @@ internal sealed class SessionEvidenceGatherer
         if (Interlocked.Exchange(ref ticking, 1) != 0)
             throw new InvalidOperationException("An evidence tick is already running.");
         CancellationTokenSource? timing = null;
+        var published = false;
         try
         {
+            cancel.ThrowIfCancellationRequested();
             // The caller link only ends the deadline timer; no read callback runs on the caller's thread.
             timing = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             var previous = Current;
@@ -67,16 +76,33 @@ internal sealed class SessionEvidenceGatherer
             var snapshot = new SessionEvidenceSnapshot(previous.Tick + 1, clock.GetUtcNow(),
                 states.ToImmutable(), pending.Count);
             Volatile.Write(ref current, snapshot);
+            published = true;
             return snapshot;
         }
         finally
         {
+            if (!published) InvalidateCurrent();
             Volatile.Write(ref ticking, 0);
             if (timing is not null)
             {
                 timing.Cancel();
                 timing.Dispose();
             }
+        }
+    }
+
+    void InvalidateCurrent()
+    {
+        while (true)
+        {
+            var snapshot = Current;
+            var unknown = snapshot with
+            {
+                Sessions = snapshot.Sessions.ToImmutableDictionary(pair => pair.Key,
+                    pair => pair.Value with { Evidence = SessionHealthEvidence.Unknown })
+            };
+            if (ReferenceEquals(Interlocked.CompareExchange(ref current, unknown, snapshot), snapshot))
+                return;
         }
     }
 

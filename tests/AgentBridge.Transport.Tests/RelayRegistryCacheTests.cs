@@ -23,6 +23,16 @@ public sealed class RelayRegistryCacheTests
     }
 
     [Fact]
+    public void Recovery_staleness_survives_baseline_metadata_and_clears_on_host_confirmation()
+    {
+        var cache = new RelayRegistryCache();
+        Assert.True(cache.CompleteBaseline(cache.BeginBaseline(), [Envelope("""{"machine":"M","part":1,"of":1,"online":true,"stale":true,"record":{"sessions":[]}}"""), End()]));
+        Assert.True(cache.Snapshot!.Frames.Single(f => f.GetProperty("machine").GetString() == "M").GetProperty("stale").GetBoolean());
+        cache.ApplyChanged(Delta());
+        Assert.False(cache.Snapshot!.Frames.Single(f => f.GetProperty("machine").GetString() == "M").TryGetProperty("stale", out _));
+    }
+
+    [Fact]
     public void Baseline_merges_metadata_and_publishes_only_complete_unique_machines()
     {
         var cache = Current();
