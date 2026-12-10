@@ -163,14 +163,20 @@ senders query the existing ID/outcome, not resend with new IDs.
 
 Re-back `RelayMessageQueue` (#5062) with the partitioned log, preserving its
 conditional acceptance, per-session heads, request-binding dedupe and sender-scoped
-lookup. The existing account-wide ETag-CAS v2 document has a 192 KiB ceiling;
-its `RelayMessageBounds`, `messageTtl`, `receiptRetention` and v1 `migration-required`
+lookup. The existing account-wide ETag-CAS document supports v2 and evidence-fenced
+v3 under a 192 KiB ceiling. Migration preserves `RelayMessageEvidence` unchanged,
+including its authenticated account/sender-device binding; refuse mismatched
+evidence and v2-with-evidence before rewriting custody. Keep the v3 anti-downgrade
+fence through cutover AND rollback so an older writer cannot strip that proof.
+Its `RelayMessageBounds`, `messageTtl`, `receiptRetention` and v1 `migration-required`
 refusal stay binding until an explicit, versioned storage migration replaces them.
 Cross-partition account quotas need shared conditional reservations, not per-relay
 counters; reserve before append, release only after a proven abort/retirement.
 The migration marker permits one custody authority, never old-document plus new-log
-dual admission. This is a new scalable backing, not evidence that the inert queue
-or `agentStoreForwardV1` is wired or advertised today.
+dual admission. `RelayApp`/`RelayHub` already wire `message-put` admission:
+`Relay:Messages:Enabled` defaults off, but enabled ingress durably accepts today.
+End-to-end delivery/recovery remains unwired and `agentStoreForwardV1` unadvertised;
+this new scalable backing activates neither.
 
 Persist unchanged `DurableMessageCapsule` bytes, not captured Noise frames:
 reconnected channel keys/counters differ. Reuse its P-256/HKDF/AES-GCM and versioned
@@ -182,9 +188,10 @@ incarnation, current approvals/kill-switch checks and immutable content binding.
 Owner messages keep their existing owner-authenticated route/class; this does not
 reclassify an agent as owner. Extend existing wire vectors for replay/rotation/limits,
 not a second sealing format; absent/changed keys refuse without resealing.
-Keep #6399's protected sender custody and current 24-hour pruning semantics:
-local pruning is not proof of non-delivery or a new-ID retry. Later sender receipt/
-resend integration keeps the original ID and exposes unknown/expired-retention.
+Keep #6399's protected sender custody: a later admission prunes inactive items
+older than 24 hours, retaining in-flight requests. Local pruning is not proof of
+non-delivery or a new-ID retry. Later sender receipt/resend integration keeps the
+original ID and exposes unknown/expired-retention.
 
 Append a capsule to the destination machine's message stream. First offers to
 each target session follow committed offset order; concurrent senders have no prior
@@ -296,11 +303,14 @@ new owner approval dependency or a reason to choose the weaker volatile design.
    publication and the current single serving replica unchanged.
 2. Record backend feasibility/capacity; implement the durable adapter, signed-end
    publisher dependency, protocol negotiation, projection, routing and purge paths.
-   Shadow writes compare committed reductions, but the volatile path remains
-   authoritative and makes no new durability promise.
-3. Before cutover, drain in-flight writes for each partition, checkpoint its
-   accepted legacy snapshot as a baseline, then atomically record the cutover
-   offset/generation and switch acknowledgement authority to durable append.
+   Shadow writes compare committed reductions; the existing roster and durable
+   message-custody paths remain authoritative, with no new durability promise.
+3. Before cutover, fence new `message-put` admissions and drain every enabled
+   `Relay:Messages:Enabled` writer and in-flight ETag-CAS update before copying
+   v2/v3 custody, preserving evidence and its anti-downgrade fence. Drain registry
+   writes for each partition, checkpoint its accepted legacy snapshot as a baseline,
+   then atomically record the cutover offset/generation and switch acknowledgement
+   authority to durable append.
    Legacy omissions remain incomplete; an offline row already lost before
    cutover cannot be reconstructed or claimed recovered. Late legacy writes are
    fenced, not dual-acknowledged. Resume from the committed marker after a crash.
@@ -308,6 +318,8 @@ new owner approval dependency or a reason to choose the weaker volatile design.
    startup must read it before serving and fail closed on unknown/incompatible state.
 4. With one serving replica, verify committed recovery while fake hosts remain
    disconnected, dedupe and replay vectors, byte budgets and visible failure.
+   Include enabled-ingress custody accepted before cutover, concurrent/retried
+   puts, stale-writer refusal and evidence-preserving compatible rollback.
    Route only negotiated peers to durable-message recovery; legacy peers retain
    their existing route and explicitly weaker guarantee, not a silent fallback.
 5. Only after shared ordering, directory fencing, replay-capable host/readers and
@@ -346,7 +358,7 @@ no network, real host or console keys.
 | 7 | Host/shared C# roster reader, then JS reader in a separate PR | 220-380 each | 6; same replay/freshness/offline/empty vectors, no new action authority |
 | 8 | Store-fenced writer/socket routing and cross-replica forwarding seam | 260-390 | 3,6; two fake relays, bounded holder forwarding/takeover, reconnect fence, lost wakeup; replicas still one |
 | 9 | Existing capsule/Eligibility, key-store/composer and replay-wire integration vectors | 240-380 | 1; claim-signing v2, grant-free authority, unchanged ciphertext/ID, rotation/byte refusal; no raw Noise replay |
-| 10a | Queue v2-to-log custody migration and conditional account quota reservations | 260-390 | 3-4,9; one authority, retained bounds/receipts/tombstones, no mixed storage or over-admission |
+| 10a | Queue v2/v3-to-log custody migration and conditional account quota reservations | 260-390 | 3-4,9; enabled-ingress custody and in-flight puts, one authority, unchanged account/sender-bound evidence, v2-with-evidence refusal, v3 downgrade fence through cutover/rollback, retained bounds/receipts/tombstones, no mixed storage or over-admission |
 | 10b | Per-session relay offer/outcome cursors and sender custody/receipt integration | 260-390 | 8,10a; one parked session cannot block another, TTL/late-ack ambiguity, original ID after sender pruning |
 | 11 | Host mailbox replay admission/dedupe and outcome propagation | 260-390 | 9,10b, #6335 guard; duplicate/conflict, host-vs-relay TTL/class/incarnation, parked handoff never retyped |
 | 12 | Recipient ingest/replay propagation, CLI then MCP in separate PRs | 220-380 each | 11, #6426 semantics; ingested/emitted/commit crash windows, same ID plus replay flag, retained delivery floor |
