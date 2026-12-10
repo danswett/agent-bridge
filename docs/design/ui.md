@@ -2260,6 +2260,11 @@ machine, online ones first, then the account's offline machines (#213):
   the press. The restart
   reads "Restarting to update…", never "Updating…" (#950); the result reads "Updated to *v*" or
   "Not updated: *reason*", the reason fixed by its code, never the machine's text (#826).
+- **Update all machines** (#6365): when two or more machines could take Update now, their
+  rows lose it and one primary **Update all machines** sits under the rows, above Check all.
+  It goes to each machine in turn, past the update window, with the same confirmation for a
+  busy one; a machine waiting reads "Waiting its turn in Update all machines", and a summary
+  line under the button counts updated, under way, not updated, not sent and no answer.
 - **The machine's own window while it updates** (#1167; [app-windows.md](../app-windows.md)):
   not a row on another device, so "Updating" is right here. With the window open as the install
   begins, its content becomes one centred state, with no buttons: an indeterminate progress ring,
