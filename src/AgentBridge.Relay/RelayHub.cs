@@ -552,11 +552,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         {
             watermark = Stream(account).Capture((generation, revision) =>
             {
+                var withheld = new HashSet<string>();
                 foreach (var (machine, json, lastSeen, fresh) in registry.Read(account))
                 {
                     var host = devices.TryGetValue(machine, out var d) && d.Kind == "host" ? d : null;
                     // Legacy readers ignore stale: never give them an unconfirmed record to promote through presence.
                     var stale = registry.IsStale(account, machine);
+                    if (stale && !conn.RegistryStaleAware && !withheld.Add(machine)) { continue; }
                     var online = fresh && (stale ? conn.RegistryStaleAware : host is not null);
                     parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
                     if (stale && online) { parts[^1]["stale"] = true; }
@@ -608,9 +610,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     }
 
     // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
-    // offered the stream while any held record could need a frame past what it takes, or while any
-    // machine holds a multi-page set.
-    bool RegistryFitsReader(Connection conn) => registry.Read(conn.Account.Id) is var held && held.DistinctBy(r => r.Machine).Count() == held.Count
+    // offered the stream while any visible record could need a frame past what it takes, or while any
+    // visible machine holds a multi-page set. Withheld recovery rows are small offline/null projections.
+    bool RegistryFitsReader(Connection conn) => registry.Read(conn.Account.Id)
+        .Where(r => conn.RegistryStaleAware || !registry.IsStale(conn.Account.Id, r.Machine)).ToList() is var held && held.DistinctBy(r => r.Machine).Count() == held.Count
         && (conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
             || held.All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve));
 

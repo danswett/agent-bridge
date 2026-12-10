@@ -1,10 +1,13 @@
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
@@ -24,26 +27,102 @@ public sealed class RegistryRecoveryCompatibilityTests
     public void Recovered_records_need_an_unambiguous_stale_capability(string hello, bool capable) =>
         Assert.Equal(capable, RosterFields.ReaderHandlesStale(JsonSerializer.Deserialize<JsonElement>(hello)));
 
-    static JsonElement Record(string machine, long seq) => JsonSerializer.SerializeToElement(new
+    static readonly DateTimeOffset At = new(2026, 12, 9, 20, 0, 0, TimeSpan.FromHours(-8));
+    static JsonElement Record(string machine, long seq, int page = 0, int pages = 1, int count = 1) => JsonSerializer.SerializeToElement(new
     {
-        v = 1, machine, epoch = "0123456789abcdef", seq, at = DateTimeOffset.UtcNow, truncated = false,
-        sessions = new[] { new { id = "aaaaaaaaaaaaaaaa", node = "agent_bridge_aaaaaaaaaaaaaaaa", state = "idle", since = DateTimeOffset.UtcNow } },
+        v = 1, machine, epoch = "0123456789abcdef", seq, at = At, truncated = false, page, pages,
+        sessions = Enumerable.Range(0, count).Select(i => new { id = i.ToString("x16"), node = "agent_bridge_aaaaaaaaaaaaaaaa", state = "idle", since = At }).ToArray(),
     });
+
+    static WebApplication App(MemoryRosterStore store, FakeTimeProvider time) => RelayApp.Build([], o =>
+    { o.TokenKey = Convert.ToBase64String(new byte[32]); o.Roster.RegistryStore = store; o.Roster.Time = time; o.Roster.FlushEvery = TimeSpan.FromDays(1); }, b => b.Logging.ClearProviders());
+    static RegistrySnapshot Writer(WebApplication app) => app.Services.GetServices<IHostedService>().OfType<RegistrySnapshot>().Single();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovery_never_exposes_an_incomplete_or_conflicting_page_set(bool conflicting)
+    {
+        var registry = new SessionRegistry(new FakeTimeProvider(At));
+        var rows = new List<(string, string, string)> { ("7", "m", Record("m", 1, 0, 2).GetRawText()) };
+        if (conflicting) { rows.Add(("7", "m", Record("m", 2, 1, 2).GetRawText())); }
+        Assert.Equal(0, registry.Rehydrate(rows));
+        Assert.Empty(registry.Read("7"));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Checkpoint_restarts_preserve_unconfirmed_pages_and_receipt_deadlines_and_never_flush_during_drain(int pages)
+    {
+        var store = new MemoryRosterStore();
+        var time = new FakeTimeProvider(At);
+        await using var first = App(store, time);
+        var registry = first.Services.GetRequiredService<RelayHub>().Registry;
+        var writer = Writer(first);
+        await writer.StartAsync(default);
+        foreach (var machine in new[] { "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb" })
+            for (var page = 0; page < pages; page++) { Assert.Null(registry.Put("7", machine, Record(machine, 50, page, pages))); }
+        await writer.FlushAsync(default);
+        Assert.Equal(1, store.Writes);
+        await writer.StopAsync(default);
+        time.Advance(TimeSpan.FromSeconds(20));
+        await using var second = App(store, time);
+        writer = Writer(second);
+        await writer.StartAsync(default);
+        registry = second.Services.GetRequiredService<RelayHub>().Registry;
+        Assert.Equal(2 * pages, registry.Snapshot().Count);
+        Assert.All(registry.Snapshot(), row => { Assert.True(registry.IsStale(row.Account, row.Machine)); Assert.Equal(At, row.ReceivedAt); });
+        for (var page = 0; page < pages; page++)
+        {
+            Assert.Null(registry.Put("7", "aaaaaaaaaaaaaaaa", Record("aaaaaaaaaaaaaaaa", 1, page, pages)));
+            Assert.Equal(page < pages - 1, registry.IsStale("7", "aaaaaaaaaaaaaaaa"));
+        }
+        await writer.FlushAsync(default);
+        await writer.StopAsync(default);
+        time.Advance(TimeSpan.FromSeconds(20));
+        await using var third = App(store, time);
+        writer = Writer(third);
+        await writer.StartAsync(default);
+        registry = third.Services.GetRequiredService<RelayHub>().Registry;
+        Assert.Equal(2 * pages, registry.Snapshot().Count);
+        Assert.All(registry.Snapshot(), row => Assert.Equal(row.Machine == "aaaaaaaaaaaaaaaa" ? At.AddSeconds(20) : At, row.ReceivedAt));
+        time.Advance(TimeSpan.FromSeconds(21));
+        Assert.Equal(pages, registry.Snapshot().Count);
+        Assert.All(registry.Snapshot(), row => Assert.Equal("aaaaaaaaaaaaaaaa", row.Machine));
+        await writer.FlushAsync(default);
+        var writes = store.Writes;
+        Assert.Null(registry.Put("7", "cccccccccccccccc", Record("cccccccccccccccc", 1)));
+        await third.Services.GetRequiredService<RelayHub>().DrainAsync();
+        await writer.FlushAsync(default);
+        await writer.StopAsync(default);
+        Assert.Equal(writes, store.Writes);
+        time.Advance(TimeSpan.FromSeconds(20));
+        await using var fourth = App(store, time);
+        writer = Writer(fourth);
+        await writer.StartAsync(default);
+        Assert.Empty(fourth.Services.GetRequiredService<RelayHub>().Registry.Snapshot());
+        await writer.StopAsync(default);
+    }
 
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public async Task Recovered_records_require_stale_aware_readers_even_after_the_host_returns(bool staleAware, bool hostPresent)
+    [InlineData(false, false, 1, 600)]
+    [InlineData(false, false, 2, 1)]
+    public async Task Recovered_records_require_stale_aware_readers_even_after_the_host_returns(bool staleAware, bool hostPresent, int pages = 1, int count = 1)
     {
         await using var app = RelayApp.Build([], o => o.TokenKey = Convert.ToBase64String(new byte[32]), b => b.Logging.ClearProviders());
         await using var socket = new Socket();
         using var absent = P256KeyPair.Generate();
         var machine = hostPresent ? socket.Id : Wire.DeviceId(absent.Public);
         var registry = app.Services.GetRequiredService<RelayHub>().Registry;
-        Assert.Equal(1, registry.Rehydrate([("7", machine, Record(machine, 50).GetRawText())]));
-        await socket.OpenAsync(app, staleAware);
+        if (count > 1) { Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(Record(machine, 50, count: count).GetRawText()), Wire.MaxFrame + 1, RosterFields.MaxRecordBytes); }
+        Assert.Equal(1, registry.Rehydrate(Enumerable.Range(0, pages).Select(page => ("7", machine, Record(machine, 50, page, pages, count).GetRawText()))));
+        var ready = await socket.OpenAsync(app, staleAware);
+        Assert.Contains(ready.GetProperty("capabilities").EnumerateArray(), c => c.GetString() == RegistryStreamProtocol.RelayCapability);
         socket.Send(new { t = "registry-subscribe" });
         socket.Send(new { t = "registry-get", id = 1 });
         var row = await socket.Next("registry");
@@ -70,7 +149,7 @@ public sealed class RegistryRecoveryCompatibilityTests
         RelayHub? hub;
         Task run = Task.CompletedTask;
         public string Id => Wire.DeviceId(key.Public);
-        public async Task OpenAsync(WebApplication app, bool staleAware)
+        public async Task<JsonElement> OpenAsync(WebApplication app, bool staleAware)
         {
             var token = app.Services.GetRequiredService<Tokens>().Issue(new Account("7", "test")).Token;
             var registry = new Dictionary<string, object> { ["maxFrameBytes"] = Wire.MaxFrame };
@@ -78,7 +157,7 @@ public sealed class RegistryRecoveryCompatibilityTests
             Send(new { t = "hello", token, pub = Wire.Hex(key.Public), kind = "host", name = "fake", registry });
             hub = app.Services.GetRequiredService<RelayHub>();
             run = hub.RunAsync(this, lifetime.Token);
-            await Next("ready");
+            return await Next("ready");
         }
         public void Send(object message) => incoming.Writer.TryWrite(JsonSerializer.SerializeToUtf8Bytes(message));
         public async Task<JsonElement> Next(string type)
