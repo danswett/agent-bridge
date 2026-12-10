@@ -10,6 +10,7 @@ internal sealed record GateLaunchIngress(string Path, string ActorKind, string P
 
 internal static class GateLaunchAudit
 {
+    internal static readonly string Ungranted = Guid.Empty.ToString("D");
     internal static async Task<LaunchResult> LaunchAsync(ISessionLauncher launcher, LaunchRequest request, string peer,
         AgentAuditLog audit, GateLaunchIngress ingress, CancellationToken ct = default, bool fleet = false, Func<string?>? refusal = null,
         Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null)
@@ -82,6 +83,8 @@ internal static class GateLaunchAudit
             };
         }
         var outcome = fleet ? await launcher.LaunchFleetAsync(request, peer, Prepare, ct)
+            // #6382: the all-zero grant is an ungranted launch (agents.restrictions off); its record marks a fleet worker the by-record end covers.
+            : ingress.Grant == Ungranted ? await launcher.LaunchWorkerAuditedAsync(request, peer, Prepare, () => refusal?.Invoke(), ct)
             : ingress.Grant is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, () => refusal?.Invoke(), ct)
             : dispatch is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, dispatch, ct)
             : await launcher.LaunchAuditedAsync(request, peer, Prepare, ct);
