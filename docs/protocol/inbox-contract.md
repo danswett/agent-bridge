@@ -1,0 +1,291 @@
+# Runtime-neutral inbox contract (design)
+
+Part of [#6432](https://github.com/danswett/agent-bridge/issues/6432), under [#6306](https://github.com/danswett/agent-bridge/issues/6306) and Phase 1 [#6381](https://github.com/danswett/agent-bridge/issues/6381).
+This is a proposed contract, not implemented adapters or a completed issue. [console-input-retirement.md](console-input-retirement.md) inventories the console paths it replaces.
+Source citations use `main` 67b6b92b (2026-12-08 22:47 PT). Evidence tags: **D** provider documentation; **S** pinned provider source; **Q** unproven until an adapter conformance fixture records evidence. R1-R11 are under [References](#references).
+
+## 1. Scope and rules
+
+- Every ingress (person reply, agent send, launch instruction, answer, cancel) becomes an immutable envelope in one store. No typing, paste or screen-read success path, including fallback.
+- Core routing uses capabilities, not provider-name branches. Unsupported work stays visibly `unsupported:<capability>` in custody until authorized operation withdrawal (§3) or an ended outcome; only explicitly expiring notices may expire. Unknown effects stay `reconciling`, never success-shaped.
+- Phase 1 authority checks are the authenticated own-account boundary and owner kill switch. Grants, pins and additional restrictions are Phase 2. Agent input cannot approve, answer trust or impersonate the person.
+- No PostgreSQL, new central/relay service, per-message files or new vendor hooks. Existing authenticated transport may carry status; vendor asks in ENG299 are optional.
+
+## 2. Envelope
+
+Immutable once accepted; slice a1 defines the types. Original text is never normalized, trimmed or rewrapped.
+
+| Field | Rule |
+|---|---|
+| `version` | `1`; unknown major refused before custody. |
+| `operationId` | Sender-chosen UUID; dedup key reused on every retry. |
+| `account` | Must match the receiving signed-in-account storage domain. |
+| `authenticatedOrigin` | `{kind, host, session?}`; kind is person, agent, host or script, from authenticated transport (pipe principal or relay device key), never a body prefix. |
+| `destination` | `{logicalSessionId, addressMode, runtimeEpoch?}`; address mode is exact or successor-allowed. Every `exact` operation on an existing runtime, including `append`, requires the sender-bound `runtimeEpoch` at intake; never follow or fill it from a replacement. `steer`, `cancel-turn` and `answer` require it in either mode. Initial launch creation uses its unique `requestId`, not an as-yet nonexistent runtime epoch. |
+| `streamId`, `streamEpoch`, `senderSequence` | Per-authenticated-sender ordering; gaps hold later items until durably closed below; lower epochs are stale. |
+| `verb` | `append`, `steer`, `cancel-turn`, `answer`, `launch-instruction`. |
+| `class`, `schedule` | Class: urgent, normal, expiring; schedule: next-eligible-boundary, next-turn. `expiring` is an explicit opt-in for disposable `append` notices only, never required work, controls, answers or launches. Urgent grants priority, not permission to abort. |
+| `expectedTurnId`, `expectedOwnerRevision` | Required for `steer`, `cancel-turn`, `answer`. |
+| `questionId` | Required for `answer`, refused on every other verb; bridge-issued UUID durably mapped to `(logicalSessionId, runtimeEpoch, nativeQuestionId)` (§6), never a bare native ID. |
+| `contentType`, `originalUtf8Length`, `payloadDigest`, `payload` | SHA-256 over exact UTF-8 bytes; complete encrypted body, at most 256 KiB; no model-visible fragments. |
+| `createdAt`, `acceptedAt`, `expiresAt?` | Store sets `acceptedAt`; only `expiring` notices permit and require `expiresAt`; refuse it otherwise. |
+| `correlationId`, `replyTo`, `supersedes?` | Threading; supersede only the same sender's own operation. |
+
+1. `fingerprint` is SHA-256 over every sender-set field (all except `acceptedAt`, including `questionId`). Same ID/fingerprint returns existing evidence, never another delivery.
+2. Different content under an existing ID returns terminal `identity-conflict` for that attempt only; original evidence is untouched. Tombstones retain ID, fingerprint and full final result (§4).
+3. Senders stop submission retries 20 h after `createdAt`. For a new ID, intake allows age at most 21 h (20 h plus 1 h skew), and future skew at most 1 h; otherwise `submission-window-ended`/`clock-skew` before custody. Non-expiring work remains visibly sender-owned pending explicit disposition, not expired or silently discarded. Only an opted-in notice reaching `expiresAt` gets `expired-unsent`. Last admissible retry is therefore at most 22 h after first acceptance; dedup retention is at least 24 h after settlement.
+4. Existing-ID outcome queries and acknowledgements are authorized lookups, not new admission; the 20 h submission limit never blocks result recovery or expires accepted work. Matching old retries return retained evidence, never a new delivery.
+5. Only `authenticatedOrigin.kind = person` may answer. Every person `append`, `steer` or `answer` through app/PWA/API ingress, as well as a runtime-UI submit, advances durable `ownerRevision`; older targeted controls fail stale.
+   At ingress, authenticate/authorize and dedup first, then validate question/turn/epoch against current **pre-increment** state. A mismatched expected revision may rebase at intake only for that same authenticated person's app/PWA/API `append`/`steer`/`answer`, when every increment since the expected revision is durably proven to be that person's accepted envelopes. Future revisions, runtime-UI input, missing history or unknown increments refuse stale. Atomically accept, increment once and persist the effective intake fence, assigned revision and outbox; rejection or same-ID retry never increments. Never rewrite the immutable expected revision/fingerprint.
+   At dispatch the same person-only rule permits intervening known own-envelope increments since the assigned revision; persist the effective fence with intent and revalidate epoch/turn/question. UI events use durable event-ID dedup under the same serialization; without replay-stable observable UI identity, concurrent-UI fencing stays unqualified. Preserve acceptance order among inputs eligible at the same boundary, but dispatch answers ahead of blocked next-turn appends. Two valid answers to different questions created at revision R must both pass intake and dispatch; neither waits on work it unblocks. Agent controls and cancel never get either rebase.
+
+**Sequence-gap closure (a1/a2/e-s).** If notice N expires before acceptance while N+1 is already queued, the durable sender shim submits authenticated `CloseGap(streamId, streamEpoch, senderSequence, operationId, fingerprint, reason)` to the inbox core, not the runtime adapter. It binds the original sender, destination and notice metadata; `notice-expired` requires the original explicitly expiring notice and elapsed `expiresAt`. Explicit `sender-cancelled` may instead dispose of never-accepted work; a timer alone cannot cancel it. This reconciliation control remains admissible after the submission-age limit.
+Under the store transaction/gates, verify the sender owns that stream/epoch and the sequence/ID is not accepted or possibly effectful; atomically persist terminal `skipped(reason)`, ID/fingerprint evidence, contiguous sequence watermark and receipt outbox before releasing N+1. A conflicting identity is refused; an already accepted N returns existing evidence and can settle only through §3, never through a skip. Matching repeated gap closures return the same result. Skips follow final-result ack/retention (§4); the durable watermark rejects late skipped sequences even after their tombstones are collected.
+Already accepted later work retains custody and reservations across the gap, never expires unless itself an opted-in notice, and is not dropped or renumbered by a new stream epoch. Epoch rollover requires a durably closed, gap-free stream with no non-terminal accepted work; old outcomes remain queryable. If the destination ends without an eligible successor, settle proven never-dispatched queued items `target-ended` and return that outcome to new attempts, without waiting for missing sequences; effect gaps retain reconciliation (§3).
+
+## 3. Receipt state machine
+
+Each transition and its notification outbox row commit in one SQLite transaction. `reconciling` overlays the last proven progress, never resets it.
+
+```text
+queued -> provider-admitted -> runtime-ingested -> applied -> processed
+cancel-requested -> cancelled | already-completed | cancel-unknown (reconciling)
+terminal before effect: expired | superseded | rejected-stale | withdrawn
+terminal answer only: answer-resolved (may precede consuming turn end)
+terminal after effect gaps resolved: target-ended (preserve last proven progress)
+terminal at intake only: identity-conflict (new attempt only)
+terminal at gap closure only: skipped(notice-expired | sender-cancelled)
+```
+
+| State | Required evidence |
+|---|---|
+| `queued` | Durable row, body and budget reservation. |
+| `provider-admitted` | Runtime API accepted the call; a returned native message ID is not consumption. |
+| `runtime-ingested` (= delivered) | ID-correlated runtime evidence: Copilot `user.message` [R2], Codex accepted turn plus `clientUserMessageId` [R10], Claude SDK user-message echo (Q). |
+| `applied` | Adapter-declared correlated boundary event; unsupported adapters never claim it. |
+| `processed` | End of the turn that consumed the input. |
+| `answer-resolved` | Durable, uniquely correlated runtime evidence that this operation's answer resolved its bridge question in the same epoch/turn; API admission or an unrelated question close is insufficient. Terminal for the answer, not the turn. |
+| `cancel-requested` | Durable cancel-control row. |
+| `cancelled` / `already-completed` | Expected turn's correlated aborted end **and ownership proof through that effect** / normal end preceding cancel effect; otherwise `cancel-unknown`, reconciling. |
+| `expired` / `superseded` | Explicitly expiring notice reaches its deadline / sender supersede before any possible effect. Accepted required work never expires. |
+| `rejected-stale` | Proven no-effect rejection of an accepted exact `append`, `answer`, `steer` or `cancel-turn` because its applicable question/epoch/turn/revision is stale. |
+| `target-ended` | Proven runtime end or keeper-observed process exit **and no unresolved effect gap**, not a client disconnect. Exit alone never settles an uncertain submit/control, deletes its body or removes it from non-terminal reconciliation. |
+| `skipped(reason)` | Authenticated durable gap closure for a never-accepted sequence (§2), not proof of runtime delivery or cancellation. |
+| `withdrawn` | Authorized operation-ID withdrawal with every attempt proven no-effect and future dispatch fenced, committed with its terminal receipt (§3 below). |
+| `reconciling` | Any effect gap; only journal, `QueryOutcome` or subscribed evidence can clear it. |
+
+Before calling an adapter, commit `dispatchIntent`. Expiry, supersede and `rejected-stale` are then forbidden unless the keeper proves **every attempt had no effect**, with no admission/ingestion evidence (§7).
+A stale fence detected before dispatch, or an adapter's qualified no-effect `Stale`, atomically records that proof, clears intent, commits `rejected-stale` plus outbox, deletes the body and releases live-operation reservations.
+This also terminates `cancel-requested`; the target operation/turn is unchanged. For exact `Send`, `Answer` and `Steer` the same mapping applies. `Answered`/`Admitted` alone proves admission only; `Cancelled` still needs the correlated terminal evidence above.
+An answer instead settles `answer-resolved` as soon as its uniquely correlated question-resolution evidence is journaled with the final receipt/outbox, without waiting for turn end; it need not pass through message-ingestion states the provider cannot prove. Persist the one-operation-per-question binding before submission; duplicate answers cannot claim another operation's resolution. Missing or ambiguous resolution stays reconciling. Adapters lacking qualified resolution evidence declare `unsupported:answer-resolution`; they cannot pass the headless answer gate.
+A timeout, partial write, ambiguous `Stale` or any earlier uncertain attempt stays reconciling with intent/custody retained; neither a later refusal nor an expired timer erases a possible effect.
+The final receipt remains durably queryable and budgeted until result acknowledgement and dedup retention both permit collection (§4).
+For unfenced cancel, a correlated abort alone is insufficient: recheck the epoch and owner revision after the effect and require complete observation of concurrent owner input. A newer revision, missing observation or ambiguous ordering stays `cancel-unknown`, even for an abort of the expected turn. Only a qualified runtime atomic fence can replace that evidence; the pre-call lock alone cannot.
+
+Notifications are wake hints. `Subscribe(afterCursor)` and `QueryOutcome(operationId)` reconcile gaps without creating new operations. Receipts are visible only to the sender and owner.
+
+**Operation withdrawal (a1/a2/e-s).** Core `Withdraw(operationId, fingerprint)` is available to the original authenticated sender or the authenticated owner-account person, including after the submission window; no runtime turn or new operation slot is required. Under the dispatch lock and store gates, atomically exclude future dispatch, prove every attempt no-effect, record `withdrawn` plus outbox, delete the body and release unused body/dispatch reservations. The retained final result and record/progress credit follow §4's acknowledgement rules. A racing dispatcher must recheck the committed terminal state before any call.
+Already-terminal work returns its existing result; confirmed effect returns `not-withdrawable` with existing evidence. Any uncertain prior handoff remains reconciling with custody/reservations retained, never silently withdrawn or retried. Repeated matching withdrawal returns the same evidence; unauthorized or conflicting identity is refused without altering the operation. This disposes of accepted non-expiring unsupported work, unlike never-accepted `CloseGap`, and never implies runtime cancellation.
+
+## 4. Store: one SQLite file per account domain, 192 MiB per host
+
+`%LOCALAPPDATA%\AgentBridge\inbox\<accountKey>\inbox.db`, via `Microsoft.Data.Sqlite`; startup refuses OneDrive/network/synced paths (`technical: store-path-synced`). No per-message, receipt, chunk, claim or launch files.
+Pragmas: WAL, `synchronous=FULL`, `page_size=4096`, `auto_vacuum=INCREMENTAL`, `max_page_count=32768`, `journal_size_limit=16777216`, `wal_autocheckpoint=1000`. AES-GCM bodies use a DPAPI CurrentUser-protected key and per-row nonce/tag.
+Tables: `operations`, `bodies`, `receipts` (cursor/final revision/result ack), `outbox` (wake acknowledgements), `controls`, `sessions` (launch mode/exclusive input owner), `launches`, `keeper_submissions`, `tombstones`, `budget`, bounded `audit`.
+
+All caps below are **aggregate across every active and retained account store on the host**, not a fresh allowance per account. Account changes do not reset accounting: old DB/WAL/SHM, unacknowledged results, audit and scratch stay charged. Preserve account isolation; byte accounting grants no cross-account result access.
+A host-wide OS mutex precedes every per-domain gate and serializes aggregate measurement/reservation through commit across local host, supervisor and keeper processes. Reconstruct totals from all account directories and their durable budget rows on startup or abandoned-mutex recovery before any writer runs; never trust a current-account-only ledger. Charge bootstrap files and worst-case growth before opening a new store. If aggregate capacity is unavailable, backpressure the new/current account; never delete retained results to make an account switch succeed.
+
+| Component | Cap MiB | Reservation rule |
+|---|---:|---|
+| Payload | 64 | Inside DB; per session 2 MiB / 128 live or unacknowledged operations, with protected control/gap reserves below; body <=256 KiB. |
+| Metadata/index, including retained outcomes | 48 | Inside DB; reserve worst-case final result, ack and outbox space before acceptance. |
+| Recovery/control, including launch/update records | 16 | Inside DB. |
+| **DB total** | **128** | Sum of all account DBs; per-file `max_page_count` is only an additional guard. |
+| WAL | 16 | Write gate below; `journal_size_limit` alone is not a cap. |
+| SHM | 1 | About 32 KiB wal-index per 4096 frames; reserve 1 MiB. |
+| Audit export | 8 | Rotated pair of 4 MiB. |
+| GC/migration scratch | 32 | Batches <=8 MiB, WAL transaction <=2 MiB; delete scratch; no full `VACUUM`/`VACUUM INTO`. |
+| **Total** | **185** | 7 MiB margin under 192 MiB. |
+
+**WAL gate.** Every writer (admission, transitions/outbox, controls, launches, keeper/status journal, GC, vacuum, migration) takes the host-wide aggregate gate then its account-scoped OS mutex before `BEGIN IMMEDIATE`, holding both through commit; no inverse lock order.
+An abandoned mutex requires SQLite recovery and aggregate remeasurement, never trusting stale reservations. WAL thresholds and completion headroom below apply to the sum across all account stores, not independently per WAL.
+Reserve tested worst-case WAL growth per transaction: admission 320 KiB, transition plus outbox 64 KiB, keeper/launch/status row 16 KiB, maintenance 2 MiB; release after commit.
+Compare actual WAL plus live reservations: from 8 MiB backpressure new custody (`backpressure: wal`); from 10 MiB defer maintenance; the remaining 6 MiB is completion headroom. No writer may exceed 16 MiB; progress writers wait without advancing adapter cursors or calling runtimes before journal commit.
+After a commit above 4 MiB run `wal_checkpoint(TRUNCATE)`; while writers wait, retry checkpoint on a timer independently of commits and wake them when space returns. Transactions are short; readers never hold snapshots across awaits.
+The a2 blocked-reader fixture drives every writer kind, proves WAL <=16 MiB and custody backpressure, then releases the reader and proves waiting progress completes without another commit.
+
+**Result retention and GC.** Admission reserves each affected component atomically with custody; failed reservation leaves custody upstream with named `backpressure`.
+**Protected progress capacity (a1/a2).** Of each session's 128 live/unacknowledged slots, at most 120 are ordinary work; reserve two for answers, two for cancellation and four for distinct `CloseGap` closures, with negotiated simultaneous-question/gap bounds. Only answers carry a body (<=256 KiB); cancels/gaps are bounded metadata-only records. Reserve their worst-case bodies, final-result/ack metadata and WAL bytes within the session's 2 MiB and the host component caps before admitting dependent work; never overbook the 16 MiB recovery/control component or payload/metadata/WAL caps. Apply the same protected partition to stable-principal quotas.
+Ordinary work and retained tombstones cannot borrow those slots or bytes. Each admitted later sequence with a gap reserves its closure's record/result bytes before taking custody; if the negotiated gap bound is exceeded, backpressure that later sequence upstream. A full ordinary queue or retained ordinary results therefore cannot prevent the already-budgeted answer/cancel or gap closure. Completion and outcome acks consume existing reservations, not new operation slots.
+At answer/control/gap admission, separately reserve its eventual tombstone in the general metadata component. On durable outcome ack, atomically move its retained evidence into that reservation and immediately replenish its live slot/body/progress credit; no 24 h wait. The tombstone remains byte-charged to session/principal and host until GC, not charged to the reusable progress credit. Reserve fresh next-result retention bytes for each subsequent answer/control/gap from protected metadata headroom before acceptance; actual byte exhaustion may backpressure, but retained tombstone count alone never does. Ordinary admission cannot borrow protected live or next-result reservations.
+For answers, the durable sender shim persists `answer-resolved` then sends `AckOutcome` immediately, even while the consuming turn is running. Journaled resolution/final outbox, sender persistence and durable ack/release recover independently across crashes; replay replenishes the reservation exactly once, never resubmits the answer. Thus sequential questions reuse answer credit before turn end, subject to the declared byte budget, not the two-slot simultaneous-question bound.
+Never evict accepted unread work **or unacknowledged final results**. Evict optional audit and acknowledged wake rows first. Delete encrypted bodies at a terminal/processed transition, retaining the complete final receipt (IDs, fingerprint, final revision, native/input/turn IDs, boundary, scope/remainingWork and last proven progress).
+`AckOutcome(operationId, fingerprint, finalRevision)` is sender-authenticated, idempotent and durable in the same store. The sender sends it only after committing that final result to its own durable store. Wrong revision/fingerprint or unknown ID is not an acknowledgement; owner viewing and notification acknowledgements do not count.
+An ack response lost in transit is safely retried; after GC an authenticated repeat returns `not-retained` and creates no operation. The sender already has its durable result.
+GC may delete final evidence **only when the matching final revision is durably acknowledged AND at least 24 h has elapsed since settlement**. Queries/acks still work after 20 h; a duplicate after collection is too old for admission (§2).
+Retained results consume the metadata cap indefinitely; if a sender never acknowledges, backpressure new admission, never evict its result. Reserved completion/ack space lets already accepted work settle; WAL waits remain lossless.
+Live work and unacknowledged outcomes remain charged to their session and stable authenticated sender principal (at most 2 MiB / 128 live/unacknowledged records per principal), not an envelope-chosen identity; ordinary work cannot use the protected progress partition. A full sender gets `backpressure: results-unacked`; live-body reservations transfer to retained-result reservations. A durable matching result ack releases the operation's record slot immediately, **not** its dedup evidence: acknowledged tombstones stay byte-charged to session/principal and host metadata until retention permits GC, but no longer count toward the 128-record quota. Byte exhaustion still backpressures, never discards retained evidence.
+Short-lived scripts/agents use an e-s durable ingress shim as sender/result owner; without durable result custody, refuse new acceptance. Abandoned-client quotas are owner-visible; there is no silent discard or ack-on-behalf exception.
+Reuse free pages; idle incremental vacuum steps are <=2 MiB. The a2 fake-clock test retains an unacked result beyond 24 h through restart/query, rejects a wrong ack, replays a lost ack, then collects only after both conditions.
+CI-only flat-disk fixture: 1024 simulated sessions, 7 fake days of send/drain/**durable result ack**. Each day all caps and total <=185 MiB hold; drained DB remains within +/-10% of day 1; only unexpired dedup tombstones remain. Never run this load fixture on a live bridge.
+The a2 account-switch fixture retains account A's unacked results/WAL, switches to B, then restarts with both stores: all component sums and reservations remain within the shared caps, B backpressures at exhaustion, and A's result is recoverable only after authenticating as A. Include concurrent keeper writes and new-store/GC/migration scratch.
+
+## 5. Adapter interface
+
+```text
+Negotiate() -> Capabilities, runtimeEpoch, Snapshot
+Send(envelope) / Steer(envelope) -> Admitted(nativeId?) | Refused(reason) | Stale | Unsupported
+Cancel(controlId, runtimeEpoch, expectedTurnId, expectedOwnerRevision, scope)
+  -> Cancelled | AlreadyCompleted | CancelUnknown | Stale | Unsupported
+Answer(questionId, envelope) -> Answered | Stale | Unsupported
+Subscribe(afterCursor) -> RuntimeEvent(state, ingest, boundary, turn end, question, question resolution)
+QueryOutcome(operationId) -> Evidence(state) | Unknown | Unsupported
+Quiesce() / Resume(runtimeEpoch)
+```
+
+`Capabilities` declares supported/qualified(reason)/unsupported: verbs, schedules, safe points, max input bytes including overhead, source attribution, keyed idempotence, durable ingestion query, applied receipt, effect-time fencing, cancel scope, concurrent owner input, resume cursor, crash domain, questions/resolution evidence, state events and proven-no-effect refusal kinds.
+The core selects only these declarations. An unsupported capability never causes typing, screen reading or process killing.
+Our fence compares `runtimeEpoch`, `expectedTurnId`, the effective owner revision (person queue rule in §2, otherwise `expectedOwnerRevision`) and, for answers, `questionId`, just before the API call under the keeper's per-session lock. Runtime effect-time gaps remain explicit (§8).
+
+## 6. Launch mode, state and questions
+
+r-0 owns the shared `sessions` gate keyed by logical session ID: persist launch mode and exclusive `inputOwner = legacy | inbox`; a missing pre-upgrade record means legacy, never inbox. Stage g, r-q, r-c/r-k/r-x, r-l and r-s API routes inertly behind that gate; landing a cut never disables a legacy session's input. At r-t, activate a runtime only after its complete answer/resolution, reply, lane and stop/recovery paths (`Cancel`, keeper shutdown/liveness) plus f-u/e-s/adapter qualify. Persist ownership before publishing: new headless launch and all required API routes activate together, never a partial switch or console fallback. Before activation new launches remain legacy. Today [Launchers.cs](../../src/AgentBridge.Host.Delivery/Launch/Launchers.cs) uses Copilot `-i <prompt>` and Claude/Codex `--`.
+Existing legacy sessions retain their sole qualified legacy route until ended or explicitly migrated. Migration quiesces legacy dispatch, settles/reconciles prior handoffs and revokes its ownership before granting inbox ownership; if a new runtime is required, end/relaunch at idle without open questions or accepted exact/control work and bump epoch. Persist/recover the ownership transition so no operation can reach both paths; uncertain legacy effects never import/replay. Do not delete legacy routing while any session still owns it.
+
+| Runtime | Headless mode | Evidence |
+|---|---|---|
+| Copilot CLI | CLI server via SDK protocol (`session.send`, events), or ACP | D/S [R1-R3] |
+| Claude Code | Agent SDK streaming `ClaudeSDKClient`; underlying CLI stream-JSON process is Q | D [R7] |
+| Codex | `codex app-server`, stdio JSON-RPC; already started by [CodexUsageProbe.cs](../../src/AgentBridge.Host.Core/Usage/CodexUsageProbe.cs) | D/S [R9-R10] |
+
+**Update-independent lifetime (slice f-u, prerequisite to restart claims).** A per-account local supervisor and per-session keepers run on whichever device owns the runtime; no fixed machine or new service.
+Deploy verified signed, self-contained immutable images under `%LOCALAPPDATA%\AgentBridge\keepers\<version>`, **outside** the Velopack installation. Executables, libraries, runtime dependencies and working directories must not resolve into the package/current tree. Sessions share version images, not per-message copies.
+The supervisor/keepers and their runtime children are not owned by a host-exit kill job or disposable host stdio; they retain their transport and runtime handles through host exit. Explicit updater process selection must spare that tree, not merely assume process separation.
+This changes packaging/update coordination: today's [HostUpdates.cs](../../src/AgentBridge.Host/HostUpdates.cs) and [installed-update behavior](../app-windows.md) terminate package processes. f-u must prove the real packaged updater spares external children and leaves their streams usable.
+**Host updates never wait on sessions, turns, background work or open questions** (owner, Dec 9 01:15 PT). Keepers preserve runtime/question identity while the host stops and reattaches; quiescing waits only for bounded store transactions, never for a session to become idle or a person to answer.
+Host releases must support every active or retained keeper/supervisor protocol, regardless of how many host releases have elapsed; the two-image cap is not a two-host-release compatibility window. Keep a compatible protocol path while an old image is retained. `runtimeEpoch` identifies the runtime incarnation, not a host/keeper image version; reattach or a qualified handoff retaining the same runtime preserves it. An optional replacement that creates a new runtime bumps it only at idle with no open question or accepted exact/control work; otherwise defer that replacement, **not the host update**. Collect an old image only after all users exit; at most two keeper image versions. Image bytes have a separate installer budget, never charged as inbox message storage.
+a2/f-u migrations must preserve reads and writes by every active or retained keeper/supervisor version, tested across versions under the cross-process gate. Defer an incompatible schema migration and keep the new host on the compatible schema; never wait for sessions/questions or store users to leave before updating the host.
+Upgrade the supervisor only with host Running and no active update generation. Transfer device identity/cursors under an exclusive transport-owner lease, never two relay connections; if handoff cannot complete safely, retain the current supervisor and defer its upgrade, not the host update. Any connection gap is pending-unreachable with IDs retained, not an asserted updating window (f-u).
+Each keeper owns runtime stdio, lock and cursor and journals to the account DB; host communication uses [local-pipe.md](local-pipe.md). Losing the owning device leaves sender-retained work pending; accepted work on its lost local store is unavailable, not silently migrated or delivered.
+
+`--debug-console` is person-only viewing; no bridge input or screen reading. Optional app live view/transcript renders `Subscribe` events.
+
+| State | Copilot | Claude | Codex |
+|---|---|---|---|
+| busy / turn start | Turn/assistant events (Q exact names) [R2] | Streaming messages after send [R7] | `turn/started` [R9] |
+| idle / turn end | Live ephemeral `session.idle`; reconnect stays `unknown` (§8) | `ResultMessage` [R7] | `turn/completed` [R9] |
+| question / approval | SDK callbacks (Q) | `can_use_tool` (AskUserQuestion Q) [R7] | Server approval requests (names Q) [R9] |
+| compacting | Compaction events (Q) | `PreCompact` [R5] | Compact turns reject steer [R10] |
+| ended | Keeper-observed process exit | `SessionEnd` or process exit [R5] | Process exit; thread close alone is unknown |
+
+Unobservable state or client disconnect is `unknown`, never inferred idle/ended.
+A runtime question has a durable unique key `(logicalSessionId, runtimeEpoch, nativeQuestionId)` and one persisted bridge UUID exposed as `questionId`; duplicate events reuse that mapping. Native IDs may repeat across processes or epochs. Persistence, callbacks, resolution evidence and replay resolve the full tuple, then enforce person authorization and turn/revision fences; no lookup by native ID alone. Only an authenticated owner-account person can answer.
+If the person closes it between acceptance and dispatch, settle the queued answer `rejected-stale` with proven no-effect (§3); never replay onto another question. Ordinary mail stays queued, never becomes an answer.
+
+## 7. Host update or restart mid-send and mid-launch
+
+The following are proposed implementation requirements, not guarantees of today's host.
+
+1. **Sender custody (e-s).** App, PWA, agent MCP shim and peer host persist an outbox before discovery/send, retaining it until `queued` or later. Every retry preserves the envelope, `operationId` and launch `requestId`; sender result persistence precedes `AckOutcome`.
+2. **Status during Stopped (e-s + f-u).** The update-independent supervisor owns the existing authenticated discovery/status transport continuously, including its single relay connection for the same logical host ID; the host proxies through it. No dual connection or new relay storage/service.
+   Before quiescing, commit a bounded update-generation record (account, exact device ID, generation, start/deadline, phase) in the control budget. The supervisor answers authenticated `QueryAvailability` on local IPC/existing peer transport while the host is Stopped, without accepting message/launch custody.
+   New senders need no prior operation or cached lease: the still-present supervisor supplies fresh same-account device-authenticated evidence. e-s changes discovery and [AgentLiteSender.cs](../../src/AgentBridge.Host/Lite/AgentLiteSender.cs)'s early absent-target refusal, plus app/PWA/MCP/launch callers, to consult this path and persist retries.
+   Only a matching authenticated active generation yields `pending: host-updating` and `retryAfter`; it is not acceptance. Missing responder, unknown device, wrong account, invalid/stale generation or kill switch never fabricates updating status or bypasses existing authority. Unreachable retained work shows pending-unreachable; definitive authority refusals remain refusals.
+   The responder freshly reports overdue after the deadline, or closes the generation on authenticated Running handback; sender caches alone cannot assert current updating. Unexpected host crashes without an announced generation remain pending-unreachable, same IDs.
+3. **Quiesce (e).** Running -> Quiescing -> Stopped ([PlannedStops.cs](../../src/AgentBridge.Host/PlannedStops.cs), [HostUpdates.cs](../../src/AgentBridge.Host/HostUpdates.cs)). Commit status before planned stop, accept no new custody, answer `pending: host-updating`, finish bounded in-flight transactions, then stop; never wait on sessions or open questions.
+4. **Keeper dedup (f).** Before a runtime call, commit `submitting(operationId)` in `keeper_submissions`; afterwards commit `admitted(nativeId)` or proven `not-submitted(reason)`. Proof means no byte left the keeper, or a no-effect refusal qualified by conformance.
+   No-effect permits same-row, same-ID retry with bumped attempt count, clearing intent only when every attempt is proven no-effect. `submitting`/`admitted` never submits again without proof of absence; timeout/crash/partial-write uncertainty is reconciling, not delivery.
+5. **Reattach (e).** Rearm every non-terminal drainer, negotiate stored `runtimeEpoch`, then reconcile intent/admitted/uncertain rows using the keeper journal and `QueryOutcome` before new sends. Same-ID retries dedupe. Live keepers ingest once across a host-only restart.
+6. **Launch once (f).** Persist `starting(requestId, keeperNonce)` before spawning. Registration CAS accepts an unregistered starting row with that nonce and authenticated keeper instance; commit identity before ack. No keeper starts a runtime before that acknowledgement. A registered row accepts a retry from the **same nonce and keeper identity**, returning the committed acknowledgement, including after host reattach.
+   Reattach adopts that keeper and replays ack; it must not change its nonce. Ack replay is not a new start command: the surviving keeper has one startup latch/journal for that request and starts its runtime once. If the keeper itself dies at an uncertain start boundary, reconcile rather than spawn a possible duplicate.
+   At 10 s from reattach start, CAS only a still-starting, unregistered row with its old nonce: invalidate/replace the nonce, then spawn a replacement under the same request ID. Losing that CAS means adopt/reconcile, not spawn. Late original registrations/acks fail the current-nonce check and never start. Registered retries cannot admit another keeper identity.
+
+**120 s target, not a measurement:** quiesce <=15 s; updater/new host <=75 s; reattach/reconcile/dispatch <=30 s. Within the last 30 s, reserve 10 s for scan/registration grace, 15 s for replacement creation/registration/runtime startup, and 5 s for dispatch.
+Eligible dispatch, not model consumption of `next-turn` work, is bounded. Exceeding any allocation produces non-terminal `pending: host-updating-overdue` from the live responder; keep IDs/custody, never invent success or retry under a new ID.
+No exactly-once claim covers keeper/runtime loss without durable correlated query support: such outcomes stay reconciling. Custody dedups by ID; only proven-no-effect attempts may be resubmitted.
+
+**Required red-first qualification (not executed by this design PR):**
+
+| Slice | Fixture / assertion |
+|---|---|
+| a1, a2, e-s | Notice N expires before acceptance with N+1 queued: authenticated gap closure survives restart and releases N+1 once; lost ack/repeated closure and late N never deliver N. Reject foreign/conflicting skips and skips over accepted/uncertain N; epoch rollover cannot discard queued work. Required work survives its submission window; ended destinations settle queued work despite gaps. |
+| a1 | Missing `runtimeEpoch` on exact append or steer/cancel/answer is refused before custody (controls in both address modes); delay first admission of exact append across replacement and reject its old epoch, with no successor delivery. Initial launch remains epoch-free. Non-notices cannot carry expiry. |
+| a1, g | Person closes a question after answer acceptance, before dispatch: terminal rejected-stale, body/live budget released, final result retained. Effect-time no-effect stale steer/cancel also terminates; ambiguous stale/earlier uncertain attempt retains reconciling. |
+| a1, e, g | Queue an old cancel, accept person app/PWA steer or answer, then dispatch cancel: stale/no effect. Two different same-turn questions answered concurrently at revision R both pass intake and dispatch with distinct assigned revisions; same-ID/crash replay increments once. Cover steer then append and answer bypass of blocked next-turn append. Reject intervening UI/unknown increments, future revisions, foreign principals and changed targets; fingerprint stays immutable. |
+| a1, a2, g | Two live logical sessions emit native question 0; a replacement epoch reuses 0 again. All bridge IDs/records remain distinct; replay dedupes only its tuple, and an old callback/answer/resolution cannot read, overwrite or resolve a new question. |
+| a1, a2, e-s | Accept non-expiring unsupported work with no turn, then authorized operation-ID withdrawal durably releases its body/dispatch budget; ack releases its slot. Restart/repeat returns the same terminal result. Race dispatch, deny foreign/conflicting withdrawal, and retain every uncertain handoff reconciling; known effect cannot be withdrawn. |
+| a2 | Unacked final result survives >24 h and restart; wrong/lost ack, ack-plus-horizon GC. Send/drain/durably ack more than 128 operations inside 24 h: retained tombstones alone never exhaust record quota; bytes remain charged. Abandoned principal backpressures ordinary work, not reserved owner controls or other sessions. Aggregate/account-switch caps, retained-version compatibility, WAL and flat-disk fixtures (§4). |
+| a1, a2, g | Fill ordinary slots/bytes with required next-turn work and retained outcomes while a question blocks draining: owner answer and cancel still persist and dispatch. Separately saturate behind missing expired N: reserved CloseGap persists its result/watermark and releases N+1. Drain/ack >8 controls in 24 h with bytes available: credits replenish before tombstone GC. All partitions/caps hold; excess live controls/gaps or actual byte exhaustion truthfully backpressure. |
+| a1, a2, e-s, g | With ordinary capacity saturated by next-turn work and protected bytes available, ask/resolve at least three sequential questions in one still-running turn. Admission alone releases nothing; each correlated answer-resolved result is durably persisted/acked and its credit reused before turn end. Crash after resolution/outbox commit, after sender persistence before ack, and after ack/release commit before response; replay/query/ack releases once, never redelivers an answer or strands credit. |
+| e, f | Drop host after queued, intent, keeper submitting and admitted; retry identical IDs during Quiescing **and first-create sends/launches while Stopped**; restart and assert one ID-correlated ingestion, converged sender receipt and one launch per request ID. |
+| f | Crash precisely after registration commit before ack; same keeper retries after reattach and receives ack, starting once. Replay ack again: no extra start. Wrong nonce/identity rejected. Delay original beyond 10 s; replacement takes a nonzero 15 s to start, dispatch by 120 s; late original never starts. |
+| e-s, f-u | New sender with empty cache queries live Stopped responder: truthful pending, durable same-ID retries, then dispatch. Missing/wrong-account/stale status never claims updating; kill switch still refuses. Overdue and unexpected-crash cases preserve custody without fabricated status. |
+| f | Admit then drop input, or kill keeper mid-submit: reconciling, never delivered. Proven no-effect then retry: another attempt but exactly one ingestion. |
+| e, f | Runtime exits during uncertain submit/cancel: preserve body/intent and non-terminal reconciliation across restart, never terminal target-ended from exit alone. Unfenced cancel races person input into the same turn after pre-call check: correlated abort still yields cancel-unknown, not cancelled; unchanged fully observed ownership can settle. |
+| e, f-u | Queued exact append defers an optional runtime-replacing keeper upgrade, never a host update. Real incarnation loss before dispatch yields no-effect rejected-stale for that append; uncertain earlier effects still reconcile. A same-runtime handoff preserves epoch and queued work. |
+| g, r-0, r-c/r-k/r-x, r-q, r-l, r-s, r-t | Upgrade with an existing legacy session lacking an ownership row; between every staged answer/reply/lane/stop cut, new launches and existing sessions retain sole legacy input. Crash/recover activation/migration: no route gap or dual delivery. After qualification activate a fresh headless session: app/PWA permission answer/resolution, person reply, agent/lane mail and stop/recovery use only inbox/API; the old session keeps legacy until migrated/ended. Deletion refuses while legacy owners remain. |
+| e, f-u, g | Across at least three host releases with the original keeper pinned by a busy turn, background work and unanswered question: each fake update stops/reattaches within budget without waiting; question ID/answer route and queued work survive. Deferred keeper/supervisor/schema upgrades never defer the host update or remove retained-version compatibility. |
+| f-u | On disposable Azure only, install a real package, keep runtime busy with an open question, apply real packaged update without waiting on either, first-create send/launch during Stopped; verify supervisor/keeper/runtime process identity, usable streams, IDs, ingestion, ack replay, single launch and measured window. Fake survival alone does not qualify packaging. |
+
+## 8. Guarantees with today's hooks
+
+Host-side custody, dedup and fencing require no new vendor hooks. Missing evidence remains unknown; capabilities are qualified, never promised from a send return.
+
+| Runtime | Best achievable with current API | Residual / detection |
+|---|---|---|
+| Copilot steer | `send({mode:"immediate"})` before next LLM request [R1] | Silent fallback if turn ends; without correlated in-turn evidence stay provider-admitted, boundary unknown, never claim applied/next-turn. |
+| Copilot next-turn | `mode:"enqueue"` waits for turn and background agents [R1-R2] | Returned message ID is admission only. |
+| Copilot dedup | Store/keeper at-most-once possibly effectful submit | No established durable keyed idempotence for `clientTurnId`; crash reconciles via `user.message` [R2]. |
+| Copilot cancel | Our-side lock/fence plus expected turn's aborted idle and ownership proof (§3) | `abort()` is session-scoped, ack only; may hit newer owner input in the same or a later turn. Missing effect/ownership proof = cancel-unknown. Hook timeout is not a fence [R2-R3]. |
+| Copilot state | Live `session.idle` | Ephemeral, absent from session log/getMessages. Timeline replay never proves idle; reconnect stays unknown until fresh live idle/turn evidence or qualified current-state query (Q, none established) [R2-R3]. |
+| Claude steer/headless | `SendMessage` between tool calls, starts turn if idle; SDK owns whole-message input [R4,R7] | No complete SendMessage ack schema: at most admitted. |
+| Claude hooks/channel | Hooks add context; channel is wake hint only [R5-R6] | >10,000 characters spill to file with 2,000-character preview; refuse over negotiated limit. Channel is next-turn only and may drop. |
+| Claude cancel | Our fence, interrupt then drain to expected `ResultMessage`, with ownership proof (§3) [R7] | No expected-turn parameter; owner-turn race. Already-completed only when expected normal result precedes interrupt; otherwise cancel needs aborted end and unchanged observed ownership or stays cancel-unknown. Composer keys belong to person [R8]. |
+| Codex steer | `turn/steer(threadId,input,expectedTurnId,clientUserMessageId)`, atomic core check [R9-R10] | Compact/review turns rejected. Only current effect-time steer fence. |
+| Codex start | Keeper sole input owner in headless mode | `turn/start` is start-or-steer. Shared TUI may steer new owner turn: report steered-into-turn when proven, else reconciling [R10]. |
+| Codex cancel/transport | Our fence plus exact interrupted terminal and ownership proof (§3); stdio only | `turn/interrupt` validates then untargeted `Op::Interrupt`, no effect-time CAS (B282-04); never empty turn ID. Normal end first = already-completed; missing effect/ownership proof = cancel-unknown. WebSocket experimental [R9,R11]. |
+
+## 9. What this removes
+
+| Problem | Removal and remaining risk |
+|---|---|
+| [#6307](https://github.com/danswett/agent-bridge/issues/6307) typed lane bodies; [#6335](https://github.com/danswett/agent-bridge/issues/6335) doorbell guard/liveness | r-c/r-l replace typing and doorbell with API input/wake; runtime outage remains unknown. |
+| Empty/queued box misreports ([observation](v1-input-observation.md)) | Queue from receipts, never screen state; adapters without ingest evidence never claim delivered. |
+| Half-typed `InjectionStatus.Interrupted` ([Contracts.cs](../../src/AgentBridge.Host.Delivery/Contracts.cs)) | Whole-body API delivery; enforce hook-spill limits. |
+| Occupied/stuck box ([SessionSource.cs](../../src/AgentBridge.Host.Core/SessionSource.cs)) | Never touch composer; person's debug-console draft remains theirs. |
+| Exact-turn cancel races | Narrowed, not removed: all three lack cancel effect-time CAS; expose uncertainty (§8). |
+
+## 10. Slice plan
+
+Each implementation cut targets <=400 WHOLE, hard <=460 under the standing size rule; split further when needed. Red-first against fakes; no adapter implementation approved by merging this design.
+New files go in `src/AgentBridge.Inbox/` and `tests/AgentBridge.Inbox.Tests/`; only a1 edits csproj/solution. Folder ownership is disjoint; shared updater/client edits serialize.
+
+| Slice | Owns | Depends on / red-first proof |
+|---|---|---|
+| a1 contract | `Inbox/Contract/*`, project/solution, contract tests | None; reference model, exact incarnation/owner revision fences, notice-only expiry/gap closure, effect uncertainty, terminal stale and capability matrix. |
+| a2 store | `Inbox/Store/*`, store tests | a1; aggregate budget/WAL/atomicity, protected progress capacity, gap watermark, result ack/dedup quotas, flat-disk fixtures. |
+| b / c / d adapters | Separate `Inbox/Adapters/` provider folders and tests | a1; per-provider gaps and truthful capabilities from §8. |
+| e custody/restart | `Inbox/Host/*`, tests | a2; fake-host restart/reconciliation. |
+| f keeper/launch | `Inbox/Keeper/*`, `Launch/HeadlessLaunch.cs`, tests | e and one adapter; journal, idempotent registration/ack, nonzero replacement startup. |
+| f-u packaging/status | `Inbox/Update/*`, packaging/updater integration, tests | f; external supervisor/transport ownership, installed-update survival without session/question waits, compatible protocol/schema/image lifecycle. Subdivide by file seam within cap. |
+| e-s sender/discovery | App/PWA/MCP/peer-host/launch outboxes, availability clients, tests | e, f-u; gap closure, remove offline-before-status path, first-created Stopped requests. Client cuts serialize shared files and each stays within cap. |
+| g questions/live view | `Inbox/Questions/*`, app view files/tests | e and selected adapter; exact question identity, owner-only answers, durable retry-safe person revision, stale receipt. |
+| h state | `Inbox/State/*`, SessionSource seam, tests | b,c,d; unknown never idle, disconnect never ended. |
+| r-* retirement | [Inventory and order](console-input-retirement.md) | Stage inert routes; activate launch/input ownership together only after prerequisites qualify; retain unmigrated legacy routes. |
+
+Migration follows #6432 A-F: import only never-handed-off work, converge one provider at a time, never dual-deliver. Each row records legacy-lane or new-inbox ownership. Runtime qualification and relay tests run only on disposable Azure.
+
+## References
+
+- R1: Copilot SDK steering/queueing [L35-68](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/docs/features/steering-and-queueing.md#L35-L68), [L262-275](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/docs/features/steering-and-queueing.md#L262-L275).
+- R2: Copilot SDK [session.ts L1047-1110](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/nodejs/src/session.ts#L1047-L1110), [L3478-3503](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/nodejs/src/session.ts#L3478-L3503), [client.ts L865-883](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/nodejs/src/client.ts#L865-L883), [streaming-events L603-610](https://github.com/microsoft/copilot-sdk/blob/67f6efd7da86747f2abbe2c2f5f816a40b19d02c/docs/features/streaming-events.md#L603-L610).
+- R3: [Copilot CLI reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference); hooks/ACP evidence from CLI 1.0.123 built-in documentation.
+- R4: [Claude cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging#message-delivery).
+- R5: [Claude hooks](https://code.claude.com/docs/en/hooks#posttoolbatch), [context spill](https://code.claude.com/docs/en/hooks#add-context-for-claude).
+- R6: [Claude channels](https://code.claude.com/docs/en/channels-reference#notification-format).
+- R7: [Claude SDK client](https://code.claude.com/docs/en/agent-sdk/python#claudesdkclient), [interrupts](https://code.claude.com/docs/en/agent-sdk/python#example---using-interrupts).
+- R8: [Claude interactive controls](https://code.claude.com/docs/en/interactive-mode#general-controls).
+- R9: [Codex app-server](https://learn.chatgpt.com/docs/app-server).
+- R10: Codex [turn.rs L181-205](https://github.com/openai/codex/blob/4e8df8d58161997ccf46374e5537efa0ec9a0e7d/codex-rs/app-server-protocol/src/protocol/v2/turn.rs#L181-L205), [turn_processor L805-825](https://github.com/openai/codex/blob/4e8df8d58161997ccf46374e5537efa0ec9a0e7d/codex-rs/app-server/src/request_processors/turn_processor.rs#L805-L825), [L1298-1433](https://github.com/openai/codex/blob/4e8df8d58161997ccf46374e5537efa0ec9a0e7d/codex-rs/app-server/src/request_processors/turn_processor.rs#L1298-L1433).
+- R11: Codex [interrupt L1693-1781](https://github.com/openai/codex/blob/4e8df8d58161997ccf46374e5537efa0ec9a0e7d/codex-rs/app-server/src/request_processors/turn_processor.rs#L1693-L1781), [handlers L848-861](https://github.com/openai/codex/blob/4e8df8d58161997ccf46374e5537efa0ec9a0e7d/codex-rs/core/src/session/handlers.rs#L848-L861).

@@ -2,9 +2,11 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using AgentBridge.Transport.Tests;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed partial class FleetNamesTests
@@ -121,6 +123,40 @@ public sealed partial class FleetNamesTests
         await source.RefreshAsync();
         Assert.Equal(title.Length == 0 ? null : "Original", source.Get(Id)!.DisplayTitle);
         await Assert.ThrowsAsync<ArgumentException>(() => Title(channel, new string('x', 121)));
+    }
+
+    // #6382 Phase 1: with agents.restrictions off a live agent session credential may set a title without the person pin.
+    // Restrictions on (HostSettings.RestrictionsOff also reports an unreadable policy as on), no switch wired,
+    // a revoked or expired credential, and a script credential are all still refused.
+    [Theory]
+    [InlineData("off", true)]
+    [InlineData("on", false)]
+    [InlineData("unwired", false)]
+    [InlineData("revoked", false)]
+    [InlineData("expired", false)]
+    [InlineData("script", false)]
+    public async Task Display_titles_from_an_agent_credential_follow_agents_restrictions(string state, bool allowed)
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        var credentials = new AgentCredentials(Directory.CreateDirectory(Path.Combine(fixture.Root, "credentials")).FullName,
+            "machine1", time, rootAlive: (_, _) => true);
+        var agent = new Channel();
+        if (state == "script") { credentials.Accept(agent, credentials.MintScript("title-script").Credential); }
+        else
+        {
+            var started = time.GetUtcNow();
+            var token = credentials.Mint("sess-1", "launch-1", 100, started, AgentProtocol.ScopeReadReply, lifetime: TimeSpan.FromHours(1));
+            credentials.Accept(agent, credentials.Check(token, new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!);
+        }
+        if (state == "revoked") { credentials.Revoke("sess-1", "revoked by a person"); }
+        if (state == "expired") { time.Advance(TimeSpan.FromHours(2)); }
+        service = MakeService(state == "unwired" ? null : () => state != "on");
+        callers.Current = new FreshAgentCaller();
+        Task<object?> Set() => LocalApi.Handler(service, Control(), callers, credentials: credentials)(agent, DisplayTitles.Op,
+            JsonSerializer.SerializeToElement(new { id = Id, title = "Agent title" }));
+        if (allowed) { await Set(); }
+        else { await Assert.ThrowsAsync<InvalidOperationException>(Set); }
+        Assert.Equal(allowed ? "Agent title" : null, source.Get(Id)!.DisplayTitle);
     }
 
     [Theory]

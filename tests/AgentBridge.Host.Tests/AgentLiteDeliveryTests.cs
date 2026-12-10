@@ -326,10 +326,13 @@ public sealed class AgentLiteDeliveryTests
     // Rows above keep the viewport realistic: a lane send reads the composer budget from the screen's height (#5876).
     static string[] BackgroundScreen(string footer) => [.. Enumerable.Repeat("", 40), new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
 
+    // #6307: a turn waiting for background work is still a running turn (it resumes when that work ends, redrawing the box
+    // mid-paste), so an agent's send is held, nothing typed, and delivered whole, once, after the turn ends.
     [Theory]
-    [InlineData(1, 0, "Waiting for background agents")]
-    [InlineData(0, 1, "Waiting for background commands")]
-    public async Task A_pending_background_wait_hands_off_once_but_generating_with_the_same_background_work_does_not(int agents, int shells, string label)
+    [InlineData(1, 0, "Waiting for background agents", SessionStatus.Working)]
+    [InlineData(0, 1, "Waiting for background commands", SessionStatus.Working)]
+    [InlineData(1, 0, "Waiting for background agents", SessionStatus.Idle)]
+    public async Task An_agent_send_during_a_background_wait_is_held_and_delivered_once_at_turn_end(int agents, int shells, string label, SessionStatus status)
     {
         var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(agents, shells),
             Rows = BackgroundScreen("Working ctrl+c interrupt") };
@@ -340,26 +343,31 @@ public sealed class AgentLiteDeliveryTests
         var scheduler = lane.Resolve().Scheduler!;
         await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        f.Status = status; f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
         Assert.Empty(f.Typed);
-        f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        f.Status = SessionStatus.Idle; f.Background = Background.Of(0, 0); f.Rows = EmptyBox;
         await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
         Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
-        Assert.Single(f.Typed);
+        Assert.False(Assert.Single(f.Typed).AllowBackgroundWait);
     }
 
-    [Fact]
-    public async Task A_background_wait_with_the_lane_off_uses_the_same_narrow_readiness_test()
+    [Theory]
+    [InlineData(SessionStatus.Working, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Idle, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Working, 0, 1, "Waiting for background commands")]
+    [InlineData(SessionStatus.Idle, 0, 1, "Waiting for background commands")]
+    public async Task A_background_wait_with_the_lane_off_refuses_an_agent_send_as_busy(SessionStatus status, int agents, int shells, string label)
     {
-        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(1, 0),
-            Rows = BackgroundScreen("Waiting for background agents ctrl+c stop agents") };
+        var f = new Fixture { Status = status, Background = Background.Of(agents, shells),
+            Rows = BackgroundScreen(label + " ctrl+c stop agents") };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false);
-        Assert.True((await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Typed);
-        f.Rows = BackgroundScreen("Working ctrl+c interrupt");
-        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("next"), "next", default)).Code);
-        Assert.True(Assert.Single(f.Typed).AllowBackgroundWait);
+        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Code);
+        Assert.Empty(f.Typed);
     }
 
     [Theory]
@@ -387,17 +395,19 @@ public sealed class AgentLiteDeliveryTests
     [InlineData(SessionStatus.Idle, "draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "narrow", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "unreadable", LiteCodes.ComposerNotEmpty)]
-    [InlineData(SessionStatus.Idle, "turn", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Idle, "turn", LiteCodes.Busy)]
+    [InlineData(SessionStatus.Idle, "idle-draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Working, "draft", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "narrow", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "unreadable", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "turn", LiteCodes.Busy)]
-    public async Task A_legacy_Copilot_screen_refusal_keeps_its_status_based_wire_code(SessionStatus status, string screen, string code)
+    public async Task A_legacy_Copilot_screen_refusal_distinguishes_a_busy_turn_from_a_draft_or_unknown_screen(SessionStatus status, string screen, string code)
     {
         var width = screen == "narrow" ? 79 : 96;
         var f = new Fixture { Status = status, Background = Background.Of(1, 0),
             Rows = screen == "unreadable" ? [] : [new('\u2500', width),
-                screen == "draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width), "Working ctrl+c interrupt"] };
+                screen is "draft" or "idle-draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width),
+                screen == "idle-draft" ? "Interactive \u00B7 @ files \u00B7 # issues" : "Working ctrl+c interrupt"] };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false, realScreens: true);
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
@@ -466,6 +476,50 @@ public sealed class AgentLiteDeliveryTests
             Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // OPUS-MESSAGING-RELIABILITY item 6: queued is admission, not a stall; past 30 s the code names the lane's deferral, and a host stop outranks it.
+    [Fact]
+    public async Task A_queued_ack_reads_accepted_then_names_its_deferral_past_30_seconds_and_a_host_stop_outranks_the_lane()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-deferral-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            var first = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
+            Assert.Equal((LiteKind.Queued, "accepted; typing at next safe point"), (first.Outcome, first.Code));
+            f.Clock.Advance(TimeSpan.FromSeconds(31));
+            var busySince = f.Clock.GetUtcNow();
+            await lane.Screens.RefreshAsync(Target);
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+            ILiteReplayQuery replay = f.Build(composition: lane);
+            var busy = await replay.QueryAsync(Envelope("hi"), "hi", default);
+            Assert.Equal((LiteKind.Queued, $"accepted; typing at next safe point; deferred: busy since {Utc(busySince)}"), (busy.Outcome, busy.Code));
+            var stoppedAt = busySince.AddSeconds(-5);
+            lane.ObservePump(() => true, () => ("worker", stoppedAt));
+            var stopped = await replay.QueryAsync(Envelope("hi"), "hi", default);
+            Assert.Equal($"accepted; typing at next safe point; deferred: lane-stopped since {Utc(stoppedAt)}", stopped.Code);
+            Assert.Empty(f.Typed);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+        static string Utc(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    [Fact]
+    public async Task An_overdue_memory_only_ack_names_its_deferral_without_doubled_punctuation()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+        using var lane = Composition(f);
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.Clock.Advance(TimeSpan.FromSeconds(31));
+        var since = f.Clock.GetUtcNow().UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        var replay = await ((ILiteReplayQuery)f.Build(composition: lane)).QueryAsync(Envelope("hi"), "hi", default);
+        Assert.Equal((LiteKind.Pending, $"Memory only; not durable acceptance; deferred: busy since {since}"), (replay.Outcome, replay.Code));
+        Assert.Empty(f.Typed);
     }
 
     [Theory]
@@ -829,8 +883,11 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
     }
 
-    [Fact]
-    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority()
+    // #6392: restrictions come from the same per-fence snapshot, as LiteComposition.Create composes open, adding no config.json read.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority(bool restrictionsOff)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
         var reads = 0; var checks = 0; var revocations = 0; var enabled = true;
@@ -838,12 +895,12 @@ public sealed class AgentLiteDeliveryTests
         {
             reads++;
             return new AgentMessagingSettings { LaneDelivery = true, Remote = enabled ? AgentMessagingSettings.OwnAccount : "off",
-                RemoteSet = true, AllowAllLaunchedTargets = true };
+                RemoteSet = true, AllowAllLaunchedTargets = true, RestrictionsOff = restrictionsOff };
         }, () => true, new DeliveryGate(), f,
             new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
             f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
             () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add));
-        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true)(Target);
+        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true, () => lane.ReadSettings().RestrictionsOff)(Target);
         for (var i = 0; i < 20; i++)
             lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", () => { checks++; return fence(); },
                 () => { revocations++; return false; });
@@ -855,6 +912,25 @@ public sealed class AgentLiteDeliveryTests
         f.OnWait = _ => enabled = false;
         Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
         Assert.Single(f.Typed);
+    }
+
+    [Fact]
+    public async Task Restrictions_off_opens_any_target_while_messaging_and_the_mode_stay_on()
+    {
+        var f = new Fixture();
+        bool open = true, mode = true; var remote = AgentMessagingSettings.OwnAccount;
+        AgentMessagingSettings Settings() => new() { Remote = remote };
+        var fence = LiteComposition.TargetFence(f.Launches, Settings, () => mode, () => open)(Target);
+        var gate = new RestrictionsOffGate(() => open, Settings);
+        Assert.True(fence());
+        Assert.True((await gate.CheckAsync(null!, Target)).Allowed);
+        mode = false; Assert.False(fence()); mode = true;
+        remote = AgentMessagingSettings.Off;
+        Assert.False(fence());
+        Assert.False((await gate.CheckAsync(null!, Target)).Allowed);
+        (open, remote) = (false, AgentMessagingSettings.OwnAccount);
+        Assert.False(fence());
+        Assert.False((await gate.CheckAsync(null!, Target)).Allowed);
     }
 
     [Fact]

@@ -5,7 +5,7 @@ using AgentBridge.Host.Core.Updates;
 namespace AgentBridge.App;
 
 // The bad-release policy the app's own updater goes by (#3307): the host's verified reader
-// (GitHubHaltListSource) over the machine's shared copy, renewed within that copy's shared hourly
+// (GitHubHaltListSource) over the machine's shared copy, renewed within that copy's shared renewal
 // budget. Before VelopackUpdater read it, its HaltPolicy was null, which AutoUpdater reads as
 // "holds nothing", so an unasked install went ahead over protection nobody had checked. Until a
 // read succeeds, and whenever one fails, the policy is unknown (no verified policy, not fresh),
