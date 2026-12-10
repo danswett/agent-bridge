@@ -1,6 +1,7 @@
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.App.Core;
 
@@ -233,6 +234,8 @@ public sealed class AutoUpdater
     string? checkRequest;
     string? installRequest;
     string? installVetted;
+    string? installTpmDeferred;
+    bool installNeedsRevet;
     volatile bool checkNow;
     // From stopping the host for an install until it fails (success ends the app).
     volatile bool installing;
@@ -294,6 +297,10 @@ public sealed class AutoUpdater
         // it before the next tick: the idle time before it is no evidence about the time after.
         host.Sessions.Upserted += s => { if (Busy(s) || host.Sessions.Unsure) { idleSince = null; } else { Gap(); } };
         host.Sessions.Synced += () => { idleSince = null; Gap(); };
+        host.Changed += () =>
+        {
+            lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
+        };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
         // before any check (offline, or the feed refusing for a while, #530), as it was when that
@@ -605,6 +612,7 @@ public sealed class AutoUpdater
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
                 installRequest = request;
                 installVetted = null;
+                (installTpmDeferred, installNeedsRevet) = (null, false);
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
@@ -649,6 +657,7 @@ public sealed class AutoUpdater
             if (request == installRequest)
             {
                 now = installNow is not null;
+                (installTpmDeferred, installNeedsRevet) = (null, false);
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
             field = null;
@@ -972,10 +981,20 @@ public sealed class AutoUpdater
             DropExpired();
             // An install asked for is refused now, rather than after the download and the wait,
             // if it could never go ahead: the host gone, or another profile running from here.
-            if (Asked(UpdateAskKind.Install) is { } install && installVetted != install)
+            string? install;
+            lock (asks)
             {
-                installVetted = install;
-                if (await VetAsync(asked: true) is ({ } refused, var code)) { Finish(ref installRequest, install, UpdateOutcome.Refused, refused, code: code); }
+                install = installRequest is { } request && (installVetted != request || installNeedsRevet) ? request : null;
+                installVetted = installRequest;
+            }
+            if (install is not null)
+            {
+                try
+                {
+                    if (await VetAsync(asked: true) is ({ } refused, var code)) { Finish(ref installRequest, install, UpdateOutcome.Refused, refused, code: code); }
+                }
+                // Only the install waits: a pending Check and background download still progress.
+                catch (StatusReadDeferredException) { Changed(); }
                 // Another press came while this one was looked at: it is looked at first, by the
                 // tick queued for it, before anything is downloaded for it.
                 if (Asked(UpdateAskKind.Install) is { } replaced && replaced != install) { return; }
@@ -1326,6 +1345,20 @@ public sealed class AutoUpdater
         throw new StatusReadDeferredException();
     }
 
+    bool DeferInstallForTpm(string? expected = null)
+    {
+        lock (asks)
+        {
+            if (installRequest is not { } request
+                || expected is not null && expected != request
+                || !(host.State == LinkState.Refused && host.StateDetail == DeviceKeyNotReadyException.StatusDetail
+                    || host.State == LinkState.Connecting && installTpmDeferred == request)) { return false; }
+            installTpmDeferred = request;
+            installNeedsRevet = true;
+            return true;
+        }
+    }
+
     // Why not now, with it as an Update now's code (UpdateResult.Code): another profile running from
     // this installation other-profile, a machine read-only for other devices now read-only, and
     // anything else (a development copy, the host gone or its status unreadable) unavailable.
@@ -1345,15 +1378,26 @@ public sealed class AutoUpdater
         }
         if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
         {
+            if (asked && why == HostGone && DeferInstallForTpm())
+            {
+                Refused(why);
+                throw new StatusReadDeferredException();
+            }
             if (retry && statusReadRetryAt is not null) { return StatusReadFailed(why); }
             return (why, ManageReason.Unavailable);
         }
         HostStatus? fresh = host.Status;
+        var request = asked ? Asked(UpdateAskKind.Install) : null;
         if (host.State == LinkState.Connected)
         {
             try { fresh = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
+                if (request is not null && DeferInstallForTpm(request))
+                {
+                    Refused(HostGone);
+                    throw new StatusReadDeferredException();
+                }
                 if (retry) { return StatusReadFailed(e.Message); }
                 if (!local) { return ($"the host's status could not be read: {e.Message}", ManageReason.Unavailable); }
                 log($"local update recovery: the host's status could not be refreshed: {e.Message}");
@@ -1707,6 +1751,7 @@ public sealed class AutoUpdater
         lock (asks)
         {
             if (installRequest != request || installNow != terms) { return; }
+            if (DeferInstallForTpm(request)) { Refused(HostGone); return; }
             departing = request;
         }
         UpdateDepartResult left;
@@ -1926,7 +1971,15 @@ public sealed class AutoUpdater
             if (departed is not null) { return; }
             if (!local && (Asked(UpdateAskKind.Install) != request || NowPress)) { throw new InstallRefusedException(NotNow); }
             if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
-            if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { throw new InstallRefusedException(why, ManageReason.Unavailable); }
+            if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
+            {
+                if (asked && why == HostGone && DeferInstallForTpm())
+                {
+                    Refused(why);
+                    throw new InstallRefusedException(NotNow, hold: true);
+                }
+                throw new InstallRefusedException(why, ManageReason.Unavailable);
+            }
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow(), admitted: true) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
