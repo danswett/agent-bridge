@@ -23,25 +23,36 @@ function fixture(fail, advance = () => {}) {
   return { actions, calls };
 }
 
-test('the non-help CLI reaches preflight and writes its refusal evidence', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'release-gate-cli-test-'));
-  try {
-    const out = path.join(dir, 'evidence');
-    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./gate.mjs', import.meta.url)),
-      '--manifest', 'https://example.invalid/beta-release.json',
-      '--vm-id', '01234567-89ab-cdef-0123-456789abcdef', '--relay-dll', path.join(dir, 'missing.dll'),
-      '--out', out, '--copilot-permissions', 'allow-all'],
-    { env: childEnvironment(process.env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
-    assert.ifError(child.error);
-    assert.equal(child.status, 1, child.stderr);
-    const result = JSON.parse(await readFile(path.join(out, 'result.json'), 'utf8'));
-    assert.deepEqual(JSON.parse(child.stdout), result);
-    assert.equal(result.result, 'FAIL');
-    assert.equal(result.reason, 'windows-and-lab-account-required');
-    assert.equal(result.steps[0].result, 'FAIL');
-    assert.ok(result.steps.slice(1, -1).every((s) => s.result === 'NOT RUN'));
-    assert.equal(result.steps.at(-1).result, 'PASS');
-  } finally { await rm(dir, { recursive: true }); }
+async function tempDir(t) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'release-gate-test-'));
+  t.after(() => rm(dir, { recursive: true }));
+  return dir;
+}
+
+function fakeChild(pid, calls = []) {
+  return Object.assign(new EventEmitter(), { pid,
+    stdout: Object.assign(new EventEmitter(), { destroy: () => calls.push('stdout') }),
+    stderr: { resume() {}, destroy: () => calls.push('stderr') },
+    unref() { calls.push('unref'); this.emit('close', 1); },
+  });
+}
+
+test('the non-help CLI reaches preflight and writes its refusal evidence', async (t) => {
+  const dir = await tempDir(t), out = path.join(dir, 'evidence');
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('./gate.mjs', import.meta.url)),
+    '--manifest', 'https://example.invalid/beta-release.json',
+    '--vm-id', '01234567-89ab-cdef-0123-456789abcdef', '--relay-dll', path.join(dir, 'missing.dll'),
+    '--out', out, '--copilot-permissions', 'allow-all'],
+  { env: childEnvironment(process.env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 1, child.stderr);
+  const result = JSON.parse(await readFile(path.join(out, 'result.json'), 'utf8'));
+  assert.deepEqual(JSON.parse(child.stdout), result);
+  assert.equal(result.result, 'FAIL');
+  assert.equal(result.reason, 'windows-and-lab-account-required');
+  assert.equal(result.steps[0].result, 'FAIL');
+  assert.ok(result.steps.slice(1, -1).every((s) => s.result === 'NOT RUN'));
+  assert.equal(result.steps.at(-1).result, 'PASS');
 });
 
 test('one result times every step and passes only after uninstall and verification', async () => {
@@ -54,7 +65,7 @@ test('one result times every step and passes only after uninstall and verificati
   assert.ok(result.steps.every((s) => s.result === 'PASS' && s.elapsedMs === 20));
 });
 
-for (const failed of ['download', 'install', 'hook', 'session-relay', 'uninstall', 'verify-cleanup', 'dispose']) {
+for (const failed of ['preflight', 'download', 'install', 'hook', 'session-relay', 'uninstall', 'verify-cleanup', 'dispose']) {
   test(`${failed} failure stays red, sanitizes output and attempts applicable cleanup`, async () => {
     const f = fixture(failed);
     const result = await runGate(f.actions);
@@ -62,33 +73,25 @@ for (const failed of ['download', 'install', 'hook', 'session-relay', 'uninstall
     assert.ok(!JSON.stringify(result).includes('private child output'));
     assert.equal(result.steps.find((s) => s.name === failed).result, 'FAIL');
     assert.ok(f.calls.includes('dispose'));
-    assert.equal(f.calls.includes('uninstall'), failed !== 'download');
+    assert.equal(f.calls.includes('uninstall'), !['preflight', 'download'].includes(failed));
+    if (failed === 'preflight') {
+      assert.deepEqual(f.calls, ['preflight', 'dispose']);
+      assert.equal(result.steps.find((s) => s.name === 'install').result, 'NOT RUN');
+    }
     if (failed === 'install') { assert.ok(!f.calls.includes('hook')); }
   });
 }
 
-test('a preflight refusal performs no installs, uninstalls or other product actions', async () => {
-  const f = fixture('preflight');
-  const result = await runGate(f.actions);
-  assert.equal(result.result, 'FAIL');
-  assert.deepEqual(f.calls, ['preflight', 'dispose']);
-  assert.equal(result.steps.find((s) => s.name === 'install').result, 'NOT RUN');
-});
-
-test('the ten-minute limit uses elapsed time, not the wall clock or just step success', async () => {
-  let time = 0;
-  const f = fixture(null, (step) => { if (step === 'session-relay') { time = 600001; } });
-  const result = await runGate(f.actions, { now: () => time });
-  assert.equal(result.result, 'FAIL');
-  assert.equal(result.reason, 'deadline');
-  assert.ok(f.calls.includes('uninstall'));
-});
-
-test('cleanup time is included in the ten-minute budget', async () => {
-  let time = 0;
-  const f = fixture(null, (step) => { if (step === 'verify-cleanup') { time = 600001; } });
-  assert.equal((await runGate(f.actions, { now: () => time })).result, 'FAIL');
-});
+for (const slowStep of ['session-relay', 'verify-cleanup']) {
+  test(`the ten-minute limit includes elapsed ${slowStep} time`, async () => {
+    let time = 0;
+    const f = fixture(null, (step) => { if (step === slowStep) { time = 600001; } });
+    const result = await runGate(f.actions, { now: () => time });
+    assert.equal(result.result, 'FAIL');
+    assert.equal(result.reason, 'deadline');
+    assert.ok(f.calls.includes('uninstall'));
+  });
+}
 
 test('a hung action is cancelled and cleanup receives a fresh bounded signal', async () => {
   const f = fixture();
@@ -163,7 +166,7 @@ test('a stalled product uninstaller still gives the CLI its own bounded attempt'
 });
 
 test('installer pipes cannot be inherited, and startup errors remain tracked until actual close', async () => {
-  const children = new Set(), fake = new EventEmitter();
+  const children = new Set(), fake = fakeChild();
   const child = startChild('fake-installer', [], { children, capture: false,
     spawnProcess: (_file, _args, options) => { assert.equal(options.stdio, 'ignore'); return fake; } });
   fake.emit('error', new Error('fake startup failure'));
@@ -176,11 +179,7 @@ test('installer pipes cannot be inherited, and startup errors remain tracked unt
 });
 
 test('excess command output stops the tracked child and releases its handles', async () => {
-  const calls = [], fake = new EventEmitter();
-  fake.stdout = new EventEmitter();
-  fake.stdout.destroy = () => calls.push('stdout');
-  fake.stderr = { resume() {}, destroy: () => calls.push('stderr') };
-  fake.unref = () => { calls.push('unref'); fake.emit('close', 1); };
+  const calls = [], fake = fakeChild(undefined, calls);
   fake.kill = () => { calls.push('direct-child'); fake.emit('close', 1); };
   const actions = windowsSteps({}, { spawnProcess: () => {
     queueMicrotask(() => fake.stdout.emit('data', Buffer.alloc(2 * 1024 * 1024 + 1))); return fake;
@@ -191,11 +190,8 @@ test('excess command output stops the tracked child and releases its handles', a
 
 test('exited children never reuse stale PIDs and inherited pipes fail cleanup without hanging', async () => {
   for (const inherited of [false, true]) {
-    const children = new Set(), fake = new EventEmitter(), calls = [];
-    fake.pid = 42; fake.exitCode = 0;
-    fake.stdout = { destroy: () => calls.push('stdout') };
-    fake.stderr = { resume() {}, destroy: () => calls.push('stderr') };
-    fake.unref = () => { calls.push('unref'); fake.emit('close', 0); };
+    const children = new Set(), calls = [], fake = fakeChild(42, calls);
+    fake.exitCode = 0;
     const child = startChild('fake', [], { children, spawnProcess: () => fake,
       killTree: async (pid) => { assert.equal(pid, 42); calls.push('tree'); } });
     fake.emit('exit', 0);
@@ -211,8 +207,8 @@ test('cancellation stops owned trees and uninstall waits for the CLI before any 
   assert.throws(() => startSession('fake-copilot', 'nonce', { spawnProcess: () => assert.fail('unapproved launch') }),
     /explicit-copilot-permissions-required/);
   for (const abort of [true, false]) {
-    const children = new Set(), fake = new EventEmitter(), calls = [], controller = new AbortController();
-    fake.pid = 43; fake.exitCode = null; fake.unref = () => fake.emit('close', 1);
+    const children = new Set(), calls = [], fake = fakeChild(43), controller = new AbortController();
+    fake.exitCode = null;
     const child = startSession('fake-copilot', 'nonce', { children, signal: controller.signal, permissions: 'allow-all',
       spawnProcess: (_file, args, options) => {
         assert.deepEqual(args, ['-i', 'Reply with exactly nonce. Do not use any tools.', '--no-ask-user', '--allow-all']);
@@ -224,7 +220,7 @@ test('cancellation stops owned trees and uninstall waits for the CLI before any 
     else {
       await assert.rejects(windowsSteps({}, { children, existsPath: async () => false, spawnProcess: () => {
         calls.push('product-command');
-        const command = new EventEmitter();
+        const command = fakeChild();
         queueMicrotask(() => { command.emit('error', new Error('fake-query')); command.emit('close', 1); });
         return command;
       } }).uninstall(controller.signal), /uninstall-incomplete/);
@@ -238,7 +234,7 @@ test('failed or stalled owned shutdown still attempts product shutdown and both 
     const calls = [], children = new Set([{ stop: () => hung ? new Promise(() => {}) : Promise.reject(new Error('shutdown')) }]);
     const actions = windowsSteps({}, { children, existsPath: async () => true, spawnProcess: (file) => {
       calls.push(file);
-      const fake = new EventEmitter(); queueMicrotask(() => fake.emit('close', 1)); return fake;
+      const fake = fakeChild(); queueMicrotask(() => fake.emit('close', 1)); return fake;
     } });
     await assert.rejects(actions.hook(new AbortController().signal), /command-failed/);
     calls.length = 0;
@@ -249,18 +245,14 @@ test('failed or stalled owned shutdown still attempts product shutdown and both 
 
 test('failed or stalled tree cleanup releases handles but cannot produce PASS', async () => {
   for (const hung of [false, true]) {
-    const children = new Set(), fake = new EventEmitter(), f = fixture();
-    let released = false;
-    fake.pid = 44;
-    fake.stdout = { destroy: () => { released = true; } };
-    fake.unref = () => fake.emit('close', 1);
+    const children = new Set(), calls = [], fake = fakeChild(44, calls), f = fixture();
     const child = startChild('fake', [], { children, spawnProcess: () => fake,
       killTree: () => hung ? new Promise(() => {}) : Promise.reject(new Error('private cleanup failure')) });
     f.actions.dispose = (signal) => child.stop(signal);
     const result = await runGate(f.actions, { cleanupMs: 30 });
     assert.equal(result.result, 'FAIL');
     assert.equal(result.steps.at(-1).reason, hung ? 'deadline' : 'dispose-failed');
-    assert.equal(released, true);
+    assert.ok(calls.includes('stdout'));
     assert.equal(children.size, 1);
   }
 });
@@ -347,35 +339,28 @@ test('children never inherit GitHub/CI secrets; only the real CLI receives its e
   assert.equal(source.GH_TOKEN, 'user');
 });
 
-test('downloaded installer bytes must match both the page size and checksum before install', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'release-gate-test-'));
-  try {
-    const bytes = Buffer.from('fake installer; never executable');
-    const download = { ...manifest.downloads['win-x64'], sizeBytes: bytes.length,
-      sha256: createHash('sha256').update(bytes).digest('hex') };
-    const request = async () => new Response(bytes);
-    const target = path.join(dir, 'download');
-    await downloadInstaller(download, target, AbortSignal.timeout(1000), request);
-    assert.deepEqual(await readFile(target), bytes);
-    for (const [name, change] of [['short', { sizeBytes: bytes.length + 1 }],
-      ['long', { sizeBytes: 1 }], ['hash', { sha256: '0'.repeat(64) }]]) {
-      await assert.rejects(downloadInstaller({ ...download, ...change }, path.join(dir, name),
-        AbortSignal.timeout(1000), request));
-    }
-    let calls = 0;
-    await assert.rejects(downloadInstaller(download, path.join(dir, 'redirect'), AbortSignal.timeout(1000),
-      async () => { calls++; return new Response(null, { status: 302, headers: { location: 'https://untrusted.invalid/setup.exe' } }); }));
-    assert.equal(calls, 1);
-  } finally { await rm(dir, { recursive: true }); }
+test('downloaded installer bytes must match both the page size and checksum before install', async (t) => {
+  const dir = await tempDir(t), bytes = Buffer.from('fake installer; never executable');
+  const download = { ...manifest.downloads['win-x64'], sizeBytes: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex') };
+  const request = async () => new Response(bytes), target = path.join(dir, 'download');
+  await downloadInstaller(download, target, AbortSignal.timeout(1000), request);
+  assert.deepEqual(await readFile(target), bytes);
+  for (const [name, change] of [['short', { sizeBytes: bytes.length + 1 }],
+    ['long', { sizeBytes: 1 }], ['hash', { sha256: '0'.repeat(64) }]]) {
+    await assert.rejects(downloadInstaller({ ...download, ...change }, path.join(dir, name),
+      AbortSignal.timeout(1000), request));
+  }
+  let calls = 0;
+  await assert.rejects(downloadInstaller(download, path.join(dir, 'redirect'), AbortSignal.timeout(1000),
+    async () => { calls++; return new Response(null, { status: 302, headers: { location: 'https://untrusted.invalid/setup.exe' } }); }));
+  assert.equal(calls, 1);
 });
 
-test('leftover file checks fail on an owned artifact instead of deleting it to manufacture green', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'release-gate-test-'));
-  try {
-    const file = path.join(dir, 'hook');
-    await assertAbsent([file]);
-    await writeFile(file, 'leftover');
-    await assert.rejects(assertAbsent([file]), /files-remain/);
-    assert.equal(await readFile(file, 'utf8'), 'leftover');
-  } finally { await rm(dir, { recursive: true }); }
+test('leftover file checks fail on an owned artifact instead of deleting it to manufacture green', async (t) => {
+  const file = path.join(await tempDir(t), 'hook');
+  await assertAbsent([file]);
+  await writeFile(file, 'leftover');
+  await assert.rejects(assertAbsent([file]), /files-remain/);
+  assert.equal(await readFile(file, 'utf8'), 'leftover');
 });

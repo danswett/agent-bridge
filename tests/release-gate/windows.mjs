@@ -111,25 +111,18 @@ export async function waitForHost(peers, exited, signal, { now = () => performan
 
 export async function assertRegistryClean(query, signal) {
   const root = 'HKEY_CURRENT_USER\\Software', cache = new Map();
-  async function read(key) {
+  async function listing(parts = []) {
+    const key = [root, ...parts].join('\\');
     if (!cache.has(key)) {
+      // Infer optional-key absence only from a successfully read ancestor, never exit 1.
+      if (parts.length && !(await listing(parts.slice(0, -1))).includes(key.toLowerCase())) { return []; }
       const r = await query(key, signal);
       if (r.code !== 0) { throw new Error('registry-remains-or-unreadable'); }
       cache.set(key, r.output.split(/\r?\n/).map((line) => line.trim().toLowerCase()));
     }
     return cache.get(key);
   }
-  async function listing(parts) {
-    let key = root;
-    for (const part of parts) {
-      const next = `${key}\\${part}`;
-      // Infer optional-key absence only from a successfully read ancestor, never exit 1.
-      if (!(await read(key)).includes(next.toLowerCase())) { return []; }
-      key = next;
-    }
-    return read(key);
-  }
-  const software = await listing([]);
+  const software = await listing();
   const clsids = await listing(['Classes', 'CLSID']);
   const appIds = await listing(['Classes', 'AppUserModelId']);
   const version = ['Microsoft', 'Windows', 'CurrentVersion'];
