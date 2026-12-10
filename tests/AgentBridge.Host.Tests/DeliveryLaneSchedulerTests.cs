@@ -1270,16 +1270,14 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task Mixed_priority_restart_recovers_normal_work_and_demotes_agent_urgent_without_restoring_its_grant(bool demoted, bool preKey)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Mixed_priority_restart_recovers_normal_work_and_demotes_agent_urgent_without_restoring_its_grant(bool demoted)
     {
         using var original = new Fake(dispatch: true); original.Grant();
         var normal = Guid.NewGuid(); var urgent = Guid.NewGuid(); var sender = new DeliverySender("agent");
         original.Urgent(urgent);
         original.Scheduler.Offer(normal, "target", sender, "body", () => true);
-        if (preKey) { original.Journal.ReserveHandoff("target", original.Journal.Find(urgent)!.Header, "body", 'u', marked: true); }
         if (demoted)
         {
             original.Journal.RevokePriority(original.Records[0].Capability!.Id, Person, Receiver, () => true, original.Clock.GetUtcNow());
@@ -1294,6 +1292,26 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.Waiting, await f.Next());
         Assert.Equal([normal.ToString(), urgent.ToString()], f.Sent.Select(h => h.Id));
         Assert.All(f.Sent, h => Assert.Equal("normal", h.Priority));
+    }
+
+    [Fact]
+    public async Task Mixed_priority_restart_keeps_quarantined_pre_key_urgent_unconfirmed_and_recovers_normal_work()
+    {
+        using var original = new Fake(dispatch: true); original.Grant();
+        var normal = Guid.NewGuid(); var urgent = Guid.NewGuid(); var sender = new DeliverySender("agent");
+        original.Urgent(urgent);
+        original.Scheduler.Offer(normal, "target", sender, "body", () => true);
+        original.Journal.ReserveHandoff("target", original.Journal.Find(urgent)!.Header, "body", 'u', marked: true);
+        using var f = new Fake(original.Records, dispatch: true, batch: true);
+        f.Scheduler.Restore([Saved(urgent, "body", sender), Saved(normal, "body", sender)], _ => (() => true, () => false));
+        Assert.Equal(DeliveryOfferState.Queued, f.Scheduler.Query(normal, "target", sender).State);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(urgent, "target", sender).State);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        var sent = Assert.Single(f.Sent);
+        Assert.Equal(normal.ToString(), sent.Id);
+        Assert.Equal("normal", sent.Priority);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(urgent, "target", sender).State);
     }
 
     [Fact]
