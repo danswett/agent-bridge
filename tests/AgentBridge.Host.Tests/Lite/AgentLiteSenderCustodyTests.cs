@@ -3,6 +3,7 @@ using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -245,10 +246,38 @@ public partial class AgentLiteSenderTests
         Assert.Equal(1, rig.Link.Opened);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData("offline", false)]
+    [InlineData("refused-rate", false)]
+    [InlineData("refused-busy", true)]
+    public async Task Overlapping_attempts_that_never_left_release_the_custody_they_took(string second, bool held)
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var sender = Custodial(rig, custody);
+        var request = Guid.NewGuid().ToString("D");
+        var entered = new TaskCompletionSource();
+        var gate = new TaskCompletionSource();
+        rig.Link.Reply = async (_, _) => { entered.SetResult(); await gate.Task; throw new LitePeerOfflineException("gone"); };
+        var first = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        await entered.Task;
+        rig.Link.Reply = (_, _) => second switch
+        {
+            "offline" => throw new LitePeerOfflineException("gone"),
+            "refused-rate" => Task.FromResult(new LiteAck("refused", LiteReceiver.Rate, request, 0)),
+            _ => Task.FromResult(new LiteAck("refused", "busy", request, 0)),
+        };
+
+        await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello", Request: request), default);
+        gate.SetResult();
+        await first;
+
+        Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(request)));
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
     public void The_outbox_survives_a_restart_protected_and_never_rebinds_a_request_to_other_text()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -268,10 +297,30 @@ public partial class AgentLiteSenderTests
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
     }
 
-    [Fact]
+    [WindowsFact("sender custody uses DPAPI")] public void Custody_fails_closed_until_new_directory_links_and_publication_are_synced()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(root);
+            var profile = Path.Combine(root, "profile"); var folder = Path.Combine(profile, "lite-outbox");
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "words", "normal", null, null, DateTimeOffset.UtcNow);
+            var synced = new List<string>(); var failAt = profile;
+            var outbox = new LiteSenderOutbox(profile, sync: dir => { synced.Add(dir); if (dir == failAt) { throw new IOException("sync failed"); } });
+            Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => outbox.Hold(item)).Code);
+            failAt = folder; synced.Clear();
+            Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => outbox.Hold(item)).Code);
+            Assert.Equal(new[] { profile, root, folder }, synced);
+            failAt = ""; synced.Clear();
+            Assert.False(outbox.Hold(item)); Assert.Equal(new[] { folder }, synced);
+            outbox.Release(item.Request); File.WriteAllText(Path.Combine(folder, item.Request.ToString("N") + ".bin"), "collision");
+            Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => new LiteSenderOutbox(profile).Hold(item)).Code);
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
+    [WindowsFact("sender custody uses DPAPI")]
     public void The_outbox_is_bounded_and_expired_custody_makes_room()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
         try
         {

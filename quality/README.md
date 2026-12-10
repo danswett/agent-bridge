@@ -530,11 +530,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `windows-11-arm` product leg to `main`, #1249; a job whose every leg is post-merge puts
    `github.event_name != 'pull_request' &&` before it, #3209); the plan
    step's `JOBS`, the jobs gated on the plan and the plan's outputs, bound to the steps that
-   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs (all but the
-   delivery jobs: `publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`, each pinned to
-   the jobs it follows), and its `if:` is
-   `always()`; `publish-gate` needs `quality-gate` and requires its success as a top-level
-   condition, `sign` needs `publish-gate` with exactly the condition
+   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app` and
+   `app-installer`, which `app-gate` checks with the same fail-closed steps and Arm64 waiver.
+   The delivery jobs (`publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`) are each
+   pinned to the jobs they follow. Both gates run `if: always()`; `publish-gate` needs both and requires both successes and
+   `app-gate.outputs.app == 'success'` as top-level conditions. A run that skipped packaging cannot publish.
+   The existing `merge-rule` still requires every PR check, including `app-gate`, not only `quality-gate`;
+   packaging is off main's required quality path, not removed from PR or release validation.
+   `sign` needs `publish-gate` with exactly the condition
    `!cancelled() && needs.publish-gate.result == 'success'`, and `publish` needs `publish-gate`
    and `sign` with exactly `!cancelled() && needs.publish-gate.result == 'success' &&
    needs.sign.result == 'success'`, its concurrency exactly
@@ -602,7 +605,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      steps: shard jobs first run beside the whole self-test, which `app` still runs and which still decides, until three main
      runs of every shard agree with it (a shard that left out state a later stage needs, such as the launched session or
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
-     The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `quality-gate` reads and the arm64
+     The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app`, downloads that
@@ -732,17 +735,18 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `ci-main` (item 7). A named test job cancelled after its tests or build started holds
      merge-rule's main_green check until it succeeds; one cancelled earlier is infra-only (item 9).
 
-   A final `quality-gate` job (`if: always()`) needs all of them. It fails if any failed or was
-   cancelled, and if any job the plan selected didn't succeed: when the whole ring runs, that's
+   `quality-gate` and `app-gate` (`if: always()`) together need all check jobs: the latter owns
+   app and installer, the former everything else. Each fails if any of its inputs failed or was
+   cancelled, or a job the plan selected didn't succeed: when the whole ring runs, that's
    every job except unselected app and installer; otherwise, on `main` as on a pull request,
    every job the plan gave true (and a
    plan that passed must have given each job, and `whole-ring`, exactly true or false). A job the plan
-   skipped is fine. It's the required check (on `main` since 2026-11-03, with `merge-rule` beside
+   skipped is fine. `quality-gate` is the required check (on `main` since 2026-11-03, with `merge-rule` beside
    it in main's ruleset, item 9), so skipped jobs never leave a pull request waiting.
-   `publish-gate` needs `quality-gate` and its success, rather than a second copy of its list
+   `publish-gate` needs both gates and their successes, rather than a second copy of their lists
    (#512), so on `main` every ci.yml check job the plan selected must have run and passed before
    a release publishes, and a selection miss, or any red suite, is caught first. It also needs
-   this run to have built the app (`quality-gate`'s `app` output, both pinned by the catalog
+   this run to have built the app (`app-gate`'s `app` output, both pinned by the catalog
    check): a main run whose change left
    the app alone publishes nothing. Release order doesn't rest on the order main's runs go in,
    which GitHub doesn't promise: `publish` runs one at a time, and inside it
@@ -911,8 +915,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      or empty families list preserves the existing `jobs` behavior. Pages' `pages-jobs.json`
      likewise accepts either its existing flat list or lists of complete alternative
      manifests; only an exact manifest whose jobs all succeeded is deployable.
-     The aggregate quality-gate is excluded because it waits on installer. The plan job must
-     succeed. Completed `skipped` siblings count as green, including GitHub's unexpanded
+     The aggregate gates are excluded: the named product/app checks determine main-green
+     independently of `quality-gate` and `app-gate`. The plan job must succeed.
+     Completed `skipped` siblings count as green, including GitHub's unexpanded
      matrix-family entry; a skipped product family is not product evidence. Every named job
      that ran must succeed or have an infra-only failure: a test/build failure holds main red, even beside skipped
      siblings. Missing, renamed or neutral named jobs never grant green.
@@ -961,9 +966,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      and manual runs only (#3209): a pull request leaves out app's post-merge legs
      (their matrix include adds them only when the event isn't `pull_request`), skips a job whose
      every leg is post-merge (`github.event_name != 'pull_request' &&` before its gate shape) and
-     its quality-gate doesn't count those jobs as selected (the check step's `PR_OFF`). The catalog
+     its gates don't count those jobs as selected (the shared check step's `PR_OFF`). The catalog
      check holds all three to the catalog's `tier_jobs`. Required checks still run on every pull
-     request, so the ruleset needs no change; main's quality-gate still needs every leg to publish.
+     request, so the ruleset needs no change; main's publish-gate still requires both test and packaging gates.
    - The standing rule (owner decision 2026-11-08, replacing the 2026-11-05 label of #955):
      Copilot and Codex reviews are optional extras, and the receipts are the gate. A PR needs a
      success independent-review receipt on its head from a listed poster and no Copilot review,
@@ -1075,6 +1080,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      incomplete-list failure and main-red widening are unchanged. Main's run answers still stay in
      order. The earlier parallel-read change took a roughly 110-PR sweep from 205 s to 70 s for the
      same points and calls (2026-11-23); that is not a measurement of incremental posting.
+     All in-flight assessments finish before the command exits, including after a reader or writer
+     failure. Drain diagnostics name each remaining failure once, without repeating the failure
+     already propagating. If diagnostic output also fails, the original exception remains primary;
+     its `Data` retains the drain failures and diagnostic-output exception instead of masking it.
+     Output failure without an earlier exception still fails the command.
      `Timing` lines report monotonic milliseconds from command entry: main/list readiness, each head's
      assessment readiness, writer consumption, action completion and readiness-to-action delay.
      Actions distinguish posted, unchanged, dry-run, not judged, moved heads and failed posts; compare each
@@ -1118,8 +1128,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
      its source, and built (then saved) only when main changed it. With `FLEET_MERGERULE`
      not `off`, `pull_request_target` admission in `.github/workflows/merge-rule.yml`
-     is per pull request and other scoped events' per head, retaining the active run plus the newest
-     waiting run without cancelling a writer that may promote itself to recovery. Main sweeps, cron and
+     is per pull request and other scoped events' per head. `cancel-in-progress` replaces superseded
+     scoped runs even when their job is waiting for the writer lock. The running writer's `always()`
+     job guard and explicit `always() && !failure()` step guards survive workflow cancellation,
+     including promotion to all-head recovery; failed setup still prevents token minting/posting. Its global
+     lock prevents a newer verdict from overtaking it. [GitHub's cancellation contract](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
+     distinguishes running jobs from queued work; this also means ordinary manual cancellation
+     does not interrupt an active writer (the ten-minute job timeout still bounds it).
+     Main sweeps, cron and
      dispatch have slots of their own and never cancel (#1922, #2130); skipped events have unique
      admission keys, so they cancel nothing.
      Before joining the writer queue, cron checks for other queued, pending or waiting scoped
@@ -1140,15 +1156,25 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `.github/workflows/weekly-report.yml` and the review relay in
      `.github/workflows/merge-rule-review.yml` also cancel in-progress runs per pull request
      (#2577). The run backlog (#4104: up to 30 runs queued on one head, 23 on main's tip) is cut
-     three ways. Admission coalesces waiting duplicates without cancelling active runs; the evaluator's
+     three ways. Admission replaces scoped waiters without interrupting active writers; the evaluator's
      generation checkpoint coalesces duplicate sweeps and promotes recovery in the next writer. CI
      starting on main no longer sweeps (main's verdict is its newest completed evidence); finishing
      still does. A status judges again on any failure, error or pending, but on a success only for
      independent-review, independent-review-2, Copilot's and CodeQL's contexts; the accepted
      residual is an unlisted status going pending to success, which waits for the next event or sweep:
      a slower merge, never a wrong verdict.
+     Actions-owned `check_suite` events also skip both admission and evaluation: their listed
+     `workflow_run` completions already provide the wakeup (GitHub normally suppresses these suites).
+     Unknown/external apps still evaluate, including failed, neutral and skipped completions.
      Every admitted writer still waits in the shared `merge-rule` job group with
      `cancel-in-progress: false` and `queue: max`, reading main only after taking that lock.
+     `queue: max` holds at most 100 waiters: a full queue fails before runner assignment with
+     `Queue is full for concurrency group 'merge-rule'`, as in [the runnerless failure](https://github.com/danswett/agent-bridge/actions/runs/48422069502).
+     Scoped replacement reduces that pressure; it does not make the finite queue unbounded.
+     Local workflow fixtures pin this policy, not hosted scheduler behavior; observe actual
+     supersession and writer completion when validating the rollout.
+     SHA-only events retain head keys, not guessed PR numbers: the evaluator must still judge
+     every PR sharing that head. The off switch retains uncancellable all-head admission.
      Additive native parity: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
      warnings on uncertainty, and prints `proceed=true|false`. It posts nothing; the existing
@@ -1250,6 +1276,17 @@ request and a main push **green in about 5 to 6 minutes**. The numbers below are
 (10 main pushes, 10 pull-request runs, read once); a projection is marked *estimate*.
 
 **What sets the time today.**
+
+The table below is historical (Nov 22). The Dec 8 main-path split
+([tracking issue](https://github.com/danswett/agent-bridge/issues/6325)) makes
+`quality-gate` wait on `plan`, `runner-pool`, `product`, `product-complete`, `ha-integration`
+and `light`, not `app` or `app-installer`. In parallel, `app-gate` still checks the selected
+app and installer jobs on PRs and main; publish/sign/attest still require both gates, both
+package architectures and the Arm64 SBOM. Required check names and the merge rule are unchanged.
+`main_green`'s existing app-test checks remain unchanged too; this is not an app-test waiver.
+The Dec 8 evidence measured 43.5 min median merge-to-CI-green; approximately 26 min for the
+shorter quality path is a projection, not a result. Ten post-change main SHAs must measure it;
+the complete workflow can still take longer while packaging and release delivery finish.
 
 | | Pull request | Main push |
 |---|---|---|
@@ -1933,7 +1970,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **Known flakes on `main` are re-run once, automatically**
   ([rerun-known-flakes.yml](../.github/workflows/rerun-known-flakes.yml), owner decision
   2026-11-08). When a push run of CI on `main` ends red, `quality/rerun-known-flakes.ps1` reads
-  each failed job's log (not `quality-gate`, nor `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
+  each failed job's log (except gates explained by a failed own dependency, and `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
   a job failed without a test failure in its log (a build error, a hang), a non-Windows job timed out, the run
@@ -1969,8 +2006,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
   Evidence contains capped, mention-neutralised job/test names, never raw logs; unreadable logs are noted.
   Each failure has a row in its entry/step-summary table: FLAKE for trusted exact/`class-only` matches,
-  NEW if unmatched, UNKNOWN for unreadable/full flaky lists, INFRA for no test evidence. `quality-gate` is
-  AGGREGATE, as is `product-complete` only beside a failed product leg. `-REPEATED` marks previous-attempt
+  NEW if unmatched, UNKNOWN for unreadable/full flaky lists, INFRA for no test evidence. `quality-gate` and
+  `app-gate` are AGGREGATE only beside a failed own dependency (`plan` is shared), and `product-complete` only
+  beside a failed product leg. `-REPEATED` marks previous-attempt
   failures; recurrence resets on recovery. NEW failures rank up to three suspects by test/product PR paths
   since preceding green; missing/incomplete baseline, compare or PR-file evidence, or over 20 commits, says unavailable.
   Large entries publish <=60,000-byte UTF-8 continuations before the attempt marker; retries reuse identical parts or clear changed partial payloads before replacing them.
@@ -1978,12 +2016,12 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   GitHub issues and the label are the only alert channel: no assignee, owner mention or phone notification.
   Tiered gating B3 ([issue 3210](https://github.com/danswett/agent-bridge/issues/3210)): a failed job named
   in a `tier: post-merge` suite's `tier_jobs` in `catalog.yml` is listed as `Job (post-merge-tier)`. When
-  only such jobs failed (the `quality-gate` aggregate aside), the entry says so: an alert that never feeds
+  only such jobs failed (aggregate echoes aside), the entry says so: an alert that never feeds
   a pull request's merge verdict. The issue stays open until main's CI is green. Missing or unreadable tier data
   means blocking (an unreadable catalog warns; it never loses the alert). If a later entry has a blocking
   failure, a post-merge-only issue title is promoted to the ordinary main-red title before that entry is posted.
   B3b: when two entries in a row (no green between) name the same single test, and every failed job in
-  each but `quality-gate` is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
+  each, excluding only explained gate echoes, is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
   line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
   command. `main-red.ps1` then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
   only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078
@@ -2051,8 +2089,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
-  day (labelled with the year). The gate is the jobs matching `-GatePattern` (default `product` and `quality-gate`, which needs every
-  other job; give the fast lane's job names once it is split out), and the summary line names the gate jobs it matched. Cancelled
+  day (labelled with the year). The gate is the jobs matching `-GatePattern` (default `product` and `quality-gate`, which joins
+  plan/runner-pool/product/product-complete/HA/light, not app/installer), and the summary line names the gate jobs it matched. Cancelled
   and skipped runs and runs still going are left out of every median and counted apart, other conclusions are counted as "other",
   and red is the red-minutes rule. A median is the nearest-rank (lower) one, and an empty window says "no data". **Re-runs:** a
   re-run keeps its first created_at but restarts run_started_at, so its gate-from-created figure includes the earlier attempt and
@@ -2067,9 +2105,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 
 - **The win-arm64 waiver** (#2564, owner decision 2026-11-13; **made permanent by the owner on Nov 22**,
   [#2454](https://github.com/danswett/agent-bridge/issues/2454#issuecomment-7091772336), applying his
-  Nov 18 tiered gating): `quality-gate` counts a failed needed job as success when its only failures are
+  Nov 18 tiered gating): both gates count a failed needed job as success when its only failures are
   `app (win-arm64)`, `app-installer (win-arm64)` or `product (windows-11-arm)`, matched exactly (no
-  pattern), on main and PRs, and every other leg of that job succeeded. Once the workflow change lands (a separate patch: until then `ci.yml` still guards its waiver step with `vars.ARM64_WAIVER` and the date), there is no switch and no
+  pattern), on main and PRs, and every other leg of that job succeeded. There is no switch and no
   expiry: `ARM64_WAIVER` and the date are ignored. A leftover `until:` or `switch:`
   in `merge-rule.yml`'s `arm64_waiver` block fails the config load (the block takes only `jobs`). The warning and
   summary identify each waived job and
@@ -2077,9 +2115,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
   merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. This change does not touch
-  publishing: `publish-gate` still reads `app`'s raw result, so a red Arm64 leg still blocks a release
-  until the separate workflow change (#2454) lands, which makes it need both architectures' package
-  artifacts instead. This is not proof of Arm64 runtime correctness or landing authorization.
+  release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
+  successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
+  never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.
   **Should win-arm64 gate publishing? Yes** (B3b, #3210): a release ships and signs both architectures
   whole, and the Arm64 package is uploaded only after its own self-test passes, so publishing without
   it would ship nothing, or an untested build, to Arm64 copies. But one self-test flake (#2026) should not

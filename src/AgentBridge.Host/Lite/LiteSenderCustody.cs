@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.AgentEnvelope;
@@ -29,7 +30,7 @@ public interface ILiteSenderCustody
 // F02 slice 1 (#6399): the sender host's durable outbox, one DPAPI-protected file per request id in a private folder,
 // like the receiver's delivery queue. Bounded by count and age; full is a visible refusal, never a silent drop.
 // Nothing resends from it yet: a later slice retries the same request id from here and answers receipt lookups.
-public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = null, int maxItems = LiteSenderOutbox.MaxItems) : ILiteSenderCustody
+public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = null, int maxItems = LiteSenderOutbox.MaxItems, Action<string>? sync = null) : ILiteSenderCustody
 {
     public const int MaxItems = 1024;
     public static readonly TimeSpan Expiry = TimeSpan.FromHours(24);
@@ -40,13 +41,21 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     readonly TimeProvider time = time ?? TimeProvider.System;
+    readonly Action<string> sync = sync ?? AgentBridge.Host.Delivery.Control.ControlJournal.SyncDirectory;
     readonly object gate = new();
-    string? folder;
+    string? folder, ancestor;
     // Loaded once from disk, so a restart sees every item still held and the bounds hold across restarts.
     Dictionary<Guid, DateTimeOffset>? held;
 
-    string Folder => folder ??= PrivateFolder.Ensure(Path.Combine(profileFolder, "lite-outbox"),
-        "the sender custody folder", "no cross-machine message is sent");
+    string Folder => folder ??= EnsureFolder();
+    string EnsureFolder()
+    {
+        var path = Path.GetFullPath(Path.Combine(profileFolder, "lite-outbox")); ancestor ??= Path.GetDirectoryName(path);
+        while (ancestor is not null && !Directory.Exists(ancestor)) { ancestor = Path.GetDirectoryName(ancestor); }
+        PrivateFolder.Ensure(path, "the sender custody folder", "no cross-machine message is sent");
+        for (var dir = path; dir != ancestor && Path.GetDirectoryName(dir) is { } parent; dir = parent) { sync(parent); }
+        return path;
+    }
     string FileOf(Guid request) => Path.Combine(Folder, request.ToString("N") + ".bin");
 
     public bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null)
@@ -60,7 +69,7 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
                 {
                     // The same request id is the same operation: it may never carry another message.
                     if (Read(FileOf(item.Request)) with { At = item.At } != item) { throw new LiteCustodyException(Reused); }
-                    return false;
+                    sync(Folder); return false;
                 }
                 var now = time.GetUtcNow();
                 foreach (var old in index.Where(p => now - p.Value > Expiry && active?.Invoke(p.Key) != true).Select(p => p.Key).ToList()) { File.Delete(FileOf(old)); index.Remove(old); }
@@ -74,7 +83,8 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
                     try
                     {
                         using (var stream = PrivateFolder.CreateNew(temp)) { stream.Write(Protect(plain, unprotect: false)); stream.Flush(true); }
-                        File.Move(temp, path);
+                        if (!MoveWindows(temp, path, 0x8)) { throw new IOException("sender custody publish failed", Marshal.GetHRForLastWin32Error()); } // WRITE_THROUGH, no replace
+                        sync(Folder);
                     }
                     finally { if (File.Exists(temp)) { File.Delete(temp); } }
                 }
@@ -82,7 +92,7 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
                 index[item.Request] = item.At;
                 return true;
             }
-            catch (Exception e) when (Unavailable(e)) { throw new LiteCustodyException(Unwritable); }
+            catch (Exception e) when (Unavailable(e)) { held = null; throw new LiteCustodyException(Unwritable); }
         }
     }
 
@@ -136,6 +146,7 @@ public sealed class LiteSenderOutbox(string profileFolder, TimeProvider? time = 
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
 
+    [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveWindows(string from, string to, int flags);
     static byte[] Protect(byte[] bytes, bool unprotect)
     {
         if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException("Sender custody requires DPAPI."); }
@@ -155,8 +166,9 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     readonly TimeProvider time = time ?? TimeProvider.System;
     // Each request with attempts in flight. Custody is released only when the last one ends, so the id stays bound to its message
     // while any attempt may still answer, and a late answer cannot release a later operation that reused the id.
-    // Sole: this link held it and no other attempt has joined. Settled: an answer released it.
-    sealed class Flight { public int Out; public bool Sole, Settled; }
+    // Fresh: this flight took the custody (an inherited item stays held). Left: some attempt may have reached the receiver's lane.
+    // Settled: an answer released it.
+    sealed class Flight { public int Out; public bool Fresh, Left, Settled; }
     readonly Dictionary<Guid, Flight> flights = [];
 
     public string Self => inner.Self;
@@ -171,7 +183,7 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         {
             // An id still in flight is never expired, so it stays bound to its message until its last attempt ends.
             var fresh = custody.Hold(item, flights.ContainsKey);
-            if (flights.TryGetValue(item.Request, out flight!)) { flight.Sole = false; } else { flights[item.Request] = flight = new() { Sole = fresh }; }
+            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh }; }
             flight.Out++;
         }
         var id = item.Request.ToString("D");
@@ -183,15 +195,21 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         finally
         {
             // Delivered settles the request id whichever attempt it answers. A send that never left, or a refusal made before delivery
-            // (an off receiver refuses with no request id), releases only when no earlier or concurrent attempt with this id may have left.
+            // (an off receiver refuses with no request id), releases only custody this flight took, once its last attempt ends and
+            // none of its attempts may have left: overlapping attempts that all never left must not pin the outbox until expiry.
             // Pending, queued, unconfirmed, any other refusal, an answer for another request and a lost answer keep the item.
             // Under the lock, so no new attempt can join between the check and the release.
             lock (flights)
             {
-                if ((ack is { Status: "delivered" } && ack.Request == id) || (flight.Sole && (!left || ack is { Status: "refused" } &&
-                    ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off }))))
-                { flight.Settled = true; }
-                if (--flight.Out == 0) { flights.Remove(item.Request); if (flight.Settled) { custody.Release(item.Request); } }
+                if (ack is { Status: "delivered" } && ack.Request == id) { flight.Settled = true; }
+                else if (left && !(ack is { Status: "refused" } &&
+                    ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off })))
+                { flight.Left = true; }
+                if (--flight.Out == 0)
+                {
+                    flights.Remove(item.Request);
+                    if (flight.Settled || (flight.Fresh && !flight.Left)) { custody.Release(item.Request); }
+                }
             }
         }
     }

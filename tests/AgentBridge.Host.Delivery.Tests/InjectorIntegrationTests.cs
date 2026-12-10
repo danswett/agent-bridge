@@ -543,6 +543,15 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         Assert.Equal((InjectionStatus.NothingTyped, true), (result.Status, result.Detail.Contains(WorkerInjector.FileName)));
     }
 
+    // #2908: a check before typing that throws, or a deadline that passes during it, started no worker.
+    [WindowsTheory, InlineData(false), InlineData(true)]
+    public async Task A_check_before_typing_that_throws_or_runs_out_of_time_is_unstarted(bool throws)
+    {
+        using var cts = new CancellationTokenSource();
+        var plan = new KeyPlan([new KeySend("x", true, 10, 0)]) { Proceed = () => { cts.Cancel(); return throws ? throw new IOException("down") : null; } };
+        Assert.True((await Assert.ThrowsAsync<InjectorWorkerException>(() => new WorkerInjector(Worker).InjectAsync(1, plan, cts.Token))).Unstarted);
+    }
+
     // A reply through the real ReplyService and the real worker into a real console. The
     // echo program plays Copilot: once Enter arrives, what was typed before it is written to
     // the transcript as the person's prompt, which is how the reply is confirmed.
