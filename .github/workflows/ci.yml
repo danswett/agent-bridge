@@ -83,6 +83,7 @@ jobs:
       whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
       product: ${{ steps.select.outputs.product }}
       ha-integration: ${{ steps.select.outputs.ha-integration }}
+      app-pack: ${{ steps.select.outputs.app-pack }}
       app: ${{ steps.select.outputs.app }}
       app-installer: ${{ steps.select.outputs.app-installer }}
       light: ${{ steps.select.outputs.light }}
@@ -324,7 +325,7 @@ jobs:
           # The jobs gated below; the native plan gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
-          JOBS: product ha-integration app app-installer light
+          JOBS: product ha-integration app-pack app app-installer light
         run: |
           $ErrorActionPreference = 'Stop'
           $tool = 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
@@ -336,10 +337,10 @@ jobs:
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to main; packaging needs
             # an app reason of its own, even in the whole ring.
-            dotnet $tool plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --exclude-platform win-arm64 --jobs $jobs
+            dotnet $tool plan --pull-request --ring $ring --base $env:BASE --head HEAD @compare --narrow app-pack,app,app-installer --exclude-platform win-arm64 --jobs $jobs
           } elseif ($env:EVENT -eq 'push' -and $env:BASE_KNOWN -eq 'true') {
             # Main keeps every selected platform; proven docs/ordinary tests need no product run.
-            dotnet $tool plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app,app-installer --jobs $jobs
+            dotnet $tool plan --main-push --ring $ring --base $env:BASE --head HEAD @compare --narrow app-pack,app,app-installer --jobs $jobs
           } else {
             # Unknown main base: HEAD^1 alone cannot prove earlier app changes were packaged.
             # Keep full packaging, as on a manual whole-ring run.
@@ -871,20 +872,15 @@ jobs:
       - name: Home Assistant's log
         if: failure()
         run: docker logs homeassistant 2>&1 | tail -n 300
-  app:
-    # The Windows app (docs/app-windows.md): published with the host into one folder, packed
-    # with Velopack, then the published copy is started in demo mode to check that it draws
-    # the cards and answers one through them. The package here is always unsigned, an artifact for
-    # testing: this job builds and runs the source, so it never holds the signing identity. With
-    # APP_SIGNING it also hands its publish folder to the sign job, which packs and signs that
-    # same folder (docs/app-windows.md, Signing).
+  app-pack:
+    # One unsigned pack per architecture feeds both checks; app-gate joins all three. Only sign can sign.
     # Once per architecture, each on its own (#222): x64 in Velopack's `win` channel, which every
     # copy installed before Arm64 builds reads, under the artifact name the publish job always
     # took; Arm64 in `win-arm64` (build/app-channels.ps1), built and self-tested on Arm64.
-    name: app (${{ matrix.runtime }})
+    name: app-pack (${{ matrix.runtime }})
     needs: plan
-    if: needs.plan.outputs.app == 'true'
-    strategy:
+    if: needs.plan.outputs.app-pack == 'true'
+    strategy: &app-strategy
       fail-fast: false
       matrix:
         # The Arm64 leg is post-merge (quality/catalog.yml app suite, #3209): only main builds it.
@@ -894,25 +890,27 @@ jobs:
           github.event_name != 'pull_request' && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &app-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Before any local action or dotnet: CachePolicy holds a job that may land on a reused ab-ci machine to that. The same state as
       # product's (above); a hosted runner discards it anyway.
-      - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
+      - &app-clean-workspace
+        name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
         shell: pwsh
         run: |
           $t = $env:RUNNER_TEMP
           "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1" | Add-Content $env:GITHUB_ENV
           git clean -ffdx
-      - uses: ./.github/actions/arm64-foreground
-        if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      - &app-sdk
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.404'
       # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
       # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
-      - name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
+      - &app-nuget-mirror
+        name: NuGet through the runner's mirror, nuget.org-signed packages only (self-hosted only)
         if: runner.environment == 'self-hosted'
         shell: pwsh
         run: |
@@ -920,7 +918,8 @@ jobs:
           dotnet run --project tools/AgentBridge.QualityBootstrap -c Release -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
-      - name: SDK and runner image
+      - &app-sdk-diagnostics
+        name: SDK and runner image
         continue-on-error: true
         shell: bash
         run: |
@@ -950,17 +949,16 @@ jobs:
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes gather --repository $env:REPOSITORY --commit $env:TESTED --snapshot out/app/notes.snapshot.json; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll release-notes render --snapshot out/app/notes.snapshot.json --commit $env:TESTED --out out/app/notes.md; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./build/pack-app.ps1 -Version $env:APP_VERSION -Runtime ${{ matrix.runtime }} -Out ${{ matrix.out }} -Release:($env:APP_RELEASE -eq 'true') -DeltaFrom "https://github.com/${{ github.repository }}" -ReleaseNotes out/app/notes.md
-      - name: The publish folder, for the sign job
-        # Uploaded as published, before anything below runs the app from it, so the sign job packs
-        # exactly the files this job built and then tested in the unsigned package.
-        if: env.APP_SIGNING == 'true'
+      - name: The publish folder, for independent self-tests and signing
+        # Upload before any self-test can mutate the published copy.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}
           path: ${{ matrix.out }}/publish
           include-hidden-files: true
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 30
+          overwrite: true
       - name: Only the publish path builds a release host
         # The packed host is a release build exactly when this run publishes: dev here on a pull
         # request. And the property the publish path sets does make one, on this commit.
@@ -975,28 +973,6 @@ jobs:
           $release = dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll host-build-identity --path "$env:RUNNER_TEMP/release-host/agent-bridge-host.dll"; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Write-Output "-p:AgentBridgeRelease=true host: $release build"
           if ($release -ne 'release') { Write-Error "-p:AgentBridgeRelease=true built a $release host"; exit 1 }
-      - name: The published app draws the demo's cards and answers one
-        id: selftest
-        # win-arm64 only (#2026): one self-test flake holds no release; a second failure still fails
-        # the job, so app-gate's app output and publish-gate are unchanged in what they require.
-        continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
-        shell: pwsh
-        # build/app-self-test.ps1 says how the app ended when it did not end with 0 (#240).
-        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest/result.json"
-      - uses: ./.github/actions/arm64-foreground
-        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
-      - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
-        id: selftest-retry
-        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'
-        # Recorded, not swallowed: "The win-arm64 self-test failed twice" below fails the job after the package, installer input
-        # and SBOM are uploaded. An Arm64 leg may be red but is never unpackaged (publish-gate, app-installer need those).
-        continue-on-error: true
-        shell: pwsh
-        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -Arm64Retry
-      - name: The win-arm64 self-test passed on retry (flake notice, #2026)
-        if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
-        shell: pwsh
-        run: Write-Output "::warning title=app (win-arm64) flake::the self-test failed once and passed on retry; flake record https://github.com/danswett/agent-bridge/issues/2026"
       - name: The release would publish (dry run)
         # What the publish job would upload, publish and prune, against the repository's real
         # releases, with vpk reading the folder into a scratch feed. Read-only: nothing is uploaded.
@@ -1010,7 +986,8 @@ jobs:
           path: ${{ matrix.out }}/releases
           if-no-files-found: error
           retention-days: 30
-      - name: Record the installer input from this tested pack
+          overwrite: true
+      - name: Record the installer input from this pack
         shell: pwsh
         run: |
           . ./build/app-installer-input.ps1
@@ -1023,6 +1000,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
       # The package's SBOM (quality/README.md §3.3, supply-chain): every NuGet package and project
       # in the published folder, read from its .deps.json files, as CycloneDX. On every build, so a
       # pull request shows it still works; publish attests it against the packages it uploads.
@@ -1037,11 +1015,54 @@ jobs:
           path: ${{ runner.temp }}/sbom
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
+      - &app-stop-build-servers
+        name: Stop this job's build servers
+        if: always()
+        run: dotnet build-server shutdown
+
+  app:
+    name: app (${{ matrix.runtime }})
+    needs: [plan, app-pack]
+    if: "!cancelled() && (needs.plan.outputs.app == 'true')"
+    strategy: *app-strategy
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - *app-checkout
+      - *app-clean-workspace
+      - uses: ./.github/actions/arm64-foreground
+        if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
+      - *app-sdk
+      - *app-nuget-mirror
+      - *app-sdk-diagnostics
+      - name: Build native self-test diagnostics tool
+        run: dotnet build tools/AgentBridge.Quality -c Release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}
+          path: ${{ matrix.out }}/publish
+      - name: The published app draws the demo's cards and answers one
+        id: selftest
+        continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
+        shell: pwsh
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest/result.json"
+      - uses: ./.github/actions/arm64-foreground
+        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
+      - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
+        id: selftest-retry
+        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'
+        continue-on-error: true
+        shell: pwsh
+        run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -Arm64Retry
+      - name: The win-arm64 self-test passed on retry (flake notice, #2026)
+        if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
+        shell: pwsh
+        run: Write-Output "::warning title=app (win-arm64) flake::the self-test failed once and passed on retry; flake record https://github.com/danswett/agent-bridge/issues/2026"
       - name: The win-arm64 self-test failed twice (recorded after the package and SBOM are uploaded)
         if: steps.selftest-retry.outcome == 'failure'
         shell: pwsh
         run: |
-          Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); the package, installer input and SBOM above are uploaded"
+          Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); app-pack uploaded the package, installer input and SBOM"
           exit 1
       - name: Rebuild public self-test counts and exit status
         if: always()
@@ -1055,16 +1076,14 @@ jobs:
           name: app-self-test-${{ matrix.runtime }}
           path: ${{ runner.temp }}/public-selftest/
           retention-days: 7
-      # Last, so a reused ab-ci machine keeps no build server of this job's (CachePolicy; ab-ci-smoke.yml does the same).
-      - name: Stop this job's build servers
-        if: always()
-        run: dotnet build-server shutdown
+          overwrite: true
+      - *app-stop-build-servers
 
   app-installer:
-    # Reuse app's tested unsigned pack, never a second build or a different run (#1766).
+    # Reuse app-pack's unsigned pack without waiting for the published self-test (#6369).
     # The existing install, architecture, distribution and installed-app checks remain intact.
     name: app-installer (${{ matrix.runtime }})
-    needs: [plan, app]
+    needs: [plan, app-pack]
     # Post-merge (quality/catalog.yml app suite, #3209): pull requests skip both installers.
     if: "!cancelled() && github.event_name != 'pull_request' && (needs.plan.outputs.app-installer == 'true')"
     strategy:
@@ -1167,6 +1186,7 @@ jobs:
           name: app-installer-self-test-${{ matrix.runtime }}
           path: ${{ runner.temp }}/public-installed-selftest/
           retention-days: 7
+          overwrite: true
 
   publish-gate:
     # A main run publishes when it built and checked the app (app-gate's app output): a run
@@ -1210,10 +1230,10 @@ jobs:
 
   sign:
     # Signs the release with Azure Artifact Signing (#734), in a job of its own so that only it
-    # holds the signing identity: the app jobs build and run the source, and publish writes to the
+    # holds the signing identity: app-pack builds and app runs the source, and publish writes to the
     # repository, and neither can sign. This job builds the repo-side Quality tool for notes
     # and metadata checks before Azure sign-in, never the app or host. It packs the publish
-    # folders the app jobs uploaded (pack-app.ps1 -PackOnly, which only reads
+    # folders app-pack uploaded (pack-app.ps1 -PackOnly, which only reads
     # them), and vpk signs every executable in them, and Setup.exe, as it packs. Both
     # architectures in one job, so a release is signed whole or not at all, and pack-app.ps1 fails
     # it on any file the pinned publisher did not sign with a timestamp; publish checks every
@@ -1236,7 +1256,7 @@ jobs:
     steps:
       - name: Unsigned
         if: env.APP_SIGNING != 'true'
-        run: echo "APP_SIGNING is not set, so publish takes the app jobs' unsigned packages"
+        run: echo "APP_SIGNING is not set, so publish takes app-pack's unsigned packages"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.APP_SIGNING == 'true'
         with:
@@ -1278,7 +1298,7 @@ jobs:
         # Which account and certificate profile sign; no credential: the dlib signs in through the
         # Azure CLI session azure/login opens below, and the key never leaves Azure's HSM. The
         # values are checked, so a missing variable fails here rather than signing nothing. The
-        # notes are the app jobs' (native release-notes), made again here rather than taken
+        # notes are app-pack's (native release-notes), made again here rather than taken
         # from them.
         if: env.APP_SIGNING == 'true'
         shell: pwsh
@@ -1304,7 +1324,7 @@ jobs:
           tenant-id: ${{ vars.APP_SIGNING_TENANT_ID }}
           allow-no-subscriptions: true
       - name: Pack and sign both architectures
-        # The app jobs' -DeltaFrom and -ReleaseNotes, on the folders they published. -RequireSignature
+        # app-pack's -DeltaFrom and -ReleaseNotes, on the folders it published. -RequireSignature
         # fails the job, and so holds back publish, on any file not signed as it must be.
         if: env.APP_SIGNING == 'true'
         shell: pwsh
@@ -1340,10 +1360,10 @@ jobs:
 
   publish:
     # Every main run that built the app becomes a GitHub pre-release, which installed copies
-    # update from (docs/app-windows.md, "Releases and updates"): the app jobs' packages, x64's and
+    # update from (docs/app-windows.md, "Releases and updates"): app-pack's packages, x64's and
     # Arm64's in one release, once the product's tests pass on every system. Never a pull request
     # and never a fork, and the only job here that can write to the repository. With APP_SIGNING,
-    # the packages are the sign job's, signed, and never the app jobs' unsigned ones.
+    # the packages are the sign job's, signed, and never app-pack's unsigned ones.
     needs: [publish-gate, sign]
     # The gate's and sign's results, not the implicit success(): that also needs every job further
     # up to have succeeded, and a check the plan skipped (PWA, Home Assistant) carries its skip
@@ -1542,6 +1562,9 @@ jobs:
       - name: Connector read-contract mock
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'connector-conformance')) }}
         run: node --test tools/connector-conformance/mock-host.test.mjs
+      - name: Selected package gates evaluate the actual jq query
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'ci-gate')) }}
+        run: node --test tools/ci-gate/gate.test.mjs
       - name: The lab drafts plan only and refuse execution
         # Against a stand-in for az: nothing reaches Azure.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-scripts')) }}
@@ -1858,13 +1881,13 @@ jobs:
             exit 1
           fi
           # Selected: every job when the whole ring runs, otherwise those the plan gave true.
-          # App and installer always use their own outputs, on main too (#1910).
+          # App packaging and both test paths always use their own outputs, on main too (#1910).
           # Each selected job must have succeeded; a skipped one was meant to run and didn't.
           missing=$(echo "$NEEDS" | jq -r --arg off "$PR_OFF" '
             (.plan.outputs // {}) as $plan
             | ($plan["whole-ring"] == "true") as $all
             | ($off | split(" ")) as $off
-            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
+            | [to_entries[] | select(.key == "plan" or .key == "runner-pool" or .key == "product-complete" or ($all and .key != "app-pack" and .key != "app" and .key != "app-installer") or $plan[.key] == "true")
                 | select(.key | IN($off[]) | not)
                 | select(.value.result != "success") | "\(.key) (\(.value.result))"]
             | join(", ")')
@@ -1883,7 +1906,7 @@ jobs:
   app-gate:
     # Keep selected/skipped checks and the exact Arm64 waiver identical in both paths.
     # This runs on PRs too: the existing merge-rule requires every check to pass.
-    needs: [plan, app, app-installer]
+    needs: [plan, app-pack, app, app-installer]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

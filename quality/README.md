@@ -417,7 +417,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
    Native caller: `agent-bridge-quality plan --base REF --head REF
-   --jobs product,ha-integration,app,app-installer,light` preserves the wrapper's outputs and
+   --jobs product,ha-integration,app-pack,app,app-installer,light` preserves the wrapper's outputs and
    summary. Options are `--ring`, `--fast-ring`, `--pull-request`, `--main-push`,
    `--compare-ring1`, `--narrow` and `--exclude-platform`; output paths default to
    `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. All four CI caller branches use the native
@@ -482,9 +482,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
 
    **Packaging needs an app reason over a known range (#1910).** Pull requests and main pushes
    with a proven base pass
-   `--narrow app,app-installer`: a whole-ring-only workflow or quality change does not build
+   `--narrow app-pack,app,app-installer`: a whole-ring-only workflow or quality change does not build
    packages or installers. App source and dependencies, packaging inputs, shared build roots,
-   ci.yml's packaging/SBOM steps and `install-trivy` still select both jobs. Selection covers
+   ci.yml's packaging/SBOM steps and `install-trivy` still select all three jobs. Selection covers
    the entire range since the CI/released common ancestor when that base is known, so earlier
    untested or unpaid app changes still build. If no proven ancestor is found or the evidence is
    unreadable, main runs the whole ring without narrowing: the HEAD^1 fallback cannot prove
@@ -524,13 +524,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    for reruns with `gh workflow run --ref`, fires only once the file has run or is on `main`), or
    listed in the catalog with `status: planned`. It also checks ci.yml's wiring to the plan, which
    only names hold together: every job whose `if:` reads the plan has exactly the one gate shape
-   (its own output, and it runs in the whole ring whatever the plan says, except `app` and
+   (its own output, and it runs in the whole ring whatever the plan says, except `app-pack`, `app` and
    `app-installer`, which always require their own output to be true: the whole ring alone
-   brings neither job to a pull request or main push, and a pull request's whole ring leaves the
+   brings none of these jobs to a pull request or main push, and a pull request's whole ring leaves the
    `windows-11-arm` product leg to `main`, #1249; a job whose every leg is post-merge puts
    `github.event_name != 'pull_request' &&` before it, #3209); the plan
    step's `JOBS`, the jobs gated on the plan and the plan's outputs, bound to the steps that
-   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app` and
+   compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app-pack`, `app` and
    `app-installer`, which `app-gate` checks with the same fail-closed steps and Arm64 waiver.
    The delivery jobs (`publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`) are each
    pinned to the jobs they follow. Both gates run `if: always()`; `publish-gate` needs both and requires both successes and
@@ -592,6 +592,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      on only for a draft pull request, whatever the plan says).
 
    The jobs, and what each one's for (#459):
+   - `app-pack` builds unsigned packages, publish folders, installer inputs and SBOMs once per attempt; uploads overwrite retained same-run artifacts.
+     `app` and `app-installer` consume them independently; `app-gate` waits for all three before signing/publishing.
+     This removes self-test/installer serialization (#6369), not proof of under-15-minute publication.
    - `app`'s published-app self-test is sharded (#1755, Part of #2454): `AgentBridge.exe --self-test <result.json>
      --self-test-shard i/n` runs the common start (display, the demo's rows) and then only shard `i` of `n`'s stages. The
      stages are named and run in a fixed order (`SelfTestStages.All`: layout, launch, approve, themes, signin, progress,
@@ -608,7 +611,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
-     distribution-notice and installed-app self-test checks. It waits for `app`, downloads that
+     distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,
      and refuses missing input or a different commit, runtime, version, run or release hash
      before starting Setup. It never repacks or fetches a release from another run. The job
@@ -616,7 +619,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      inheriting a skipped check; the plan validator pins this condition too. The job
      summary and the separate installer-input artifact retain the input identity (the public
      self-test artifact carries only typed status fields); job duration excludes the wait
-     for `app`. App parallelism and product sharding remain separate #1755 slices.
+     for `app-pack`. Self-test sharding remains a separate #1755 slice.
    - `light` holds the small Linux checks on one runner: `design-gen`, `a11y-contrast`,
      `pwa-unit` with its coverage pass, `pwa-site-csp`, `playwright-apt` and `docs-links`. Each step runs when its
      suite is selected, and every selected one runs even after another fails. It isn't folded
@@ -708,7 +711,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
       (the jobs that wrote those keys moved into FULL). **The apt archives cache is written by one workflow, `prime-playwright-cache.yml`** (S2; it lands right after this one): automatically on a push to `main` that
       changes the action or a package lock, daily, and by hand (`gh workflow run prime-playwright-cache.yml --ref main`); it reads the repository only and saves exactly the key FULL restores, once every `.deb`
       passed its signed-index check. Until it merges nothing writes that cache, so every FULL job that needs Playwright's system packages (`pwa-ui`, `pwa-e2e`, `spikes-linux`) downloads them all: slower, still correct. A pull request's cache entry cannot seed what the FULL lane restores.
-     `app` and `publish` restore nothing:
+     `app-pack`, `app` and `publish` restore nothing:
      the package main publishes is built from what the feeds serve.
      Browser binaries are seeded separately by `playwright-browser-cache.yml`, only on a push to `main`
      changing that workflow or a consumer lockfile. Its exact-key bundle installs Chromium and WebKit
@@ -736,9 +739,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      merge-rule's main_green check until it succeeds; one cancelled earlier is infra-only (item 9).
 
    `quality-gate` and `app-gate` (`if: always()`) together need all check jobs: the latter owns
-   app and installer, the former everything else. Each fails if any of its inputs failed or was
+   app-pack, app and installer, the former everything else. Each fails if any of its inputs failed or was
    cancelled, or a job the plan selected didn't succeed: when the whole ring runs, that's
-   every job except unselected app and installer; otherwise, on `main` as on a pull request,
+   every job except unselected app-pack, app and installer; otherwise, on `main` as on a pull request,
    every job the plan gave true (and a
    plan that passed must have given each job, and `whole-ring`, exactly true or false). A job the plan
    skipped is fine. `quality-gate` is the required check (on `main` since 2026-11-03, with `merge-rule` beside
@@ -893,7 +896,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     `product`, `ha-integration`, `light`, `app-pack (win-x64)` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
      until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
@@ -1558,7 +1561,7 @@ adapter evidence only.
 **Warm caches (proposed).** Nothing persists on an `ab-ci` runner between jobs: each job uses its own NuGet packages folder
 (`NUGET_PACKAGES` under `RUNNER_TEMP`), wiped when the job ends. Speed comes from restoring `actions/cache` entries keyed on
 the lock files and the SDK version, and **only a push to `main` saves a cache**: a pull request restores, never saves, so
-it cannot plant an entry a later job trusts. The `app` and `publish`-side jobs (what ships) restore from the package feeds
+it cannot plant an entry a later job trusts. The `app-pack`, `app` and `publish`-side jobs (what ships) restore from the package feeds
 only, never from a cache. `obj/` and `bin/` are never cached (a stale build output is cross-job state). Behind a firewall
 that blocks `api.nuget.org`, restore through the internal feed: `dotnet restore --source
 https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, with `-p:NuGetAudit=false` on a local command only (CI keeps

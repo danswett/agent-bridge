@@ -201,6 +201,7 @@ public sealed class CiCachePolicyTests
         => Assert.Single(Check(Ci("product", Cache("actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", condition: MainPush))));
 
     [Theory]
+    [InlineData("app-pack")]
     [InlineData("app")]
     [InlineData("app-installer")]
     [InlineData("sign")]

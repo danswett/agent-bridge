@@ -139,6 +139,8 @@ public class MainRedTests
     [Theory]
     [InlineData("app (win-arm64)", true)]
     [InlineData("app-installer (win-x64)", true)]
+    [InlineData("app-pack (win-arm64)", true)]
+    [InlineData("app-pack (win-x64)", false)]
     [InlineData("app (win-x64)", false)]
     [InlineData("pwa-e2e", false)]
     public void Packaging_gate_echoes_preserve_post_merge_classification_without_hiding_its_own_failure(string job, bool postOnly)
@@ -146,7 +148,7 @@ public class MainRedTests
         var evidence = E with
         {
             Jobs = [J(job), J("app-gate") with { Tests = [] }],
-            Tiers = [new() { Tier = "post-merge", TierJobs = ["app (win-arm64)", "app-installer (win-x64)", "pwa-e2e"] }]
+            Tiers = [new() { Tier = "post-merge", TierJobs = ["app-pack (win-arm64)", "app (win-arm64)", "app-installer (win-x64)", "pwa-e2e"] }]
         };
         var plan = Eval(evidence);
         Assert.Contains(postOnly ? "post-merge tier only" : "CI failing", plan.Title);

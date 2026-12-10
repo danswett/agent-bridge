@@ -16,7 +16,7 @@ public sealed class ReleaseNotesWorkflowTests
     [Theory]
     [InlineData("app-full.yml", "app")]
     [InlineData("app-full.yml", "sign")]
-    [InlineData("ci.yml", "app")]
+    [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "sign")]
     public void Packaging_gathers_and_renders_the_same_pinned_snapshot_before_using_notes(string workflow, string job)
     {
@@ -44,7 +44,7 @@ public sealed class ReleaseNotesWorkflowTests
     [Theory]
     [InlineData("app-full.yml", "app")]
     [InlineData("app-full.yml", "sign")]
-    [InlineData("ci.yml", "app")]
+    [InlineData("ci.yml", "app-pack")]
     [InlineData("ci.yml", "sign")]
     public void The_native_tool_is_built_before_notes_with_the_same_signing_admission(string workflow, string job)
     {

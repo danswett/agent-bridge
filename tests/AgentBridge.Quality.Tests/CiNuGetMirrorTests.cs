@@ -60,8 +60,7 @@ public class CiNuGetMirrorTests
             .Where(s => (Scalar(s.Step, "run") ?? "").Contains("AGENT_BRIDGE_NUGET_SOURCE", StringComparison.Ordinal))
             .ToList();
 
-        // product, and app, readied for the pool (#4104): its publish and vpk restore through the same mirror config.
-        Assert.Equal(["app", "product"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
+        Assert.Equal(["app", "app-pack", "product"], readers.Select(r => r.Job).Order(StringComparer.Ordinal));
         foreach (var (_, step) in readers)
         {
             Assert.Equal("runner.environment == 'self-hosted'", Scalar(step, "if"));
@@ -71,6 +70,7 @@ public class CiNuGetMirrorTests
 
     [Theory]
     [InlineData("product")]
+    [InlineData("app-pack")]
     [InlineData("app")]
     public void Mirror_generation_bootstraps_without_packages_and_refuses_before_exporting_restore_settings(string name)
     {
@@ -98,6 +98,7 @@ public class CiNuGetMirrorTests
 
     [Theory]
     [InlineData("product")]
+    [InlineData("app-pack")]
     [InlineData("app")]
     [Trait("Category", "Process")]
     public async Task A_native_refusal_fails_the_actual_mirror_step_without_exporting_settings(string name)
