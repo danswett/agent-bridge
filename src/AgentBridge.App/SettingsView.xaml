@@ -327,6 +327,8 @@
                     TextWrapping="Wrap"
                     AutomationProperties.AutomationId="AgentMessagingStatus"
                     Text="{x:Bind ViewModel.AgentMessagingStatus, Mode=OneWay}" />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                    Text="{x:Bind ViewModel.AgentMessagingMcpNotice, Mode=OneWay}" />
                 <TextBlock
                     Style="{StaticResource AbSecondaryText}"
                     TextWrapping="Wrap"
