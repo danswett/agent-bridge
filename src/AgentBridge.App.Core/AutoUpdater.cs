@@ -1367,7 +1367,7 @@ public sealed class AutoUpdater
         {
             if (installRequest is not { } request
                 || expected is not null && expected != request
-                || !(host.State == LinkState.Refused && host.StateDetail == DeviceKeyNotReadyException.StatusDetail
+                || !(host.State == LinkState.Refused && host.StateDetail is { } detail && HostManager.TpmWaiting(detail)
                     || host.State == LinkState.Connecting && installTpmDeferred == request)) { return false; }
             installTpmDeferred = request;
             installNeedsRevet = true;

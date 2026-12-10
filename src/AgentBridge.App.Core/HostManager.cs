@@ -280,7 +280,7 @@ public sealed class HostManager
     }
 
     // Whether the host answers on its pipe now.
-    static bool TpmWaiting(string message) => message == DeviceKeyNotReadyException.StatusDetail
+    internal static bool TpmWaiting(string message) => message == DeviceKeyNotReadyException.StatusDetail
         || message.StartsWith(DeviceKeyNotReadyException.StatusDetail + "; PATH ", StringComparison.Ordinal);
 
     public async Task<bool> IsRunningAsync(CancellationToken ct = default)

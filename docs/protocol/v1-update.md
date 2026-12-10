@@ -214,7 +214,8 @@ answered `accepted` by then. A press the app has not taken within ten minutes la
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
 `last` saying so, rather than carrying it out late.
 
-An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
+An accepted Install stays pending through `TPM not ready (0x80090030)`, optionally followed by
+the startup `; PATH ` diagnostic, and its trusted retry only.
 Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
 installation, with rechecks while sessions are busy. Update now keeps its expiry; after an app
 restart, the interrupted press is refused, never replayed or reported successful.
