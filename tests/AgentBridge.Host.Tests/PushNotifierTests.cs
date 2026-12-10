@@ -2218,7 +2218,13 @@ public sealed class PushNotifierTests : IDisposable
         var peer = reapprove ? PinnedPeer(person) : Peer(Phone);
         SubscribeApns(peer.Device, "prod", "aabb", peer);
         var registration = Assert.Single(store.AllApns);
-        var gate = typeof(PushNotifier).GetField("gate", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(notifier)!;
+        using var captured = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        notifier.BeforeNativeRequest = () =>
+        {
+            captured.Set();
+            Assert.True(resume.Wait(TimeSpan.FromSeconds(5)), "Native request was not released");
+        };
         Exception? error = null;
         var worker = new Thread(() =>
         {
@@ -2226,11 +2232,10 @@ public sealed class PushNotifierTests : IDisposable
                 : notifier.Handle(peer, op, JsonSerializer.SerializeToElement(op == ApnsPushRequest.List ? new { } : (object)new { target = "prod" })); }
             catch (Exception e) { error = e; }
         }) { IsBackground = true };
-        lock (gate)
+        worker.Start();
+        try
         {
-            worker.Start();
-            Assert.False(worker.Join(250));
-            Assert.True((worker.ThreadState & ThreadState.WaitSleepJoin) != 0);
+            Assert.True(captured.Wait(TimeSpan.FromSeconds(5)), "Native request did not capture its lease");
             if (pins is null) { notifier.Attach(new FakeSender("2")); }
             else
             {
@@ -2239,7 +2244,11 @@ public sealed class PushNotifierTests : IDisposable
                 store.PutApns(registration = registration with { Grant = trust!.Lease(person.Public, Account) });
             }
         }
-        Assert.True(worker.Join(TimeSpan.FromSeconds(5)));
+        finally
+        {
+            resume.Set();
+            Assert.True(worker.Join(TimeSpan.FromSeconds(5)), "Native request did not finish");
+        }
         Assert.Equal(reapprove ? Account : "2", store.Account);
         Assert.IsType<InvalidOperationException>(error);
         Assert.Equal(reapprove ? [registration] : [], store.AllApns);

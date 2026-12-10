@@ -315,6 +315,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     // Outgoing notices not yet sent; tests read it.
     internal int Pending { get { lock (gate) { return outbox.Count; } } }
+    internal Action? BeforeNativeRequest { get; set; }
 
     public void Start()
     {
@@ -516,6 +517,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             throw new InvalidOperationException("notifications require a current full-key person pin");
         }
+        if (op is ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List) { BeforeNativeRequest?.Invoke(); }
         switch (op)
         {
             case Ops.PushSubscribe:
