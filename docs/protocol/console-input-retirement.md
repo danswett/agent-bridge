@@ -100,27 +100,29 @@ Each "Retire in" entry names a route-off slice, which is followed by deletion.
 
 ## Retirement order
 
-1. **Route-off:** one provider per cut, never dual delivery. Its old injector branch returns `unsupported:console-retired`.
-2. **Delete:** after all route-offs land, remove dead code and console-only tests; preserve tests of retained behavior.
+1. **Stage:** r-0 installs the shared `sessions.inputOwner` gate (missing pre-upgrade row means legacy); then install each provider/path's API routes inertly behind it. Legacy launches and sessions keep their sole qualified legacy route; a landed cut alone retires nothing.
+2. **Activate (r-t):** atomically bind headless launch and all required answer/resolution, reply, lane and stop/recovery routes (`Cancel`, keeper shutdown/liveness) to `inputOwner=inbox` before publishing that session. Only inbox-owned sessions refuse injector input as `unsupported:console-retired`; never dual-deliver or fall back.
+3. **Delete:** after all route-offs qualify **and no legacy-owned sessions remain**, remove dead code and console-only tests; preserve tests of retained behavior.
 
 All route-offs also require qualified f-u update-independent lifetime/status and e-s sender/discovery (§7 of the contract).
-For each runtime, r-t may enable headless by default only after g, that runtime's r-q answer/permission and r-c/r-k/r-x reply paths, and r-l lanes qualify together; otherwise retain its legacy launch exclusively. A newly launched headless runtime must support app/PWA answers, ordinary replies and agent/lane mail through the inbox/runtime API, never a console fallback.
+For each runtime, r-t may enable headless by default only after g, its r-q answer/permission/resolution, r-c/r-k/r-x reply, r-l lane and r-s stop/recovery paths qualify together; otherwise new launches remain exclusively legacy. Existing legacy sessions keep their route until explicitly migrated or ended under contract §6; staged API routes never take their inputs. Persist/recover exclusive ownership and reconcile legacy handoffs before migration; uncertain effects are never imported/replayed.
+The upgrade fixture starts with an existing legacy session lacking an ownership row and launches another between each staged cut: replies, answers, lane mail and stop/recovery still have one usable route. Crash/recover the activation boundary; a new headless session must support all of those paths only through API, while the old session remains legacy. Assert no gap, no dual delivery and no deletion before the last legacy owner ends/migrates.
 Target <=400 WHOLE, hard <=460 per implementation cut; subdivide estimated larger cuts, never assume a deletion exemption.
 
 | Slice | Depends on | Scope | Estimated WHOLE lines |
 |---|---|---|---:|
-| r-0 reply ingress seam | e | Owns the shared `ReplyService.cs` edit: one runtime-keyed branch to the inbox | 150–300 |
+| r-0 ownership/ingress seam | e | Owns shared `sessions.inputOwner` persistence/gate and `ReplyService.cs` seam: missing row is legacy; stage inbox path inertly | 150–300 |
 | r-c Copilot replies | b, h, r-0 | Copilot reply route-off, including ReplyClear | 300–460 |
 | r-k Claude replies | c, h, r-0, r-c | Claude reply route-off | 200–400 |
 | r-x Codex replies | d, g, h, r-0, r-k | Codex reply route-off; no question/approval paths | 200–400 |
-| r-q answers (serial provider cuts) | b, c, d, g | Every answer/permission/approval path through `Answer(questionId)`; r-q-copilot -> r-q-claude -> r-q-codex | 300–460 each |
-| r-t launch | b, c, d, f, g, r-l, qualified r-q and r-c/r-k/r-x for the enabled runtime | Headless default only with API answers/replies/mail; trust typing route-off | 300–460 |
-| r-s stop and recovery | f, h, r-t | Exit keys and deaf-session recovery (shares `LaunchService.cs` with r-t) | 200–400 |
-| r-l lanes and Lite | b, c, d, e, f, h | Doorbell and lane typed route-off | 300–460 |
-| r-z1…r-zN delete | all of the above | Files and tests by file | at most 460 each |
+| r-q answers (serial provider cuts) | b, c, d, g, r-0 | Every answer/permission/approval path through `Answer(questionId)`; r-q-copilot -> r-q-claude -> r-q-codex | 300–460 each |
+| r-s stop/recovery staging | b, c, d, f, h, r-0 | Stage API stop/liveness before activation; retain legacy exit keys/recovery under ownership gate | 200–400 |
+| r-t launch/activation | b, c, d, f, g, r-l, r-s, qualified r-q and r-c/r-k/r-x for the enabled runtime | Persist exclusive launch/input ownership; headless default only with all API routes, legacy retention/migration, trust route-off | 300–460 |
+| r-l lanes and Lite | b, c, d, e, f, h, r-0 | Doorbell and lane typed route-off | 300–460 |
+| r-z1…r-zN delete | all above qualified; no legacy owners remain | Files and tests by file | at most 460 each |
 
 **File ownership:** r-c -> r-k -> r-x serialize `ReplyService.cs` after r-0.
-r-t -> r-s serialize `LaunchService.cs`; the r-q provider cuts serialize `AnswerService.cs` and exclusively own permission/approval planners, including `CodexApproval.cs`. r-l owns lane/Lite files; both families can parallel the reply chain.
+r-s -> r-t serialize `LaunchService.cs`; the r-q provider cuts serialize `AnswerService.cs` and exclusively own permission/approval planners, including `CodexApproval.cs`. r-l owns lane/Lite files; after r-0, answer and lane cuts can parallel the reply chain.
 
 **Deletion estimate at the pinned snapshot:** ~3,700 whole-file production lines plus ~3,000–4,500 typed-branch lines.
 Matching test names cover 29,377 lines/63 files but include retained behavior; estimated console-only tests are 10,000–15,000 lines.
