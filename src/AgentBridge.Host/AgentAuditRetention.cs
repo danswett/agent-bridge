@@ -16,7 +16,10 @@ public sealed partial class AgentAuditLog
     internal Action<int>? CompactionStep { get; init; }
     internal int ReservationScans { get; private set; }
     Dictionary<(string, Guid), long>? reservations;
-    long reservationSequence = -1;
+    string? reservationStamp;
+    // Tail lengths count too: a durable row whose head update failed must not hide behind an unchanged sequence.
+    static string ReservationStamp(string folder) => string.Join("|", Streams.Select(s => $"{ReadHead(folder, s)?.Sequence}:" +
+        string.Join(",", Files(folder, s).Select(f => $"{Path.GetFileName(f)}={new FileInfo(f).Length}"))));
 
     static long PayloadBytes(string folder, bool launch) => new DirectoryInfo(folder)
         .EnumerateFiles((launch ? "launches-" : "agents-") + "*.jsonl", SearchOption.AllDirectories).Sum(f => f.Length);
@@ -28,10 +31,35 @@ public sealed partial class AgentAuditLog
             marker.TryGetValue<bool>(out var incomplete) && !incomplete) &&
         (row["coverage"] is not JsonObject proof || proof.All(p => p.Key is "root" or "sourceSha256" or "previousSha256" or "mac"));
 
-    static bool Optional(JsonObject row) => Known(row) &&
-        !row.Any(p => p.Value is not null &&
-        (p.Key.Equals("gate", StringComparison.OrdinalIgnoreCase) || p.Key.Equals("grant", StringComparison.OrdinalIgnoreCase) ||
-            p.Key.Equals("roleAuthorization", StringComparison.OrdinalIgnoreCase))) &&
+    static bool Has(JsonObject row, string name) => row.Any(p => p.Value is not null && p.Key.Equals(name, StringComparison.OrdinalIgnoreCase));
+    static bool Gated(JsonObject row) => Has(row, "gate") || Has(row, "grant") || Has(row, "roleAuthorization");
+    static bool GrantRow(JsonObject row) => Has(row, "grant") || row.Any(p => p.Key.Equals("action", StringComparison.OrdinalIgnoreCase) &&
+        p.Value is JsonValue v && v.TryGetValue<string>(out var a) && a.StartsWith("grant.", StringComparison.OrdinalIgnoreCase));
+
+    // GrantStore needs every gated row since genesis once grant history exists, so then no gated day may retire.
+    bool Retirable(string file, JsonObject[] rows, bool grants, HashSet<string> held, DateTimeOffset now) =>
+        reservations is not null && !reservations.Keys.Any(k => !LaunchAction(k.Item1)) && TryDay(Path.GetFileName(file), out var day) &&
+        day < now.UtcDateTime.Date && !held.Contains(Path.GetFileName(file)) && !batchDays.Contains(Path.GetFileName(file)) &&
+        rows.All(Known) && !(grants && rows.Any(Gated));
+
+    static Dictionary<string, JsonObject[]> Rows(string[] files) => files.ToDictionary(file => file, file => File.ReadLines(file).Skip(1)
+        .Select(raw => JsonNode.Parse(raw) as JsonObject ?? throw new JsonException("invalid audit row")).ToArray());
+
+    // The oldest settled whole days that post-append retention deletes, as before aggregate admission.
+    // Like Compact, it needs the keyed verification: an unauthenticated proof is never credited away.
+    long SettledPrefix(string folder, DateTimeOffset now, bool grant)
+    {
+        if (HeadFault(folder, false) == "coverage-break" || !VerifyProfile(profile, false, log, key: DeviceKey).Intact) { return 0; }
+        var files = Files(folder, false).ToArray();
+        Dictionary<string, JsonObject[]> days;
+        try { days = Rows(files); }
+        catch (JsonException) { return 0; }
+        var grants = grant || days.Values.SelectMany(r => r).Any(GrantRow);
+        var held = ScanRuns(folder, now).Held;
+        return files.TakeWhile(f => Retirable(f, days[f], grants, held, now)).Sum(f => new FileInfo(f).Length);
+    }
+
+    static bool Optional(JsonObject row) => Known(row) && !Gated(row) &&
         row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
         (name is "agent.send" or "agent.reply" or "send" && row["coverage"] is null ||
             name == CheckpointAction && row["coverage"] is JsonObject);
@@ -40,8 +68,8 @@ public sealed partial class AgentAuditLog
 
     long CompletionReserve(string folder, Line incoming)
     {
-        var sequence = Math.Max(ReadHead(folder, false)?.Sequence ?? 0, ReadHead(folder, true)?.Sequence ?? 0);
-        if (reservations is null || sequence != reservationSequence)
+        var stamp = ReservationStamp(folder);
+        if (reservations is null || stamp != reservationStamp)
         {
             ReservationScans++;
             var found = new Dictionary<(string, Guid), long>();
@@ -60,7 +88,7 @@ public sealed partial class AgentAuditLog
                     Reserve(found, action.GetString()!, metadata, outcome.GetString()!, Encoding.UTF8.GetByteCount(raw));
                 }
             }
-            reservations = found; reservationSequence = sequence;
+            reservations = found; reservationStamp = stamp;
         }
         var unresolved = new Dictionary<(string, Guid), long>(reservations);
         Reserve(unresolved, incoming.Action, incoming.Gate, incoming.Outcome, JsonSerializer.SerializeToUtf8Bytes(incoming, Json).Length);
@@ -70,14 +98,16 @@ public sealed partial class AgentAuditLog
     static void Reserve(Dictionary<(string, Guid), long> into, string action, GateAuditMetadata? gate, string outcome, long bytes)
     {
         if (gate is { Phase: "intent" }) { into[(action, gate.Operation)] = bytes * 2 + 4096; }
-        else if (gate is { Phase: "terminal" } && outcome != "unconfirmed") { into.Remove((action, gate.Operation)); }
+        // An unconfirmed terminal spends its own reservation; the rest stays for the still-unresolved operation.
+        else if (gate is { Phase: "terminal" } && into.TryGetValue((action, gate.Operation), out var left))
+        { if (outcome == "unconfirmed") { into[(action, gate.Operation)] = Math.Max(0, left - bytes - 1); } else { into.Remove((action, gate.Operation)); } }
     }
 
-    void RememberReservation(Line line)
+    void RememberReservation(string folder, Line line)
     {
-        if (line.Gate is not { } metadata || reservations is null) { return; }
-        Reserve(reservations, line.Action, metadata, line.Outcome, JsonSerializer.SerializeToUtf8Bytes(line, Json).Length);
-        reservationSequence = metadata.Sequence;
+        if (reservations is null) { return; }
+        if (line.Gate is { } metadata) { Reserve(reservations, line.Action, metadata, line.Outcome, JsonSerializer.SerializeToUtf8Bytes(line, Json).Length); }
+        reservationStamp = ReservationStamp(folder);
     }
 
     string Mac<T>(T value, string domain) => DeviceKey is { } key
@@ -94,7 +124,8 @@ public sealed partial class AgentAuditLog
             CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(proof.Mac));
     }
 
-    void Compact(string folder, DateTimeOffset now, long required)
+    // An incoming grant row counts as grant history: the first grant needs every gated row before it too.
+    void Compact(string folder, DateTimeOffset now, long required, bool grant)
     {
         if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head ||
             VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return; }
@@ -105,9 +136,9 @@ public sealed partial class AgentAuditLog
         if (files.Length == 0 || StringComparer.Ordinal.Compare(Path.GetFileName(files[^1]), name) > 0) { return; }
         var header = File.ReadLines(files[0]).First();
         Dictionary<string, JsonObject[]> days;
-        try { days = files.ToDictionary(file => file, file => File.ReadLines(file).Skip(1)
-            .Select(raw => JsonNode.Parse(raw) as JsonObject ?? throw new JsonException("invalid audit row")).ToArray()); }
+        try { days = Rows(files); }
         catch (JsonException) { log("audit compaction skipped: partial evidence"); return; }
+        var grants = grant || days.Values.SelectMany(r => r).Any(GrantRow);
         var retired = new HashSet<string>(StringComparer.Ordinal);
         var held = ScanRuns(folder, now).Held;
         var source = Measure(files);
@@ -142,9 +173,7 @@ public sealed partial class AgentAuditLog
             if (image.Length > maxBytes - otherBytes - required)
             {
                 var file = files.FirstOrDefault(f => !retired.Contains(f));
-                if (file is null || reservations is null || reservations.Keys.Any(k => !LaunchAction(k.Item1)) ||
-                    !TryDay(Path.GetFileName(file), out var day) || day >= now.UtcDateTime.Date ||
-                    held.Contains(Path.GetFileName(file)) || batchDays.Contains(Path.GetFileName(file)) || days[file].Any(row => !Known(row))) { return; }
+                if (file is null || !Retirable(file, days[file], grants, held, now)) { return; }
                 retired.Add(file); continue;
             }
             if (image.Length >= source.Length) { return; }

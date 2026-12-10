@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -86,6 +87,88 @@ public sealed class AuditStorageBoundTests : IDisposable
         });
         Assert.True(Writer(16000).Verify().Intact);
         Assert.True(Writer(16000).Append(intent with { Outcome = "ended", Gate = intent.Gate! with { Phase = "terminal" } }));
+    }
+
+    static AgentAuditEntry Lookup => new("local", "request", "person:local", [], "lookup", "profile", "found");
+    static AgentAuditEntry Terminal(AgentAuditEntry intent, string outcome = "ended") => intent with { Outcome = outcome, Gate = intent.Gate! with { Phase = "terminal" } };
+    sealed class FlushFails(string file, FileStreamOptions options) : FileStream(file, options)
+    { public override void Flush(bool flushToDisk) { base.Flush(flushToDisk); throw new IOException("fixture flush failed after the bytes landed"); } }
+
+    [Fact]
+    public void An_unconfirmed_terminal_spends_only_its_own_reservation_at_an_exact_budget()
+    {
+        var intent = Intent(); Assert.True(Writer(32000).Append(intent));
+        var row = Encoding.UTF8.GetByteCount(File.ReadAllLines(Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl")))[1]);
+        var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length) + row * 2 + 4096;
+        Assert.True(Writer(budget).Append(Terminal(intent, "unconfirmed")), string.Join("\n", messages));
+        Assert.True(Writer(budget).Append(Terminal(intent)));
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_durable_intent_whose_write_failed_still_reserves_its_terminal(bool failedWriter)
+    {
+        var cached = Writer(16000); Assert.True(cached.Append(Lookup));
+        var fail = true;
+        var failed = new AgentAuditLog(Profile, clock, messages.Add, 16000) { DeviceKey = key, OpenAppendStream = (f, o) => fail ? new FlushFails(f, o) : new FileStream(f, o) };
+        var intent = Intent(); Assert.False(failed.Append(intent));
+        fail = false;
+        var writer = failedWriter ? failed : cached;
+        for (var i = 0; i < 200 && writer.Append(Lookup); i++) { }
+        Assert.True(writer.Append(Terminal(intent)), string.Join("\n", messages));
+    }
+
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void Quota_pressure_refuses_admission_instead_of_retiring_evidence_a_grant_needs(bool olderGatedDay)
+    {
+        const string device = "0123456789abcdef0123456789abcdef";
+        GrantScope scope = new([device], ["repo"], ["copilot"], ["small"], ["default"], ["medium"], ["default"], ["ask"]);
+        Assert.Null(AuditRotationTests.Rotate(Writer(32000), key));
+        if (olderGatedDay) { var stop = Intent(); stop = stop with { Gate = stop.Gate! with { Run = Guid.Empty } }; Assert.True(Writer(32000).Append(stop)); Assert.True(Writer(32000).Append(Terminal(stop))); clock.Advance(TimeSpan.FromDays(1)); }
+        clock.Advance(TimeSpan.FromHours(23));
+        var now = clock.GetUtcNow();
+        GrantDocument grant = new(1, Guid.NewGuid(), "123", new("123", device, "AQ", now, new('a', 64)), new(device, "default"),
+            [new("123", device, Guid.NewGuid().ToString(), "AAAAAAAAAAAAAAAAAAAAAA", new(42, now))], ["launch", "stop"], scope, new(3, 10, 6), now, 1, Roles: [], StopTargets: []);
+        Assert.True(new GrantStore(Profile, key, Writer(32000), scope, clock).Issue(grant).Usable);
+        clock.Advance(TimeSpan.FromHours(2));
+        var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length) + 1500;
+        var refused = false;
+        for (var i = 0; i < 50 && !refused; i++) { refused = !Writer(budget).Append(Lookup); }
+        Assert.True(refused);
+        Assert.Equal(GrantStoreProblem.None, new GrantStore(Profile, key, Writer(budget), scope, clock).TryGetUsable(grant.Id, 1).Problem);
+    }
+
+    [Fact]
+    public void A_credited_intent_retires_enough_for_its_own_terminal()
+    {
+        AgentAuditLog Keyless(long budget) => new(Profile, clock, messages.Add, budget);
+        var settled = Intent(); settled = settled with { Gate = settled.Gate! with { Run = Guid.Empty } };
+        Assert.True(Keyless(64000).Append(settled)); Assert.True(Keyless(64000).Append(Terminal(settled)));
+        for (var i = 0; i < 40; i++) { Assert.True(Keyless(64000).Append(Lookup)); }
+        var row = Encoding.UTF8.GetByteCount(File.ReadAllLines(Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl")))[1]);
+        clock.Advance(TimeSpan.FromDays(1));
+        var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length) + row + 200;
+        var intent = Intent(); Assert.True(Keyless(budget).Append(intent), string.Join("\n", messages));
+        Assert.True(Keyless(budget).Append(Terminal(intent)), string.Join("\n", messages));
+    }
+
+    [Fact]
+    public void A_first_grant_under_quota_pressure_cannot_retire_the_gated_history_it_needs()
+    {
+        const string device = "0123456789abcdef0123456789abcdef";
+        GrantScope scope = new([device], ["repo"], ["copilot"], ["small"], ["default"], ["medium"], ["default"], ["ask"]);
+        Assert.Null(AuditRotationTests.Rotate(Writer(64000), key));
+        for (var i = 0; i < 30; i++) { var stop = Intent(); stop = stop with { Gate = stop.Gate! with { Run = Guid.Empty } }; Assert.True(Writer(64000).Append(stop)); Assert.True(Writer(64000).Append(Terminal(stop))); }
+        var older = Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl"));
+        clock.Advance(TimeSpan.FromDays(1));
+        var now = clock.GetUtcNow();
+        GrantDocument grant = new(1, Guid.NewGuid(), "123", new("123", device, "AQ", now, new('a', 64)), new(device, "default"),
+            [new("123", device, Guid.NewGuid().ToString(), "AAAAAAAAAAAAAAAAAAAAAA", new(42, now))], ["launch", "stop"], scope, new(3, 10, 6), now, 1, Roles: [], StopTargets: []);
+        var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length);
+        Assert.False(new GrantStore(Profile, key, Writer(budget), scope, clock).Issue(grant).Usable);
+        Assert.True(File.Exists(older));
+        Assert.NotEqual(GrantStoreProblem.AuditIncomplete, new GrantStore(Profile, key, Writer(budget), scope, clock).TryGetUsable(grant.Id, 1).Problem);
     }
 
     [Theory]
