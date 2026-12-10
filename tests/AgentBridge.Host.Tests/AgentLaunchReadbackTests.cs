@@ -101,7 +101,7 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
     public async Task The_options_readback_lists_only_offered_agents_models_and_workspace_labels_without_paths(string agentId)
     {
         File.WriteAllText(Path.Combine(f.Root, HostSettings.FileName), """
-            {"agents":{"enabled":true,"inbound":{"local":{"launch":{
+            {"agents":{"enabled":true,"restrictions":"on","inbound":{"local":{"launch":{
               "workspaces":["App"],"permissions":"ask","agents":["AGENT"]}}}}}
             """.Replace("AGENT", agentId));
         locator.Installed["claude"] = @"C:\fake\claude.exe";
@@ -120,6 +120,24 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
         Assert.False(options.TryGetProperty("resumable", out _));
         Assert.False(options.TryGetProperty("trust", out _));
         Assert.DoesNotContain("allowAll", options.GetRawText());
+    }
+
+    // #6382: with agents.restrictions off (the default) and no inbound allow-list, an ungranted launch may name any offered agent and
+    // any isolated workspace the person has not excluded, so the options offer exactly those, still as labels without paths.
+    [Fact]
+    public async Task With_restrictions_off_and_no_allow_list_the_options_offer_what_an_ungranted_launch_may_name()
+    {
+        File.WriteAllText(Path.Combine(f.Root, HostSettings.FileName), """{"agents":{"enabled":true,"inbound":{"exclude":{"workspaces":["API"]}}}}""");
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true), new("API", api, true), new("Open", f.Root, false)] }));
+        var (handle, _, channel) = Pipe(launcher);
+
+        var options = JsonSerializer.SerializeToElement(await handle(channel, LaunchProtocol.Options, Body(new LaunchRequest { Request = "unused" })), ProtocolJson.Options);
+
+        Assert.Equal((await launcher.OptionsAsync()).Agents.Select(a => a.Id), options.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
+        Assert.Contains("claude", options.GetProperty("agents").EnumerateArray().Select(a => a.GetProperty("id").GetString()));
+        Assert.Equal("App", Assert.Single(options.GetProperty("workspaces").EnumerateArray()).GetProperty("label").GetString());
+        Assert.DoesNotContain(f.Root, options.GetRawText());
     }
 
     [Fact]

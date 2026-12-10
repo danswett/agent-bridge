@@ -1510,7 +1510,7 @@ suites:
     # CycloneDX SBOMs on every build; provenance and SBOM attestations on main (#433). Still to do:
     # a check that an installed copy's binaries match them.
     command: see ci.yml app (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
-    where: ci.yml app, attest; relay.yml scan, attest
+    where: ci.yml app, attest; relay.yml scan, attest; pr-result-attest.yml attest-result
     status: partial
 
   # ---------------------------------------------------------------- accessibility
