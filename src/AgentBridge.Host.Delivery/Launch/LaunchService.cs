@@ -60,6 +60,8 @@ public interface ISessionLauncher
     event Action<Guid, string>? RequestObserved { add { } remove { } }
     // Only a proven failure, including after an initial unconfirmed answer.
     event Action<Guid>? RequestFailed { add { } remove { } }
+    // Following ended; the session, if observed, may still be live without a ready window.
+    event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
 
     // The agents launches started that still run, registered or not: whatever runs inside one
     // is an agent's, and may not manage the host (§6.3 invariant 13).
@@ -221,6 +223,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public event Action<Guid, string>? RequestRegistered;
     public event Action<Guid, string>? RequestObserved;
     public event Action<Guid>? RequestFailed;
+    public event Action<Guid, string?>? RequestFollowingEnded;
     // Signal-only handlers: durable provenance commits notify under its gate.
     public event Action? RegistryMetadataCommitted;
 
@@ -773,13 +776,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Test-BridgeWorkspacePathApproved has it, or anywhere in a worktree this host made for an
     // isolated one; null when neither. Not a folder below a workspace: approving ~\repos
     // approved resuming every session in every repository under it, which agent-ha-bridge
-    // never offered (found by the shadow comparison, #40).
+    // never offered (found by the shadow comparison, #40). A workspace's start folder is the
+    // workspace's own: a session launched into a folder of repositories ran there.
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         if (!Path.IsPathFullyQualified(folder) || Folders.Physical(folder) is not { } physical || options.IsSystemDirectory(physical)) { return null; }
         ct.ThrowIfCancellationRequested();
-        return Folders.Exactly(Config.Workspaces, physical) ?? Worktrees.Managed(Config.Workspaces, physical, ct)?.Workspace;
+        return Folders.Launched(Config.Workspaces, physical) ?? Worktrees.Managed(Config.Workspaces, physical, ct)?.Workspace;
     }
 
     // ---- session.transfer, the source's half ----
@@ -1375,6 +1379,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 worktree = (await Task.Run(() => Worktrees.Managed(Config.Workspaces, directory)))?.Worktree;
             }
+            else if (plan.Transfer is null && plan.Launcher.Kind == AgentKind.Copilot && await Task.Run(() => Folders.HoldsRepositories(directory)))
+            {
+                // See Folders.StartFolder. Unusable, it starts where it always did, in the approved workspace.
+                if (await Task.Run(() => Folders.StartIn(directory)) is { } start) { directory = start; }
+                else { log($"launch {Short(key)}: the workspace's start folder {Folders.StartFolder} is unusable; starting in the workspace"); }
+            }
             if (worktree is not null)
             {
                 var (token, problem) = await Task.Run(() => Worktrees.Reserve(worktree));
@@ -1825,6 +1835,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed, $"{label} in {p.Where} was not seen to start; check its window") { Launched = p.Launched });
+            RequestFollowingEnded?.Invoke(p.Key, p.RegisteredAt is not null || p.RegisteredLate ? p.LiveId ?? p.SessionId : null);
         }
     }
 

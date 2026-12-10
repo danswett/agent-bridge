@@ -379,7 +379,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
 | `launch.hiddenConsole` | `true` | Hide host-launched Windows consoles; a person at the machine can select visible consoles with `agent-bridge-host config set launch.hiddenConsole false`. Restart the host to apply; CLI sign-in stays visible |
-| `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
+| `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one, or in its `.agent-bridge-workspace` start folder, [host-launch.md](host-launch.md)), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
 | `launch.defaultWorkspace` | first | The label a launch gets when it names none |
 | `launch.defaultAgent` | `auto` | `auto` (the first installed of Agency, Copilot, Claude, Codex) or one of `agency`, `copilot`, `claude`, `codex` |
 | `launch.permissions` | `ask` | What a launch that does not say gets: `ask` keeps permission prompts; `allowAll` launches without them. A client may choose either per launch |
@@ -852,15 +852,27 @@ the owner), `chain`, `action`, `target`, `outcome`, `reason`, and, when the even
 characters, every other field at 256, and the chain at 16 entries.
 Person host-CLI management actions use `person:local` with direction `local` in this same stream.
 
-The host normally targets 30 days and 64 MiB, deleting the oldest day's file first and never
-the file being written. Sticky `audit-incomplete` does not stop retention; coverage breaks
-or unverifiable roots/chains do, with a host-log warning. While pruning is blocked, total
-history can exceed the target. Sticky `audit-incomplete` still refuses launches until
-evidence health is repaired; 9A provides no repair command. The current day's file is
-bounded too: once a line would take it past 64 MiB the write
-returns false and the audited action is refused until the next day. A future-dated file (a clock
-stepped back) does not count toward the size. Age pruning never trusts a clock that has jumped ahead of the newest earlier
-file, and size pruning stops at a file it cannot delete. A line torn by a crash is not joined to
+The agents payload budget is 64 MiB across all days, including future days, archives and
+retired copies. A device-key authenticated coverage checkpoint can compact optional `agent.send`, `agent.reply`,
+`send`, `fleet.list`, `agent.renew` and `lookup` rows without gate, grant or role-authorization metadata;
+all control, grant, batch and unknown records retain their order and sequences.
+Compaction keeps the original root, signs the source digest and new prefix, and uses a
+durable recovery plan. Interrupted replacement refuses readers until recovery completes;
+changed recovery images and stale plans refuse recovery. Orphan images are removed on
+the next write. Two fixed working-image paths (`compaction.image` and its `.new`) can temporarily
+add twice the agents budget. No compaction bypasses broken or unverifiable evidence.
+Closed days still target 30 days; unknown actions, incomplete rows and active-run evidence
+are not expired. Optional messaging/read/renewal and known stop/answer/gate-control, push,
+audit-failure, fleet resume/limit, script-management and grant-control days are classified for deletion,
+subject to active-run and batch-evidence holds. Held-day classification
+is cached until its length or write time changes. Admission first tries eligible age retirement
+under pressure, preserving a successor as the anchored root and never expiring recent days.
+Retiring grant-control coverage causes grant operations to refuse with `AuditIncomplete`.
+Quota-driven settled-day retirement and
+completion reservations are separate follow-up work.
+If retained evidence cannot fit, appending refuses the audited action
+instead of growing past the budget. Sticky `audit-incomplete` still refuses launches.
+Age pruning does not trust a clock jump; unreadable oldest evidence is held. A torn line is not joined to
 the next event. An unwritable log (a read-only folder, a full disk) refuses the action being
 audited, as the #1401 row in design/agent-launch-scope.md requires. The host log records
 the exception message and HResult for each failed IO append-open attempt and final IO refusal;
@@ -883,7 +895,7 @@ Agent sessions are refused by the host CLI.
 
 `session.launch` records use a separate owner-only file,
 `<profile>\audit\launches-YYYY-MM-DD.jsonl` (#1998, #1401 A2), with the same record shape
-and privacy rules. All launch files together have their own 16 MiB quota: existing bytes,
+and privacy rules. All launch files, including archive/retired copies, share a 16 MiB quota: existing bytes,
 the new UTF-8 line and any separator after a torn line must fit. Exact fit is allowed;
 an over-quota append changes no file, returns false and uses the same host-log warning
 described above, without prompt text or paths. The caller must refuse the action on false.
