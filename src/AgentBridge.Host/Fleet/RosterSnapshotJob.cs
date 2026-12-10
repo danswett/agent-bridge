@@ -44,9 +44,17 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
         var committing = false;
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), clock);
+            var started = clock.GetTimestamp();
+            var budget = TimeSpan.FromSeconds(30);
+            using var timeout = new CancellationTokenSource(budget, clock);
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, timeout.Token);
             var token = limit.Token;
+            void CheckDeadline()
+            {
+                token.ThrowIfCancellationRequested();
+                // A suspended host can resume before the timeout callback is delivered.
+                if (clock.GetElapsedTime(started) >= budget) { throw new TimeoutException(); }
+            }
             if (!Allowed()) { return; }
             log("roster snapshot: attempted");
             if (pendingRead is { IsCompleted: false }) { throw new InvalidOperationException("previous read pending"); }
@@ -55,7 +63,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             _ = pendingRead.ContinueWith(task => { _ = task.Exception; }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             var snapshot = await pendingRead.WaitAsync(token);
-            token.ThrowIfCancellationRequested();
+            CheckDeadline();
             if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidDataException("missing scope"); }
             var bytes = Project(snapshot.Machines, clock.GetUtcNow());
             if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) { throw new IOException("linked output folder"); }
@@ -68,7 +76,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             snapshot.CompleteRead(() =>
             {
                 if (!Allowed()) { throw new InvalidOperationException("disabled during read"); }
-                token.ThrowIfCancellationRequested();
+                CheckDeadline();
                 committing = true;
                 File.Move(temporary, target, overwrite: true);
                 return true;
@@ -76,7 +84,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             log("roster snapshot: published");
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException
-            or OperationCanceledException or System.Security.SecurityException)
+            or OperationCanceledException or TimeoutException or System.Security.SecurityException)
         {
             log($"roster snapshot: {(committing ? "unconfirmed" : "refused")} ({e.GetType().Name}); no immediate retry");
         }

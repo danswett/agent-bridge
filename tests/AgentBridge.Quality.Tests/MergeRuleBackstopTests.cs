@@ -19,9 +19,9 @@ public class MergeRuleBackstopTests
         Assert.Equal("backstop", evaluate["needs"].ToString());
         var backstop = (YamlMappingNode)jobs["backstop"];
         Assert.Equal("github.event_name == 'schedule'", backstop["if"].ToString());
-        Assert.Contains("!cancelled()", evaluate["if"].ToString());
+        Assert.Contains("always()", evaluate["if"].ToString());
         Assert.Contains("github.event_name != 'schedule' || needs.backstop.outputs.proceed != 'false'", evaluate["if"].ToString());
-        Assert.False(MergeRuleTests.IfExpression.Evaluate(((YamlMappingNode)document["concurrency"])["cancel-in-progress"].ToString(),
+        Assert.False(MergeRuleTests.IfExpression.Evaluate(((YamlMappingNode)document["concurrency"])["cancel-in-progress"].ToString().Replace("${{", "").Replace("}}", ""),
             new Dictionary<string, string?> { ["github.event_name"] = "schedule" }));
         Assert.Equal("false", ((YamlMappingNode)evaluate["concurrency"])["cancel-in-progress"].ToString());
     }
