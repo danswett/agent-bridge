@@ -921,6 +921,27 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(Folders.Physical(sibling), Folders.Physical(link));
     }
 
+    [Fact]
+    public void A_start_folder_belongs_to_its_workspace_only_where_it_really_is()
+    {
+        var repos = Directory.CreateDirectory(Path.Combine(root, "repos")).FullName;
+        var other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+        IReadOnlyList<WorkspaceConfig> ws = [new("Repos", repos, false)];
+        var start = Folders.StartIn(repos);
+        Assert.Equal(Path.Combine(repos, Folders.StartFolder), start);
+        Assert.Equal("Repos", Folders.Launched(ws, start!)?.Label);
+        Assert.Null(Folders.Launched(ws, Directory.CreateDirectory(Path.Combine(repos, "src")).FullName));
+        Assert.Null(Folders.Launched(ws, Directory.CreateDirectory(Path.Combine(other, Folders.StartFolder)).FullName));
+
+        // A link in its place is not used, even to a folder beside it in the workspace.
+        Directory.Delete(start!);
+        var sibling = Directory.CreateDirectory(Path.Combine(repos, "project")).FullName;
+        try { Directory.CreateSymbolicLink(start!, sibling); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        Assert.Null(Folders.StartIn(repos));
+        Assert.Null(Folders.Launched(ws, start!));
+    }
+
     // ---- worktrees, against real git ----
 
     string Repo(bool subfolder = false)

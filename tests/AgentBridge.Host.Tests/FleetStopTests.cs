@@ -1199,6 +1199,27 @@ public sealed partial class FleetStopTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task Recovery_release_contention_latches_the_handlers_grant_store(bool auditLock)
+    {
+        Own(); Hung();
+        FileStream? held = null;
+        var commits = 0;
+        var handler = Recorded(committed: () =>
+        {
+            if (++commits == 2) { held = AgentAuditLog.Lock(auditLock ? Path.Combine(Folder, "audit") : Path.Combine(Folder, GrantStore.FileName)); }
+        });
+        FleetStopReceipt receipt;
+        try { receipt = await End(handler); }
+        finally { held?.Dispose(); }
+        Assert.Equal(2, commits);
+        Assert.Equal(("unconfirmed", "audit-unavailable"), (receipt.Outcome, receipt.Reason));
+        control.Exited = false;
+        Assert.Equal(("refused", "audit-unavailable"), ((receipt = await End(handler)).Outcome, receipt.Reason));
+        Assert.Equal(1, injector.Calls);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [InlineData(false, 2)]
     public async Task Proven_tree_exit_never_releases_recovery_holds_with_an_unproven_injector(bool ownWorker, int exitWait = 1)
     {

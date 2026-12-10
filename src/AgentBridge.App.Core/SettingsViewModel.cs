@@ -13,6 +13,8 @@ public interface IUpdater
     string? InstalledVersion { get; }
     Task<string?> CheckAsync();
     Task<string?> CheckAsync(bool pressed) => CheckAsync();
+    // Between checks, whether the feed's list has moved since the last check read it (#6366): null when it can't say.
+    Task<ReleaseProbe?> ProbeAsync() => Task.FromResult<ReleaseProbe?>(null);
     // When the feed itself was last asked, where a check may be answered from the machine's
     // shared copy of it (#530): null when every check asks the feed.
     DateTimeOffset? DiscoveredAt => null;
@@ -147,7 +149,8 @@ public sealed partial class SettingsViewModel : Observable
 
     public string HostState => host.State switch
     {
-        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})",
+        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
+            + (Status?.PathWarning is { } warning ? $" - {warning}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
@@ -735,7 +738,7 @@ public sealed partial class SettingsViewModel : Observable
         ? WhenReadyBetweenTurns
         : WhenReadyRestart;
     public const string WhenReadyRestart = "Nothing restarts until you choose Restart to update, here or on the banner at the top of the app.";
-    public const string WhenReadyBetweenTurns = "Installs when no session here has a turn running or a question waiting; after 6 hours, even mid-turn, but never while a question waits.";
+    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns; still waits for questions to be answered and sessions to be read in full.";
 
     public string? Error { get => error; private set { if (Set(ref error, value)) { Raise(nameof(HasError)); } } }
     public bool HasError => error is not null;

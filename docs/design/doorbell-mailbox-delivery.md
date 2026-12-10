@@ -80,7 +80,7 @@ in body text into `(`.
 
 **When it is typed.** A doorbell is one handoff through the existing lane, with every existing
 fence (authority, settings and kill snapshot, process binding, protected prompt, question):
-- **Idle:** at the same idle safe point or guarded Copilot background-only wait used today.
+- **Idle:** at the same idle safe point used today; Copilot's background-only wait is not idle (#6307).
 - **Working (Copilot):** under the Chief's steering admission for #3574
   ([ruling](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7447256250)):
   composer empty or holding only the host's own partial text, no foreign draft, no visible
@@ -145,7 +145,7 @@ Rules:
     A later incarnation rings only after it proves its own reader (section 5).
   - `lane-clear`: for the same bound incarnation, under every handoff fence (authority, settings
     and kill snapshot, process binding, protected prompt, question), the session is positively idle
-    or in the guarded background-only wait, the composer is positively empty (#5527's positive-empty
+    (not in the background-only wait, #6307), the composer is positively empty (#5527's positive-empty
     resolution), the ring's text is absent from the transcript as a consumed user message, and
     all three have held for 120 s since the ring record or its last key (the existing unconfirmed
     window, covering a delayed transcript append). This covers a crash after the flush but before
@@ -335,7 +335,10 @@ With `more=true` the agent reads again for the next unread page.
 then sends `commit <token>` back over the host pipe; the MCP server sends the commit after writing
 and flushing the tool result. Only then does the host write the `read` batch. This proves the
 reader's process emitted the page; downstream receipt by the model is not proven. If the reader
-dies before commit, the messages stay unread and are shown again later. If output is lost after
+dies before commit, the messages stay unread and the host serves them again. Phase 1 chooses **no loss (at-least-once)**, not exactly-once without a recipient ACK.
+Each door durably records emit intent before output and confirms emission only after flush. A crash in between may replay the same message id with `replay=true`, so the recipient can dedupe;
+confirmed emissions are suppressed. No page whose showing could not be recorded is committed (#6400; `docs/protocol/local-pipe.md`). Claim (served, uncommitted), ingested, emitted and
+`read` (committed) are separate states, and none proves the model *processed* the body. A `--page` replay is shown as it is and not logged. If output is lost after
 commit, the messages count as read; recovery is `inbox read --page` (the agent can also ask for
 its last page with `--page last`) or a person's `show`, both only while the blob is retained
 (7 days, or less under the cap). **Q7** accepts this boundary. A committed page survives a host
@@ -437,15 +440,20 @@ handoff to the mailbox in one committed batch, keeping original acceptance time 
 and system items past the TTL expire in the same batch; owner items never do. A 190-message (or
 305-message) backlog becomes one expired summary per sender
 plus at most one doorbell for the rest, instead of 190 typed turns. Handed-off and `unconfirmed`
-items keep today's rule: never replayed. Turning the setting off routes new messages to typed
+items keep today's rule: never replayed, unless a keys-marked reservation proves no key
+went and has been authenticated back to pending ([recovery](../message-delivery.md)).
+Turning the setting off routes new messages to typed
 delivery; unread mailbox messages stay readable until read, expired or purged.
 
-#5934 supplies the unwired move (`DeliveryLaneScheduler.MigrateToMailbox` over `MailboxStore.Migrate`);
-#5865 calls it under the setting, reader proof and gate. Items move in typed lane order. An item the
+#5934 supplies the move (`DeliveryLaneScheduler.MigrateToMailbox` over `MailboxStore.Migrate`);
+#6192 wires it before typed expiry and reservation, under dispatch admission and the current
+setting, reader proof, exact process incarnation and live offer-authority fences. Items move in typed lane order. An item the
 caps refuse, or one not provably pending (a lane class its authenticated owner flag or typed `From`
 contradicts, for example), stays typed and in order, as does a granted urgent agent item with its fence.
 Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
 mail already overdue in the mailbox expires first, and the move waits a millisecond. A moved UUID's query or unchanged retry answers from the mailbox.
+The mailbox retains the offer's sticky revocation fence through reads and replayable committed
+pages until their payload is trimmed; a failed trim retains the fence too.
 
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful
@@ -454,8 +462,10 @@ Both initial and recovery Enter require the whole pointer on one exact drawn row
 or hard-newline edits park without submitting. Every key also rechecks the launch-readiness hold.
 Only the `default` profile activates mailbox routing and doorbells: the bounded pointer's read command
 addresses that profile. Named profiles stay typed, even with a proven reader; already accepted mail
-remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed. Still to come: the
-migration batch, `inbox.person`, fleet-launch detection, launch prompt text and other CLIs' composers.
+remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed.
+Fleet coverage uses launch provenance for the exact live process; missing provenance keeps the
+typed route and is logged once. Migration and fleet detection are wired (#6192), and fleet launch
+prompt text is supplied by #5942. `inbox.person` and other CLIs' composers remain separate work.
 
 ## 6. Person-only inbox commands
 
@@ -567,4 +577,4 @@ Owner answers, about 17:55 PT via Chief S35:
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.
 - **Q6** Accepted: 64 MiB mailbox cap, 1 GiB free-disk floor, spill quotas, 10-minute re-ring.
-- **Q7** The ack boundary is accepted as written.
+- **Q7** Phase 1 accepts no loss (at-least-once): an emit intent without durable post-flush confirmation may replay with the same id, flagged `replay=true` for recipient dedupe (#6400).
