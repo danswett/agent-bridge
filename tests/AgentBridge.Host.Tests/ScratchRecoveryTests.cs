@@ -64,7 +64,8 @@ public sealed class ScratchRecoveryTests : IDisposable
         {
             var header = new DeliveryHeader("agent:sender", typed.Request.ToString("D"), null, typed.At, "normal", 0);
             original.Write("s1", header, typed.Body, DeliveryState.Enqueued);
-            if (history.Contains("completed", StringComparison.Ordinal)) { original.Write("s1", header, typed.Body, DeliveryState.Dropped); queue.Remove(typed.Request); }
+            header = original.ReserveHandoff("s1", header, typed.Body, 'q');
+            if (history.Contains("completed", StringComparison.Ordinal)) { original.Write("s1", header, typed.Body, DeliveryState.Delivered); queue.Remove(typed.Request); }
         }
         var records = lines.Select(line =>
         {

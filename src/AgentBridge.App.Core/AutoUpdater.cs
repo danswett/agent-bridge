@@ -71,6 +71,7 @@ namespace AgentBridge.App.Core;
 public sealed class AutoUpdater
 {
     public static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(30);
+    public static readonly TimeSpan PollEvery = TimeSpan.FromSeconds(50);
     // While the host the last update installed has failed (HostWatch), a fix is looked for this
     // often instead: roll forward only, nothing is downgraded (#568).
     public static readonly TimeSpan CheckAfterFailedHost = TimeSpan.FromMinutes(5);
@@ -165,6 +166,8 @@ public sealed class AutoUpdater
     // (HostManager.StopAndApplyAsync), so an update that cannot replace them stops nothing.
     readonly Func<CancellationToken, string?>? preflight;
     DateTimeOffset? checkedAt;
+    DateTimeOffset? polledAt;
+    bool relayChanged;
     // The last check's end, and its failure if it failed, which a press soon after is answered with.
     DateTimeOffset? lastCheckAt;
     string? lastCheckFailed;
@@ -978,11 +981,15 @@ public sealed class AutoUpdater
             }
             // Or one put off while a download or an install was under way: a newer release is looked for as soon as it ends.
             else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred; }
+            if (!checkDue) { checkDue = await PolledAsync(now); }
             if (checkNow || checkDue)
             {
+                var previous = (At: checkedAt, Copy: updater.DiscoveredAt, Probed: relayChanged && !checkNow);
                 checkNow = false;
                 checkedAt = now;
                 await CheckAsync(now);
+                // A rejected relay refresh answered by the old shared copy must not postpone the backstop.
+                if (previous.Probed && previous.Copy is not null && updater.DiscoveredAt == previous.Copy) { checkedAt = previous.At; }
             }
             // A download that failed is tried again as soon as its hold ends (ObservedUpdater),
             // rather than at the next check, without asking the feed again (#530).
@@ -1144,6 +1151,20 @@ public sealed class AutoUpdater
         }
     }
 
+    // Keep a relay change pending until a full check succeeds, retrying at most every PollEvery.
+    async Task<bool> PolledAsync(DateTimeOffset now)
+    {
+        if (checkedAt is null || polledAt is { } at && now >= at && now - at < PollEvery) { return false; }
+        polledAt = now;
+        try
+        {
+            var probe = await updater.ProbeAsync();
+            relayChanged |= probe?.Changed == true || probe is { } seen && (updater.CheckIncomplete || seen.RetryCheck) && !(checksHeldUntil is { } until && now < until);
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log($"auto-update: relay probe failed ({e.GetType().Name})"); }
+        return relayChanged;
+    }
+
     async Task CheckAsync(DateTimeOffset now)
     {
         // The presses this check answers; any that come while it runs get a check of their own.
@@ -1158,30 +1179,38 @@ public sealed class AutoUpdater
                 found = retry;
             }
             // A check a moment ago answers: its release, or its failure, unless one from Settings
-            // has succeeded since.
-            else if (lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
+            // has succeeded since, or the relay's list has moved since.
+            else if (!relayChanged && lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at)) { throw new InvalidOperationException(failed); }
                 found = updater.Found;
             }
             else
             {
-                // Held off after the feed's rate limit: asking again only extends it (#800).
-                if (checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
+                // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
+                if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
                 var from = updater.Source;
-                try { found = await updater.CheckAsync(); }
+                var (changed, copy) = (relayChanged, updater.DiscoveredAt);
+                polledAt = now;
+                try
+                {
+                    found = await updater.CheckAsync();
+                    relayChanged = changed && updater.CheckDeferred;
+                }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
                     if (RateLimited(e, out var retryAt))
                     {
+                        relayChanged = false;
                         var held = HoldChecks(now, retryAt, e.Message);
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);
                     }
+                    relayChanged |= updater.Source == from && updater.DiscoveredAt is { } adopted && adopted != copy;
                     (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, e.Message, from);
                     throw;
                 }
-                (rateLimited, checksHeldUntil, checksHeld) = (0, null, null);
+                if (checksHeldUntil is null || updater.CheckedAsOf > heldAt) { (rateLimited, checksHeldUntil, checksHeld) = (0, null, null); }
                 // As of when it was asked: a press after that, a minute on, asks again.
                 (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, null, from);
             }
@@ -1314,6 +1343,7 @@ public sealed class AutoUpdater
         var now = updater.Source;
         if (seenSource == now) { return; }
         seenSource = now;
+        (relayChanged, polledAt) = (false, null);
         (lastCheckAt, lastCheckFailed, checkedAt, Pending) = (null, null, null, null);
         // A rate-limit hold is the old source's answer too (a feed.txt elsewhere has no such
         // limit); rateLimited stays, so a GitHub source that refuses again is held off longer.
@@ -1430,6 +1460,8 @@ public sealed class AutoUpdater
     // unless a press is being answered, which ends with it.
     string HoldChecks(DateTimeOffset now, DateTimeOffset? retryAt, string failure)
     {
+        // A relay retry that re-reads the same active hold is not a new refusal.
+        if (checksHeldUntil is { } held && now < held && retryAt == held && checksHeld is { } remembered) { return remembered; }
         rateLimited++;
         var backoff = TimeSpan.FromTicks(CheckEvery.Ticks * (1L << Math.Min(rateLimited, 8)));
         var until = retryAt is { } r && r > now && r - now <= CheckHintAtMost ? r
@@ -1462,7 +1494,7 @@ public sealed class AutoUpdater
     void HoldOverIfCheckedSince()
     {
         if (checksHeldUntil is null || heldAt is not { } failed || updater.CheckedAt is not { } ok || ok <= failed
-            || updater.FoundAsOf is not { } fresh || fresh <= failed) { return; }
+            || updater.CheckedAsOf is not { } fresh || fresh <= failed) { return; }
         (checksHeldUntil, checksHeld, heldAt, rateLimited, lastCheckFailed) = (null, null, null, 0, null);
         (lastCheckAt, checkedAt) = (ok, ok);
     }

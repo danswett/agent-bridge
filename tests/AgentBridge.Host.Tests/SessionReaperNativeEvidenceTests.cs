@@ -1,5 +1,7 @@
 using AgentBridge.Host.Core;
+using AgentBridge.Host;
 using AgentBridge.Host.Reaping;
+using AgentBridge.Host.Supervision;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -15,6 +17,68 @@ public sealed class SessionReaperNativeEvidenceTests
     };
     static Task<SessionReaperEvidence> Read(Source source, FakeTimeProvider? clock = null) =>
         SessionReaperNativeEvidence.ReadAsync("fixture", source, clock ?? new(Now), CancellationToken.None);
+
+    [Fact]
+    public async Task Native_acquisition_supplies_health_for_every_row_without_inventing_launch_provenance()
+    {
+        await using var source = new Source();
+        var clock = new FakeTimeProvider(Now);
+        var health = new SessionHealthNativeEvidence("fixture", null);
+        var result = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health);
+        var fact = Assert.Single(result.Health!);
+        Assert.Equal(Idle.Id, fact.Identity.Session);
+        Assert.Equal(Guid.Empty, fact.Identity.Launch);
+        Assert.Null(fact.Observation);
+        Assert.Null(result.StopIntents);
+    }
+
+    [Fact]
+    public async Task Native_acquisition_publishes_health_from_the_same_guarded_snapshot()
+    {
+        using var fixture = new Fixture();
+        await using var source = new Source();
+        var clock = new FakeTimeProvider(Now);
+        var credentials = new AgentBridge.Host.AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
+        var launch = Guid.NewGuid();
+        _ = credentials.Mint(Idle.Id, launch.ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        var health = new SessionHealthNativeEvidence("fixture", credentials);
+        var result = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health);
+        var fact = Assert.Single(result.Health!);
+        Assert.Equal(launch, fact.Identity.Launch);
+        Assert.Equal(Process, fact.Identity.Process);
+        Assert.Equal(result.Snapshot.At, fact.Observation!.At);
+        Assert.Equal(SessionHealthKind.Idle, SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock).Kind);
+    }
+
+    [Fact]
+    public async Task Process_probes_precede_the_guarded_snapshot_so_concurrent_activity_does_not_discard_all_health()
+    {
+        using var fixture = new Fixture();
+        await using var source = new Source();
+        var clock = new FakeTimeProvider(Now);
+        var credentials = new AgentCredentials(fixture.Root, "fixture", clock,
+            rootAlive: (_, _) => { source.Revision++; return true; });
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        var result = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None,
+            new("fixture", credentials));
+        Assert.Equal(source.Revision, Assert.Single(result.Health!).Observation!.Revision);
+    }
+
+    [Fact]
+    public async Task Default_off_host_composition_does_not_probe_credential_processes()
+    {
+        using var fixture = new Fixture();
+        await using var source = new Source();
+        var probes = 0;
+        var credentials = new AgentCredentials(fixture.Root, "fixture", new FakeTimeProvider(Now),
+            rootAlive: (_, _) => { probes++; return true; });
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        await using var service = SessionReaperHost.Create(fixture.Root, "fixture", source, _ => { }, credentials: credentials);
+        var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(receipt.Problem);
+        Assert.Null(receipt.Health);
+        Assert.Equal(0, probes);
+    }
 
     [Fact]
     public async Task Native_quiescence_does_not_infer_completion_custody_or_a_role()

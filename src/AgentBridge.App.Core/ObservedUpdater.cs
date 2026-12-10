@@ -63,6 +63,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     string? found;
     public string? Found { get => Offered(found); private set => found = value; }
     public DateTimeOffset? CheckedAt { get; private set; }
+    internal DateTimeOffset? CheckedAsOf { get; private set; }
     // As of when Found is known: the feed's own answer may be older than the check that read it,
     // from the machine's shared copy (#530), and the devices are told how old it really is.
     public DateTimeOffset? FoundAsOf { get; private set; }
@@ -103,6 +104,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             if (Busy) { deferred = true; return Offered(this.found); }
             // Attempted, whatever comes of it: a feed that fails is asked at the next check, not at every tick.
             deferred = false;
+            confirmable = false;
             var from = Bound();
             var found = await inner.CheckAsync(pressed);
             // A check that finished after its source changed answers for the old one.
@@ -110,8 +112,11 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             if (Found != found) { (Bytes, Total) = (null, null); }
             Found = found;
             CheckedAt = time.GetUtcNow();
-            FoundAsOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
+            var asOf = CheckedAsOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
+            // A check answered from the kept copy a probe has confirmed since keeps that confirmation.
+            FoundAsOf = confirmed is { } seen && seen.Kept == inner.DiscoveredAt && seen.AsOf > asOf && seen.AsOf <= CheckedAt ? seen.AsOf : asOf;
             CheckSource = inner.CheckSource;
+            confirmable = true;
             return Offered(found);
         }
         finally
@@ -123,6 +128,30 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     }
 
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, retryRelease: null);
+
+    bool confirmable;
+    internal bool CheckIncomplete => !confirmable;
+    (DateTimeOffset? Kept, DateTimeOffset AsOf)? confirmed;
+
+    // A matching probe advances display freshness, never successful-check freshness or holds (#6366).
+    public async Task<ReleaseProbe?> ProbeAsync()
+    {
+        if (Busy || !checking.Wait(0)) { return null; }
+        try
+        {
+            var from = Bound();
+            var probe = await inner.ProbeAsync();
+            if (Bound() != from) { return null; }
+            if (probe is { Changed: false, CurrentAsOf: { } asOf } && confirmable && asOf > FoundAsOf && asOf <= time.GetUtcNow())
+            {
+                FoundAsOf = asOf;
+                confirmed = (inner.DiscoveredAt, asOf);
+                Raise();
+            }
+            return probe;
+        }
+        finally { checking.Release(); }
+    }
 
     internal async Task DownloadAsync(Action<int> progress, string? retryRelease)
     {
@@ -240,6 +269,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public void SourceChanged()
     {
         changes++;
+        (confirmable, confirmed, CheckedAsOf) = (false, null, null);
         Found = null;
         CheckedAt = null;
         FoundAsOf = null;
@@ -259,7 +289,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     string Bound()
     {
         var now = inner.Source;
-        if (bound is not null && bound != now) { (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total) = (null, null, null, null, null, null, null); }
+        if (bound is not null && bound != now) { (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total, confirmable, confirmed, CheckedAsOf) = (null, null, null, null, null, null, null, false, null, null); }
         bound = now;
         return now;
     }
