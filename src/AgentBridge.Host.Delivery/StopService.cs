@@ -147,12 +147,12 @@ public sealed class StopService : ISessionStopper
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
         Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Func<int, DateTimeOffset, bool>? stillAllowed = null)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
         if (fleetRecovery && (personConfirmation || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, stillAllowed), result =>
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -162,7 +162,7 @@ public sealed class StopService : ISessionStopper
     }
 
     async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Func<int, DateTimeOffset, bool>? stillAllowed)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
     {
         Session session;
         int processId;
@@ -226,7 +226,7 @@ public sealed class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, stillAllowed); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -264,10 +264,8 @@ public sealed class StopService : ISessionStopper
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Func<int, DateTimeOffset, bool>? stillAllowed)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
     {
-        // A self-end's authority, asked again before typing and before terminating: it can be revoked while the stop waits.
-        bool Revoked() => stillAllowed?.Invoke(pid, startedAt) == false;
         StopResult? CheckAgent(bool rootExited = false)
         {
             var authorize = rootExited ? beforeTreeDispatch : beforeDispatch;
@@ -306,7 +304,6 @@ public sealed class StopService : ISessionStopper
         try
         {
             var typed = false;
-            var uncertainEnter = false;
             var ownsTyping = false;
             try { await gate.WaitToTypeAsync(deadline.Token); ownsTyping = true; }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested)
@@ -341,90 +338,25 @@ public sealed class StopService : ISessionStopper
                     StopResult? fenceRefusal = null;
                     string? Proceed()
                     {
-                        fenceRefusal = Revoked() ? NoLongerAllowed() : personConfirmation ? null : CheckAgent();
-                        if (fenceRefusal is null && personConfirmation && stillAllowed is not null && probe.Active() is { } bridge)
-                        { fenceRefusal = Refused(bridge); }
+                        fenceRefusal = CheckAgent();
                         // CheckAgent refuses an ordinary end's lane error; recovery accepts one, but must never type into it.
                         if (fenceRefusal is null && fleetRecovery && source.GetForStop(session.Id)?.QueueDeferral?.LaneError is not null)
                         { fenceRefusal = new(StopOutcome.Confirm, "person-required"); }
                         return fenceRefusal is null ? null : "agent-stop-refused";
                     }
-                    async Task<InjectionResult> InjectAsync(KeyPlan keys)
-                    {
-                        try { return await injector.InjectAsync(pid, keys, deadline.Token); }
-                        catch (InjectorWorkerException e) when (e.Unstarted)
-                        { return new InjectionResult(InjectionStatus.NothingTyped, e.Message); }
-                        catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
-                        { return new InjectionResult(InjectionStatus.Interrupted, e.Message); }
-                        catch (Exception e)
-                        {
-                            pendingWorker = e is InjectorWorkerException worker ? worker.Exited : Task.FromException(e);
-                            hold = true;
-                            log($"end of {Short(session.Id)} retains its injector fence and PID handle: {e.Message}");
-                            return new InjectionResult(InjectionStatus.Interrupted, e.Message);
-                        }
-                    }
-                    async Task<(CopilotInputBox? Box, CopilotInputBoxState? State)> ReadBoxAsync()
-                    {
-                        ConsoleScreen? screen = null;
-                        // Only the deadline cancels this keyless read, before any Enter: an unreadable box, so refused (#6202 review).
-                        try { screen = session.Agent == AgentKind.Copilot ? await injector.ReadScreenAsync(pid, deadline.Token) : null; }
-                        catch (Exception e) when (e is not OperationCanceledException || deadline.IsCancellationRequested) { }
-                        // The read honours the deadline only while waiting for the slot, so rows it returns after the
-                        // deadline are no evidence: an Enter planned on them would fail unstarted and read as uncertain.
-                        if (deadline.IsCancellationRequested) { return default; }
-                        return screen?.Rows is { } rows && CopilotInputBoxReader.Read(rows) is var read ? (read.Box, read.State) : default;
-                    }
-                    // The footer under a box must still show a mode a typed key or Enter is safe in, and still be the bottom.
-                    static ScreenRowCheck[] Mode(CopilotInputBox box)
-                    {
-                        var footer = box.Rows[^1].Row + 1;
-                        return
-                        [
-                            new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
-                            new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
-                            .. CopilotInputBoxReader.Narrow(box) ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
-                            new(footer + 1, ScreenCheck.BlankFrom, []),
-                        ];
-                    }
                     // Screen reads share the injector's slot, so the earlier check can be stale.
-                    var plan = personConfirmation && stillAllowed is null ? ExitKeys : ExitKeys with { Proceed = Proceed };
-                    CopilotInputBox? box = null;
-                    if (stillAllowed is not null)
+                    var plan = personConfirmation ? ExitKeys : ExitKeys with { Proceed = Proceed };
+                    try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
+                    catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
+                    { typing = new InjectionResult(InjectionStatus.Interrupted, e.Message); }
+                    catch (Exception e)
                     {
-                        // A self-end types only into an empty Copilot box, held to its rows and footer mode so a person's draft
-                        // or shell mode is never submitted.
-                        if ((await ReadBoxAsync()).Box is not { Empty: true } read)
-                        { return Refused("the session's input box is not empty or could not be read; nothing was done"); }
-                        box = read;
-                        plan = new KeyPlan([new KeySend("/exit", false, 0, CopilotPlanner.ReplyEnterDelayMs, box.Rows, Mode(box))]) { Proceed = Proceed, Final = Proceed };
-                    }
-                    typing = await InjectAsync(plan);
-                    if (box is not null && typing.Status == InjectionStatus.Typed && pendingWorker is null)
-                    {
-                        // The command menu "/exit" opens can move the box, so it is read again: the Enter holds the whole box
-                        // as read, holding only "/exit", and its footer's mode, or it is never pressed (#6202 review).
-                        // Content drops the spaces around a row, so a typed leading space is caught on the raw row instead.
-                        if ((await ReadBoxAsync()).State is not { Lines: 1, Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal } state
-                            || !ReplyService.Exact(state, "/exit"))
-                        {
-                            log($"self-end of {Short(session.Id)} (pid {pid}) stopped: the box no longer read as /exit alone");
-                            return Refused("the session's input box changed or could not be read after /exit was typed, so it was not submitted; nothing was ended");
-                        }
-                        var exit = new CopilotInputBox(state.Rows, state.Content);
-                        typing = await InjectAsync(new KeyPlan(
-                            [new KeySend("", true, 0, 0, exit.Rows, [.. Mode(exit), new(exit.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang)])])
-                            { Proceed = Proceed, Final = Proceed });
-                        uncertainEnter = typing.Status == InjectionStatus.Interrupted;
+                        pendingWorker = e is InjectorWorkerException worker ? worker.Exited : Task.FromException(e);
+                        hold = true;
+                        log($"end of {Short(session.Id)} retains its injector fence and PID handle: {e.Message}");
+                        typing = new InjectionResult(InjectionStatus.Interrupted, e.Message);
                     }
                     if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
-                    // A self-end whose /exit did not go through whole is never turned into a termination;
-                    // an unproven paste worker still holds its fence and handle until it exits.
-                    if (stillAllowed is not null && typing.Status != InjectionStatus.Typed && !uncertainEnter)
-                    {
-                        log($"self-end of {Short(session.Id)} (pid {pid}) stopped: {typing.Status} {typing.Detail}");
-                        return Refused("the session's input box changed before /exit was submitted; nothing was ended");
-                    }
                     typed = pendingWorker is null && typing.Status != InjectionStatus.NothingTyped;
                     log($"typed /exit into {Short(session.Id)} (pid {pid}) -> {typing.Status} {typing.Detail}");
                 }
@@ -440,18 +372,11 @@ public sealed class StopService : ISessionStopper
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }
 
             var remaining = options.Grace - options.Time.GetElapsedTime(began);
-            if ((typed || fleetRecovery || uncertainEnter) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero)
+            if ((typed || fleetRecovery) && await held.WaitForExitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero)
                 && (!fleetRecovery || pendingWorker is null && gate.WorkerProof() is null))
             {
                 log($"ended {Short(session.Id)}: exited cleanly (pid {pid})");
                 return Ended(false);
-            }
-            // Enter can close the console before its worker reports success. Lost acknowledgement
-            // is not proof of refusal, and must never authorize a termination or another Enter.
-            if (uncertainEnter)
-            {
-                log($"self-end of {Short(session.Id)} (pid {pid}) uncertain after Enter; no termination attempted");
-                return Failed("the /exit Enter may have been sent, so the session may have ended; check at the machine");
             }
             if (probe.Active() is { } started)
             {
@@ -460,7 +385,6 @@ public sealed class StopService : ISessionStopper
             // An agent cannot confirm interrupting work that began during the graceful wait.
             if (!personConfirmation && CheckAgent(fleetRecovery && held.RootExited) is { } terminationRefusal)
             { return fleetRecovery && (typed || pendingWorker is not null) ? Failed("still-running") : terminationRefusal; }
-            if (Revoked()) { return NoLongerAllowed(); }
             // A failed injector worker, this stop's or an earlier delivery's, may still be typing:
             // terminating would let the id pass to another process it could type into.
             if (pendingWorker is not null || gate.WorkerProof() is not null)
@@ -468,13 +392,6 @@ public sealed class StopService : ISessionStopper
                 hold = true;
                 log($"end of {Short(session.Id)} (pid {pid}) not terminated: an injector worker is not proven gone");
                 return Failed("a typing attempt may still be running, so the host kept the session's process held and did not end it; check at the machine");
-            }
-            // A self-end ends a session only through its own /exit, typed whole: one that could not type it (no typing
-            // turn, or a session asking or not yet ready) is refused, never terminated (#6202 review).
-            if (stillAllowed is not null && !typed)
-            {
-                log($"self-end of {Short(session.Id)} (pid {pid}) not terminated: /exit was not typed");
-                return Refused("the session could not be sent /exit, so nothing was ended; try again once it is idle");
             }
             StopResult? treeRefusal = null;
             bool Authorized() { treeRefusal = CheckAgent(held.RootExited); return treeRefusal is null; }
@@ -616,7 +533,6 @@ public sealed class StopService : ISessionStopper
 
     static StopResult Ended(bool forced) => new(StopOutcome.Ended) { Forced = forced ? true : null };
     static StopResult AuditRefused() => Refused("the host could not record the stop; check at the machine");
-    static StopResult NoLongerAllowed() => Refused("the end is no longer authorized; nothing more was done");
     static StopResult Refused(string reason) => new(StopOutcome.Refused, reason);
     static StopResult Stale(string reason) => new(StopOutcome.Stale, reason);
     static StopResult Failed(string reason) => new(StopOutcome.Failed, reason);
