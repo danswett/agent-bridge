@@ -239,11 +239,12 @@ public sealed partial class MainViewModel : Observable
     // What the Sessions page says about the account's other machines, when there is something.
     (string Key, string Text)? updateNote;
     public string? FleetNote => updateNote is { } note ? $"{fleet?.Note} {note.Text}".Trim() : fleet?.Note;
+    public string? UpdateAnnouncement => updateNote?.Text;
     public bool HasFleetNote => FleetNote is not null;
     void SetUpdateNote((string Key, string Text)? value)
     {
         updateNote = value;
-        Raise(nameof(FleetNote)); Raise(nameof(HasFleetNote));
+        Raise(nameof(FleetNote)); Raise(nameof(HasFleetNote)); Raise(nameof(UpdateAnnouncement));
     }
     public async Task InstallMachineUpdateNowAsync(MachineUpdateViewModel update, Func<MachineUpdateNowPrompt, Task<bool>> confirm)
     {

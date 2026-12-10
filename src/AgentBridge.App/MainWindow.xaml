@@ -235,7 +235,7 @@
                                 Text="{x:Bind ViewModel.FleetSummary, Mode=OneWay}" />
                             <InfoBar
                                 AutomationProperties.AutomationId="MachinesFleetNote"
-                                local:ReceiptMarkView.Announcement="{x:Bind ViewModel.FleetNote, Mode=OneWay}"
+                                local:ReceiptMarkView.Announcement="{x:Bind ViewModel.UpdateAnnouncement, Mode=OneWay}"
                                 IsClosable="False"
                                 Severity="Informational"
                                 IsOpen="{x:Bind ViewModel.HasFleetNote, Mode=OneWay}"

@@ -880,8 +880,9 @@ controls consume that same contract; this extraction does not disable or remove 
     use the fixed code wording even if the press's reply was lost and its update row was
     recreated on reconnect.
     The existing Machines-page Install is now **Update now**: one press if quiet, otherwise the existing session/state/warning sheet before signing.
-    It sends only `now`, never plain Install. Confirmation takes at most 40 seconds, dispatch 15: a result or visible failure within 60.
-    Accepted state lasts until a newer event/connection; without progress, "Update requested." never invents it. Refusals show without retry/bypass.
+    It sends only `now`, never plain Install. Confirmation takes at most 40 seconds, the whole dispatch (including queued sends) 15, with a shared 55-second click budget even when the host asks for fresh confirmation.
+    A deadline cancels queued dispatch; an unconfirmed send may have reached the machine, so feedback says to check its status before trying again. Nothing retries automatically.
+    Accepted state lasts until a newer event/connection; without progress, "Update requested." never invents it. Refusals show without retry/bypass; `confirm` shows the host's current busy sessions and requires fresh consent.
     Disabled controls explain absent/unknown reasons; disconnected confirmations leave page feedback. Results and download start/finish/restart announce politely, not every percent.
   * **Ready:** a banner over every page, "Version *v* is ready. Restart to update." with
     **Restart to update** (an `InfoBar` with no close button, like the other app banners, so it

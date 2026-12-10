@@ -33,7 +33,6 @@ public sealed class OwnerUpdateDispatchTests
     [InlineData(UpdateAck.Refused, ManageReason.NotPerson, "not authorized", "Not updated: this device can't update that machine.")]
     [InlineData(UpdateAck.Refused, UpdateCode.RestartCap, "", "Not updated: Update now has used its restarts for the last 6 hours; try again later.")]
     [InlineData(UpdateAck.Refused, null, "", "Not updated: the machine refused it.")]
-    [InlineData(UpdateAck.Confirm, null, "", "Not updated: the machine refused it.")]
     public async Task A_host_refusal_is_shown_to_the_person_without_retry_or_bypass(UpdateAck outcome, string? code, string reason, string expected)
     {
         await using var fixture = await Fixture.OpenAsync();
@@ -44,40 +43,95 @@ public sealed class OwnerUpdateDispatchTests
         Assert.True(fixture.Row.CanInstall);
         Assert.Single(fixture.Dispatch.Presses);
     }
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Unanswered_confirmation_or_dispatch_is_reported_before_60_seconds_without_duplicate_dispatch(bool dispatch)
+    [Fact]
+    public async Task Unanswered_confirmation_is_reported_before_60_seconds_without_duplicate_dispatch()
     {
         await using var fixture = await Fixture.OpenAsync();
-        var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Dispatch.Install = (_, bound) => answer.Task.WaitAsync(bound!.Value, fixture.Clock);
         MachineUpdateNowPrompt? shown = null;
-        var clickedAt = fixture.Clock.GetUtcNow();
-        var press = dispatch ? fixture.PressAsync() : fixture.Row.InstallNowAsync(prompt =>
+        var press = fixture.Row.InstallNowAsync(prompt =>
         {
             shown = prompt;
             return new TaskCompletionSource<bool>().Task;
         });
-        var duplicate = dispatch ? fixture.PressAsync() : Task.CompletedTask;
-        fixture.Clock.Advance(TimeSpan.FromSeconds(dispatch ? 15 : 40));
+        var duplicate = fixture.PressAsync();
+        fixture.Clock.Advance(TimeSpan.FromSeconds(40));
         await Task.WhenAll(press, duplicate).WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.True(fixture.Clock.GetUtcNow() - clickedAt < TimeSpan.FromSeconds(60));
         Assert.StartsWith("Desk PC did not take it:", fixture.Row.Note);
         Assert.True(fixture.Row.CanInstall);
-        if (!dispatch) { Assert.True(Assert.IsType<MachineUpdateNowPrompt>(shown).Cancelled); }
-        Assert.Equal(dispatch ? 1 : 0, fixture.Dispatch.Presses.Count);
+        Assert.True(Assert.IsType<MachineUpdateNowPrompt>(shown).Cancelled);
+        Assert.Empty(fixture.Dispatch.Presses);
     }
-    [Fact]
-    public async Task A_newer_host_event_wins_over_the_dispatch_reply()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task A_stalled_send_is_cancelled_before_the_response_timer_even_after_reconfirmation(bool cooperative, bool reconfirm)
+    {
+        await using var fixture = await Fixture.OpenAsync(quiet: reconfirm);
+        var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Dispatch.Install = (_, _) =>
+        {
+            if (!reconfirm || fixture.Dispatch.Presses.Count > 1) { return cooperative ? answer.Task.WaitAsync(fixture.Dispatch.DispatchToken) : answer.Task; }
+            fixture.Clock.Advance(TimeSpan.FromSeconds(14));
+            return Task.FromResult(new UpdateCommandResult(UpdateAck.Confirm) { State = fixture.Dispatch.State });
+        };
+        var clickedAt = fixture.Clock.GetUtcNow();
+        var press = fixture.Row.InstallNowAsync(_ => { if (reconfirm) { fixture.Clock.Advance(TimeSpan.FromSeconds(39)); } return Task.FromResult(true); });
+        fixture.Clock.Advance(TimeSpan.FromSeconds(reconfirm ? 2 : 15));
+        await press.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(fixture.Clock.GetUtcNow() - clickedAt < TimeSpan.FromSeconds(60));
+        Assert.True(fixture.Dispatch.DispatchToken.IsCancellationRequested);
+        Assert.StartsWith("Update not confirmed:", fixture.Row.Note);
+        Assert.Contains("may have reached", fixture.Row.Note);
+        Assert.True(fixture.Row.CanUpdateNow);
+        Assert.Equal(reconfirm ? 2 : 1, fixture.Dispatch.Presses.Count);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_host_confirmation_shows_the_new_busy_sessions_and_only_sends_after_fresh_consent(bool accept)
+    {
+        await using var fixture = await Fixture.OpenAsync(quiet: true);
+        var state = fixture.Dispatch.State with { Busy = new UpdateBusy { Working = 1, Waiting = 0, Sessions = [new("new-turn", UpdateBusyState.Working)] } };
+        fixture.Dispatch.Install = (_, _) => Task.FromResult(fixture.Dispatch.Presses.Count == 1
+            ? new UpdateCommandResult(UpdateAck.Confirm) { State = state } : new UpdateCommandResult(UpdateAck.Accepted));
+        var confirmations = 0;
+        await fixture.Row.InstallNowAsync(prompt =>
+        {
+            confirmations++;
+            Assert.Equal("Mid-turn", Assert.Single(Assert.IsType<UpdateNowSheet>(prompt.Sheet).Sessions).State);
+            return Task.FromResult(accept);
+        });
+        Assert.Equal(1, confirmations);
+        Assert.Equal(accept ? 2 : 1, fixture.Dispatch.Presses.Count);
+        Assert.Equal(accept ? "Update requested." : null, fixture.Row.Note);
+        if (accept) { Assert.Equal("new-turn", Assert.Single(fixture.Choices[1].Accept!.Sessions!).Id); }
+    }
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task A_dispatch_exception_does_not_leave_the_control_busy(bool unexpected, bool malformed)
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        fixture.Dispatch.Install = (_, _) => throw (unexpected ? new ArithmeticException("fake unexpected failure")
+            : malformed ? new JsonException("fake unreadable reply") : new MessageTooLargeException(65536));
+        if (unexpected) { await Assert.ThrowsAsync<ArithmeticException>(() => fixture.PressAsync()); }
+        else { await fixture.PressAsync(); Assert.Contains(malformed ? "may have reached" : "does not fit", fixture.Row.Note); }
+        Assert.True(fixture.Row.CanUpdateNow);
+    }
+    [Theory]
+    [InlineData(UpdateAck.Accepted)]
+    [InlineData(UpdateAck.Confirm)]
+    public async Task A_newer_host_event_wins_over_the_dispatch_reply(UpdateAck outcome)
     {
         await using var fixture = await Fixture.OpenAsync();
         var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        fixture.Dispatch.Install = (_, _) => answer.Task;
+        fixture.Dispatch.Install = (_, _) => fixture.Dispatch.Presses.Count == 1 ? answer.Task : Task.FromResult(new UpdateCommandResult(UpdateAck.Accepted));
         var press = fixture.PressAsync();
         await fixture.PublishAsync(fixture.Dispatch.State with { Phase = UpdatePhase.Installing });
-        answer.SetResult(new UpdateCommandResult(UpdateAck.Accepted) { State = fixture.Dispatch.State });
-        await press;
+        answer.SetResult(new UpdateCommandResult(outcome) { State = fixture.Dispatch.State });
+        await press.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.StartsWith("Installing 0.2.0", fixture.Row.StatusText);
         Assert.Single(fixture.Dispatch.Presses);
     }
@@ -160,7 +214,7 @@ public sealed class OwnerUpdateDispatchTests
             return false;
         });
         Assert.Null(Assert.Single(main.MachineRows).Update);
-        Assert.Contains(UpdateNowWords.NotSent, main.FleetNote);
+        Assert.Contains(UpdateNowWords.NotSent, main.UpdateAnnouncement);
         Assert.True(main.HasFleetNote);
         Assert.Empty(fixture.Dispatch.Presses);
         main.Remove(fixture.Machine.Key);
@@ -203,7 +257,11 @@ public sealed class OwnerUpdateDispatchTests
             Connection = new HostConnection(_ => Task.FromResult<IClientChannel>(Dispatch), ui);
             Machine = new Machine("desk", Connection, new CardContext
             {
-                Host = Connection, Time = Clock, Folds = new FoldStore(null), Deliveries = new Deliveries(Connection, ui, Clock), Capabilities = () => Connection.Capabilities,
+                Host = Connection,
+                Time = Clock,
+                Folds = new FoldStore(null),
+                Deliveries = new Deliveries(Connection, ui, Clock),
+                Capabilities = () => Connection.Capabilities,
             });
             Row = new MachineUpdateViewModel(Machine, Clock)
             {
@@ -252,6 +310,7 @@ public sealed class OwnerUpdateDispatchTests
         long sequence;
         public UpdateState State { get; set; } = new() { Current = "0.1.0", Available = "0.2.0", Installer = true, CanUpdateNow = true };
         public List<UpdateCommand> Presses { get; } = [];
+        public CancellationToken DispatchToken { get; private set; }
         public Func<UpdateCommand, TimeSpan?, Task<UpdateCommandResult>> Install { get; set; } =
             (_, _) => throw new InvalidOperationException("No fake update answer configured.");
         public string PeerId => "desk";
@@ -264,6 +323,7 @@ public sealed class OwnerUpdateDispatchTests
         public async Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null,
             CancellationToken ct = default, Action<JsonElement>? progress = null)
         {
+            if (op == UpdateProtocol.Install) { DispatchToken = ct; }
             object result = op switch
             {
                 UpdateProtocol.Install => await TakeAsync(Assert.IsType<UpdateCommand>(data), timeout),
