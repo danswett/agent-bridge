@@ -16,6 +16,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 6616, head: bc59426fc03889dbb2234f152414e6aafdd4c94d, reason: "Owner S45 Dec 9 size exception <=620 WHOLE (ENG427 R2), 620 WHOLE, exact head only, void on growth" }
     - { pr: 6644, head: c6230d7df4cca0d954d8aa6327ab93baf2a0ac35, reason: 'Owner S45 Dec 9 size exception <=560 WHOLE (P0 beta MCP wiring #5880), 527 WHOLE, exact head only, void on growth' }
     - { pr: 6461, head: f5a47e4d77312e18319c98a74921c735cc133aa3, reason: 'Owner S44 Dec 9 test-guard ceiling 1120 WHOLE (ENG397), 1113 WHOLE, exact head only, void on growth' }
     - { pr: 6389, head: 4fa849eeba6c0a77b915a3a0cc803abdf79398bb, reason: "Owner Dec 9 12:36 PT size exception <=500 WHOLE (494), exact head only, void on growth" }
