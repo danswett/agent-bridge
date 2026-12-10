@@ -96,6 +96,19 @@ waits. Nothing is retyped, and the original send stays unconfirmed unless record
 Fake-console tests verify that a following person reply is no longer refused as
 occupied after the owned text is removed; no live-host test or restart is claimed.
 
+**Initial lane submit ([#6694](https://github.com/danswett/agent-bridge/issues/6694), first half).**
+Before either paste or submit, the attached worker repeats the same authority,
+question and process fence as the host. After paste, the whole text must match
+the visible composer, with only plausible full-column/word wrapping and renderer
+padding allowed; added blank rows, premature line breaks and framed leading-space
+edits stop submission. An authority refusal before paste is keyless; a stopped submit leaves the
+paste unconfirmed, never retyped by a repeated request. Recovery keeps its
+stricter ownership rules. This is a legacy compatibility guard, not atomic runtime
+ingestion: a hard newline at a legitimate wrap point or an edit after the last
+screen check remains indistinguishable. No inbox activation, fallback, default or
+route-selection change is made; [the inbox contract](protocol/inbox-contract.md)
+still requires exclusive input ownership and a qualified structured adapter.
+
 Ported from agent-ha-bridge (`hooks/decision-inject.ps1`, `Send-CopilotSessionPrompt`):
 the words as one burst, 300 ms, then a submit key of its own. The CLI takes a burst
 as a paste. Enter submits as before; #2468's queue path uses Ctrl+Q while working.

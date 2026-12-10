@@ -36,6 +36,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
     // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
     AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
+    Action<AppPreferences>? saved;
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -504,7 +505,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
             Elevated = () => false,
             Time = held,
         };
-        auto = new AutoUpdater((IUpdater?)shared ?? updater, connection, manager, () => prefs, p => prefs = p, log.Add, pid => { othersAskedFor = pid; return othersProbe is { } probe ? probe() : others; }, time, updaterUi, _ => preflight?.Invoke())
+        auto = new AutoUpdater((IUpdater?)shared ?? updater, connection, manager, () => prefs, p => { prefs = p; saved?.Invoke(p); }, log.Add, pid => { othersAskedFor = pid; return othersProbe is { } probe ? probe() : others; }, time, updaterUi, _ => preflight?.Invoke())
         {
             WindowOpen = () => windowOpen,
             InstalledHostVersion = () => hostFiles,
@@ -605,38 +606,179 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains("auto-update: abandoning usage probes for the manual install", log);
     }
 
+    [Theory]
+    [InlineData(false, false, "begin")]
+    [InlineData(false, true, "begin")]
+    [InlineData(true, false, "begin")]
+    [InlineData(true, true, "begin")]
+    [InlineData(false, true, "files")]
+    [InlineData(true, true, "files")]
+    [InlineData(false, true, "vet")]
+    [InlineData(true, true, "vet")]
+    [InlineData(false, true, "probe")]
+    [InlineData(true, true, "probe")]
+    [Trait("Category", "Network")]
+    public async Task An_admitted_install_keeps_its_request_and_full_session_ids_when_activity_changes(bool automatic, bool question, string stage)
+    {
+        const string first = "a61dbdce-4202-492b-a9c5-723b7103ee01";
+        const string second = "a61dbdce-4202-492b-a9c5-723b7103ee02";
+        const string questionId = "a61dbdce-4202-492b-a9c5-723b7103ee03";
+        var request = automatic ? null : Press;
+        if (automatic) { InstallBetweenTurns(); }
+        await StartAsync(null, Make.Session(first, SessionStatus.Idle), Make.Session(second, SessionStatus.Idle));
+        await auto.TickAsync();
+        var changed = false;
+        string? savedRequestAtChange = null;
+        void ChangeActivity()
+        {
+            if (changed) { return; }
+            changed = true;
+            savedRequestAtChange = prefs.UpdateInstallAsked;
+            connection.Sessions.Upsert(Make.Session(first, SessionStatus.Working));
+            connection.Sessions.Upsert(Make.Session(second, question ? SessionStatus.Waiting : SessionStatus.Working)
+                with
+            { Question = question ? Make.Approval() with { Id = questionId } : null });
+        }
+        var vetCalls = 0;
+        var probeCalls = 0;
+        var changedBeforeProbe = false;
+        othersProbe = () =>
+        {
+            if (stage == "begin" && auto.State.Phase == UpdatePhase.Installing) { ChangeActivity(); }
+            if (stage == "vet" && Interlocked.Increment(ref vetCalls) == (automatic ? 1 : 2))
+            {
+                changedBeforeProbe = Volatile.Read(ref probeCalls) == 0;
+                ChangeActivity();
+            }
+            return null;
+        };
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            if (Interlocked.Increment(ref probeCalls) == 1 && stage == "probe") { ChangeActivity(); }
+            return new ProbeHoldResult(false);
+        });
+        preflight = () => { if (stage == "files") { ChangeActivity(); } return null; };
+        (string? Request, string? Asked, string? From, string[] Sessions, string? Question) handoff = (null, null, null, [], null);
+        updater.OnApply = () =>
+        {
+            handoff = (prefs.UpdateRequest, prefs.UpdateInstallAsked, prefs.UpdatedFrom,
+                connection.Sessions.All.Select(s => s.Id).Order().ToArray(), connection.Sessions.Get(second)?.Question?.Id);
+        };
+
+        time.Advance(AutoUpdater.IdleFor);
+        if (automatic) { await auto.TickAsync(); }
+        else { await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow()); }
+        await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience);
+
+        Assert.True(changed);
+        if (stage == "vet") { Assert.True(changedBeforeProbe); }
+        Assert.Equal(request, savedRequestAtChange);
+        Assert.Equal(request, handoff.Request);
+        Assert.Equal(request, handoff.Asked);
+        Assert.Equal("0.1.0", handoff.From);
+        Assert.Equal([first, second], handoff.Sessions);
+        Assert.Equal(question ? questionId : null, handoff.Question);
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.DoesNotContain(log, l => l.Contains("reason=not-quiet", StringComparison.Ordinal));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_device_install_that_becomes_busy_at_begin_stays_queued_until_a_quiet_moment()
+    public async Task An_admitted_install_still_waits_for_a_replacement_session_snapshot_to_be_read_in_full()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
         time.Advance(AutoUpdater.IdleFor);
-        var changed = false;
         othersProbe = () =>
         {
-            if (!changed && auto.State.Phase == UpdatePhase.Installing)
-            {
-                changed = true;
-                connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
-                Assert.False(auto.Idle);
-            }
+            if (auto.State.Phase == UpdatePhase.Installing) { connection.Sessions.BeginSnapshot(); }
             return null;
         };
+
         await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow());
-        Assert.True(changed);
-        Assert.Equal(Press, auto.State.Request);
-        Assert.Null(prefs.LastUpdate);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        await GoIdleAsync("s1");
-        await auto.TickAsync();
+
         Assert.False(updater.Applied);
-        time.Advance(AutoUpdater.IdleFor);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
 
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_replacement_press_does_not_inherit_the_original_presses_quiet_admission()
+    {
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
+        time.Advance(AutoUpdater.IdleFor);
+        const string replacement = "a61dbdce-4202-492b-a9c5-723b7103ee04";
+        var replaced = false;
+        var queued = Task.CompletedTask;
+        host.On(HostOps.ProbeHold, _ =>
+        {
+            if (!replaced)
+            {
+                replaced = true;
+                connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
+                queued = auto.Ask(UpdateAskKind.Install, replacement, time.GetUtcNow());
+            }
+            return new ProbeHoldResult(false);
+        });
 
-        Assert.True(updater.Applied);
+        await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow());
+        await queued;
+
+        Assert.True(replaced);
+        Assert.False(updater.Applied);
+        Assert.Equal(replacement, prefs.UpdateInstallAsked);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_admitted_install_keeps_its_request_when_a_session_becomes_unreadable_during_the_file_wait()
+    {
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.IdleFor);
+        var released = false;
+        preflight = () => released ? null : "a fixture holding runtime.dll";
+        var update = auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow());
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains("fixture", StringComparison.Ordinal) == true, "the file wait");
+        var unreadable = JsonSerializer.SerializeToNode(Make.Session("s1", SessionStatus.Working), ProtocolJson.Options)!.AsObject();
+        unreadable["status"] = 3;
+        await host.SendAsync(Events.SessionUpsert, unreadable);
+        await Wait.UntilAsync(() => connection.Sessions.Unsure, "the unreadable session");
+        released = true;
+
+        await time.FinishAsync(update, () => !updater.Applied);
+
+        Assert.False(updater.Applied);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_backstop_selected_install_does_not_wait_again_for_a_question_arriving_during_the_file_wait()
+    {
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.WaitAtMost);
+        var released = false;
+        preflight = () => released ? null : "a fixture holding runtime.dll";
+        var update = auto.TickAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains("fixture", StringComparison.Ordinal) == true, "the file wait");
+        var question = Make.Approval();
+        await host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Waiting) with { Question = question });
+        await Wait.UntilAsync(() => connection.Sessions.Get("s1")?.Question?.Id == question.Id, "the question after admission");
+        released = true;
+
+        await time.FinishAsync(update, () => !updater.Applied);
+        await Wait.UntilAsync(() => updater.Applied, "the admitted backstop handoff", FakeHost.Patience);
+
         Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Contains(log, l => l.Contains("has waited 6 hours with a turn always running", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -2894,8 +3036,9 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         await time.FinishAsync(update, () => !updater.Applied);
 
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal(automatic, updater.Applied);
+        if (automatic) { Assert.Single(host.Sent(HostOps.Stop)); }
+        else { Assert.Empty(host.Sent(HostOps.Stop)); }
         Assert.Equal(automatic ? 0 : 1, warned);
     }
 
@@ -6475,6 +6618,77 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(restarted.State.Request);
         Assert.False(updater.Applied);
         Assert.Null(prefs.UpdateInstallAsked);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_waiting_press_keeps_its_phase_and_release_across_process_loss_without_installing()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        var file = Path.Combine(app, "settings.json");
+        saved = p => p.Save(file);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await AskedAsync(UpdateAskKind.Install);
+
+        prefs = AppPreferences.Load(file);
+        var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => { p.Save(file); prefs = p; }, log.Add, _ => null, time);
+
+        var last = restarted.State.Last!;
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Press, "0.2.0", "waiting"),
+            (last.Outcome, last.Reason, last.Request, last.To, last.Step));
+        Assert.Null(restarted.State.Request);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        prefs = AppPreferences.Load(file);
+        var again = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        Assert.Equal(last, again.State.Last);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("0.1.0", UpdateOutcome.Failed)]
+    [InlineData("0.2.0", UpdateOutcome.Updated)]
+    public async Task An_installer_return_supersedes_the_durable_installing_phase(string current, UpdateOutcome outcome)
+    {
+        var file = Path.Combine(app, "settings.json");
+        saved = p => p.Save(file);
+        await StartAsync();
+        await auto.TickAsync();
+        Assert.Null(await auto.RestartToUpdateAsync());
+        prefs = AppPreferences.Load(file);
+        Assert.Equal(UpdatePhase.Installing, prefs.UpdateInProgress!.Phase);
+
+        updater.InstalledVersion = current;
+        AutoUpdater.Announce(() => prefs, p => { p.Save(file); prefs = p; }, updater, new Toasts(), log.Add, time);
+        prefs = AppPreferences.Load(file);
+        Assert.Null(prefs.UpdateInProgress);
+        var last = prefs.LastUpdate;
+        Assert.Equal(outcome, last!.Outcome);
+        var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        Assert.Equal(last, restarted.State.Last);
+        Assert.Null(restarted.State.Request);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_automatic_ready_wait_preserves_its_last_outcome_across_process_loss(bool refused)
+    {
+        InstallBetweenTurns();
+        var file = Path.Combine(app, "settings.json");
+        saved = p => p.Save(file);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        if (refused) { await auto.Ask(UpdateAskKind.Check, Press, time.GetUtcNow() - UpdateProtocol.Lapses * 2); }
+        Assert.Equal(UpdatePhase.Waiting, auto.State.Phase);
+        var last = auto.State.Last;
+        Assert.Null(prefs.UpdateInProgress);
+
+        prefs = AppPreferences.Load(file);
+        var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        Assert.Equal(last, restarted.State.Last);
+        Assert.DoesNotContain(log, line => line.Contains("interrupted", StringComparison.Ordinal));
     }
 
     [Fact]
