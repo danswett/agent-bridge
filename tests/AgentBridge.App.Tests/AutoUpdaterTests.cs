@@ -36,6 +36,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
     // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
     AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
+    Action<AppPreferences>? saved;
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -504,7 +505,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
             Elevated = () => false,
             Time = held,
         };
-        auto = new AutoUpdater((IUpdater?)shared ?? updater, connection, manager, () => prefs, p => prefs = p, log.Add, pid => { othersAskedFor = pid; return othersProbe is { } probe ? probe() : others; }, time, updaterUi, _ => preflight?.Invoke())
+        auto = new AutoUpdater((IUpdater?)shared ?? updater, connection, manager, () => prefs, p => { prefs = p; saved?.Invoke(p); }, log.Add, pid => { othersAskedFor = pid; return othersProbe is { } probe ? probe() : others; }, time, updaterUi, _ => preflight?.Invoke())
         {
             WindowOpen = () => windowOpen,
             InstalledHostVersion = () => hostFiles,
@@ -6475,6 +6476,77 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(restarted.State.Request);
         Assert.False(updater.Applied);
         Assert.Null(prefs.UpdateInstallAsked);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_waiting_press_keeps_its_phase_and_release_across_process_loss_without_installing()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        var file = Path.Combine(app, "settings.json");
+        saved = p => p.Save(file);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await AskedAsync(UpdateAskKind.Install);
+
+        prefs = AppPreferences.Load(file);
+        var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => { p.Save(file); prefs = p; }, log.Add, _ => null, time);
+
+        var last = restarted.State.Last!;
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Press, "0.2.0", "waiting"),
+            (last.Outcome, last.Reason, last.Request, last.To, last.Step));
+        Assert.Null(restarted.State.Request);
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        prefs = AppPreferences.Load(file);
+        var again = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        Assert.Equal(last, again.State.Last);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("0.1.0", UpdateOutcome.Failed)]
+    [InlineData("0.2.0", UpdateOutcome.Updated)]
+    public async Task An_installer_return_supersedes_the_durable_installing_phase(string current, UpdateOutcome outcome)
+    {
+        var file = Path.Combine(app, "settings.json");
+        saved = p => p.Save(file);
+        await StartAsync();
+        await auto.TickAsync();
+        Assert.Null(await auto.RestartToUpdateAsync());
+        prefs = AppPreferences.Load(file);
+        Assert.Equal(UpdatePhase.Installing, prefs.UpdateInProgress!.Phase);
+
+        updater.InstalledVersion = current;
+        AutoUpdater.Announce(() => prefs, p => { p.Save(file); prefs = p; }, updater, new Toasts(), log.Add, time);
+        prefs = AppPreferences.Load(file);
+        Assert.Null(prefs.UpdateInProgress);
+        var last = prefs.LastUpdate;
+        Assert.Equal(outcome, last!.Outcome);
+        var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        Assert.Equal(last, restarted.State.Last);
+        Assert.Null(restarted.State.Request);
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_automatic_ready_wait_preserves_its_last_outcome_across_process_loss(bool refused)
+    {
+        InstallBetweenTurns();
+        var file = Path.Combine(app, "settings.json");
+        saved = p => p.Save(file);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        if (refused) { await auto.Ask(UpdateAskKind.Check, Press, time.GetUtcNow() - UpdateProtocol.Lapses * 2); }
+        Assert.Equal(UpdatePhase.Waiting, auto.State.Phase);
+        var last = auto.State.Last;
+        Assert.Null(prefs.UpdateInProgress);
+
+        prefs = AppPreferences.Load(file);
+        var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        Assert.Equal(last, restarted.State.Last);
+        Assert.DoesNotContain(log, line => line.Contains("interrupted", StringComparison.Ordinal));
     }
 
     [Fact]

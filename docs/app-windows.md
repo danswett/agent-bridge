@@ -646,6 +646,13 @@ controls consume that same contract; this extraction does not disable or remove 
   The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
   and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
   checks still reject tampered bytes before readiness or activation.
+* Update phase boundaries are journaled in the profile's app preferences before reporting
+  to the host, independently of pipe availability; progress ticks do not rewrite the journal.
+  Atomic replacement keeps the previous complete preferences file during a write. After
+  app-process loss, unfinished work becomes a durable failed outcome (an unfinished device
+  press remains refused), with its phase and release, and the reporter retries it on reconnect.
+  Saved phases never restore live progress or authorize an old install press. An actual
+  install's startup announcement takes precedence and clears the phase journal.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
