@@ -171,6 +171,13 @@ unavailable rather than scraping their logs or relaxing authorization.
 
 ## Opt-in and automatic send
 
+**Shipped exception ([#6741](https://github.com/danswett/agent-bridge/issues/6741),
+owner P0, December 10).** When the start-up recovery dialog opens, the unchanged
+structured recovery projection (version, stage, times, allowlisted exception type,
+HResult; no frames or log text) is sent once with no click, and closing the dialog
+does not cancel it. The dialog says it is being sent, or why it was not. Everything
+else in this section, including consent, quotas and durable custody, is still proposed.
+
 Automatic crash reports are **off by default, worldwide**. A person's local
 Settings choice explains exactly which closed metadata is sent, its destination,
 limits, retention and withdrawal. No existing telemetry toggle, workspace trust,

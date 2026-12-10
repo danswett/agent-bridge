@@ -136,10 +136,13 @@ the window is ready and brought to the foreground (a background start stays hidd
 It waits while the configured sender's relay is not ready or another popup is open;
 if the dialog cannot open, the offer stays pending for the next ready foreground check.
 The recovery review starts expanded and shows the exact structured report; optional
-notes, screenshots and session turns are hidden. Send is an explicit press, never automatic;
-Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
-The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
-the prompt explains this and offers Close only, without collecting other feedback sources.
+notes, screenshots and session turns are hidden. With an available sender the report is
+sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
+that upload finish, and a failure offers Try again where permitted. A clean run, demo or
+self-test does not offer a recovery report. The existing recipient-key, upload setting and
+accepting-relay checks remain: when unavailable, the notice says the report was not sent and
+why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
+Close only, without collecting other feedback sources.
 Raw diagnostic text and machine/session identifiers remain excluded; production feedback
 recipient provisioning remains separate work.
 Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
