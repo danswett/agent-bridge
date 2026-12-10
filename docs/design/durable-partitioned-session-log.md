@@ -272,9 +272,12 @@ expired or unknown into a fresh operation merely by choosing another ID/sequence
 `retry-expired` identifies a retired committed sequence, not proof of the supplied
 content or its original result. For it or `unknown`, the host publisher retains its
 original outbox and requests an authoritative scope/high-water/current-projection
-read. Only matching operation-bound state or signed-end proof settles the outbox;
-otherwise it stays visibly pending for storage/recovery reconciliation, never
-re-signed as a new end. Missing reconciliation blocks publisher activation.
+read. Matching operation-bound state, signed-end proof or superseding field evidence
+below settles the outbox; otherwise it stays visibly pending for storage/recovery
+reconciliation, never re-signed as a new end. Missing reconciliation blocks activation.
+Authoritative same-field/scope version AND committed high-water at/beyond the old
+sequence settle its field outbox as superseded, not proof of its original result.
+A new current field value may use a fresh sequence after reconciliation, never re-ID old work.
 Floors/high-water marks are committed metadata carried through checkpoints, suffix
 replay and compaction; deletion cannot outrun their recoverable durable coverage.
 Retire old producer cursors only behind a durable membership/incarnation fence
@@ -389,10 +392,10 @@ no network, real host or console keys.
 | 2 | Pure lifecycle/field reducer and checkpoint contract | 260-380 | 1; disconnected-host recovery, omission/finished never end, gaps/corruption, retained offline rows, high-water/rejection-floor and signed-end/generation vectors |
 | 3 | Durable backend adapter: conditional append/result and bounded floor/eviction transactions | 260-390 | 1; recorded backend feasibility/rate/byte/transaction-chunk budgets; replicated commit/CAS, atomic floor-plus-delete chunks, fake SDK faults and ambiguous commit, no provisioning |
 | 4 | Durable checkpoint, suffix replay and safe compaction adapter | 260-390 | 2-3; crash at checkpoint publication/deletion, rejection-floor/high-water and dedupe/terminal fences survive result eviction, compaction and restart |
-| 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable identity/sequence; lost-ack end expiry reconciles signed proof after field bursts; unknown holds original outbox; startup signs ends only with exact-process-ended proof, otherwise retains quota-bound rows; no PID/omission inference |
+| 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable identity/sequence; lost-ack end expiry reconciles signed proof after field bursts; superseded-field reconciliation/new-value vectors; unknown holds original outbox; startup signs ends only with exact-process-ended proof, otherwise retains quota-bound rows; no PID/omission inference |
 | 5b | Paged publication staging and atomic manifest admission, dark | 260-390 | 3-4,5a; all/missing/reordered legacy pages, independent producer classes, lifecycle reserve, no heartbeat-only appends |
 | 5c | Single-replica cutover marker and startup compatibility fence, dark | 240-380 | 5b; crash-safe baseline, minimum storage/protocol version, unavailable store/old binary refuses service |
-| 6 | Negotiated durable roster cursors/baseline vectors and relay framing | 240-380 | 2,5c; membership-vector race, bounded gap resync, adjacent-version refusal; no client activation |
+| 6 | Negotiated durable roster cursors/baseline and publisher outcome/reconciliation frames plus relay handler | 240-380 | 1-2,5c; authoritative scope/high-water/projection reads; append offset/pending/unavailable/retry-expired/unknown vectors; membership-vector race, bounded gap resync, adjacent-version/retired-scope refusal; no client activation |
 | 7 | Host/shared C# roster reader, then JS reader in a separate PR | 220-380 each | 6; same replay/freshness/offline/empty vectors, no new action authority |
 | 8 | Store-fenced writer/socket routing and cross-replica forwarding seam | 260-390 | 3,6; two fake relays, bounded holder forwarding/takeover, reconnect fence, lost wakeup; replicas still one |
 | 9 | Existing capsule/Eligibility, key-store/composer and replay-wire integration vectors | 240-380 | 1; claim-signing v2, grant-free authority, unchanged ciphertext/ID, rotation/byte refusal; no raw Noise replay |
