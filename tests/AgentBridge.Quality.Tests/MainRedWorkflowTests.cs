@@ -13,21 +13,28 @@ public class MainRedWorkflowTests
         return (YamlMappingNode)yaml.Documents[0].RootNode;
     }
 
+    static YamlMappingNode Step(YamlMappingNode[] steps, string field, string value) =>
+        Assert.Single(steps, step => step.Children.TryGetValue(field, out var actual) && actual.ToString() == value);
+
     [Fact]
     public void Workflow_builds_and_runs_the_native_command_with_the_completed_run_environment()
     {
         var job = (YamlMappingNode)((YamlMappingNode)Workflow()["jobs"])["detect"];
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
-        var record = steps[^1];
+        var checkout = Step(steps, "uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1");
+        var setup = Step(steps, "uses", "actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73");
+        var build = Step(steps, "name", "Build native quality tool");
+        var record = Step(steps, "name", "Record main CI state on GitHub only");
+        Assert.Equal(new[] { checkout, setup, build, record }, steps);
         Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll main-red --run-id \"$RUN_ID\" --repository \"$REPOSITORY\"",
             record["run"].ToString());
         Assert.Equal(new[] { "GH_TOKEN=${{ github.token }}", "RUN_ID=${{ github.event.workflow_run.id }}", "REPOSITORY=${{ github.repository }}" },
             ((YamlMappingNode)record["env"]).Children.Select(p => $"{p.Key}={p.Value}"));
-        Assert.StartsWith("actions/setup-dotnet@", steps[1]["uses"].ToString());
-        Assert.Equal("10.0.x", ((YamlMappingNode)steps[1]["with"])["dotnet-version"].ToString());
-        Assert.Equal("dotnet build tools/AgentBridge.Quality -c Release -m:1", steps[2]["run"].ToString());
-        Assert.All(steps.Skip(2), step => Assert.Equal("bash", step["shell"].ToString()));
-        Assert.All(steps, step => Assert.False(step.Children.ContainsKey("continue-on-error") || step.Children.ContainsKey("if")));
+        Assert.Equal("10.0.x", ((YamlMappingNode)setup["with"])["dotnet-version"].ToString());
+        Assert.Equal("dotnet build tools/AgentBridge.Quality -c Release -m:1", build["run"].ToString());
+        Assert.All(new[] { build, record }, step => Assert.Equal("bash", step["shell"].ToString()));
+        Assert.All(steps, step => Assert.False(step.Children.ContainsKey("continue-on-error") ||
+            step.Children.ContainsKey("if") || step.Children.ContainsKey("permissions")));
     }
 
     [Fact]
@@ -49,9 +56,7 @@ public class MainRedWorkflowTests
         Assert.Equal(new[] { "contents=read", "actions=read", "issues=write", "pull-requests=read" },
             ((YamlMappingNode)job["permissions"]).Children.Select(p => $"{p.Key}={p.Value}"));
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
-        Assert.Equal(4, steps.Length);
-        Assert.StartsWith("actions/checkout@", steps[0]["uses"].ToString());
-        var checkout = (YamlMappingNode)steps[0]["with"];
+        var checkout = (YamlMappingNode)Step(steps, "uses", "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1")["with"];
         Assert.Equal("main", checkout["ref"].ToString());
         Assert.Equal("false", checkout["persist-credentials"].ToString());
         Assert.Equal(2, checkout.Children.Count);

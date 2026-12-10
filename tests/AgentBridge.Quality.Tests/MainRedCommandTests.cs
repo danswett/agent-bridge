@@ -122,6 +122,57 @@ public class MainRedCommandTests
         Assert.Contains("- abcdef01 #5 fix &#91;at&#93;mention (touches NewTests)", fake.Field(fake.Writes[^1], "--body"));
         Assert.Single(fake.Reads, p => p == "graphql");
     }
+    [Theory]
+    [InlineData("quality-gate", null, false)]
+    [InlineData("quality-gate", null, true)]
+    [InlineData("quality-gate", "pwa-e2e", false)]
+    [InlineData("quality-gate", "app (win-x64)", true)]
+    [InlineData("app-gate", null, true)]
+    [InlineData("app-gate", "product", false)]
+    [InlineData("product-complete", null, true)]
+    [InlineData("product-complete", "product-other", false)]
+    public void Unexplained_gate_failures_remain_infrastructure(string gate, string? input, bool unreadable)
+    {
+        var fake = FailedGate(gate, input, unreadable);
+        fake.Run();
+        var body = fake.Field(fake.Writes[^1], "--body");
+        Assert.Contains("classification (#2558): " + (input is null ? "" : "FLAKE 1, ") + "INFRA 1", body);
+        Assert.Contains($"| {gate} | - | INFRA |", body);
+        Assert.DoesNotContain("AGGREGATE", body);
+    }
+    [Theory]
+    [InlineData("quality-gate", "plan", true)]
+    [InlineData("quality-gate", "runner-pool", true)]
+    [InlineData("quality-gate", "product", true)]
+    [InlineData("quality-gate", "product (windows-latest, 2/4)", true)]
+    [InlineData("quality-gate", "product-complete", true)]
+    [InlineData("quality-gate", "ha-integration", true)]
+    [InlineData("quality-gate", "light", true)]
+    [InlineData("app-gate", "app", true)]
+    [InlineData("app-gate", "app (win-x64)", true)]
+    [InlineData("app-gate", "app-installer", true)]
+    [InlineData("app-gate", "app-installer (win-x64)", true)]
+    [InlineData("product-complete", "product", true)]
+    [InlineData("product-complete", "product (windows-latest, 2/4)", true)]
+    [InlineData("quality-gate", "product", false)]
+    [InlineData("app-gate", "app", false)]
+    [InlineData("product-complete", "product", false)]
+    public void Gate_echoes_do_not_invent_infrastructure_failures(string gate, string input, bool unreadable)
+    {
+        var fake = FailedGate(gate, input, unreadable);
+        fake.Run();
+        var body = fake.Field(fake.Writes[^1], "--body");
+        Assert.Contains("classification (#2558): AGGREGATE 1, FLAKE 1", body);
+        Assert.Contains($"| {gate} | - | AGGREGATE | sums the other jobs |", body);
+        Assert.DoesNotContain("INFRA", body);
+    }
+    static Fake FailedGate(string gate, string? input, bool unreadable)
+    {
+        var fake = new Fake { FailedJobs = input is null ? [gate] : [gate, input],
+            FirstLogUnreadable = unreadable, Log = "  Failed A.B.Test [1 ms]" };
+        fake.Answers["actions/jobs/1/logs"] = "Build FAILED.";
+        return fake;
+    }
     static Fake Repeated() => new() { Attempt = 2, PostMerge = true, Log = "  Failed A.B.Test [1 ms]",
         Incident = new(9, "github-actions", "main-red: run=100 attempt=1 sha=abcdef01\n```\nJob (post-merge-tier): pwa\n  A.B.Test\n```") };
     sealed class Fake
@@ -131,7 +182,8 @@ public class MainRedCommandTests
         internal string Conclusion = "failure", Log = "Build FAILED.", Flaky = """[{"number":7,"user":{"login":"github-actions"},"body":"A.B.Test","state":"open","title":"flake"}]""";
         internal int Attempt = 1, Requests, ReadFailures, FailedWrites;
         internal string? ReadFailure;
-        internal bool PostMerge, FailWrite, GeneratorResult = true;
+        internal bool PostMerge, FailWrite, FirstLogUnreadable, GeneratorResult = true;
+        internal string[]? FailedJobs;
         internal readonly List<string[]> Writes = [];
         internal readonly List<string> BodyFiles = [], Reads = [];
         internal readonly Dictionary<string, string> Answers = [];
@@ -147,6 +199,7 @@ public class MainRedCommandTests
                 args = [.. args.Take(file), "--body", File.ReadAllText(args[file + 1]), .. args.Skip(file + 2)];
             }
             if (FailWrite && (args[0] != "api" || args.Contains("-X"))) { FailedWrites++; return (1, "", "unexpected EOF"); }
+            if (FirstLogUnreadable && args.Contains("repos/o/r/actions/jobs/1/logs")) return (1, "", "log unavailable");
             if (ReadFailure is not null && args.Contains(ReadFailure == "unexpected EOF" ? "repos/o/r/actions/runs/100" : "repos/o/r/actions/jobs/1/logs") && ReadFailures++ == 0)
                 return (1, "", ReadFailure);
             return (0, Gh(args), "");
@@ -171,8 +224,9 @@ public class MainRedCommandTests
                 "issues?labels=main-red&state=all&per_page=100" or "issues?labels=main-red&state=open&per_page=100" => JsonSerializer.Serialize(Incident is null ? [] :
                     new[] { new { number = Incident.Number, user = new { login = Incident.Author }, body = Incident.Body, state = Incident.State, title = Incident.Title } }),
                 "issues/9/comments?per_page=100&page=1" => JsonSerializer.Serialize(Comments.Select(c => new { id = c.Id, user = new { login = c.Author }, body = c.Body, created_at = "2026-11-20T12:00:00Z" })),
-                var p when p.EndsWith("/jobs?per_page=100&page=1", StringComparison.Ordinal) => $$"""{"jobs":[{"id":1,"name":"{{(PostMerge ? "pwa" : "product")}}","conclusion":"failure"}]}""",
-                "actions/jobs/1/logs" => Log,
+                var p when p.EndsWith("/jobs?per_page=100&page=1", StringComparison.Ordinal) => JsonSerializer.Serialize(new {
+                    jobs = (FailedJobs ?? [PostMerge ? "pwa" : "product"]).Select((name, index) => new { id = index + 1, name, conclusion = "failure" }) }),
+                var p when p.StartsWith("actions/jobs/", StringComparison.Ordinal) && p.EndsWith("/logs", StringComparison.Ordinal) => Log,
                 "issues?labels=flaky&state=open&per_page=100" => Flaky,
                 _ => throw new InvalidOperationException("Unexpected fake read: " + path)
             };
