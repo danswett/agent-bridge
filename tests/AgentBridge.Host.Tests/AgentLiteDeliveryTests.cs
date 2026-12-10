@@ -868,16 +868,9 @@ public sealed class AgentLiteDeliveryTests
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
         var reads = 0;
-        var fence = LiteComposition.TargetFence(f.Launches, () =>
-        {
-            reads++;
-            return new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount,
-                AllowAllLaunchedTargets = reads == 1 };
-        }, () => true)(Target);
-        Assert.True(fence());
-        Assert.Equal(1, reads);
-        Assert.False(fence());
-        Assert.Equal(2, reads);
+        var fence = LiteComposition.TargetFence(f.Launches, () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, AllowAllLaunchedTargets = ++reads == 1 }, () => true)(Target);
+        Assert.True(fence()); Assert.Equal(1, reads);
+        Assert.False(fence()); Assert.Equal(2, reads);
     }
 
     [Theory]
@@ -891,8 +884,7 @@ public sealed class AgentLiteDeliveryTests
     public void Snapshot_mode_checks_do_not_read_config_but_keep_live_kill_guards(string change)
     {
         using var home = new global::Fixture();
-        var folder = Path.Combine(home.Root, "snapshot-kill");
-        Directory.CreateDirectory(folder);
+        var folder = Directory.CreateDirectory(Path.Combine(home.Root, "snapshot-kill")).FullName;
         var kill = new LiteKill(folder);
         if (change == "default") { File.WriteAllText(Path.Combine(folder, LiteKill.FileName), """{"epoch":1}"""); }
         var mode = kill.CaptureMode();
@@ -908,16 +900,8 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(mode(snapshot));
         if (change == "held") { var file = Path.Combine(folder, LiteKill.FileName); File.WriteAllText(file, """{"epoch":2}"""); Assert.False(mode(snapshot)); mode = kill.CaptureMode(); Assert.True(mode(snapshot));
             File.WriteAllText(file, """{"epoch":1}"""); Assert.False(mode(snapshot)); Assert.False(kill.CaptureMode()(snapshot)); }
-        if (change == "epoch-explicit")
-        {
-            Assert.True(kill.CaptureMode()(snapshot));
-            Assert.False(mode(snapshot));
-        }
-        if (change == "malformed")
-        {
-            File.Delete(Path.Combine(folder, LiteKill.FileName));
-            Assert.False(mode(snapshot));
-        }
+        if (change == "epoch-explicit") { Assert.True(kill.CaptureMode()(snapshot)); Assert.False(mode(snapshot)); }
+        if (change == "malformed") { File.Delete(Path.Combine(folder, LiteKill.FileName)); Assert.False(mode(snapshot)); }
     }
 
     [Theory]
@@ -928,27 +912,17 @@ public sealed class AgentLiteDeliveryTests
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
         var epoch = 0; var racing = false; var checkedMember = false;
-        Func<AgentMessagingSettings, bool> Capture()
-        {
-            var checkpoint = epoch;
-            return snapshot => checkpoint == epoch && snapshot.RemoteEnabled;
-        }
+        Func<AgentMessagingSettings, bool> Capture() { var checkpoint = epoch; return snapshot => checkpoint == epoch && snapshot.RemoteEnabled; }
         using var lane = new LaneComposition(() =>
         {
             if (racing && race == "settings") { racing = false; epoch++; }
-            return new AgentMessagingSettings { LaneDelivery = true, Remote = AgentMessagingSettings.OwnAccount,
-                AllowAllLaunchedTargets = true };
+            return new AgentMessagingSettings { LaneDelivery = true, Remote = AgentMessagingSettings.OwnAccount, AllowAllLaunchedTargets = true };
         }, () => true, new DeliveryGate(), f,
             new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
             f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
             () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add), captureMode: Capture);
         var target = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true, lane.ReadMode)(Target);
-        bool Current()
-        {
-            var current = race == "enabled" ? true : target();
-            if (racing && !checkedMember) { checkedMember = true; epoch++; }
-            return current;
-        }
+        bool Current() { var current = race == "enabled" || target(); if (racing && !checkedMember) { checkedMember = true; epoch++; } return current; }
         for (var i = 0; i < 2; i++) { lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", Current); }
         f.OnWait = _ => racing = true;
         await lane.Screens.RefreshAsync(Target);
@@ -964,13 +938,9 @@ public sealed class AgentLiteDeliveryTests
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
         var epoch = 0; var read = false;
-        var fence = LiteComposition.TargetFence(f.Launches, () =>
-        {
-            if (!read) { read = true; epoch++; }
-            return new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, AllowAllLaunchedTargets = true };
-        }, () => true, () => { var checkpoint = epoch; return snapshot => checkpoint == epoch && snapshot.RemoteEnabled; })(Target);
-        Assert.False(fence());
-        Assert.True(fence());
+        var fence = LiteComposition.TargetFence(f.Launches, () => { if (!read) { read = true; epoch++; } return new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, AllowAllLaunchedTargets = true }; },
+            () => true, () => { var checkpoint = epoch; return snapshot => checkpoint == epoch && snapshot.RemoteEnabled; })(Target);
+        Assert.False(fence()); Assert.True(fence());
     }
 
     [Fact]
@@ -2774,6 +2744,27 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(!changed, prompt.From == UserMessageFrom.Agent);
     }
 
+    // #5406 review: Codex types its words trimmed, so the Lite arm is the send plan's words, not the untrimmed text.
+    [Fact]
+    public async Task A_lite_send_to_codex_ending_in_spaces_keeps_the_verified_sender_through_the_real_replier()
+    {
+        using var home = new global::Fixture(); var drivers = new SessionDrivers();
+        var events = home.CodexTranscript(Target); home.CodexRegistration(Target, 42, events);
+        global::Fixture.Append(events, Codex.Event(new { type = "user_message", message = "before" }, 1)); home.Processes.Run(AgentKind.Codex, 42);
+        await using var source = home.Source(drivers: drivers); await source.RefreshAsync();
+        var f = new Fixture { Agent = AgentKind.Codex, Rows = CodexBox, Transcript = events, Drivers = drivers };
+        f.Clock.SetUtcNow(home.Time.GetUtcNow()); f.Launch(LaunchProtocol.Ask);
+        f.OnInject = plan => global::Fixture.Append(events, Codex.Event(new { type = "task_started" }, 5) + "\n" + Codex.Event(new { type = "user_message", message = plan.Sends[^1].Text }, 5));
+        var replier = new ReplyService(new DeliveryGate(), f, home.Processes, new NoBridge(), new NoGuard(), f,
+            new ReplyOptions { CopilotHome = home.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.FromSeconds(1), PollInterval = TimeSpan.FromMilliseconds(10) });
+        var deliver = new LiteDeliver([new ForcedAskGate(f)], f, replier, f, f.Log.Add, f.Clock) { Drivers = drivers };
+        Assert.Equal(AnswerOutcome.Delivered, (await deliver.ReplyAsAgentAsync(new ReplyRequest { Id = Target, Request = Req, Text = "hi  \u0001 " }, Envelope("hi"), default)).Outcome);
+        await source.RefreshAsync();
+        Assert.Equal((true, "sess-9 on SENDER"), drivers.For(Target).PromptSender);
+        Assert.Equal(UserMessageFrom.Agent, source.Get(Target)!.Activity.UserMessageFrom);
+        Assert.Equal(UserMessageFrom.Agent, (await source.HistoryAsync(Target, null, 20)).Turns!.Last().Prompt!.From);
+    }
+
     [Theory]
     [InlineData(false, "none")]
     [InlineData(false, "tail")]
@@ -2792,10 +2783,8 @@ public sealed class AgentLiteDeliveryTests
         await using var source = home.Source(drivers: drivers);
         drivers.For(Target).ArmLaunch(home.Time.GetUtcNow(), "before", resumed: false, "previous");
         await source.RefreshAsync();
-        var f = new Fixture { Drivers = drivers,
-            Outcome = change == "none" ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed };
-        f.Clock.SetUtcNow(home.Time.GetUtcNow());
-        f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Drivers = drivers, Outcome = change == "none" ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed };
+        f.Clock.SetUtcNow(home.Time.GetUtcNow()); f.Launch(LaunchProtocol.Ask);
         var observedAgent = false;
         f.OnTyped = typed =>
         {
@@ -2809,11 +2798,7 @@ public sealed class AgentLiteDeliveryTests
             observedAgent = drivers.For(Target).PromptIsAgents;
             if (change is "unconfirmed-newer" or "unconfirmed-next")
                 drivers.For(Target).ArmDriver(SessionDrivers.Agent, f.Clock.GetUtcNow(), "newer", "next", label: "newer");
-            if (change == "unconfirmed-next")
-            {
-                global::Fixture.Append(events, Copilot.TurnEnd(7), Copilot.User("next", 8), Copilot.TurnStart(9));
-                source.RefreshAsync().GetAwaiter().GetResult();
-            }
+            if (change == "unconfirmed-next") { global::Fixture.Append(events, Copilot.TurnEnd(7), Copilot.User("next", 8), Copilot.TurnStart(9)); source.RefreshAsync().GetAwaiter().GetResult(); }
         };
         var body = new string('x', 2600) + "\nlegacy\tcontrols";
         using var lane = Composition(f);
