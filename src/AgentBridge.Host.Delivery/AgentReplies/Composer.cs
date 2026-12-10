@@ -55,9 +55,7 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     public bool Begins(string words) => Dense(Content) is { Length: > 0 } dense && dense.Length < Dense(words).Length
         && Dense(words).StartsWith(dense, StringComparison.Ordinal);
 
-    // Code 2.1.334 has a two-cell prompt gutter and rule-width-minus-four input; only forced wraps may drop one ASCII space.
-    // A wrap is measured in display cells (#6176 review: UTF-16 lengths refused wrapped CJK and emoji), East Asian wide
-    // characters as two. Joined, combining and invisible characters cannot prove that geometry; single rows still match exactly.
+    // Code 2.1.334: two-cell gutter, rule-width-minus-four input; only proven display-cell wraps may drop one ASCII space.
     internal bool HoldsExactly(AgentKind agent, string words)
     {
         var at = 0;

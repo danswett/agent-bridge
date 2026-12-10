@@ -98,11 +98,13 @@ public sealed partial class ReplyService
             || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0 || Composer.Cells(words) < 0)
         { return false; }
         static int Cells(ReadOnlySpan<char> text) => Composer.Cells(text.ToString());
+        var rail = box.Rows[0].Text.TrimStart(' ').StartsWith('\u257B');
         var rest = words.AsSpan();
         for (var i = 0; i < rows.Length; i++)
         {
-            // Raw rail rows, so a leading space a person added to any row counts.
-            if (rows[i].Length == 0 || box.Rows[1 + i].Text.Trim(' ') != "\u2503 " + rows[i] || !rest.StartsWith(rows[i], StringComparison.Ordinal)) { return false; }
+            // Plain continuation rows have no gutter: their leading spaces are typed, not padding.
+            var raw = box.Rows[1 + i].Text;
+            if (rows[i].Length == 0 || (rail || i == 0 ? raw.Trim(' ') : raw.TrimEnd(' ')) != (rail ? "\u2503 " : i == 0 ? "\u276F " : "") + rows[i] || !rest.StartsWith(rows[i], StringComparison.Ordinal)) { return false; }
             rest = rest[rows[i].Length..];
             if (i == rows.Length - 1 || rest.IsEmpty) { return rest.IsEmpty && i == rows.Length - 1; }
             if (rest[0] != ' ') { if (rows[i].Contains(' ') || Cells(rows[i]) < columns) { return false; } continue; }
@@ -230,8 +232,7 @@ public sealed partial class ReplyService
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
-            // #6176 review: as AgentResumeHandoff confirms, the Enter's record is awaited keyless, typing and the claim released,
-            // so one taken a moment late is delivered rather than read once too early and left Unconfirmed.
+            // Await a late record keylessly, retaining admission but releasing typing and the claim.
             var taken = recorded();
             for (var entered = options.Time.GetTimestamp(); taken is null && options.Time.GetElapsedTime(entered) < options.ConfirmTimeout; taken = recorded())
             { await Task.Delay(options.PollInterval, options.Time); }

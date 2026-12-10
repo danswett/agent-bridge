@@ -233,9 +233,7 @@ public sealed class LiteDeliver(
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
-        // Empty-box-only Claude and Copilot sends (#6159) take the guarded handoff, as the lane does: the complete composer
-        // is verified after pasting and pinned to Enter, so a person's edit is never submitted. A handoff needs StillCurrent.
-        // An empty-box-only Claude keeps the handoff under the busy queue too (#6176 review P1); RequireIdle stays off there.
+        // Empty-box-only sends keep the guarded handoff, even under the busy queue; Enter is pinned to the verified composer.
         var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox, RequireSoftWrap = handoff,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
@@ -333,9 +331,7 @@ public sealed class LiteDeliver(
         try
         {
             result = await replier.ReplyAsync(attributed, peer, ct);
-            // With no lane to park in, a handoff whose Enter was swallowed gets the handoff's one fenced recovery Enter now (#6176 review):
-            // it presses only when the box still holds exactly these words, and only the agent recording them, within the reply's
-            // confirm window, makes it delivered.
+            // Without a lane, try the handoff's one fenced recovery Enter; only a recorded prompt proves delivery.
             if (resume && result is { Outcome: AnswerOutcome.Unconfirmed, ResumeHandoff: { } again } && await again() == ReplyResult.ResumeDelivered)
             { result = result with { Outcome = AnswerOutcome.Delivered, Stage = ReplyStage.Recorded, ResumeHandoff = null }; }
         }

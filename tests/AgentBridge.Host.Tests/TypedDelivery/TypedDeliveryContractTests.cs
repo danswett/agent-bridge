@@ -218,7 +218,6 @@ public sealed class TypedDeliveryContractTests
         Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
     }
 
-    // Ask mode never submits a person's draft; without a lane, a swallowed Enter gets only one guarded recovery Enter.
     [Theory]
     [InlineData(AgentKind.Claude, ComposerFault.None, false)]
     [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false)]
@@ -234,18 +233,20 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.None, true)]
-    // #6176 review P1: with claudeBusyQueue on, an Ask Claude keeps the per-chunk checks and the pinned final Enter.
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false, false, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false, false, false)]
     [InlineData(AgentKind.Claude, ComposerFault.None, false, true)]
     [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false, true)]
     [InlineData(AgentKind.Claude, ComposerFault.BlankRow, false, true)]
-    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized, bool busyQueue = false)
+    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized, bool busyQueue = false, bool frame = true)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
         await using var source = fixture.Source();
         await source.RefreshAsync();
         await using var clock = new PollClock();
-        var console = new ComposerConsole(agent, transcript, fault, width: 300);
+        var console = new ComposerConsole(agent, transcript, fault, frame ? null : new Dictionary<string, string?> { ["COPILOT_PROMPT_FRAME"] = "0" }, width: frame ? 300 : 100);
         var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
             PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
         var launches = new LiteLaunchLog(source.ProcessOf);

@@ -32,7 +32,6 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
 
     public void Settle() => working = picker = unreadable = turn = false;
 
-    // The person's own words in the box (Draft(Foreign)), or the box cleared (Draft("")); never host-typed.
     public void Draft(string words) => Box = words;
 
     // A Copilot turn running until the next safe point: the transcript starts it and the footer shows it (#6154).
@@ -74,8 +73,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         }
         var columns = width - 4;
         var wrapped = lines.SelectMany(line => Wrap(line + " ", columns)).ToList();
-        string[] rows = [.. Enumerable.Repeat("", 8), "\u257B" + new string('\u2584', width - 1), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select(s => "\u2503 " + s),
-            "\u2579" + new string('\u2580', width - 1), .. picker ? ["  #5301 Lane handoff for Claude and Codex", "  #5302 Lane recovery"] : Array.Empty<string>(),
+        var frame = environment?.GetValueOrDefault("COPILOT_PROMPT_FRAME") != "0";
+        string[] rows = [.. Enumerable.Repeat("", 8), frame ? "\u257B" + new string('\u2584', width - 1) : new string('\u2500', width), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select((s, i) => (frame ? "\u2503 " : i == 0 ? "\u276F " : "") + s),
+            frame ? "\u2579" + new string('\u2580', width - 1) : new string('\u2500', width), .. picker ? ["  #5301 Lane handoff for Claude and Codex", "  #5302 Lane recovery"] : Array.Empty<string>(),
             working ? " Working \u00B7 esc interrupt" : Box.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
         return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
     }
@@ -158,7 +158,9 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             case ComposerFault.SameRowEdit: Box = "X" + Box[1..]; break;
             case ComposerFault.SpaceEdit: Box = Box[..^1] + " " + Box[^1..]; break;
             case ComposerFault.BlankRow: Box = Box[..1] + "\n\n" + Box[1..]; break;
-            case ComposerFault.IndentedContinuation: Box = Box[..56] + "\n " + Box[56..]; break;
+            case ComposerFault.IndentedContinuation:
+                var at = agent == AgentKind.Copilot && Box.Length > width - 4 ? Wrap(Box + " ", width - 4).First().Length : 56;
+                Box = Box[..at] + "\n " + Box[at..]; break;
             case ComposerFault.UnreadableScreen: unreadable = true; break;
             default: return;
         }
@@ -194,7 +196,6 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         Box = "";
     }
 
-    // Set, the next taken Enter clears the box at once and hands the agent's record of it to this, to write later.
     public Action<Action>? LateRecord { get; set; }
 
     static string ClaudePrompt(string text, int s)
