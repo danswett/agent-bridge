@@ -40,24 +40,13 @@ public sealed partial class AgentAuditLog
     bool Retirable(string file, JsonObject[] rows, bool grants, HashSet<string> held, DateTimeOffset now) =>
         reservations is not null && !reservations.Keys.Any(k => !LaunchAction(k.Item1)) && TryDay(Path.GetFileName(file), out var day) &&
         day < now.UtcDateTime.Date && !held.Contains(Path.GetFileName(file)) && !batchDays.Contains(Path.GetFileName(file)) &&
-        rows.All(Known) && !(grants && rows.Any(Gated));
+        rows.All(row => Known(row) && (Optional(row) || row["gate"] is JsonObject &&
+            row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
+            name is "session.stop" or "session.answer" or "gate.start" or "gate.pause" or "gate.reset" or "gate.seal")) &&
+        !(grants && rows.Any(Gated));
 
     static Dictionary<string, JsonObject[]> Rows(string[] files) => files.ToDictionary(file => file, file => File.ReadLines(file).Skip(1)
         .Select(raw => JsonNode.Parse(raw) as JsonObject ?? throw new JsonException("invalid audit row")).ToArray());
-
-    // The oldest settled whole days that post-append retention deletes, as before aggregate admission.
-    // Like Compact, it needs the keyed verification: an unauthenticated proof is never credited away.
-    long SettledPrefix(string folder, DateTimeOffset now, bool grant)
-    {
-        if (HeadFault(folder, false) == "coverage-break" || !VerifyProfile(profile, false, log, key: DeviceKey).Intact) { return 0; }
-        var files = Files(folder, false).ToArray();
-        Dictionary<string, JsonObject[]> days;
-        try { days = Rows(files); }
-        catch (JsonException) { return 0; }
-        var grants = grant || days.Values.SelectMany(r => r).Any(GrantRow);
-        var held = ScanRuns(folder, now).Held;
-        return files.TakeWhile(f => Retirable(f, days[f], grants, held, now)).Sum(f => new FileInfo(f).Length);
-    }
 
     static bool Optional(JsonObject row) => Known(row) && !Gated(row) &&
         row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&

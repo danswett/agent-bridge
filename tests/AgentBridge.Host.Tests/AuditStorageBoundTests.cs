@@ -139,18 +139,21 @@ public sealed class AuditStorageBoundTests : IDisposable
         Assert.Equal(GrantStoreProblem.None, new GrantStore(Profile, key, Writer(budget), scope, clock).TryGetUsable(grant.Id, 1).Problem);
     }
 
-    [Fact]
-    public void A_credited_intent_retires_enough_for_its_own_terminal()
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_keyless_writer_cannot_spend_space_in_days_that_are_still_present(bool flushFails)
     {
         AgentAuditLog Keyless(long budget) => new(Profile, clock, messages.Add, budget);
         var settled = Intent(); settled = settled with { Gate = settled.Gate! with { Run = Guid.Empty } };
         Assert.True(Keyless(64000).Append(settled)); Assert.True(Keyless(64000).Append(Terminal(settled)));
         for (var i = 0; i < 40; i++) { Assert.True(Keyless(64000).Append(Lookup)); }
-        var row = Encoding.UTF8.GetByteCount(File.ReadAllLines(Assert.Single(Directory.GetFiles(Audit, "agents-*.jsonl")))[1]);
         clock.Advance(TimeSpan.FromDays(1));
-        var budget = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length) + row + 200;
-        var intent = Intent(); Assert.True(Keyless(budget).Append(intent), string.Join("\n", messages));
-        Assert.True(Keyless(budget).Append(Terminal(intent)), string.Join("\n", messages));
+        var before = Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length);
+        var budget = before + 1000;
+        var writer = new AgentAuditLog(Profile, clock, messages.Add, budget)
+        { OpenAppendStream = (f, o) => flushFails ? new FlushFails(f, o) : new FileStream(f, o) };
+        Assert.False(writer.Append(Optional()));
+        Assert.Equal(before, Directory.GetFiles(Audit, "agents-*.jsonl").Sum(f => new FileInfo(f).Length));
     }
 
     [Fact]
@@ -192,24 +195,30 @@ public sealed class AuditStorageBoundTests : IDisposable
 
     [Theory]
     [InlineData(-1, "none"), InlineData(0, "none"), InlineData(1, "none"), InlineData(2, "none"), InlineData(3, "none")]
-    [InlineData(-1, "active"), InlineData(-1, "unresolved"), InlineData(-1, "unknown")]
+    [InlineData(-1, "active"), InlineData(-1, "unresolved"), InlineData(-1, "unknown"), InlineData(-1, "unknown-action")]
     [InlineData(-1, "optional"), InlineData(-1, "adopted-zero"), InlineData(-1, "adopted-positive"), InlineData(-1, "adopted-invalid")]
     public void A_full_anchored_day_retires_before_admission_only_when_settled_even_after_interruption(int step, string hold)
     {
         const long budget = 16000;
-        if (hold is "adopted-zero" or "adopted-invalid") { Assert.True(Writer(budget).Append(new("local", "request", "person:local", [], "lookup", "profile", "found"))); }
+        if (hold is "adopted-zero" or "adopted-invalid") { Assert.True(Writer(budget).Append(Optional() with { Chain = [] })); }
         var intent = Intent(); intent = intent with { Gate = intent.Gate! with { Run = hold == "active" ? intent.Gate.Run : Guid.Empty } };
         Assert.True(Writer(budget).Append(intent));
         if (hold != "unresolved") { Assert.True(Writer(budget).Append(intent with { Outcome = "ended", Gate = intent.Gate! with { Phase = "terminal" } })); }
         if (hold == "adopted-positive") { File.Delete(Path.Combine(Audit, "agents.head")); Assert.True(Writer(budget).Bootstrap()); }
-        for (var i = 0; i < (hold == "unresolved" ? 2 : 3); i++) { Assert.True(Writer(budget).Append(Optional() with { Action = hold == "optional" ? "agent.send" : "lookup" })); }
+        for (var i = 0; i < (hold == "unresolved" ? 2 : 3); i++)
+        {
+            var filler = Intent();
+            Assert.True(Writer(budget).Append(hold is "optional" or "unknown-action"
+                ? Optional() with { Action = hold == "optional" ? "agent.send" : "future.required-evidence" }
+                : Terminal(filler, "failed") with { Chain = Optional().Chain[..14], Gate = filler.Gate! with { Run = Guid.Empty, Phase = "terminal" } }));
+        }
         if (hold == "unknown") { PublishRow(row => row["futureEvidence"] = true); }
         var headFile = Path.Combine(Audit, "agents.head");
         if (hold == "adopted-invalid")
         { var head = JsonNode.Parse(File.ReadAllText(headFile))!; head["adoptedPrefix"]!["length"] = -1; File.WriteAllText(headFile, head.ToJsonString()); }
         clock.Advance(TimeSpan.FromDays(31));
         var next = Intent();
-        if (hold is "active" or "unresolved" or "unknown")
+        if (hold is "active" or "unresolved" or "unknown" or "unknown-action")
         {
             Assert.False(Writer(budget).Append(next));
             Assert.Contains(GateAuditProjection.Load(Profile).Rows, row => row.Gate?.Operation == intent.Gate!.Operation);
@@ -225,7 +234,7 @@ public sealed class AuditStorageBoundTests : IDisposable
         Assert.True(Writer(budget).Append(next with { Outcome = "ended", Gate = next.Gate! with { Phase = "terminal" } }));
         Assert.True(Writer(budget).Verify().Intact);
         Assert.True(GateAuditProjection.Load(Profile).Complete);
-        Assert.Equal(hold == "optional" ? 0 : 2, AgentAuditLog.RetainedThrough(Audit));
+        Assert.Equal(hold == "optional" ? 0 : 5, AgentAuditLog.RetainedThrough(Audit));
         if (hold.StartsWith("adopted-", StringComparison.Ordinal))
         {
             var head = JsonNode.Parse(File.ReadAllText(headFile))!;

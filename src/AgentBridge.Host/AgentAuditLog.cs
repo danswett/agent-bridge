@@ -187,8 +187,6 @@ public sealed partial class AgentAuditLog
                     Retain(folder, now, incoming: data.Length + (torn ? 1 : 0));
                     used = PayloadBytes(folder, false);
                 }
-                long credit = 0;
-                if (!launch && anchored && used > limit - data.Length - (torn ? 1 : 0) - reserve) { credit = SettledPrefix(folder, now, grant); used -= credit; }
                 if (used > limit - data.Length - (torn ? 1 : 0) - reserve) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
@@ -206,8 +204,7 @@ public sealed partial class AgentAuditLog
                 if (entry.Action == FleetEndBatch.Op) { batchDays.Add(Path.GetFileName(file)); }
                 if (failing) { failing = false; log("agent audit log is writing again"); }
                 // The line is already written: a retention fault is its own problem, not a lost event.
-                // Credited days count every payload byte and the admitted reserve, so retention removes them until both fit again.
-                try { if (!launch) { Retain(folder, now, incoming: credit > 0 ? PayloadBytes(folder, false) - Files(folder, false).Sum(f => new FileInfo(f).Length) + reserve : 0); retentionFailing = false; } }
+                try { if (!launch) { Retain(folder, now); retentionFailing = false; } }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
                     if (!retentionFailing) { retentionFailing = true; log($"agent audit log could not trim old files: {e.GetType().Name}"); }
@@ -862,6 +859,7 @@ public sealed partial class AgentAuditLog
         var count = 0;
         // Read only once a day is a candidate: most appends have nothing to retire.
         ActiveRuns? scanned = null;
+        Dictionary<string, System.Text.Json.Nodes.JsonObject[]>? days = null;
         foreach (var (day, info) in files)
         {
             if (day >= today) { break; }
@@ -871,6 +869,12 @@ public sealed partial class AgentAuditLog
             var runs = scanned ??= ScanRuns(folder, now);
             if (runs.Active > 0) { SayOnce($"agent audit: {runs.Active} active gate run(s), {runs.Abandoned} abandoned (no seal after {AbandonedAfter.TotalDays:0} days); none is expired"); }
             if (runs.Held.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds rows of an active gate run or unreadable/batch replay evidence ({runs.Active} active, {runs.Abandoned} abandoned)"); break; }
+            if (expected is not null)
+            {
+                days ??= Rows(files.Select(f => f.Info.FullName).ToArray());
+                if (!Retirable(info.FullName, days[info.FullName], days.Values.SelectMany(r => r).Any(GrantRow), runs.Held, now))
+                { SayOnce($"agent audit retention kept {info.Name}: it holds required or unknown evidence"); break; }
+            }
             var size = info.Length;
             string? destination = null;
             if (archive)
