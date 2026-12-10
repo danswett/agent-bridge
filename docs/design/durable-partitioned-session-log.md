@@ -18,9 +18,8 @@ Amend the memory-only/republication recovery assumption in
 [roster protocol](../protocol/roster.md#session-registry-each-machines-sessions),
 [fleet registry](fleet-session-registry.md), [roster scale](roster-scale.md) and
 [session set](session-set.md), and the volatile-backplane recommendation in
-[relay scale-out](relay-scale-out.md). Their descriptions of current behavior
-remain current until activation; this note specifies the replacement, not a
-claim that those guarantees already ship.
+[relay scale-out](relay-scale-out.md). Current behavior remains until activation;
+this note specifies its replacement, not guarantees that already ship.
 
 The documented Azure registry checkpoint is best effort, keeps only the quiet
 minute and does not gate put acknowledgement. It is not a committed lifecycle
@@ -59,8 +58,8 @@ publisher signature evidence where required; a relay log offset is not a signatu
 The store assigns a strictly increasing partition offset. A transaction atomically
 checks the current writer fence and producer cursor, appends the entry, and updates
 the operation-ID result. The current-state reducer consumes committed entries only.
-Producer cursors are per lifecycle/field publisher class and incarnation, not shared
-with concurrent message senders. Message dedupe uses the queue's account/target-host/
+Producer cursors are per lifecycle/field class/incarnation; durable sequences exclude
+heartbeat-only puts and are not legacy snapshot sequences. Message dedupe uses account/target-host/
 sender/request binding and immutable digest; it does not demand a host publisher sequence.
 Reserve separate message and lifecycle budgets, including update/end/checkpoint
 headroom for every admitted execution; message backlog cannot consume that reserve.
@@ -104,7 +103,8 @@ present; publish no partial reduction or success. An omitted row becomes unobser
 incomplete, never ended; `finished` is a field, not authenticated terminal proof.
 The host publisher must persist operation identity/sequence and produce the signed
 end specified by session-set D2/D3 before automatic end reduction is activated.
-Until then retain rows; a destroyed host requires explicit authorized forget.
+On startup reconcile durable execution identities; sign ends only with exact-process-
+ended proof, never PID absence/reuse or snapshot omission. Without proof retain rows.
 There is no global order across machines or accounts. Account-wide reads carry a
 vector of partition offsets and the membership revision they cover, not a claimed
 instantaneous global snapshot. Membership change during assembly invalidates
@@ -261,10 +261,11 @@ to emit all historical messages again.
 Bound record/page bytes, retained inventory, partition backlog, staging and subscriber
 buffers; backpressure new sessions/messages with a fixed reason rather than evicting
 offline rows/unread work. Reserved lifecycle/update/end headroom remains available.
-Expose capacity and authorized forget controls, not automatic fabricated ends;
-finite capacity is not an unlimited inventory claim. Revocation/forget fences and
-purges the affected projection and queued capsules; account deletion purges all
-account bodies/metadata, checkpoints and backup copies under existing deletion policy.
+Expose capacity; only existing machine-level forget is proposed, not per-session forget.
+Unprovable ends stay retained and quota-bound until that machine is forgotten, which
+also removes its live rows: an explicit residual limitation, not unlimited inventory.
+Revocation/forget purges affected projections/capsules under a generation fence;
+account deletion purges bodies/metadata, checkpoints and backups under existing deletion policy.
 Keep only permitted non-identifying fences, or retire the entire generation so
 deletion cannot allow resurrection. Deny reads immediately; retries cannot restore
 purged bodies. Device-local journals follow their existing cleanup boundaries,
@@ -338,7 +339,7 @@ no network, real host or console keys.
 | 2 | Pure lifecycle/field reducer and checkpoint contract | 260-380 | 1; disconnected-host recovery, omission/finished never end, gaps/corruption, retained offline rows and signed-end/generation vectors |
 | 3 | Durable backend adapter: conditional append and operation-result transaction only | 260-390 | 1; recorded backend feasibility/rate/byte budget; replicated commit/CAS, fake SDK faults and ambiguous commit, no provisioning |
 | 4 | Durable checkpoint, suffix replay and safe compaction adapter | 260-390 | 2-3; crash at checkpoint publication/deletion, dedupe/terminal fences survive compaction |
-| 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable incarnation/sequence across restart; no inferred ends |
+| 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable identity/sequence; startup signs ends only with exact-process-ended proof, otherwise retains quota-bound rows; no PID/omission inference |
 | 5b | Paged publication staging and atomic manifest admission, dark | 260-390 | 3-4,5a; all/missing/reordered legacy pages, independent producer classes, lifecycle reserve, no heartbeat-only appends |
 | 5c | Single-replica cutover marker and startup compatibility fence, dark | 240-380 | 5b; crash-safe baseline, minimum storage/protocol version, unavailable store/old binary refuses service |
 | 6 | Negotiated durable roster cursors/baseline vectors and relay framing | 240-380 | 2,5c; membership-vector race, bounded gap resync, adjacent-version refusal; no client activation |
@@ -354,8 +355,7 @@ no network, real host or console keys.
 | 13c | Single-replica activation and recovery tests/docs | 220-380 | 5a-13b; fake total-relay restart with offline hosts, existing privacy/test gates; no new grant/pin or approval dependency |
 | 14 | Replicated-serving rollout/runbook and separately bounded configuration cut | 180-360 each | 13c; approved staging failover evidence, compatible rollback and measured capacity before any production replica increase |
 
-Acceptance is not a live SLO claim. Required fault cases include two isolated fake
-writers, loss of every relay cache, offline hosts across recovery, a lagging
-replica asked for absence, an account switch during replay, and revocation before
-host admission. Duplicate offers and a crash at every durable/emit boundary must
-show which layer owns the work, without claiming exactly-once side effects.
+Required faults: isolated fake writers, total cache loss, offline hosts across recovery,
+lagging-replica absence, account switch/revocation during replay, duplicate offers
+and crashes at every durable/emit boundary. Show custody, never exactly-once side
+effects or a live SLO claim.
