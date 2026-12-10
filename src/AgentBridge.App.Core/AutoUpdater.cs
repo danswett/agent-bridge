@@ -1387,7 +1387,7 @@ public sealed class AutoUpdater
         reattachWait = reattachWait * 2 < ReattachAtMost ? reattachWait * 2 : ReattachAtMost;
         try
         {
-            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10), time);
             if (host.State == LinkState.Connected)
             {
                 SayReattach("status", "the app's link to the host is connected but has no status from it; asked the host for its status again", now);
@@ -1402,6 +1402,11 @@ public sealed class AutoUpdater
                 return;
             }
             SayReattach("absent", $"the host does not answer on its pipe (the app's link to it: {link}); not starting it, as only the person or the app's own start does", now);
+        }
+        catch (OperationCanceledException)
+        {
+            host.Reconnect();
+            SayReattach("cancelled", "re-attaching to the host was cancelled; reconnecting to read the host's session list again", now);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -1720,7 +1725,7 @@ public sealed class AutoUpdater
         var departed = answers is { Departed: true } ? request : null;
         var local = answers is null;
         var asked = !local && request is not null;
-        string? confirmed = null;
+        var accepted = false;
         bool open;
         try { open = WindowOpen(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { open = false; }
@@ -1739,7 +1744,7 @@ public sealed class AutoUpdater
                 {
                     if (confirm is null) { return warning; }
                     if (!await confirm(warning)) { return NotNow; }
-                    confirmed = warning;
+                    accepted = true;
                     vetted = await VetAsync(local: true);
                     if (vetted.Why is { } since) { throw new InstallRefusedException(since, vetted.Code); }
                 }
@@ -1843,7 +1848,10 @@ public sealed class AutoUpdater
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
-            if (local && WaitingOnYou != confirmed) { throw new InstallRefusedException("the sessions changed after confirmation; choose Restart to update again"); }
+            // #6481 (51 seen): a turn, question or session that came or went after the person chose
+            // Restart to update no longer undoes that install attempt.
+            // With no dialog shown (all idle), a session that became busy was never accepted.
+            if (local && !accepted && WaitingOnYou is not null) { throw new InstallRefusedException("a session became busy before the update started; choose Restart to update again"); }
             if (updater.Ready != to || updater.Source != source || Stale()) { throw new PackageReplacedException("while validating the install"); }
         }
 

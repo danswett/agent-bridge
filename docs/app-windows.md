@@ -621,6 +621,12 @@ controls consume that same contract; this extraction does not disable or remove 
   off; every merge to main publishes one, below), or a folder or URL holding
   `releases.<channel>.json` (`releases.win.json` for x64, `releases.win-arm64.json` for Arm64) in
   `%LOCALAPPDATA%\AgentBridge\app\feed.txt` (for testing on a VM).
+  If a GitHub release download returns HTTP 618 (`jwt:expired`), the app's downloader renews
+  that same asset once with a cache-busting query, including after Velopack's lowercase fallback,
+  without selecting another release or digest.
+  The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
+  and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
+  checks still reject tampered bytes before readiness or activation.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
@@ -646,6 +652,9 @@ controls consume that same contract; this extraction does not disable or remove 
   carried as instants (`ReleaseDiscoveryException.RetryAt`, `LastSuccess`) and said in the local
   time of the process that shows them. Settings shows that
   as the update status rather than as an error, and a failure is never reported as "up to date".
+  A TLS failure identifies the GitHub release-list phase and retains its inner error for the
+  failing call. Only the fixed TLS reason and existing retry deadline survive restart, not
+  certificate or exception text; a retry never disables certificate validation.
   What the account's other devices are told the app last checked (`UpdateState.CheckedAt`) is
   when GitHub last answered, not when the shared copy was read.
   No static feed is published (no Pages copy of `releases.<channel>.json`, and every release is a
@@ -683,7 +692,10 @@ controls consume that same contract; this extraction does not disable or remove 
   would be answered from it (its channel, pre-release choice, floor and installed version may
   differ from the check that fetched it), and by its age then (`Age` at fetch plus the time
   since), so a copy taken just under the hour isn't served past it; one that fails for that
-  check sends it to GitHub.
+  check sends it to GitHub unless GitHub is held. During that hold, rejecting the kept copy
+  still permits a fresh CDN read under the normal source/grace checks. GitHub's persisted Retry-After still binds:
+  no early GitHub request, no extension from reading the hold, and a failed fresh CDN read
+  retains that deadline for the next background check. Restarts retain the same deadline.
 
   Feeds and packages still download from those GitHub URLs and are still checked against their
   checksums as before (#719). A list from the relay counts as old as the relay says (`FetchedAt`
@@ -978,7 +990,12 @@ controls consume that same contract; this extraction does not disable or remove 
     so a session that became busy since the press is counted (and a host reconnecting, or refusing
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
     and says nothing went wrong. After Restart to update is chosen, another profile running from
-    the installation is looked for again, since the dialog may have stayed open a while. One
+    the installation is looked for again, since the dialog may have stayed open a while. A turn,
+    question or session that comes or goes after the person chose Restart to update does not undo
+    it or ask again during that install attempt. Persisting the accepted operation and reconciling
+    sessions by their full IDs at handover remain tracked in [#6481](https://github.com/danswett/agent-bridge/issues/6481). When the
+    sessions were idle and no dialog was shown, a session that becomes busy before the install
+    starts still refuses the press. One
     install at a time: a second press (the banner and Settings at once, or a device's Install) is
     refused and leaves the first alone, and a press during a background check waits for it, then
     installs only what is downloaded once it has finished. An install that fails
@@ -1125,7 +1142,11 @@ controls consume that same contract; this extraction does not disable or remove 
     the app re-attaches, at once and then backing off to every 30 minutes, and logs what it did
     at most hourly. A connected link is asked for the host's status again. Otherwise, when the
     host answers on its pipe, the link's attempt under way is ended and a new one started
-    (`HostConnection.Reconnect`, which never runs two attempts at once). The updater never starts
+    (`HostConnection.Reconnect`, which never runs two attempts at once). A cancelled reattachment
+    also wakes that loop instead of leaving a hung attempt until the updater's next retry.
+    Reconnection reconciles the host's authoritative session list by full ID, including removals;
+    the list stays incomplete until the host finishes its snapshot, including a resumed one.
+    The updater never starts
     a host: whether one runs is the person's, and the app's own start's.
   * A release check the feed refuses for its rate limit (GitHub's unauthenticated 60 requests an
     hour per address, which machines behind one address share) holds the checks off. GitHub's
