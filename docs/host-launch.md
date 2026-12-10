@@ -430,6 +430,13 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   marked `agent-bridge-created` in its git administration folder, locked while the session
   starts, capped per repository (10), failing closed. The cap is enforced after a reclaimer
   has removed finished, idle, marked worktrees.
+* **A folder of repositories.** A new Copilot or Agency session (not a resume or transfer) in
+  a workspace that is not itself a git checkout but holds one directly below it (`~/repos`)
+  starts in its empty `.agent-bridge-workspace` folder, made if missing. Copilot lists every
+  `AGENTS.md` and `CLAUDE.md` below where it starts, and on 2026-12-10 about 2,200 of them
+  failed every turn for want of context. Copilot trusts the folder as it trusts the workspace;
+  a session that ran there resumes there and counts as the workspace's. A link in its place is
+  not used: the session starts in the workspace, and the log says so.
 
 ## What this host does
 
