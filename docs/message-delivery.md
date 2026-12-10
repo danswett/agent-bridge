@@ -343,6 +343,37 @@ retries: unchanged binding/body returns the original ciphertext without key look
 or resealing, not fresh authority. Admission, durable sender retention and runtime
 wiring remain deferred; no capability is advertised.
 
+### Sender custody for cross-machine sends (#6399, slice 1)
+
+A cross-machine `agent.send` now takes local sender custody before anything
+leaves the host. `CustodialLiteLink` (wired in `AgentLiteSender.ForHost` on
+Windows) writes the request id with its immutable text, target, sender and
+options to `<profile>/lite-outbox`, one DPAPI-protected file per request, before
+the relay link sends. A request id is bound to its first text: holding it again
+with different content refuses as `requestReused`. Custody is released only when the
+last attempt with that request id ends, so the id stays bound to its text while any
+attempt may still answer. It is released by a `delivered` answer for that request, or, only when no earlier or concurrent attempt
+with that request id may have left, by a send that never left (`peerOffline`,
+untrusted peer) or a refusal the receiver makes before any delivery attempt (`off`,
+including its kill switch, `rate`, `malformed`, `lite-sender`, `lite-add`,
+`lite-target`). Any other refusal (`busy`, `notReplyTarget`, `deliveryFailed`, a
+refused reoffer) may follow typed keys, so it keeps the item, as does a lost or
+ambiguous acknowledgement (`unconfirmed`, `queued`, pending, a reply for another
+request), so the text survives a restart.
+Items older than 24 hours are pruned when a new request is held, not on a timer, so
+an idle profile keeps them until its next new send: until a later slice resends them,
+that pruning keeps a full outbox from refusing every send. A request with an attempt
+still in flight is never pruned, so its id stays bound to its text.
+If custody cannot be written (`custodyUnavailable`) or the outbox is full
+(`custodyFull`, 1024 items after pruning entries older than 24 hours), the send
+refuses with `nothingSent: true`, whether or not it expects a reply. Same-host sends keep their local fast path
+without custody. A send that fails after leaving now echoes a valid
+caller-supplied request id instead of an empty one.
+
+Not in this slice: resending held items with the same request id, upgrading a
+held lost acknowledgement to `queued`, and sender-bound receipt lookup from the
+outbox. No relay, grant, pin or policy gate is added.
+
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 
 `Control/TurnControl` cancels the turn the sender saw, or sends a next turn only while the session is idle; it never types Escape or Ctrl+C and adds no vendor hooks. Every control names a fence (runtime epoch, turn id, owner revision) checked against `TurnLedger` after the claim, right before the call. `ControlJournal` keeps one write-through file per control id, publishes it with a no-replace write-through rename on Windows and a hard link on Unix (both fail atomically if the id exists; outcomes then replace it) and flushes its folder and its links (fsync of every ancestor to the root on Unix; `FlushFileBuffers` back to the nearest existing ancestor on Windows, where NTFS logs metadata in order), failing closed if it cannot, before any effect: a claim never overwrites, so one caller in any process owns an id. A replay returns the stored outcome; an unreadable or outcome-less record replays `Uncertain` and is never issued again; the same id with a different request is `IdentityConflict`. A runtime that compares the fence at the effect (`ExactFence`) reports `Cancelled`, `AlreadyCompleted`, `Stale` or `Started`. None does today: Copilot `session.abort`, Claude `interrupt()` and Codex `turn/interrupt` (check and abort not atomic) or `turn/start` (starts or steers). So results are best effort, verified from runtime events: `CancelledUnfenced` or `StartedUnfenced` only for exactly the expected turn, else a labelled `PossiblyAffectedSuccessor` or `SteeredSuccessor`, never a silent hit. A wrapper mutex is not a fence.
