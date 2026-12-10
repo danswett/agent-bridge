@@ -59,6 +59,11 @@ Result: a `DiagnosticsSnapshot`, written in camelCase with enum names in camelCa
 | `readiness` | `checkedAt`, and up to 8 `agents`. Each has an `id` (`copilot`, `claude`, `codex` or `other`), a validated `version`, the states of `installation`, `versionCheck`, `hooks`, `authentication` and `activation`, and `lastHookHandledAt`. `omitted` counts any agents beyond 8. Labels, folders, executables and details are never included |
 | `journal` | See below |
 
+`host.pathState` is optional (absent on older hosts): `clear`, `overflow`,
+`unavailable` or `unknown`. It reports the startup PATH check, not a new environment
+read during diagnostics. `overflow` means a process/registry-built PATH over 30,000
+characters or foreign `.dotnet\tools` entries. No PATH value or home directory is sent.
+
 Every field in the table is always sent. One with no value (a `version`, `since`, `checkedAt`,
 `lastHookHandledAt`, `discoveryHeld`, `readOnly`, or `lastRestart`'s `at`, `cause` or `causeMissing`) is `null`,
 never left out, and a client may refuse a snapshot that leaves one out. The exception is `cause`: a host

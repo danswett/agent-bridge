@@ -29,14 +29,21 @@ Set to "Restart to update" (the default), the app never installs a release by it
 downloads it in the background ("Download updates automatically") and waits for a person, Restart
 to update at the machine or Install here. Set to "Install between turns" (#689, a machine agents
 use), it installs at the first gap with no turn running and no question waiting, or at a six-hour
-backstop that never installs while a question waits; its state says so (`automatic` true, phase
+backstop that never selects an install while a question waits; its state says so (`automatic` true, phase
 `waiting`), and while the backstop skips for a question `waiting` reads "Update ready · waiting for
 a question to be answered". Both go only inside the update window, 02:00-05:00 Pacific Time by default (#4468):
 outside it `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A press (Restart to update,
 Install, Update now) is never held by the window.
 Being asked stands in for that switch, for that release: an asked install goes ahead with the
 switch off. However long ago the release was found, it waits until no session there has been busy
-for two minutes; nobody at the machine was warned, so a busy session always holds it.
+for two minutes before admission; nobody at the machine was warned, so a busy session
+holds that initial selection. Once a plain Install or automatic install is selected,
+turns or questions arriving during status/probe vetting, file checks or just before stopping
+the host do not send it back to a quiet-time wait (#6485), including a backstop-selected install.
+The original request stays in the app's kept intent and is recorded for handoff.
+A replacement session snapshot must still be read in full. Current owner policy,
+read-only/other-profile refusals, probe holds and package integrity/source checks remain gates.
+This does not change signed Update now's host departure checks or startup replay.
 
 An app from before #516 still installs by itself, and goes ahead six hours after it found the
 release whatever the sessions are doing. Its update state can't be told from a newer app's (it
@@ -54,6 +61,7 @@ longer, and the caveat stays until no such app is left.
 | Presses waiting | At most 8 wait for the machine's app at once; a new one is then refused (`"this machine has too many presses waiting for its app already; try again in a few minutes"`), never one already accepted dropped |
 | The same press | A request sent again is the same press, before and for ten minutes after the app took it, and the app remembers the last 32 it took across restarts: none is carried out twice |
 | The feed | A press within a minute of the app's last check is answered from that check (its release, or its failure) without asking the feed again |
+| Between checks (#6366) | After a successful check of the release list, the app asks the relay with `If-None-Match` at most every 50 seconds (`PollEvery`), never GitHub, including during rate-limit holds. A changed list (the releases' tags, ids, prerelease/draft flags and asset names/ids/URLs; download counts ignored) requests one full validated check; failed-check retries stay pending across unchanged or failed probes. A channel-feed rate limit consumes that pending retry; unchanged-list recovery waits for the hold to end, while a later different list can still request a validated check. A failed scheduled check is retried too, even if discovery already adopted its list; a source change clears the old source's pending work. Once a new list reaches the relay, an eligible running app normally sees it within about one to two minutes when the channel feed is not limiting requests. Publish-to-seen latency also includes relay freshness (60 seconds with its GitHub token, 300 without); the 30-minute check stays the backstop. Relay validation/grace and GitHub's shared freshness/backoff still apply, including to matching-list confirmations. A valid matching list moves the card's `checkedAt` to the relay copy's time, including body-read age; only a successful check of a copy newer than the refusal ends a hold, never probe-only display freshness |
 | Downloads | After a failed download, Checks, Settings and background downloads wait ten minutes, doubling after each further failure in a row up to four hours. An explicit Install (Try again now, including Update now) retries the known download once without asking the feed again or clearing the background hold or its failure count. That retry is bound to the release selected: if it changes before downloading, the press fails without downloading another release. A successful download ends the hold; another failure extends it as usual. Replaying a taken request starts nothing. The app retries in the background when the hold ends, without asking the feed again |
 
 ## Capability
@@ -205,6 +213,11 @@ gone, a build folder) come back as `last` with `outcome: "refused"`, since the h
 answered `accepted` by then. A press the app has not taken within ten minutes lapses at the
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
 `last` saying so, rather than carrying it out late.
+
+An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
+Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
+installation, with rechecks while sessions are busy. Update now keeps its expiry; after an app
+restart, the interrupted press is refused, never replayed or reported successful.
 
 ## Update now (#1159)
 

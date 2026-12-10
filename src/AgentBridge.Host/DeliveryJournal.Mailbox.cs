@@ -167,7 +167,26 @@ public sealed partial class DeliveryJournal
     }
 
     // The pending-marker sweep knows no session, so damaged history keeps every blob.
-    internal bool Routed(Guid id) { lock (gate) { return mailboxDamaged || Mailed(id.ToString("D"), "", true) || Find(id) is not null; } }
+    internal bool Routed(Guid id) { lock (gate) { return mailboxDamaged || Mailed(id.ToString("D"), "", true) ||
+        terminals.ContainsKey(id.ToString("D")) || latest.Values.Any(r => r.Header.Id == id.ToString("D")); } }
+
+    // #6428: the restore sweep reads the records once, not once per payload as Find would.
+    // A UUID two sessions share counts as routed here, where Find would throw.
+    internal HashSet<Guid> Routed(IEnumerable<Guid> ids, IEnumerable<DeliveryQueueItem>? payloads = null)
+    {
+        lock (gate)
+        {
+            var records = latest.Values.ToArray();
+            var known = records.Select(r => r.Header.Id).Concat(terminals.Keys).ToHashSet(StringComparer.Ordinal);
+            // Retain every unresolved record, including ones latest overwrote or an authentic terminal suppressed.
+            var bodies = (payloads ?? []).ToDictionary(i => i.Request.ToString("D"), i => DeliveryEnvelope.NormalizeBody(i.Body));
+            replayEvidence.RemoveWhere(r => (!replayed.Contains((r.Session, r.Header.Id)) || terminals.ContainsKey(r.Header.Id)) &&
+                bodies.TryGetValue(r.Header.Id, out var body) && Matches(r, body));
+            var unreconciled = replayEvidence.Count != 0;
+            if (unreconciled) { log("delivery payload collection held: typed history cannot be reconciled"); }
+            return ids.Where(id => unreconciled || mailboxDamaged || Mailed(id.ToString("D"), "", true) || known.Contains(id.ToString("D"))).ToHashSet();
+        }
+    }
 
     // True when an agent or system offer to this session must be refused for damaged history.
     internal bool MailboxDamagedFor(string session) { lock (gate) { return Damaged(session); } }

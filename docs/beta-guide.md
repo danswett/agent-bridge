@@ -213,7 +213,8 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 
    With a connected, credential-bearing MCP server, agents use `send_to_agent_session`
    with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
-   This is the same host-authorized, same-person send, not `reply_to_agent_session`.
+   This is the same host-authorized, same-person send and the only agent messaging tool;
+   the .NET server no longer offers `reply_to_agent_session`.
 
    **Copilot CLI / Agency setup:** with messaging on, confirm **Set up / Repair** (or **Set up MCP**
    on a healthy row) in Settings to register the packaged .NET server as `slipgates`.
@@ -230,7 +231,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    in Claude use `/mcp`. Confirm a connected server and an actual `list_agent_sessions` /
    `read_agent_session` result, not just a saved entry. Missing command/server: report the
    CLI/app version; never install fleet tools or bypass trust to compensate.
-   MCP reads are local-only. `reply_to_agent_session` uses refused person `session.reply`;
+   MCP reads are local-only. `reply_to_agent_session` is not offered (#6401);
    `launch_agent_session` supplies no grant and is refused; `end_agent_session` has only
    the narrow agent-started target route below. Registration cannot fix those missing routes.
 

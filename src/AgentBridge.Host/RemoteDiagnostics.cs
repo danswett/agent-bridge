@@ -37,13 +37,15 @@ public sealed class RemoteDiagnostics
     readonly Func<(DiagnosticsReadOnly? Code, DiagnosticsMissing? Missing)> readOnly;
     readonly TimeProvider time;
     readonly Action<string> log;
+    readonly DiagnosticsPathState? pathState;
     readonly SemaphoreSlim one = new(1, 1);
     readonly Dictionary<string, DateTimeOffset> asked = new(StringComparer.Ordinal);
     long givenUp;
     Sources? sources;
 
     public RemoteDiagnostics(Func<SecureChannel, bool> person, IDiagnosticsJournalReader? journal, string version, bool dev,
-        Func<DiscoveryHeld?> held, Func<(DiagnosticsReadOnly? Code, DiagnosticsMissing? Missing)> readOnly, TimeProvider? time = null, Action<string>? log = null)
+        Func<DiscoveryHeld?> held, Func<(DiagnosticsReadOnly? Code, DiagnosticsMissing? Missing)> readOnly, TimeProvider? time = null, Action<string>? log = null,
+        DiagnosticsPathState? pathState = null)
     {
         this.person = person;
         this.journal = journal;
@@ -53,6 +55,7 @@ public sealed class RemoteDiagnostics
         this.readOnly = readOnly;
         this.time = time ?? TimeProvider.System;
         this.log = log ?? (_ => { });
+        this.pathState = pathState;
     }
 
     // The host's status sources come up after the sessions service that serves this.
@@ -155,7 +158,7 @@ public sealed class RemoteDiagnostics
         var valid = DiagnosticsProtocol.IsVersion(version);
         var started = bound?.StartedAt ?? now;
         return new DiagnosticsHost(valid ? version : null, dev, started, Math.Max(0, (long)(now - started).TotalSeconds),
-            valid ? null : DiagnosticsMissing.Invalid);
+            valid ? null : DiagnosticsMissing.Invalid, pathState);
     }
 
     static DiagnosticsRelay Relay(Sources? bound)

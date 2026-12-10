@@ -702,7 +702,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - Caches (#468): `ci.yml` saves NuGet packages for `product` and `ha-integration`, keyed by job,
      runner and every `*.csproj`, `Directory.*` file, `nuget.config`, `global.json` and the
      tool manifest, and only on `main`'s push runs; a pull request restores main's, and the
-     nearest older NuGet key when its projects differ. `full.yml` (the FULL lane) only restores:
+     nearest older NuGet key when its projects differ. `workflow-lint.yml` also restores the
+     hosted `product` job's exact NuGet key into its job-local `NUGET_PACKAGES` before building
+     Quality (#6330). It never saves, uses no prefix fallback and always builds and lints,
+     including on a miss or eviction. `WorkflowLintCacheTests` uses a local fake package feed
+     and real NuGet restores: a cold job needs the package source, while a fresh warm job can
+     restore with that source removed. This proves package-fetch avoidance, not hosted timing;
+     no build output, shipping job or test selection changes. `full.yml` (the FULL lane) only restores:
      NuGet for `spikes`, Playwright's browsers (keyed by OS, architecture and all three consumer lockfiles) for `spikes-linux`,
      `pwa-ui` and `pwa-e2e`, and the archives-only apt cache, through the restore-only `playwright-system-packages` action. It runs from a `workflow_run` in the default branch's context, so it never writes a cache (CodeQL's cache-poisoning alerts, S2 piece 4), and no job in `ci.yml` calls the `-save` action any more
       (the jobs that wrote those keys moved into FULL). **The apt archives cache is written by one workflow, `prime-playwright-cache.yml`** (S2; it lands right after this one): automatically on a push to `main` that
@@ -1040,7 +1046,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      generation or retry a cached verdict. The next admitted recovery reads fresh facts and
      attempts one fresh POST for a still-current head whose status needs publication.
      This is not a cancellation fence: an already submitted request can still land on its
-     original SHA. Cross-job SHA serialization, manifests, complete joins and safe cutover
+     original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
+     manifest identity over complete membership and checkpoint/run/evaluator provenance;
+     it has no production caller and does not authorize publication or completion.
+     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
      remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
@@ -1183,10 +1192,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      supersession and writer completion when validating the rollout.
      SHA-only events retain head keys, not guessed PR numbers: the evaluator must still judge
      every PR sharing that head. The off switch retains uncancellable all-head admission.
-     Additive native parity: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
+     Native cron caller: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
-     warnings on uncertainty, and prints `proceed=true|false`. It posts nothing; the existing
-     PowerShell workflow caller and its offline tests remain until a separate cutover.
+     warnings on uncertainty, and prints `proceed=true|false`. The workflow builds main's
+     command before exposing its read-only token, logs warnings and exports only the verdict.
+     It posts nothing; the retained PowerShell helper and offline tests remain as parity fixtures.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
