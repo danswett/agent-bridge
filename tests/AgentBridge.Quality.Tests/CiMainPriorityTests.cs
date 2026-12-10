@@ -78,15 +78,14 @@ public class CiMainPriorityTests
     }
 
     [Fact]
-    public void PR_cancellation_does_not_cancel_main_or_the_serial_merge_rule_writer()
+    public void PR_cancellation_does_not_cancel_main_or_the_running_merge_rule_writer()
     {
         var ci = (YamlMappingNode)Workflow("ci.yml")["concurrency"];
         var cancel = ci["cancel-in-progress"].ToString()[3..^2];
         foreach (var eventName in new[] { "push", "pull_request", "workflow_dispatch" })
             Assert.Equal(eventName == "pull_request", MergeRuleTests.IfExpression.Evaluate(cancel,
                 new Dictionary<string, string?> { ["github.event_name"] = eventName }));
-        var merge = Workflow("merge-rule.yml");
-        Assert.Equal("false", ((YamlMappingNode)merge["concurrency"])["cancel-in-progress"].ToString());
+        Assert.StartsWith("always() &&", Job("merge-rule.yml", "evaluate")["if"].ToString(), StringComparison.Ordinal);
         var writer = (YamlMappingNode)Job("merge-rule.yml", "evaluate")["concurrency"];
         Assert.Equal("false", writer["cancel-in-progress"].ToString());
         Assert.Equal("max", writer["queue"].ToString());

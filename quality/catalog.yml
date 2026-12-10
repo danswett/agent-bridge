@@ -45,6 +45,9 @@
 #   tier_jobs     required with tier: post-merge: the exact ci.yml job display names it makes
 #                 post-merge ("pwa-ui (webkit 1/3)"), each a job its where names. Any post-merge
 #                 suite naming a job makes it post-merge; a renamed job blocks again
+#   schedule_after_merge
+#                 exact ci.yml job names to schedule only after merge, without exempting their
+#                 main-green results. Each must belong to this suite's where; default empty.
 #   lane          fast (the default) | full (S2, #4104, quality/README.md §4.7). A fast suite's where names
 #                 ci.yml jobs, the merge gate; a full suite's where names full.yml jobs, the FULL lane that
 #                 never gates a merge. check reports an unknown lane (it counts as fast), a full suite whose
@@ -820,7 +823,8 @@ suites:
     where: ci.yml app-pack, app, app-installer; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
-    tier_jobs: [app-pack (win-arm64), app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
+    tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
+    schedule_after_merge: [app-pack (win-arm64)]
     status: exists
 
   - id: app-package-host

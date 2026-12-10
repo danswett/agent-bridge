@@ -454,6 +454,15 @@ public class CiPlanTests
     }
 
     [Fact]
+    public void Main_only_scheduling_does_not_make_main_green_jobs_exempt()
+    {
+        var catalog = Catalog.Parse(Fixture.CatalogYaml.Replace("where: ci.yml ha-integration",
+            "where: ci.yml ha-integration, app\n    schedule_after_merge: [ha-integration, app (win-arm64)]", StringComparison.Ordinal));
+        Assert.Empty(catalog.PostMergeJobs());
+        Assert.Empty(CiPlan.Check(catalog, TierWired));
+    }
+
+    [Fact]
     public void The_quality_gate_allows_unselected_packages_but_keeps_other_whole_ring_jobs_required()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);

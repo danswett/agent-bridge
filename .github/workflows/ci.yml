@@ -375,16 +375,17 @@ jobs:
     permissions: {}
     outputs:
       shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+      ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
     steps:
       - name: Runner pool credentials available
         id: pool-credentials
-        if: vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && vars.AB_CI_PR_SHARDS == 'true' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+        if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
         shell: pwsh
         env:
           HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
         run: |
           "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
-          if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; using hosted Windows runners' }
+          if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; inventory-admitted shards stay hosted' }
       - name: Mint runner pool read token
         id: pool-token
         if: steps.pool-credentials.outputs.available == 'true'
@@ -407,6 +408,7 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           $shards = @()
+          $ubuntu = @()
           $counts = @{}
           $reason = 'runner inventory unavailable'
           try {
@@ -421,12 +423,20 @@ jobs:
               }).Count
             }
             if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { $reason = 'overlapping runner pools'; throw 'overlapping runner pools' }
+            $counts['ab-ci-linux'] = @($pages.runners | Where-Object {
+              $labels = @($_.labels.name)
+              $_.status -eq 'online' -and $_.busy -eq $false -and
+                @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
+            }).Count
+            $ubuntu = @(1..4 | Select-Object -First $counts['ab-ci-linux'])
             $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
             $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
             $shards = @($eligible | Select-Object -First $counts[$pool])
             $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
-          } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
+          } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
+          "linux=$($counts['ab-ci-linux'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
           "main=$($counts['ab-ci-main'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
           "pr=$($counts['ab-ci-pr'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
           "reason=$reason" >> $env:GITHUB_OUTPUT
@@ -444,6 +454,8 @@ jobs:
           INVENTORY: ${{ steps.runner-pool.outcome }}
           MAIN_COUNT: ${{ steps.runner-pool.outputs.main }}
           PR_COUNT: ${{ steps.runner-pool.outputs.pr }}
+          LINUX_COUNT: ${{ steps.runner-pool.outputs.linux }}
+          UBUNTU_SHARDS: ${{ steps.runner-pool.outputs.ubuntu-product }}
           REASON: ${{ steps.runner-pool.outputs.reason }}
         run: |
           $main = $pr = 'unknown'
@@ -455,6 +467,14 @@ jobs:
             elseif ($env:INVENTORY -ne 'success') { 'runner inventory unavailable' }
             else { $main = $env:MAIN_COUNT; $pr = $env:PR_COUNT; $env:REASON }
           "Runner pool: ab-ci-main=$main; ab-ci-pr=$pr; hosted fallback reason: $reason" >> $env:GITHUB_STEP_SUMMARY
+          $linux = 'unknown'
+          $linuxReason = if ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
+            elseif ($env:CREDENTIALS -eq 'skipped') { 'event not eligible for Linux pool' }
+            elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
+            elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
+            elseif ($env:INVENTORY -ne 'success' -or $env:LINUX_COUNT -eq 'unknown' -or !$env:LINUX_COUNT) { 'runner inventory unavailable' }
+            else { $linux = $env:LINUX_COUNT; if ($linux -eq '0') { 'no eligible runners' } elseif (@($env:UBUNTU_SHARDS | ConvertFrom-Json).Count -lt 4) { 'insufficient eligible runners' } else { 'none' } }
+          "Linux pool: ab-ci-linux=$linux; hosted fallback reason: $linuxReason" >> $env:GITHUB_STEP_SUMMARY
 
   product:
     name: product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})
@@ -478,7 +498,7 @@ jobs:
           - { os: windows-11-arm, shard: 4 }
     # Main and PR pool labels stay disjoint even without inventory admission, so PR work cannot take main's control runners.
     # Same-repo PR shards 3-4 require AB_CI_PR_SHARDS; AB_CI_RUNNER_POOLS additionally admits only idle shards, the rest hosted.
-    runs-on: ${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))) && fromJSON(github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && (vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)))) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(matrix.os == 'ubuntu-latest' && '["self-hosted","linux","x64","ab-ci-linux"]' || github.event_name == 'push' && '["self-hosted","windows","x64","ab-ci","ab-ci-main"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 4's job cap from cancelling its longer test step.

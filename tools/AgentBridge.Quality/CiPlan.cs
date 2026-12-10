@@ -145,9 +145,9 @@ static partial class CiPlan
             if (id != "publish" && Child(job, "concurrency") is YamlMappingNode jobConcurrency && Child(jobConcurrency, "queue") is not null)
                 Add($"ci.yml job {id}'s concurrency sets queue, but only publish's may");
 
-        // Post-merge legs, by the job that runs them: a pull request mustn't run one, and main
-        // must not be left a blocking one. A job of only post-merge legs skips pull requests whole.
-        var postMerge = catalog.PostMergeJobs();
+        // Scheduling-only names can stay main-only without granting a main-green exemption.
+        // A job of only post-merge legs skips pull requests whole.
+        var postMerge = catalog.ScheduledPostMergeJobs();
         var pullRequestOff = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var group in postMerge.GroupBy(leg => leg.Split(" (")[0], StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
         {

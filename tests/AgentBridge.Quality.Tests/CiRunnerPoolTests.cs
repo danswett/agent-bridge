@@ -20,7 +20,50 @@ public class CiRunnerPoolTests
     static string Text(YamlMappingNode node, string key) => node.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : "";
     static YamlMappingNode Step(string id) => Steps().Single(s => Text(s, "id") == id);
     static object Runner(string pool, string status = "online", bool busy = false, bool rotated = false)
-        => new { status, busy, labels = new[] { "self-hosted", "Windows", "X64", rotated ? "removed" : "ab-ci", pool }.Select(name => new { name }) };
+        => new { status, busy, labels = (pool == "ab-ci-linux"
+            ? new[] { "self-hosted", "Linux", "X64", rotated ? "removed" : pool }
+            : new[] { "self-hosted", "Windows", "X64", rotated ? "removed" : "ab-ci", pool }).Select(name => new { name }) };
+
+    [Theory]
+    [InlineData(0, "[]")]
+    [InlineData(2, "[1,2]")]
+    [InlineData(6, "[1,2,3,4]")]
+    public void Linux_inventory_admits_only_idle_matching_runners_and_caps_at_four_shards(int count, string expected)
+    {
+        var runners = new[] { Runner("ab-ci-linux", busy: true), Runner("ab-ci-linux", status: "offline"),
+            Runner("ab-ci-linux", rotated: true), Runner("ab-ci-main") }
+            .Concat(Enumerable.Range(0, count).Select(_ => Runner("ab-ci-linux"))).ToArray();
+        var pages = runners.Chunk(3).Select(page => new { total_count = runners.Length, runners = page });
+        var result = RunPool("push", JsonSerializer.Serialize(pages));
+        Assert.Equal(expected, result.UbuntuProduct);
+        Assert.Contains($"ab-ci-linux={count};", result.LinuxSummary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("not json", false)]
+    [InlineData("[{}]", false)]
+    [InlineData("[]", true)]
+    [InlineData("[{\"total_count\":2,\"runners\":[]}]", false)]
+    public void Linux_inventory_is_hosted_on_failed_incomplete_or_unreadable_pages(string pages, bool fail)
+        => Assert.Equal("[]", RunPool("push", pages, fail).UbuntuProduct);
+
+    [Theory]
+    [InlineData("push", "true", false, false, true)]
+    [InlineData("pull_request", "true", false, false, true)]
+    [InlineData("pull_request", "true", true, false, false)]
+    [InlineData("pull_request", "true", false, true, false)]
+    [InlineData("push", "false", false, false, false)]
+    [InlineData("workflow_dispatch", "true", false, false, false)]
+    public void Linux_inventory_admission_preserves_master_fork_and_draft_guards_without_windows_switches(
+        string eventName, string master, bool fork, bool draft, bool expected)
+        => Assert.Equal(expected, MergeRuleTests.IfExpression.Evaluate(Text(Step("pool-credentials"), "if")
+            .Replace("github.event.pull_request.draft", draft ? "true" : "false", StringComparison.Ordinal),
+            new Dictionary<string, string?> {
+                ["github.event_name"] = eventName, ["vars.AB_CI_SELF_HOSTED"] = master,
+                ["github.repository"] = "owner/repo",
+                ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
+                ["vars.AB_CI_RUNNER_POOLS"] = "false", ["vars.AB_CI_PR_SHARDS"] = "false",
+            }));
 
     [Fact]
     public void Missing_credentials_and_failed_or_skipped_pool_steps_keep_every_shard_hosted()
@@ -28,7 +71,8 @@ public class CiRunnerPoolTests
         var outputs = (YamlMappingNode)Pool()["outputs"];
         Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}", Text(outputs, "shards"));
         var credentials = Step("pool-credentials");
-        Assert.StartsWith("vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && ", Text(credentials, "if"), StringComparison.Ordinal);
+        Assert.StartsWith("vars.AB_CI_SELF_HOSTED == 'true' && ", Text(credentials, "if"), StringComparison.Ordinal);
+        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}", Text(outputs, "ubuntu-product"));
         Assert.Equal("${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}", Text((YamlMappingNode)credentials["env"], "HAS_POOL_KEY"));
         Assert.Equal("steps.pool-credentials.outputs.available == 'true'", Text(Step("pool-token"), "if"));
         Assert.Equal("read", Text((YamlMappingNode)Step("pool-token")["with"], "permission-administration"));
@@ -47,7 +91,7 @@ public class CiRunnerPoolTests
     public void The_pool_token_never_shares_a_job_with_repository_code()
     {
         Assert.Empty((YamlMappingNode)Pool()["permissions"]);
-        Assert.Equal(["shards"], ((YamlMappingNode)Pool()["outputs"]).Children.Keys.Select(k => k.ToString()));
+        Assert.Equal(["shards", "ubuntu-product"], ((YamlMappingNode)Pool()["outputs"]).Children.Keys.Select(k => k.ToString()));
         Assert.All(Steps(), s => Assert.Matches(@"^(actions/create-github-app-token@[0-9a-f]{40})?$", Text(s, "uses")));
         Assert.All(Steps(), s => Assert.DoesNotMatch(@"\./|tools[/\\]|\.ps1|dotnet", Text(s, "run")));
         foreach (var job in Jobs().Children.Where(p => p.Key.ToString() != "runner-pool"))
@@ -160,7 +204,7 @@ public class CiRunnerPoolTests
         => Assert.Equal("Runner pool: ab-ci-main=unknown; ab-ci-pr=unknown; hosted fallback reason: runner inventory unavailable",
             RunPool("push", pages, fail).Summary);
 
-    static (string Shards, string Summary) RunPool(string eventName, string pages, bool fail = false,
+    static (string Shards, string Summary, string UbuntuProduct, string LinuxSummary) RunPool(string eventName, string pages, bool fail = false,
         IReadOnlyDictionary<string, string>? scenario = null)
     {
         var folder = Fixture.ScratchFolder();
@@ -188,6 +232,7 @@ public class CiRunnerPoolTests
                 & ([scriptblock]::Create($env:POOL_SCRIPT))
                 $values = ConvertFrom-StringData (Get-Content $env:GITHUB_OUTPUT -Raw)
                 $env:MAIN_COUNT = $values.main; $env:PR_COUNT = $values.pr; $env:REASON = $values.reason
+                $env:LINUX_COUNT = $values.linux; $env:UBUNTU_SHARDS = $values.'ubuntu-product'
                 & ([scriptblock]::Create($env:SUMMARY_SCRIPT))
                 """ })
                 start.ArgumentList.Add(arg);
@@ -198,7 +243,9 @@ public class CiRunnerPoolTests
             Assert.True(process.ExitCode == 0, output.Result + error.Result);
             var values = File.ReadAllLines(Path.Combine(folder, "output"))
                 .Select(line => line.Split('=', 2)).ToDictionary(pair => pair[0], pair => pair[1]);
-            return (values["shards"], File.ReadAllText(Path.Combine(folder, "summary")).Trim());
+            var summary = File.ReadAllLines(Path.Combine(folder, "summary"));
+            Assert.Equal(2, summary.Length);
+            return (values["shards"], summary[0], values["ubuntu-product"], summary[1]);
         }
         finally { Fixture.Delete(folder); }
     }

@@ -896,7 +896,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light`, `app-pack (win-x64)` and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     `product`, `ha-integration`, `light`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
      until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
@@ -959,7 +959,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      rights: it skips this check and nothing else, the independent review included. CI finishing
      on main starts a run, so verdicts follow main to red and back.
    - Tiers (#3208): a catalog suite with `tier: post-merge` names exact ci.yml job display names
-     in `tier_jobs` (Arm64 packaging and product's `windows-11-arm` leg, both installers; pwa-ui's WebKit shards and pwa-e2e were post-merge
+     in `tier_jobs` (Arm64 app self-tests and product's `windows-11-arm` leg, both installers; pwa-ui's WebKit shards and pwa-e2e were post-merge
       jobs here until S2 moved them to the FULL lane, which gates no merge). The merge rule reads `catalog.yml` beside its rules and counts
      only blocking jobs: on main a post-merge job never holds, alerts or keeps evidence unusable,
      and the log marks it `[post-merge]`; on a pull request's CI run a post-merge job that
@@ -970,7 +970,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      (their matrix include adds them only when the event isn't `pull_request`), skips a job whose
      every leg is post-merge (`github.event_name != 'pull_request' &&` before its gate shape) and
      its gates don't count those jobs as selected (the shared check step's `PR_OFF`). The catalog
-     check holds all three to the catalog's `tier_jobs`. Required checks still run on every pull
+     check holds all three to the catalog's `tier_jobs` plus `schedule_after_merge`.
+     The latter changes scheduling only: `app-pack (win-arm64)` stays main-only without a
+     main-green exemption. Either producer's failed or missing evidence holds main; neither
+     producer is added to the existing Arm64 waiver. Required checks still run on every pull
      request, so the ruleset needs no change; main's publish-gate still requires both test and packaging gates.
    - The standing rule (owner decision 2026-11-08, replacing the 2026-11-05 label of #955):
      Copilot and Codex reviews are optional extras, and the receipts are the gate. A PR needs a
@@ -1460,7 +1463,11 @@ shards queued behind them (#5034). Pool labels are now required even without inv
 With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
-Linux, Windows on Arm and the entire `app` job stay hosted.
+Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
+same isolated inventory, up to four shards, independently of the Windows pool switches.
+The master switch and same-repository/non-draft PR guard still apply; overflow, missing
+credentials and unreadable inventory stay on `ubuntu-latest`. No new switch or provisioning
+is introduced. Windows on Arm and the entire `app` job stay hosted.
 
 **Main control-plane priority** ([issue 6146](https://github.com/danswett/agent-bridge/issues/6146)):
 main push `plan` and Merge rule's `backstop` require
@@ -1472,7 +1479,7 @@ Main-only checkout, workspace cleaning and the protected environment do not remo
 The evaluator needs enforced trusted-workflow runner access or fresh-machine isolation before moving;
 this reservation does not solve hosted-capacity starvation of the evaluator.
 PR product work cannot take the main label, even with inventory admission off. This reserves capacity,
-not scheduler preemption: main product jobs can share it, and Linux/Arm workloads still use hosted capacity.
+not scheduler preemption: main product jobs can share it, and Arm workloads still use hosted capacity.
 Existing same-PR cancellation and latest-pending main coalescing remain unchanged. Merge rule admission
 coalesces duplicate head events, but never cancels an active writer or drops its queued recovery sweep.
 The master switch restores hosted routing for every job; missing main labels with the switch on queue,
@@ -2161,8 +2168,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
   never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.
   **Should win-arm64 gate publishing? Yes** (B3b, #3210): a release ships and signs both architectures
-  whole, and the Arm64 package is uploaded only after its own self-test passes, so publishing without
-  it would ship nothing, or an untested build, to Arm64 copies. But one self-test flake (#2026) should not
+  whole. Producers now upload pristine inputs before self-tests so installers can overlap them;
+  that upload is not evidence the tests passed. Publishing still requires the existing gates,
+  both architectures' artifacts and the Arm64 SBOM. But one self-test flake (#2026) should not
   hold a release: the smallest safe change, proposed to Quality in the B3b PR, retries only that step,
   once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged; two failures still block.
   A crash can leave high contrast on, so the retry would skip the contrast transition: on CI,

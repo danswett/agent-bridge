@@ -4607,11 +4607,13 @@ public partial class MergeRuleTests
     [InlineData("failure", "failure")]
     [InlineData("running", "failure")]
     [InlineData("absent", "failure")]
-    public void Main_holds_a_failed_or_missing_x64_producer_even_when_both_self_tests_pass(string producer, string state)
+    public void Main_holds_a_failed_or_missing_producer_of_either_architecture_even_when_both_self_tests_pass(string producer, string state)
     {
-        var jobs = With(ProductRun(), "app-pack (win-arm64)", "failure");
-        var (posted, _) = JudgeRealMain(new() { [6] = With(jobs, "app-pack (win-x64)", producer) });
-        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        foreach (var runtime in new[] { "win-x64", "win-arm64" })
+        {
+            var (posted, _) = JudgeRealMain(new() { [6] = With(ProductRun(), $"app-pack ({runtime})", producer) });
+            Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        }
     }
 
     [Theory]
