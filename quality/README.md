@@ -2089,7 +2089,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Acquisition reads all retained main/push history, including old reruns, with a fixed `--now` creation cutoff excluding new arrivals.
   Fixed bisection boundaries before UTC midnight reuse ETags across clocks; ranges at GitHub's 1,000-result cap split, never truncate.
   Pages have at most 30 seconds within a 10-minute acquisition budget; incomplete history, low quota or failures produce no report/cache update or stale replay.
-  Only required run fields and acquired leaf pages are cached. Atomic delete-sharing replacement prunes stale keys; failed writes preserve the previous snapshot.
+  Only the six required run fields are retained in memory and cached for acquired leaf pages. Atomic delete-sharing replacement prunes stale keys; failed writes preserve the previous snapshot.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the

@@ -170,7 +170,7 @@ static class RedMinutesCommand
     sealed class AcquisitionBudgetException : InvalidOperationException { }
     internal static StreamReader OpenCache(string path) => new(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
 
-    static string ReadRuns(string repository, string cacheFile, DateTimeOffset now, Func<string, string?, string>? read, TimeProvider clock,
+    internal static string ReadRuns(string repository, string cacheFile, DateTimeOffset now, Func<string, string?, string>? read, TimeProvider clock,
         Action<string, string>? writeCache, out Action saveCache)
     {
         using var reader = File.Exists(cacheFile) ? OpenCache(cacheFile) : null;
@@ -232,15 +232,15 @@ static class RedMinutesCommand
                 // Fixed, disjoint creation ranges exclude arriving runs without losing old reruns.
                 if (total >= 1000 && page == 1) { Split(range); break; }
                 expectedTotal ??= total;
-                var got = items.EnumerateArray().Select(r => r.Clone()).ToArray();
+                var got = items.EnumerateArray().Select(r => JsonSerializer.SerializeToElement(
+                    r.EnumerateObject().Where(p => p.Name is "conclusion" or "updated_at" or "head_sha" or "html_url" or "head_branch" or "event")
+                        .ToDictionary(p => p.Name, p => p.Value))).ToArray();
                 if (got.Any(r => !r.TryGetProperty("head_branch", out _) || Text(r, "event") is null))
                     throw new FormatException("Run source fields are missing.");
                 fresh[path] = new(saved!.etag, JsonSerializer.Serialize(new
                 {
                     total_count = total,
-                    workflow_runs = got.Select(r =>
-                    r.EnumerateObject().Where(p => p.Name is "conclusion" or "updated_at" or "head_sha" or "html_url" or "head_branch" or "event")
-                        .ToDictionary(p => p.Name, p => p.Value))
+                    workflow_runs = got
                 }));
                 runs.AddRange(got);
                 collected += got.Length;

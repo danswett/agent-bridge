@@ -55,6 +55,19 @@ public class RedMinutesCommandTests : IDisposable
         JsonSerializer.Serialize(new { total_count = total ?? runs.Length, workflow_runs = runs });
 
     [Fact]
+    public void Acquired_snapshots_discard_nested_payloads_and_keep_all_six_run_fields()
+    {
+        var run = new { conclusion = "failure", updated_at = Now, head_sha = "first", html_url = "https://example.test/first",
+            head_branch = "main", @event = "push", repository = new { owner = new { login = "unused" } } };
+        using var snapshot = JsonDocument.Parse(RedMinutesCommand.ReadRuns("owner/repo", cache, DateTimeOffset.Parse(Now),
+            (_, _) => Page([run]), TimeProvider.System, null, out _));
+        var fields = snapshot.RootElement[0].EnumerateObject().ToDictionary(p => p.Name, p => p.Value);
+        Assert.Equal(new[] { "conclusion", "event", "head_branch", "head_sha", "html_url", "updated_at" }, fields.Keys.Order());
+        foreach (var field in JsonSerializer.SerializeToElement(run).EnumerateObject().Where(p => p.Name != "repository"))
+            Assert.Equal(field.Value.GetString(), fields[field.Name].GetString());
+    }
+
+    [Fact]
     public void Repository_pages_are_cached_conditionally_despite_a_pre_window_success()
     {
         File.WriteAllText(cache, "{\"legacy\":{\"etag\":null,\"body\":\"{}\"}}");
