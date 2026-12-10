@@ -16,11 +16,15 @@ public sealed class LaunchStartupTests : IDisposable
     public async Task Starter_capture_is_durable_before_release_without_discovery_or_registration()
     {
         var store = Store();
-        var starter = new Starter(() => Assert.Equal(identity, Store().Read(request)?.Identity));
-        await store.StartAsync(request, starter, new("fake", [], folder), _ => Assert.Fail("discovery never registered"));
+        var pending = new TaskCompletionSource<Started>();
+        var starter = new Starter(() => Assert.Equal(identity, Store().Read(request)?.Identity), completion: pending.Task);
+        var starting = store.StartAsync(request, starter, new("fake", [], folder), _ => Assert.Fail("discovery never registered"));
+        Assert.False(starting.IsCompleted);
         Assert.Equal(identity, Store().Read(request)?.Identity);
         Assert.Throws<InvalidOperationException>(() => store.Begin(request));
         Assert.Equal(StartupProof.Aborted, await store.CheckAsync(request, true, Quiet));
+        pending.SetException(new IOException("bootstrap aborted before registration"));
+        await Assert.ThrowsAsync<IOException>(() => starting);
     }
 
     [Fact]
@@ -142,7 +146,7 @@ public sealed class LaunchStartupTests : IDisposable
         Assert.Equal("{\"Version\":999,\"Rows\":{}}", File.ReadAllText(PathName));
     }
 
-    sealed class Starter(Action released, bool capture = true) : IAgentStarter
+    sealed class Starter(Action released, bool capture = true, Task<Started>? completion = null) : IAgentStarter
     {
         public string? Unavailable() => null;
         public string? CommandLine(StartSpec spec, out string? problem) { problem = null; return "fake"; }
@@ -151,7 +155,7 @@ public sealed class LaunchStartupTests : IDisposable
         public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
         {
             if (capture) { ConsoleStartup.ResumeOwned(spec.CaptureStartup!, () => identity, released); }
-            return Task.FromResult(identity);
+            return completion ?? Task.FromResult(identity);
         }
     }
 
