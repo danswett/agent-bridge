@@ -154,7 +154,14 @@ public sealed partial class ReplyService
                     // An empty box: the words went, and the transcript says whether the agent took them.
                     if (screen.Box is not null) { owned = null; released = true; return Observed(recorded()); }
                     if (screen.State is not { Main: true, Complete: true, Shell: false,
-                        Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box) { return Refuse("unreadable"); }
+                        Vim: not CopilotVimMode.Normal, Content.Length: > 0 } box)
+                    {
+                        // #6307: a whole box over a row the reader does not know (a picker, a notice) still draws ours. Dropping
+                        // them here parked the lane for good once the row went: keep them, type nothing, and let the next look
+                        // that reads the box again check everything before taking them out.
+                        return Refuse("unreadable", keep: owned is not null
+                            && screen.State is { Main: false, Complete: true, Content.Length: > 0 } drawn && Left(drawn.Content, owned) >= 0);
+                    }
                     if (!Current(false)) { return Refuse("authority"); }
                     if (owned is null) { return Refuse("not-owned"); }
                     // A box still drawing shows only the start of the words: they stay owned for the next look (#6110). The

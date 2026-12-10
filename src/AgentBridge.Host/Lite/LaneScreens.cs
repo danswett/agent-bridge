@@ -103,8 +103,12 @@ internal sealed class LaneScreens
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
         if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
         var readings = Map(found, rows);
-        return (readings.Idle, readings.Empty, found.Agent == AgentKind.Copilot ? SubmitGuard.ReadCopilot(rows).Footer : "unknown");
+        return (readings.Idle, readings.Empty, found.Agent == AgentKind.Copilot ? CopilotFooter(rows) : "unknown");
     }
+
+    // #6307: an idle box with an unknown footer names which row kept it from reading as Copilot's own.
+    internal static string CopilotFooter(IReadOnlyList<string> rows) => SubmitGuard.ReadCopilot(rows) is var screen
+        && screen.State is { Main: false } state ? $"unknown anchor={CopilotInputBoxReader.Unanchored(rows, state)}" : screen.Footer;
 
     // Unsafe/unreadable is unknown, never evidence of a person's draft.
     internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)
