@@ -3596,15 +3596,19 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(0, false)]
-    [InlineData(0, true)]
-    [InlineData(1, false)]
-    [InlineData(1, true)]
-    [InlineData(2, false)]
-    [InlineData(2, true)]
-    [InlineData(3, false)]
-    public async Task Accepted_installs_retain_TPM_intent_at_each_async_boundary_without_replaying_departure(int boundary, bool permanent)
+    [InlineData(0, null)]
+    [InlineData(0, "the host refused this account")]
+    [InlineData(0, "TPM not ready (0x80090031)")]
+    [InlineData(0, "TPM not ready (0x80090030) extra")]
+    [InlineData(0, "tpm not ready (0x80090030)")]
+    [InlineData(1, null)]
+    [InlineData(1, "the host refused this account")]
+    [InlineData(2, null)]
+    [InlineData(2, "the host refused this account")]
+    [InlineData(3, null)]
+    public async Task Accepted_installs_retain_TPM_intent_at_each_async_boundary_without_replaying_departure(int boundary, string? permanentRefusal)
     {
+        var permanent = permanentRefusal is not null;
         string? refusal = null;
         Func<CancellationToken, Task<IClientChannel>>? blocked = null;
         var channel = new TpmChannel();
@@ -3630,7 +3634,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         {
             if (boundary != 0) { await entered.Task.WaitAsync(FakeHost.Patience); }
             else { await press; }
-            refusal = permanent && boundary != 0 ? "the host refused this account" : DeviceKeyNotReadyException.StatusDetail;
+            refusal = permanent && boundary != 0 ? permanentRefusal : DeviceKeyNotReadyException.StatusDetail;
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the fake trusted link refused");
         }
@@ -3638,7 +3642,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await press;
         if (boundary == 0 && permanent)
         {
-            refusal = "the host refused this account";
+            refusal = permanentRefusal;
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.StateDetail == refusal, "permanent denial before another tick");
             blocked = ct => { entered.TrySetResult(); return new TaskCompletionSource<IClientChannel>().Task.WaitAsync(ct); };
