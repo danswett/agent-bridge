@@ -1,0 +1,180 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+public sealed partial class DeliveryLaneSchedulerTests
+{
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(true, "")]
+    [InlineData(true, "pin")]
+    [InlineData(true, "account")]
+    [InlineData(true, "process")]
+    [InlineData(false, "working")]
+    [InlineData(false, "idle")]
+    [InlineData(false, "disconnect")]
+    [InlineData(true, "draft")]
+    [InlineData(true, "off")]
+    [InlineData(true, "off-at-restart")]
+    public async Task An_owner_reply_to_an_unreadable_working_box_is_durable_and_types_once_only_when_safe(bool restart, string revoke)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture();
+        const string id = "77777777-7777-4777-8777-777777777777";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        if (revoke == "idle") { Fixture.Append(events, Copilot.TurnEnd(3)); }
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        using var replay = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "screens", "copilot-unanchored-owner.json")));
+        var rows = replay.RootElement.GetProperty("rows").EnumerateArray().Select(r => r.GetString()!).ToArray();
+        Assert.Equal("unknown anchor=notFooter", LaneScreens.CopilotFooter(rows));
+        var console = new BatchConsole(events, "", "") { Footer = rows[^1] };
+        if (revoke == "working") { console.Footer = " Working \u00B7 esc interrupt"; }
+        var account = "account"; var authorized = true;
+        var connected = true;
+        var proof = new OwnerReplyAuthority("person-device", Local: true);
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "owner queued words", IntentSource = () => ReplyIntent.Steer };
+        var folder = Path.Combine(fixture.Root, "profile");
+        var settings = new AgentMessagingSettings { LaneDelivery = true };
+        OwnerReplyQueue? owner = null;
+        LaneComposition Open()
+        {
+            var gate = new DeliveryGate();
+            var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+                new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
+                    ConfirmTimeout = TimeSpan.Zero, UnreadableBoxPatience = TimeSpan.Zero });
+            var lane = new LaneComposition(() => settings, () => true, gate, replier,
+                LaneScreens.Create(source, console, fixture.Time), folder, _ => { }, fixture.Time,
+                recovery: _ => (() => false, () => true));
+            owner = new(lane, source, replier, console, () => account, _ => authorized, () => null, _ => null);
+            return lane;
+        }
+        using var first = Open();
+        var accepted = await owner!.OfferAsync(request, proof, () => connected);
+        Assert.Equal("queued", accepted?.Outcome.ToString().ToLowerInvariant());
+        var wire = JsonSerializer.Serialize(accepted, ProtocolJson.Options);
+        Assert.Equal(accepted, JsonSerializer.Deserialize<ReplyResult>(wire, ProtocolJson.Options));
+        Assert.DoesNotContain("person-device", wire);
+        if (revoke == "working") { console.Footer = rows[^1]; }
+        var lane = first;
+        try
+        {
+            if (restart)
+            {
+                if (revoke == "off-at-restart") { settings = settings with { LaneDelivery = false }; }
+                first.Dispose(); lane = Open();
+            }
+            if (revoke == "off-at-restart")
+            {
+                Assert.Equal(AnswerOutcome.Unconfirmed, (await owner!.OfferAsync(request, proof, () => true))?.Outcome);
+                Assert.Equal(0, console.Submits);
+                settings = settings with { LaneDelivery = true };
+            }
+            var scheduler = lane.Resolve().Scheduler!;
+            await lane.Screens.RefreshAsync(id);
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+            Assert.Empty(console.Text); Assert.Equal(0, console.Submits);
+            if (revoke == "disconnect") { connected = false; }
+            if (revoke == "pin") { authorized = false; }
+            if (revoke == "account") { account = "another-account"; }
+            if (revoke == "process") { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddSeconds(1)); await source.RefreshAsync(); }
+            Fixture.Append(events, Copilot.TurnEnd(3)); await source.RefreshAsync();
+            console.Footer = null;
+            if (revoke == "draft") { console.Text = "new person's draft"; }
+            if (revoke == "off") { settings = settings with { LaneDelivery = false }; }
+            await lane.Screens.RefreshAsync(id);
+            await scheduler.DeliverNextAsync(id);
+            if (revoke is "draft" or "off")
+            {
+                Assert.Equal(0, console.Submits);
+                if (revoke == "draft") { Assert.Equal("new person's draft", console.Text); console.Text = ""; }
+                settings = settings with { LaneDelivery = true };
+                await lane.Screens.RefreshAsync(id);
+            }
+            await scheduler.DeliverNextAsync(id);
+            var revoked = revoke is "pin" or "account" or "process";
+            Assert.Equal(revoked ? 0 : 1, console.Submits);
+            if (!revoked)
+            {
+                Assert.Contains(request.Text!, console.Text);
+                var changed = await owner!.OfferAsync(request with { Text = "changed reply" }, proof, () => true);
+                Assert.Equal(AnswerOutcome.Refused, changed?.Outcome);
+                var again = await owner!.OfferAsync(request, proof, () => true);
+                Assert.Equal(AnswerOutcome.Delivered, again?.Outcome);
+                Assert.Equal(1, console.Submits);
+            }
+        }
+        finally { if (restart) { lane.Dispose(); } }
+    }
+
+    [Theory]
+    [InlineData("draft")]
+    [InlineData("long")]
+    [InlineData("authority")]
+    [InlineData("wrong-session")]
+    [InlineData("off")]
+    [InlineData("kill")]
+    [InlineData("stopped")]
+    public async Task Owner_queueing_does_not_accept_a_draft_invalid_text_or_unproven_authority(string failure)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { Text = failure == "draft" ? "person's draft" : "" };
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false });
+        using var lane = new LaneComposition(() => new() { LaneDelivery = failure != "off" }, () => failure != "kill", gate, replier,
+            LaneScreens.Create(source, console, fixture.Time), fixture.Root, _ => { }, fixture.Time);
+        if (failure == "stopped") { lane.ObservePump(() => false); }
+        var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => failure != "authority", () => null, _ => null);
+        var request = new ReplyRequest
+        {
+            Id = failure == "wrong-session" ? Guid.NewGuid().ToString() : id, Request = Guid.NewGuid().ToString(),
+            Text = failure == "long" ? new string('x', Limits.ReplyText + 1) : "reply",
+            IntentSource = () => ReplyIntent.Steer,
+        };
+        var reply = await owner.OfferAsync(request, new("person", Local: true), () => failure != "authority");
+        if (failure is "off" or "kill" or "stopped")
+        {
+            Assert.Null(reply);
+            Assert.Equal(AnswerOutcome.Delivered, (await replier.ReplyAsync(request)).Outcome);
+            Assert.Equal(1, console.Submits);
+            return;
+        }
+        Assert.NotEqual("queued", reply?.Outcome.ToString().ToLowerInvariant());
+        Assert.Equal(0, console.Submits);
+        Assert.False(lane.HasPending(id));
+        if (failure == "draft") { Assert.Equal("person's draft", console.Text); }
+    }
+
+    [Theory]
+    [InlineData("revoke")]
+    [InlineData("expiry")]
+    [InlineData("reset")]
+    public void Queued_owner_authority_does_not_reacquire_a_changed_pin(string change)
+    {
+        using var fixture = new Fixture();
+        using var host = P256KeyPair.Generate(); using var person = P256KeyPair.Generate();
+        var store = new TrustedPeerStore(fixture.Root, host.Public, () => "account", fixture.Time);
+        store.Reset(); store.Put(person.Public, TrustedPeerStore.Person, fixture.Time.GetUtcNow().AddHours(1));
+        using var trust = new RemoteAuthorization(true, store, fixture.Time);
+        var proof = new OwnerReplyAuthority(Wire.DeviceId(person.Public), store.Find(person.Public, "account"));
+        Assert.True(proof.Current(trust, "account"));
+        if (change == "revoke") { store.Revoke(person.Public); }
+        if (change == "expiry") { fixture.Time.Advance(TimeSpan.FromHours(2)); }
+        if (change == "reset") { store.Reset(); }
+        Assert.False(proof.Current(trust, "account"));
+        store.Put(person.Public, TrustedPeerStore.Person, fixture.Time.GetUtcNow().AddHours(1));
+        Assert.False(proof.Current(trust, "account"));
+    }
+}
