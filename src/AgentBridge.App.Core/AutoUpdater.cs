@@ -627,7 +627,8 @@ public sealed class AutoUpdater
     void Changed()
     {
         var state = State;
-        var journal = state.Phase == UpdatePhase.Idle ? null
+        // A ready release waiting between turns is restored from Ready, not interrupted work.
+        var journal = state.Phase == UpdatePhase.Idle || (state.Phase == UpdatePhase.Waiting && state.Request is null && fileWait is null) ? null
             : new UpdateJournal(state.Phase, state.Current, state.Available, state.Request);
         var p = prefs();
         if (p.UpdateInProgress != journal) { save(p with { UpdateInProgress = journal }); }

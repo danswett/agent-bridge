@@ -6527,6 +6527,28 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(restarted.State.Request);
     }
 
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_automatic_ready_wait_preserves_its_last_outcome_across_process_loss(bool refused)
+    {
+        InstallBetweenTurns();
+        var file = Path.Combine(app, "settings.json");
+        saved = p => p.Save(file);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        if (refused) { await auto.Ask(UpdateAskKind.Check, Press, time.GetUtcNow() - UpdateProtocol.Lapses * 2); }
+        Assert.Equal(UpdatePhase.Waiting, auto.State.Phase);
+        var last = auto.State.Last;
+        Assert.Null(prefs.UpdateInProgress);
+
+        prefs = AppPreferences.Load(file);
+        var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        Assert.Equal(last, restarted.State.Last);
+        Assert.DoesNotContain(log, line => line.Contains("interrupted", StringComparison.Ordinal));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_press_taken_before_the_app_restarted_is_not_carried_out_again()

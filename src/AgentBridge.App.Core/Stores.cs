@@ -240,7 +240,8 @@ public sealed record AppPreferences
                 stream.Write(JsonSerializer.SerializeToUtf8Bytes(this, Json));
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(temp, path, overwrite: true);
+            if (File.Exists(path)) { File.Replace(temp, path, null); }
+            else { File.Move(temp, path); }
         }
         finally { File.Delete(temp); }
     }
