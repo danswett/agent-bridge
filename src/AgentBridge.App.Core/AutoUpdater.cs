@@ -308,13 +308,29 @@ public sealed class AutoUpdater
     void Resume()
     {
         var p = prefs();
-        if (p.UpdateInstallAsked is null && p.UpdateCheckAsked is null) { return; }
-        save(p with { UpdateInstallAsked = null, UpdateCheckAsked = null });
-        if (new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request) is { } left)
+        var journal = p.UpdateInProgress;
+        if (journal is null && p.UpdateInstallAsked is null && p.UpdateCheckAsked is null) { return; }
+        var left = new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request);
+        var interrupted = left is not null || journal is not null;
+        // Consume the journal and record the interruption together: another process loss must not
+        // erase it, nor may saved progress revive an install or claim it succeeded.
+        save(p with
         {
-            log("update: a press taken before the app restarted was not carried out");
-            Remember(UpdateOutcome.Refused, Restarted, null, left);
-        }
+            UpdateInstallAsked = null,
+            UpdateCheckAsked = null,
+            UpdateInProgress = null,
+            LastUpdate = !interrupted ? p.LastUpdate : new UpdateResult
+            {
+                Outcome = left is not null ? UpdateOutcome.Refused : UpdateOutcome.Failed,
+                Reason = left is not null ? Restarted : "the app on this machine restarted before the update work finished",
+                From = journal?.From ?? updater.InstalledVersion,
+                To = journal?.To,
+                Request = left ?? journal?.Request,
+                Step = journal?.Phase.ToString().ToLowerInvariant(),
+                At = time.GetUtcNow(),
+            },
+        });
+        if (interrupted) { log("update: interrupted work from before the app restarted was not carried out"); }
     }
 
     // The presses being carried out, kept in the preferences for Resume.
@@ -608,7 +624,15 @@ public sealed class AutoUpdater
     public const string Expired = "this Update now was not carried out within 15 minutes of the press; press it again";
     public const string UsageCheckHeld = "a Codex usage check on this machine was still running after 11 minutes, and installing would cut it off; press it again";
 
-    void Changed() => StateChanged?.Invoke();
+    void Changed()
+    {
+        var state = State;
+        var journal = state.Phase == UpdatePhase.Idle ? null
+            : new UpdateJournal(state.Phase, state.Current, state.Available, state.Request);
+        var p = prefs();
+        if (p.UpdateInProgress != journal) { save(p with { UpdateInProgress = journal }); }
+        StateChanged?.Invoke();
+    }
 
     // Ends a press, the one that was being carried out (a newer one that came meanwhile is left
     // for the next tick): how it went, kept for the devices, and across the restart an update makes.
@@ -638,6 +662,7 @@ public sealed class AutoUpdater
     {
         save(prefs() with
         {
+            UpdateInProgress = null,
             LastUpdate = new UpdateResult { Outcome = outcome, From = from ?? updater.InstalledVersion, To = to, Reason = reason, Request = request, Code = code, Step = step, At = time.GetUtcNow() },
         });
         Changed();
@@ -1979,6 +2004,7 @@ public sealed class AutoUpdater
             UpdateRequest = null,
             UpdateWindowOpen = false,
             UpdateHandedOver = false,
+            UpdateInProgress = null,
             UpdateReturned = took && handedOver && now is { } target && target == attempted
                 ? UpdateProtocol.Fit(new UpdateState { Back = new UpdateBack(from, target, prefs().UpdateRequest, at) }).Back : null,
             LastUpdate = new UpdateResult
