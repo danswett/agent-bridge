@@ -1,3 +1,5 @@
+using System.Net;
+using AgentBridge.Host.Core.Updates;
 using Velopack;
 using Velopack.Sources;
 
@@ -49,6 +51,25 @@ class PackageDownloader(Func<HttpClientHandler>? handler = null, TimeProvider? t
         reporting.Value = Report;
         try { await base.DownloadFile(url, targetFile, progress, headers, timeout, cancelToken); }
         finally { reporting.Value = null; }
+    }
+
+    protected override Task<T> TryDownloadThenLowercase<T>(Func<string, Task<T>> downloadFunc, string url)
+    {
+        var renewed = false;
+        return base.TryDownloadThenLowercase(async candidate =>
+        {
+            try { return await downloadFunc(candidate); }
+            catch (HttpRequestException e) when (!renewed && e.StatusCode == (HttpStatusCode)618
+                && candidate.StartsWith(ReleaseDiscovery.DownloadPrefix, StringComparison.Ordinal)
+                && Uri.TryCreate(candidate, UriKind.Absolute, out var asset) && asset.AbsoluteUri == candidate
+                && asset.Query.Length == 0 && asset.Fragment.Length == 0)
+            {
+                // A cached redirect can outlive its signed URL. Ask for the same asset again,
+                // not a new feed/target; Velopack and DownloadMark still verify the chosen digest.
+                renewed = true;
+                return await downloadFunc(candidate + "?ab_update_retry=" + Guid.NewGuid().ToString("N"));
+            }
+        }, url);
     }
 
     protected override HttpClientHandler CreateHttpClientHandler() =>
