@@ -13,6 +13,8 @@ public interface IUpdater
     string? InstalledVersion { get; }
     Task<string?> CheckAsync();
     Task<string?> CheckAsync(bool pressed) => CheckAsync();
+    // Between checks, whether the feed's list has moved since the last check read it (#6366): null when it can't say.
+    Task<ReleaseProbe?> ProbeAsync() => Task.FromResult<ReleaseProbe?>(null);
     // When the feed itself was last asked, where a check may be answered from the machine's
     // shared copy of it (#530): null when every check asks the feed.
     DateTimeOffset? DiscoveredAt => null;

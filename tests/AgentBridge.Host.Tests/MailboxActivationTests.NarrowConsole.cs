@@ -1,6 +1,7 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Local;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // #6412: a pointer wider than the console's one composer row is never rung; the refusal is named and logged once per pointer, not silent.
@@ -16,10 +17,9 @@ public sealed partial class MailboxActivationTests
         Assert.Null(Composer().Fits(S, Ring)); // an unbound incarnation is unknown, not narrow
     }
 
-    [Fact]
+    [WindowsFact("the queue store keeps items under DPAPI")]
     public async Task A_narrow_console_refuses_the_doorbell_with_a_logged_width_reason_once_per_pointer()
     {
-        if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
         console.Rows = Box(cells: 120); console.Next = (117, null);
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
         await Send(lane, pump, "private words");

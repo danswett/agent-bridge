@@ -55,13 +55,13 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var account = link.Account;
         if (string.IsNullOrEmpty(account)) { return Refuse("target-offline"); }
         GrantSubject subject;
-        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller); }
+        try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var signed = signer();
         // Making the key can wait on its file lock: a kill, a settings change or a caller that lapsed meanwhile signs and sends nothing.
         if (!On()) { return Refuse("kill-switch"); }
         if (signed is not { } sign) { return Refuse("policy"); }
-        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller); }
+        try { FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var device = Resolve(input.Target);
         if (device is null) { return Refuse(input.Target is null ? "policy" : "target-offline"); }
@@ -75,8 +75,13 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         JsonElement request;
         try
         {
-            request = JsonSerializer.SerializeToElement(new { envelope = FleetActionEnvelope.Seal(body, sign.Sign), launch = input,
-                signPoint = Codec.Base64Url(sign.Point) }, ProtocolJson.Options);
+            var envelope = FleetActionEnvelope.Seal(body, sign.Sign);
+            var point = Codec.Base64Url(sign.Point);
+            // Phase 1 (#6381, #6384): no grant names the subject, so it travels beside the envelope that signs its digest.
+            request = FleetGrantLaunch.Ungranted(input)
+                ? JsonSerializer.SerializeToElement(new { envelope, launch = input, signPoint = point, subject = FleetGrantLaunch.StatedSubject.Of(subject) },
+                    ProtocolJson.Options)
+                : JsonSerializer.SerializeToElement(new { envelope, launch = input, signPoint = point }, ProtocolJson.Options);
         }
         catch (ArgumentException) { return Refuse("policy"); }
 
@@ -98,6 +103,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         try
         {
             var reply = await link.RequestAsync(device, account, FleetRemoteLaunch.Op, request, flight.Token);
+            if (input.WatchUntil is not null && (!credentials.IsLive(caller) || link.Account != account))
+            { return Refuse("policy"); }
             var receipt = FleetLaunchCommands.ReadReceipt(reply);
             // The peer's receipt is rebuilt from fixed fields only (outcome, canonical session id, permissions, counters, a fixed reason code): no free-text
             // reason, no peer cwd or trust question is passed through. Anything that does not fit is not a result this host can show.
