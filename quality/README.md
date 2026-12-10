@@ -2107,7 +2107,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   p90 30, mean 7.1, longest spell 120 and three spells. Hourly totals clip the
   pre-window spell while its listed duration remains 90 minutes.
   The revert script is retired and the revert command shares `RedMinutesCommand`'s spell calculator directly.
-  `quality/red-minutes.ps1` remains unchanged; source removal is a separate slice after this native acquisition/reporting cut.
+  `quality/red-minutes.ps1` is retired; repository acquisition and offline reporting use the native command.
 - **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
