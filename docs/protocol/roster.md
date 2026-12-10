@@ -211,8 +211,25 @@ than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
 proof grants nothing: a deliverer still reads the screen itself before typing.
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
-  one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.
+  `error` null, or `too-large` (over 96 KiB, or `pages` over 32), `bad-record`, `stale` (a sequence not above the
+  one held or arriving; a new `epoch` needs a later `at`) or `conflict` (a page that disagrees with its set).
+  The socket stays open on every refusal.
+* **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
+  one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,
+  same `at`) carrying `page` (0-based) and `pages` (1 to 32), together or not at all. The
+  relay stages pages per account and machine and shows none of them until every page has
+  arrived, then replaces the machine's set at once; a newer revision discards a set still
+  arriving, and an older page never joins it. A page that repeats another with different bytes,
+  `at` or `pages`, or a whole record at the revision of a set still arriving, is a `conflict`; a
+  retry of a committed revision is `stale`, like any record. `pages` is a memory bound, not a row ceiling.
+  Partial sets expire 60 seconds after their first page is received, without retries extending that
+  deadline. Reads, sweeps and later puts erase expired payloads but retain the revision watermark;
+  that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
+  The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
+  assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
+  rather than show one page; the host publisher and reader assembly are #6129.
+  The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
+  24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record, `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
@@ -226,9 +243,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   publishes again, even if it is already present. A missing, false, malformed or duplicate
   stale capability never opts in. This prevents older hosts that ignore `stale` from
   promoting unconfirmed sessions or launch metadata during a mixed-version rollout.
-* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
+* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`,
+  optionally `page, pages`; a
   session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
-  name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
+  name at most 64 printable ASCII characters; the row count is bounded by record size, not a fixed 64). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
   A pending question form publishes `awaitingAnswer`, with `since` equal to its `askedAt`,

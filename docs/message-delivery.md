@@ -1,5 +1,14 @@
 # Message delivery: envelope, lanes and journal (#2568)
 
+**Unanchored Copilot recovery ([#6307](https://github.com/danswett/agent-bridge/issues/6307)).**
+A parked handoff keeps its existing ownership proof across an `unreadable` look
+only when a complete, nonempty box is still drawn without a recognised footer
+anchor and its content matches all or a prefix of the owned words. That look
+sends no keys and grants no new ownership. Once the box is anchored again, a fresh
+look must pass the existing transcript, authority, mode, content, worker and
+per-key fences before any recovery action; retaining proof never permits blind
+typing, replaying the words or an additional Enter.
+
 Interrupted Copilot handoffs retain request-bound native prefix proof in memory: positively absent submission (including the host's final check refusing Enter before any key) and proven worker exit permit one fenced Enter on a complete paste from the Enter path only, judged on a fresh screen and live state, logging `lane recovered`; the original UUID is journaled delivered only once the transcript records its words, which every later lane pass reads without keys, even behind a person's draft or after an empty box freed the lane (a released lane is watched for 5 minutes, as long as the host's late watch), until another prompt, session end or an unreadable transcript (#6110). A recovery look at a box still drawing the start of the owned words keeps them for the next safe point, and each refused look logs `lane resume <request> refused=<why>`. A busy look no longer waits on an interrupted prefix, where a person could type after it and submit both (#6199); partial pastes and interrupted Ctrl+Q attempts use this same clear-only recovery even at idle ([#6266](https://github.com/danswett/agent-bridge/issues/6266)): when the footer shows no generating turn (idle, background-wait or stop-agents) and a fresh box draws exactly the owned prefix, on one row or soft-wrapped as the CLI wraps it (each break a dropped space where the next word did not fit, or a full row cut mid-word), the host sends one fenced Ctrl+End, Ctrl+U, which deletes the whole unbroken line however it wraps (never Enter or Esc; same authority, question, uncertain-worker and footer checks up to the key), logs `lane resume <request> removed <n> owned characters`, and stays parked until the next look reads the empty box and frees the lane; the words are never typed again and their UUID stays unconfirmed. An active turn, a box with a hard newline or any row that is not the CLI's own wrap of the owned words, a box at its row cap, or a window under 80 columns whose turn or background-wait footer hides the shell and vim labels gets no key and waits; a clear refused before any key reached the console keeps the prefix owned for the next look, while one that may have sent keys gives it up; anything a person added parks `foreign-draft` untouched. Doorbell rings (#6191) are short, park `composer-unverified` on their own path, are never re-typed and get at most one Enter on their own exact prefix; they do not yet use this removal. Fresh UUIDs drain after positive empty observation; the `lane-parked` error, reason, queued count, oldest remaining item and "clear the input box at the machine" persist until drained. A send whose keys went but whose outcome is not delivered parks the lane even with no handoff proof (journal reason `typed-unconfirmed`, wire reason `composer-unverified`); it never types again, and only a positively empty composer read more than the 3 s screen age after the park unparks it. Until then its receipt reads `unconfirmed: typed-unconfirmed since <time>`. A send that proves no key went does not park. An unreadable or nonempty composer without recorded ownership proof also shows `composer-unverified`; a proven `foreign-draft` reason survives later screen deferrals. Foreign or unverified text is never submitted; safe-point and timer retries preserve journal uncertainty, and an uncertain worker stops delivery per [unconfirmed-handoff-safe-point.md](design/unconfirmed-handoff-safe-point.md). Registry compatibility follows [roster.md](protocol/roster.md#session-registry-each-machines-sessions). Typed backlog expiry, topic supersede and the summary line shipped in [#6158](https://github.com/danswett/agent-bridge/issues/6158) (Hygiene, below).
 
 **One owner-approved extra Enter (Copilot, MSGREL-4A).** OWNER DECISION 2026-12-06 15:1x PT: "the host may press ONE more Enter on its OWN fully typed text ONLY when the composer holds EXACTLY its reserved words, after a transcript re-check, claimed once per attempt." It applies only to a whole Copilot handoff whose words and Enter were all written (count and fingerprint) but whose prompt was never recorded while the session stayed idle (a busy session queues it and clears the box); the lane parks `composer-unverified`. At its next safe point the host presses one fenced Enter only when all hold: the transcript still holds its pre-handoff boundary (same file and bytes) at exactly that length, measured on the opened stream, at every recovery step (including its first, keyless read for the record), at every confirmation-wait poll and every late-watch look and again just before the key (any advance, shrink, replacement, creation-time change, sighting of the record or read error relinquishes for good, even if the file is later put back); a fresh complete safe main box draws exactly the reserved words on one row (only the glyph and one padding space dropped; a hard newline, changed or leading whitespace, a wrapped or multi-row box, words ending in whitespace, or an unreadable box fail closed without keys); the session is idle with no question or uncertain worker and sender authority is current; and the attempt's one claim is unused. The claim is spent before the key, `lane recovered` is logged, and the original UUID stays unconfirmed unless the transcript records the words (#6110). A trailing space a person adds draws as nothing and cannot be told apart: OWNER DECISION 2026-12-06 17:36 PT accepts this residual, and any visible edit still blocks the Enter. **Claude and Codex (MSGREL-4B)** get the same one Enter under the same transcript, claim, idle and authority fences, once the whole handoff's words were proven in the box just before its Enter went: the fresh box must be the input box alone on screen with one drawn input row reading exactly the prompt glyph (Claude `>`/`❯`, Codex `›`), one padding space and the reserved words, and the turn/dialog checks of the handoff itself still pass; an empty box releases the lane, other words park `foreign-draft`, and anything else parks `composer-unverified` without keys. On both paths the last fence runs inside the injector worker's attach (#5993): once attached, the worker asks the host before the Enter, and the host re-checks authority, uncertain workers, idleness and the transcript boundary there; any failure, refusal or lost answer ends the worker with no key. For Claude and Codex, once that Enter went the host watches the transcript from the handoff's own boundary, as the send's confirmation does; if the agent records the words, the parked sends are journaled delivered and the lane unparks (#4791 item 4), else it stays parked until a positively empty box.
@@ -20,7 +29,10 @@ with positive background counts also accepts a stop-agents-only footer without t
 its matching per-key checks never admit interrupt/edit/enqueue hints as idle-background evidence.
 Unsafe or unreadable composers are unknown, not drafts. Queue screen deferrals log the coarse
 reason, tri-state idle/empty readings and only a recognized footer category, at most once per
-session per minute; no footer, draft or message text is logged. No live footer qualification is claimed.
+session per minute; no footer, draft or message text is logged. An unanchored Copilot
+box reports `footer=unknown anchor=<code>`, where the closed reason is `cutOff`,
+`noFooterRow`, `blankFooter`, `notFooter` or `rowsBelow`; these name a missing or
+unsafe anchor, never the row's text. No live footer qualification is claimed.
 Generating turns, unknown/unreadable screens, drafts and questions keep the item waiting.
 After two continuous minutes of positively observed draft blocking, the session card
 says "Queue blocked by a draft in the input box". Session list/get and subscriptions
@@ -342,6 +354,37 @@ time beside immutable capsule bytes. A caller retains and supplies that result f
 retries: unchanged binding/body returns the original ciphertext without key lookup
 or resealing, not fresh authority. Admission, durable sender retention and runtime
 wiring remain deferred; no capability is advertised.
+
+### Sender custody for cross-machine sends (#6399, slice 1)
+
+A cross-machine `agent.send` now takes local sender custody before anything
+leaves the host. `CustodialLiteLink` (wired in `AgentLiteSender.ForHost` on
+Windows) writes the request id with its immutable text, target, sender and
+options to `<profile>/lite-outbox`, one DPAPI-protected file per request, before
+the relay link sends. A request id is bound to its first text: holding it again
+with different content refuses as `requestReused`. Custody is released only when the
+last attempt with that request id ends, so the id stays bound to its text while any
+attempt may still answer. It is released by a `delivered` answer for that request, or, only when no earlier or concurrent attempt
+with that request id may have left, by a send that never left (`peerOffline`,
+untrusted peer) or a refusal the receiver makes before any delivery attempt (`off`,
+including its kill switch, `rate`, `malformed`, `lite-sender`, `lite-add`,
+`lite-target`). Any other refusal (`busy`, `notReplyTarget`, `deliveryFailed`, a
+refused reoffer) may follow typed keys, so it keeps the item, as does a lost or
+ambiguous acknowledgement (`unconfirmed`, `queued`, pending, a reply for another
+request), so the text survives a restart.
+Items older than 24 hours are pruned when a new request is held, not on a timer, so
+an idle profile keeps them until its next new send: until a later slice resends them,
+that pruning keeps a full outbox from refusing every send. A request with an attempt
+still in flight is never pruned, so its id stays bound to its text.
+If custody cannot be written (`custodyUnavailable`) or the outbox is full
+(`custodyFull`, 1024 items after pruning entries older than 24 hours), the send
+refuses with `nothingSent: true`, whether or not it expects a reply. Same-host sends keep their local fast path
+without custody. A send that fails after leaving now echoes a valid
+caller-supplied request id instead of an empty one.
+
+Not in this slice: resending held items with the same request id, upgrading a
+held lost acknowledgement to `queued`, and sender-bound receipt lookup from the
+outbox. No relay, grant, pin or policy gate is added.
 
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 
@@ -674,8 +717,8 @@ No scheduler wiring, issuing UI, registered adapter, second scheduler or activat
 Canonical Fleet flags remain [#651](https://github.com/danswett/slipgates-fleet/issues/651), owned by Fleet Quality.
 - **Hygiene (#6158, shipped):** `send --topic <word>` (pipe and wire field `topic`, 1-64 of `A-Za-z0-9._:-`) replaces an
   unsent queued item from the same sender, principal and topic, in its queue place; the old one is journaled `dropped`
-  `superseded`. An item trimmed from a dispatch batch, or admitted but never typed, is replaced the same way when that pass ends, and a newer offer drops every older unsent one. Queued agent items expire on the next dispatch pass, even at a busy target: fyi after 30 min, normal after 4 h
-  (`dropped` `ttl`); urgent, owner and system words never expire or merge. Each is told as a drop notice. The next typed
+  `superseded`. An item trimmed from a dispatch batch, or admitted but never typed, is replaced the same way when that pass ends, and a newer offer   drops every older unsent one. Queued fyi agent items expire on the next dispatch pass, even at a busy target, after 30 min
+    (`dropped` `ttl`); normal (reliable) items never expire (#6415), and urgent, owner and system words never expire or merge. Each is told as a drop notice. The next typed
   principal handoff after any drop carries one host-written summary in its provenance line (`q=1 Quality 0 expired 126,
   SRE 1 expired 64`: items still waiting, then per sender label waiting/expired/replaced, with `-<4 hex>` added when two senders share a label; at most 96 characters), only if
   read composer geometry (Copilot, Claude or Codex box) proves the widest frame with it still fits; a Claude or Codex fit only trims the batch and gates the summary, never refuses the head; otherwise, or if no key went, the counts wait for a later handoff. Known limits:
