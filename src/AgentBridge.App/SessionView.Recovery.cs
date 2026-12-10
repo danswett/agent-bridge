@@ -95,7 +95,11 @@ public sealed partial class SessionView
                     if (!LaidOut(HistoryColumn)) { return DropRestore(); }
                     target = Math.Clamp(scroll.VerticalOffset + Top(row, scroll) - saved.TurnTop, 0, scroll.ScrollableHeight);
                 }
-                else if (historyShown.FirstOrDefault() is { } first && history?.Turns.TakeWhile(t => t.Id != first.Id).Any(t => t.Id == id) == true) { DrawEarlier(); return true; }
+                else if (historyShown.FirstOrDefault() is { } first && history?.Turns.TakeWhile(t => t.Id != first.Id).Any(t => t.Id == id) == true)
+                {
+                    if (!DrawEarlier()) { return DropRestore(); }
+                    return true;
+                }
                 else if (history is { HasOlder: true, State: HistoryLoad.Idle }) { _ = history.LoadOlderAsync(); return true; }
             }
             else if (!saved.AtEnd && saved.Block is { Index: >= 0 } block)
@@ -123,7 +127,13 @@ public sealed partial class SessionView
         restoreReading = null;
         anchor = null;
         SetEndPin(true);
-        OnConversationLaidOut(null, null!);
+        var (session, releases) = (shownHistory, pinReleases);
+        // A reentrant request on DeferredPass's second pass is discarded; post a fresh turn instead.
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (session == shownHistory && releases == pinReleases && restoreReading is null && pinEnd)
+            { OnConversationLaidOut(null, null!); }
+        });
         return true;
     }
 }

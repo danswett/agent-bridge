@@ -145,20 +145,25 @@ public sealed partial class SessionView
         return moved;
     }
 
-    void DrawEarlier()
+    bool DrawEarlier()
     {
-        if (follow.Held && HistoryAtEnd()) { historyDraw?.Stop(); return; }
-        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || ReaderScrolling && anchoring is null || panning || keyTarget is not null) { return; }
+        if (follow.Held && HistoryAtEnd()) { historyDraw?.Stop(); return true; }
+        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || ReaderScrolling && anchoring is null || panning || keyTarget is not null) { return true; }
         var turns = history?.Turns ?? [];
         var first = historyShown.FirstOrDefault();
         var end = first is null ? turns.Count - 1 : 0;
         while (first is not null && end < turns.Count && turns[end].Id != first.Id) { end++; }
-        if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return; }
+        if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return true; }
         var from = Math.Max(0, end - 2);
         var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts);
         var scroll = ConversationScroll;
         // Count from a settled layout: rows measured since the last prepend have moved the extent, and a stale read counts that drift as this prepend's height (#4500).
-        if (scroll is not null && !UpdateConversationLayout(HistoryColumn)) { return; }
+        if (scroll is not null && !UpdateConversationLayout(HistoryColumn))
+        {
+            // Resume only on changed history or reader input, not another 16 ms tick of the same failed layout.
+            historyDraw?.Stop();
+            return false;
+        }
         var atEnd = HistoryAtEnd();
         // Where the view is going, not where an earlier prepend's correction has animated to (ConversationKeep.PrependBaseline).
         var offset = ConversationKeep.PrependBaseline(anchoring, scroll?.VerticalOffset ?? 0);
@@ -180,6 +185,7 @@ public sealed partial class SessionView
             if (atEnd) { KeepPlace(true, 0); }
         }
         if (from == 0) { historyDraw?.Stop(); }
+        return true;
     }
 
     (string Id, double Top)? ReadingHistory()

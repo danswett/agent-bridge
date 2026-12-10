@@ -175,8 +175,10 @@ switching it during native layout also gives the native panel and the app compet
 Explicit layout in reading-position restores and history corrections catches layout cycles (`0x802B0014`):
 WinAppSDK can fail-fast on an exception leaving a `DispatcherQueue` callback even when `UnhandledException`
 marks it handled. A cycle in the reading-position restore
-drops the restore and requests end-follow through the same deferred, storm-guarded path, even without another
-layout event. A cycle in history layout aborts that operation before prepending rows or using unsettled geometry;
+drops the restore, including when drawing an older saved turn, and posts end-follow on a fresh dispatcher turn
+through the same deferred, storm-guarded path, even after its second pass and without another layout event.
+A cycle in history layout stops background drawing until changed history or reader input resumes it,
+before prepending rows or using unsettled geometry;
 if rows were already prepended, the owed correction retries once at low priority, unless navigation takes over.
 A second cycle drops the retry. `app.log` records each dropped correction.
 If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
