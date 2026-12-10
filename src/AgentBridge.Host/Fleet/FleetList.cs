@@ -362,6 +362,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     public const string FindOp = "fleet.find";
     IFleetRoster? RoutingRoster => messagingRoster ?? roster;
     internal IScopedFleetRoster? WarningRoster => roster as IScopedFleetRoster;
+    internal Func<TimeSpan, CancellationToken, Task> LookupRetryDelay { get; init; } = Task.Delay;
+    internal Action<string> LogLookup { get; init; } = HostLog.Write;
 
     // Notification only: the required audit append succeeds before this hook or any roster read.
     public Action<string>? AuditFleetList { get; set; }
@@ -460,21 +462,57 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
-        using var fresh = RegistryReads.Scope(IsFresh(data));
-        FleetRosterSnapshot snapshot;
-        try { snapshot = sessionId is null ? await scoped.ReadScopedAsync(ct) : await scoped.ReadForIdAsync(sessionId, machine, ct); }
-        catch (Exception e) when (e is JsonException or FormatException or KeyNotFoundException or InvalidDataException or IOException or HttpRequestException or TimeoutException
-            || e is InvalidOperationException && !e.Message.StartsWith("refused:", StringComparison.Ordinal))
-        { throw new InvalidOperationException($"fleet.find registry-get: {e.Message}", e); }
-        var fleetScope = snapshot.FleetScope;
-        if (string.IsNullOrWhiteSpace(fleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
-        var found = discovery is null ? Find(snapshot, sessionId!, machine) : Discover(snapshot, discovery);
-        var result = snapshot.CompleteRead(() => Complete(caller, found));
-        return result is FindRefusal refused ? throw new InvalidOperationException(refused.Reason) : result;
+        var outcome = "unavailable";
+        using var pin = sessionId is not null ? RegistryReads.PinAccount() : null;
+        try
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    // A negative ID answer needs the current publication, not an earlier usable capture.
+                    using var fresh = RegistryReads.Scope(sessionId is not null || IsFresh(data));
+                    var snapshot = sessionId is null ? await scoped.ReadScopedAsync(ct) : await scoped.ReadForIdAsync(sessionId, machine, ct);
+                    if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
+                    var pending = "found";
+                    var found = discovery is null ? Find(snapshot, sessionId!, machine, out pending) : Discover(snapshot, discovery);
+                    var result = snapshot.CompleteRead(() => Complete(caller, found));
+                    if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
+                    outcome = pending;
+                    return result;
+                }
+                catch (Exception e) when (sessionId is not null && TransientLookup(e))
+                {
+                    if (attempt < 3)
+                    {
+                        await LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), ct);
+                        // A credential revoked or ended during backoff gets no further reads.
+                        if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
+                        continue;
+                    }
+                    outcome = e.Message == PublicationPending ? "registryIncomplete" : "unavailable";
+                    throw new InvalidOperationException("refused: " + (outcome == "unavailable" ? "lookupUnavailable" : outcome));
+                }
+                catch (Exception e) when (e is JsonException or FormatException or KeyNotFoundException or InvalidDataException or IOException or HttpRequestException or TimeoutException
+                    || e is InvalidOperationException && !e.Message.StartsWith("refused:", StringComparison.Ordinal))
+                { throw new InvalidOperationException($"fleet.find registry-get: {e.Message}", e); }
+            }
+        }
+        finally { if (sessionId is not null) { LogLookup("fleet.find outcome=" + outcome); } }
     }
 
-    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine)
+    const string PublicationPending = "refused: local fleet registry update is still being published";
+    static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
+        || e is InvalidOperationException && (e.Message is "refused: lookupUnavailable" or PublicationPending
+            || !e.Message.StartsWith("refused: local fleet registry unavailable: unsupported", StringComparison.Ordinal)
+                && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
+
+    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine) => Find(snapshot, sessionId, machine, out _);
+
+    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, out string outcome)
     {
+        outcome = "unavailable";
         var fleetScope = snapshot.FleetScope;
         var scope = snapshot.Machines.Where(x => machine is null || x.Id == machine).ToList();
         var hits = scope.Select(x => (Machine: x, Sessions: FleetSessionIndex.Find(x.Sessions, sessionId).ToList())).Where(h => h.Sessions.Count > 0).ToList();
@@ -482,15 +520,21 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (live.Any(h => !h.Machine.Verified && h.Machine.MessagingTrust != LiteFleetRoster.Trust)) { return new { result = "unverified", fleetScope, machines = live.Select(h => new FindMachine(h.Machine.Id, h.Machine.Name, Online: true)) }; }
         var cands = live.SelectMany(h => h.Sessions.Select(s => new FindSession(s.Id ?? s.Node, s.Node, h.Machine.Id, s.State, s.Since, true, h.Machine.Name, s.Model, SessionId: FleetSessionId.ForNode(s.SessionId, s.Node), Trust: h.Machine.MessagingTrust,
             SessionRole: s.SessionRole, SessionRoleTrust: RoleTrust(h.Machine, s.SessionRole), StartedAt: s.StartedAt))).ToList();
-        if (cands.Count >= 2) { return new { result = "ambiguous", fleetScope, candidates = cands }; }
+        if (cands.Count >= 2) { outcome = "ambiguous"; return new { result = "ambiguous", fleetScope, candidates = cands }; }
         if (cands.Count == 0)
         {
             var incomplete = scope.Where(x => x.Online && x.Truncated).Select(x => x.Id).ToList();
-            if (incomplete.Count > 0) { return new { result = "incomplete", fleetScope, machines = incomplete }; }
+            if (incomplete.Count > 0) { outcome = "registryIncomplete"; return new { result = "incomplete", fleetScope, machines = incomplete }; }
             // Finish the scoped read and credential-rotation fence before surfacing a refusal.
-            return new FindRefusal($"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline");
+            if (scope.Count == 0 || scope.Any(x => !x.Online || !x.HasRegistryRecord || !x.Verified && x.MessagingTrust != LiteFleetRoster.Trust
+                || x.Sessions.Any(s => FleetSessionMatch.MatchesId(s.Node, s.SessionId, sessionId)
+                    && (FleetSessionMatch.IsStale(s) || s.State is not ("dead" or "ended")))))
+            { return new FindRefusal("refused: lookupUnavailable"); }
+            outcome = "notFound";
+            return new { result = "notFound", fleetScope };
         }
         // One live routing match; messaging trust never authorizes another operation.
+        outcome = "found";
         return new { result = "found", fleetScope, session = cands[0] };
     }
 
