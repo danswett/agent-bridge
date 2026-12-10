@@ -155,6 +155,13 @@ public sealed class InjectorArchitectureTests
         var send = Assert.Single(exit.Sends);
         Assert.Equal("/exit", send.Text);
         Assert.Equal(SubmitKey.Enter, send.Submit);
+        foreach (var (field, text, submit) in new[] { ("PasteExit", "/exit", SubmitKey.None), ("SubmitExit", "", SubmitKey.Enter) })
+        {
+            var template = (KeySend)typeof(StopService).GetField(field, Declared)!.GetValue(null)!;
+            Assert.Equal((text, submit), (template.Text, template.Submit));
+            Assert.Null(template.Expect);
+            Assert.Null(template.Checks);
+        }
         var calls = TypesWithin(typeof(StopService)).SelectMany(InjectionCalls).ToArray();
         Assert.Single(calls);
         Assert.Equal("EndProcessAsync", calls[0].Method);
@@ -199,13 +206,15 @@ public sealed class InjectorArchitectureTests
                 {
                     var allowed = member switch
                     {
-                        Type referenced => !ContainsPlan(referenced),
+                        Type referenced => !ContainsPlan(referenced) || !trackingWrapper && referenced == typeof(KeySend),
                         FieldInfo field when ContainsPlan(field.FieldType) =>
-                            !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name == "ExitKeys" ||
+                            !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name is "ExitKeys" or "PasteExit" or "SubmitExit" ||
                             field.FieldType == typeof(KeyPlan) && field.DeclaringType!.Name.StartsWith('<'),
                         MethodBase planMember when planMember.DeclaringType == typeof(KeyPlan) =>
-                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed",
-                        MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) => false,
+                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or "set_Final" or "set_Sends",
+                        // Fixed templates may gain screen constraints, never replacement text, submit keys or a constructor.
+                        MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) =>
+                            !trackingWrapper && keyMember.Name is "<Clone>$" or "set_Expect" or "set_Checks",
                         MethodInfo factory when ContainsPlan(factory.ReturnType) => false,
                         // A ref, out or in helper can swap the plan, and a by-value helper can edit the list behind Sends.
                         MethodBase consumer when consumer.GetParameters().Any(parameter =>
