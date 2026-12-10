@@ -42,6 +42,23 @@ The session id is known only at `SessionStarted`, so S1b plumbs the principal fr
 removed 7 days after the session ends. A script or person launcher (the dispatcher, the app) leaves no agent owner: person only.
 If the record is missing (hand-started session, older launch, unreadable file) the session has **no owner**: R2 and R3 do not fire for it,
 and R1, R4 and R5 go to the person only. The watch never guesses an owner.
+`OwnerRecordStore` supplies the bounded, device-key-MAC reader/writer and explicit
+`Ended`/`Prune` retention operations. `LaunchServiceOptions.RecordOwner` receives the
+authenticated principal and process-start time once registration identifies the session,
+before `SessionStarted` listeners run. Phase 1 has no grant admission: the stored grant
+id is nullable and is never inferred from request content. Resuming the same session
+id replaces its previous agent owner, launch time and grant, clearing any previous
+end time. A resume without an authenticated agent launcher (person, script or
+host-internal restore/recovery) removes the previous owner record instead: the new
+run never inherits old ownership or an old end time.
+`Read` and `Ended` require the actual process-start timestamp from trusted discovery,
+not a timestamp copied from the owner file. They accept only that exact incarnation,
+so a failed clear/replacement cannot make a previous run authoritative, even after
+reopening the store. A caller without that trusted timestamp has no owner to use.
+The writer uses discovery's session-process start when available (including handoffs),
+otherwise the starter's timestamp; reads never relax the equality check.
+This slice does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
+`LaunchOwnerLog`, or enable owner-directed notices.
 An observation without an owner record discards R3 tracking, even while the session is live. Restoring the record alone does not
 re-arm R3: the watch must see the session live with an owner again. Any live observation ends its previous missing episode.
 
