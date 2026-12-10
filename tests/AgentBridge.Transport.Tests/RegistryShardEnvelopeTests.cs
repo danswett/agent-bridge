@@ -1,0 +1,262 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Protocol;
+using AgentBridge.Relay;
+using AgentBridge.Roster;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+namespace AgentBridge.Transport.Tests;
+
+public sealed class RegistryShardEnvelopeTests
+{
+    const string At = "2026-12-10T18:00:00Z";
+    readonly FakeTimeProvider clock = new(DateTimeOffset.Parse(At));
+    SessionRegistry? store;
+    SessionRegistry registry => store ??= new(clock);
+
+    static JsonObject Page(long seq = 1, int page = 0, int pages = 1, long revision = 9007199254740993)
+    {
+        var view = new JsonObject
+        {
+            ["scope"] = "scope-a", ["generation"] = "stream-a", ["revision"] = revision, ["complete"] = true,
+            ["page"] = new JsonObject { ["snapshot"] = "snapshot-a", ["index"] = page, ["complete"] = true,
+                ["next"] = page + 1 < pages ? $"page-{page + 1}" : null },
+        };
+        var data = Encoding.UTF8.GetBytes("""{"value":"x"}""");
+        return new JsonObject
+        {
+            ["v"] = 1, ["machine"] = "m", ["epoch"] = "0123456789abcdef", ["seq"] = seq, ["at"] = At,
+            ["truncated"] = false, ["page"] = page, ["pages"] = pages, ["view"] = view, ["groups"] = 1,
+            ["manifest"] = new JsonArray(new JsonObject { ["group"] = "group-a", ["part"] = page, ["parts"] = pages,
+                ["bytes"] = data.Length, ["sha256"] = Convert.ToHexStringLower(SHA256.HashData(data)) }),
+            ["shards"] = new JsonArray(new JsonObject { ["view"] = view.DeepClone(), ["group"] = "group-a",
+                ["part"] = page, ["data"] = Convert.ToBase64String(data) }),
+            // Relay admission checks signature framing, not device-roster authority.
+            ["sig"] = Codec.Base64Url(P256.Der(1, 1)),
+        };
+    }
+
+    string? Put(JsonObject record, string account = "a") =>
+        registry.Put(account, "m", JsonSerializer.SerializeToElement(record));
+
+    static void Set(JsonObject record, string path, string json)
+    {
+        var keys = path.Split('.');
+        JsonNode node = record;
+        foreach (var key in keys[..^1]) { node = node is JsonArray array ? array[int.Parse(key)]! : node[key]!; }
+        node[keys[^1]] = JsonNode.Parse(json);
+    }
+
+    [Fact]
+    public void Signed_shard_pages_keep_lossless_revisions_and_commit_only_as_one_account_scoped_set()
+    {
+        Assert.Null(Put(Page(page: 0, pages: 2)));
+        Assert.Null(Put(Page(page: 1, pages: 2), "b"));
+        Assert.Empty(registry.Read("a"));
+        Assert.Empty(registry.Read("b"));
+        Assert.Null(Put(Page(page: 1, pages: 2)));
+        var held = registry.Read("a");
+        Assert.Equal(2, held.Count);
+        Assert.All(held, r => Assert.Equal(9007199254740993, JsonDocument.Parse(r.Json).RootElement
+            .GetProperty("view").GetProperty("revision").GetInt64()));
+        Assert.Empty(registry.Read("b"));
+    }
+
+    [Theory]
+    [InlineData("view.scope", "\"other\"")]
+    [InlineData("view.generation", "\"other\"")]
+    [InlineData("view.revision", "9007199254740994")]
+    [InlineData("view.complete", "false")]
+    [InlineData("view.page.snapshot", "\"other\"")]
+    [InlineData("groups", "2")]
+    public void A_page_cannot_join_a_set_with_a_different_signed_fence(string path, string value)
+    {
+        Assert.Null(Put(Page(page: 0, pages: 2)));
+        var next = Page(page: 1, pages: 2);
+        Set(next, path, value);
+        if (path == "view.complete") { next["truncated"] = true; }
+        next["shards"]![0]!["view"] = next["view"]!.DeepClone();
+        Assert.Equal("conflict", Put(next));
+        Assert.Empty(registry.Read("a"));
+        Assert.Null(Put(Page(page: 1, pages: 2)));
+    }
+
+    [Fact]
+    public void Rising_transport_sequences_cannot_replay_or_roll_back_a_signed_view_revision()
+    {
+        Assert.Null(Put(Page(revision: long.MaxValue)));
+        Assert.Equal("stale", Put(Page(seq: 2, revision: long.MaxValue)));
+        Assert.Equal("stale", Put(Page(seq: 3, revision: 1)));
+        var newer = Page(seq: 4, revision: 0);
+        newer["view"]!["generation"] = "stream-b";
+        newer["shards"]![0]!["view"] = newer["view"]!.DeepClone();
+        Assert.Null(Put(newer));
+    }
+
+    [Theory]
+    [InlineData("sig", "null")]
+    [InlineData("sig", "\"abc\"")]
+    [InlineData("sig", "\"MAYCAQECAQE=\"")]
+    [InlineData("view.extra", "true")]
+    [InlineData("view.scope", "\"../private\"")]
+    [InlineData("view.revision", "-1")]
+    [InlineData("view.revision", "9223372036854775808")]
+    [InlineData("view.revision", "1.5")]
+    [InlineData("view.complete", "null")]
+    [InlineData("view.complete", "false")]
+    [InlineData("view.page.index", "1")]
+    [InlineData("view.page.complete", "false")]
+    [InlineData("view.page.next", "\"unexpected\"")]
+    [InlineData("view.page.extra", "true")]
+    [InlineData("groups", "-1")]
+    [InlineData("groups", "0")]
+    [InlineData("manifest.0.extra", "true")]
+    [InlineData("manifest.0.part", "-1")]
+    [InlineData("manifest.0.parts", "0")]
+    [InlineData("manifest.0.parts", "2147483648")]
+    [InlineData("manifest.0.bytes", "8193")]
+    [InlineData("manifest.0.bytes", "0")]
+    [InlineData("manifest.0.bytes", "12")]
+    [InlineData("manifest.0.sha256", "\"bad\"")]
+    [InlineData("shards.0.extra", "true")]
+    [InlineData("shards.0.part", "1")]
+    [InlineData("shards.0.group", "\"other\"")]
+    [InlineData("shards.0.data", "\"eA== \"")]
+    [InlineData("shards.0.data", "\"eB==\"")]
+    [InlineData("shards.0.data", "\"eyJ2YWx1ZSI6IngifR==\"")]
+    [InlineData("shards.0.data", "\"eyJ2YWx1ZSI6IngifQ== \"")]
+    [InlineData("shards.0.data", "\"fyJ2YWx1ZSI6IngifQ==\"")]
+    [InlineData("shards.0.data", "\"eA==\"")]
+    [InlineData("shards.0.view.scope", "\"other\"")]
+    [InlineData("shards.0.view.revision", "9007199254740993.0")]
+    [InlineData("shards.0.view.page.index", "0e0")]
+    [InlineData("sessions", "[]")]
+    [InlineData("manifest", "[]")]
+    [InlineData("shards", "[]")]
+    [InlineData("view", "null")]
+    public void Malformed_or_unlisted_envelope_fields_never_enter_staging(string path, string value)
+    {
+        var page = Page();
+        Set(page, path, value);
+        if (path.StartsWith("view.", StringComparison.Ordinal)) { page["shards"]![0]!["view"] = page["view"]!.DeepClone(); }
+        Assert.Equal("bad-record", Put(page));
+        Assert.Null(Put(Page()));
+    }
+
+    [Fact]
+    public void Empty_and_incomplete_views_are_explicit_and_never_legacy_successes()
+    {
+        var empty = Page();
+        empty["groups"] = 0; empty["manifest"] = new JsonArray(); empty["shards"] = new JsonArray();
+        Assert.Null(Put(empty));
+        var partial = Page(seq: 2, revision: 9007199254740994);
+        partial["view"]!["complete"] = false; partial["truncated"] = true;
+        partial["shards"]![0]!["view"] = partial["view"]!.DeepClone();
+        Assert.Null(Put(partial));
+        Assert.True(JsonDocument.Parse(Assert.Single(registry.Read("a")).Json).RootElement.GetProperty("truncated").GetBoolean());
+    }
+
+    [Fact]
+    public void Shard_envelopes_keep_the_sixteen_KiB_signed_record_budget()
+    {
+        var page = Page();
+        var json = page.ToJsonString();
+        using var oversized = JsonDocument.Parse(json.Insert(1, new string(' ', 16 * 1024)));
+        Assert.Equal("too-large", registry.Put("a", "m", oversized.RootElement));
+        Assert.Null(Put(Page()));
+    }
+
+    [Fact]
+    public void Pages_refuse_a_fifth_descriptor_or_duplicate_part()
+    {
+        var page = Page();
+        page["groups"] = 5;
+        var manifest = page["manifest"]!.AsArray(); var shards = page["shards"]!.AsArray();
+        for (var i = 1; i < 5; i++)
+        {
+            manifest.Add(manifest[0]!.DeepClone()); shards.Add(shards[0]!.DeepClone());
+            manifest[i]!["group"] = $"group-{i}"; shards[i]!["group"] = $"group-{i}";
+        }
+        Assert.Equal("bad-record", Put(page));
+        manifest.RemoveAt(4); shards.RemoveAt(4); page["groups"] = 4;
+        Assert.Null(Put(page));
+        var duplicate = Page(seq: 2, revision: 9007199254740994);
+        duplicate["manifest"]!.AsArray().Add(duplicate["manifest"]![0]!.DeepClone());
+        duplicate["shards"]!.AsArray().Add(duplicate["shards"]![0]!.DeepClone());
+        Assert.Equal("bad-record", Put(duplicate));
+    }
+
+    [Fact]
+    public void Duplicates_missing_members_and_forged_machine_bindings_are_refused()
+    {
+        var json = Page().ToJsonString();
+        foreach (var bad in new[] { json.Replace("\"groups\":1", "\"groups\":1,\"groups\":1", StringComparison.Ordinal),
+            json.Replace("\"scope\":\"scope-a\"", "\"scope\":\"scope-a\",\"scope\":\"scope-a\"", StringComparison.Ordinal),
+            json.Replace("\"groups\":1,", "", StringComparison.Ordinal),
+            json.Replace("\"machine\":\"m\"", "\"machine\":\"other\"", StringComparison.Ordinal) })
+        { Assert.Equal("bad-record", registry.Put("a", "m", JsonDocument.Parse(bad).RootElement)); }
+        Assert.Null(Put(Page()));
+        var replay = Page(seq: 2);
+        replay.Remove("view"); replay.Remove("groups"); replay.Remove("manifest"); replay.Remove("shards");
+        replay["sessions"] = new JsonArray();
+        Assert.Equal("stale", Put(replay));
+    }
+
+    [Fact]
+    public void Pending_and_erased_views_keep_their_ordering_watermark()
+    {
+        Assert.Null(Put(Page(page: 0, pages: 2, revision: 10)));
+        Assert.Equal("stale", Put(Page(seq: 2, revision: 9)));
+        clock.Advance(TimeSpan.FromSeconds(61));
+        Assert.Empty(registry.Read("a"));
+        Assert.Equal("stale", Put(Page(seq: 3, revision: 10)));
+        Assert.Null(Put(Page(seq: 4, revision: 11)));
+        clock.Advance(TimeSpan.FromSeconds(61));
+        Assert.False(Assert.Single(registry.Read("a")).Fresh);
+        Assert.Equal("stale", Put(Page(seq: 5, revision: 11)));
+    }
+
+    [Fact]
+    public void Public_working_counts_are_unavailable_until_they_can_assemble_shards()
+    {
+        Assert.Null(Put(Page()));
+        var metric = PublicFleetStats.Reduce(registry.Read("a"), clock.GetUtcNow());
+        Assert.Equal(PublicFleetStats.Unavailable, metric.State);
+        Assert.Null(metric.ByRole.Builders);
+    }
+
+    [Fact]
+    public void Recovery_can_confirm_the_same_view_but_cannot_roll_it_back()
+    {
+        Assert.Null(Put(Page(revision: 10)));
+        var recovered = new SessionRegistry(clock);
+        Assert.Equal(1, recovered.Rehydrate(registry.Snapshot()));
+        Assert.True(recovered.IsStale("a", "m"));
+        Assert.Equal("stale", recovered.Put("a", "m", JsonSerializer.SerializeToElement(Page(seq: 2, revision: 9))));
+        Assert.Null(recovered.Put("a", "m", JsonSerializer.SerializeToElement(Page(seq: 2, revision: 10))));
+        Assert.False(recovered.IsStale("a", "m"));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Even_one_shard_page_refuses_existing_readers_and_subscribers()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        await using var watcher = await relay.ConnectAsync(token, "watcher", "app");
+        watcher.Relay.StartRegistryStream();
+        await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot is not null, "baseline before the shard");
+        var page = Page(); page["machine"] = host.Id;
+        await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(page));
+        await watcher.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, watcher.Relay.CloseReason);
+        await using var reader = await relay.ConnectAsync(token, "reader", "app");
+        Assert.DoesNotContain(RegistryStreamProtocol.RelayCapability, reader.Relay.Capabilities);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.Relay.RegistryGetAsync());
+        Assert.Equal("refused: " + RegistryStreamProtocol.UpdateNeeded, error.Message);
+    }
+}
