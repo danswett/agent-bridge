@@ -33,7 +33,8 @@ The [implementation foundation][implementation] preserves v1 replay identities a
 safety checks. Independent single-end requests use request/session exclusion;
 conflict waiters take no batch execution slot, and synchronous preparation runs
 on the bounded executor. `/exit` typing stays exclusive; its queue wait has a
-separate grace-sized bound that never terminates the target. Graceful injection
+separate grace-sized bound that refuses before dispatch without stop intents,
+recovery holds or termination. Graceful injection
 and exit get a fresh grace period after the slot is acquired.
 Batch replays return committed rows and `unproved` for missing results without
 waiting for other stops or redispatching. This is not v2 admission, account-scoped

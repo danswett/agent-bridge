@@ -18,12 +18,12 @@ public sealed class FleetEndBatchTests : IDisposable
     long generation = 1;
     string Folder => Path.Combine(fixture.Root, "default");
     FleetEndBatchRequest Request(Guid? request = null) => new(request ?? Guid.NewGuid(), Guid.NewGuid(), ids);
-    FleetEndBatch Open(Func<FleetStopInput, Task<FleetStopReceipt>>? end = null, AgentAuditLog? audit = null) =>
+    FleetEndBatch Open(Func<FleetStopInput, Task<FleetStopReceipt>>? end = null, AgentAuditLog? audit = null, Action<string, Task>? leaseAttempted = null) =>
         new(Folder, audit ?? new(Folder), (_, input) =>
         {
             lock (calls) { calls.Add(input); }
             return end?.Invoke(input) ?? Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null));
-        }, (_, _) => (denied, generation), _ => "agent:fixture/caller");
+        }, (_, _) => (denied, generation), _ => "agent:fixture/caller") { LeaseAttempted = leaseAttempted };
     public FleetEndBatchTests() => Directory.CreateDirectory(Folder);
     public void Dispose() => fixture.Dispose();
 
@@ -32,14 +32,15 @@ public sealed class FleetEndBatchTests : IDisposable
     [InlineData(true)]
     public async Task A_blocked_stop_does_not_hold_independent_items_or_another_batch(bool synchronousPreparation)
     {
-        var release = new TaskCompletionSource<FleetStopReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
-        FleetStopInput? blocked = null;
-        var handler = Open(input =>
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = Open(async input =>
         {
-            if (input.Session != ids[0]) { return Task.FromResult(new FleetStopReceipt(input.Request, input.Grant, 1, "ended", null)); }
-            blocked = input;
-            if (synchronousPreparation) { return Task.FromResult(release.Task.GetAwaiter().GetResult()); }
-            return release.Task;
+            if (input.Session == ids[0])
+            {
+                if (synchronousPreparation) { release.Task.GetAwaiter().GetResult(); }
+                else { await release.Task; }
+            }
+            return new(input.Request, input.Grant, 1, "ended", null);
         });
         var first = Task.Run(() => handler.HandleAsync(caller, Request() with { Sessions = ids[..2] }));
         Task<FleetEndBatchReceipt>? other = null;
@@ -52,7 +53,7 @@ public sealed class FleetEndBatchTests : IDisposable
         }
         finally
         {
-            release.TrySetResult(new(blocked!.Request, blocked.Grant, 1, "ended", null));
+            release.TrySetResult();
             await first;
             if (other is not null) { await other; }
         }
@@ -63,14 +64,26 @@ public sealed class FleetEndBatchTests : IDisposable
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var targets = Enumerable.Range(0, 20).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
+        var attempts = new List<Task>();
+        var allAttempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Attempted(string domain, Task task)
+        {
+            if (domain != "dispatch") { return; }
+            lock (attempts) { attempts.Add(task); if (attempts.Count == targets.Length) { allAttempted.TrySetResult(); } }
+        }
         async Task<FleetStopReceipt> Stop(FleetStopInput input)
         {
             await release.Task;
             return new(input.Request, input.Grant, 1, "ended", null);
         }
-        var first = Open(Stop).HandleAsync(caller, Request() with { Sessions = targets[..10] });
-        var second = Open(Stop).HandleAsync(caller, Request() with { Sessions = targets[10..] });
-        try { await HostWait.UntilAsync(() => { lock (calls) { return calls.Count == 8; } }, "eight active stops"); }
+        var first = Open(Stop, leaseAttempted: Attempted).HandleAsync(caller, Request() with { Sessions = targets[..10] });
+        var second = Open(Stop, leaseAttempted: Attempted).HandleAsync(caller, Request() with { Sessions = targets[10..] });
+        try
+        {
+            await allAttempted.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(8, attempts.Count(task => task.IsCompletedSuccessfully));
+            Assert.Equal(12, attempts.Count(task => !task.IsCompleted));
+        }
         finally { release.TrySetResult(); await Task.WhenAll(first, second); }
         Assert.Equal(20, calls.Count);
         Assert.All((await first).Results.Concat((await second).Results), row => Assert.Equal("ended", row.Outcome));
@@ -81,14 +94,16 @@ public sealed class FleetEndBatchTests : IDisposable
     {
         var request = Request() with { Sessions = ids[..2] };
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var first = Open(async input =>
         {
-            if (input.Session == ids[0]) { await release.Task; }
+            if (input.Session == ids[0]) { entered.TrySetResult(); await release.Task; }
             return new(input.Request, input.Grant, 1, "ended", null);
         }).HandleAsync(caller, request);
         Task<FleetEndBatchReceipt>? replay = null;
         try
         {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
             await HostWait.UntilAsync(() => GateAuditProjection.Load(Folder).Rows.Any(row => row.Target == ids[1]), "committed independent result");
             replay = Open().HandleAsync(caller, request);
             var receipt = await replay.WaitAsync(TimeSpan.FromSeconds(15));
@@ -192,6 +207,54 @@ public sealed class FleetEndBatchTests : IDisposable
         Assert.All(result.Results, row => Assert.Equal("unproved", row.Outcome));
         Assert.Equal(result.Results, (await Open().HandleAsync(caller, request)).Results);
         Assert.Single(calls);
+    }
+
+    [Fact]
+    public async Task A_result_lock_exception_cancels_pending_dispatch_before_logging_releases_a_waiter()
+    {
+        var request = Request() with { Sessions = ids[..2] };
+        var pending = await FleetEndGates.SessionAsync(Folder, ids[1]);
+        var logged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseLog = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiterQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        FileStream? held = null;
+        var audit = new AgentAuditLog(Folder, log: line =>
+        {
+            if (!line.Contains("result commit unavailable", StringComparison.Ordinal)) { return; }
+            logged.TrySetResult();
+            releaseLog.Task.GetAwaiter().GetResult();
+        });
+        var batch = Open(async input =>
+        {
+            if (input.Session == ids[0])
+            {
+                await waiterQueued.Task;
+                held = AgentAuditLog.Lock(Path.Combine(Folder, "fleet-end-batch"));
+            }
+            else { await releaseStop.Task; }
+            return new(input.Request, input.Grant, 1, "ended", null);
+        }, audit, (domain, task) => { if (domain == "session" && !task.IsCompleted) { waiterQueued.TrySetResult(); } }).HandleAsync(caller, request);
+        Task<IDisposable>? reacquire = null;
+        try
+        {
+            await logged.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            pending.Dispose();
+            reacquire = FleetEndGates.SessionAsync(Folder, ids[1]);
+            using var lease = await reacquire.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Single(calls);
+        }
+        finally
+        {
+            held?.Dispose();
+            pending.Dispose();
+            releaseLog.TrySetResult();
+            releaseStop.TrySetResult();
+            waiterQueued.TrySetResult();
+            await batch.WaitAsync(TimeSpan.FromSeconds(15));
+            if (reacquire is not null) { (await reacquire).Dispose(); }
+        }
+        Assert.All((await batch).Results, row => Assert.Equal("unproved", row.Outcome));
     }
 
     [Fact]

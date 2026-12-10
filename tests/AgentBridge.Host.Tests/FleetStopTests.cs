@@ -999,8 +999,9 @@ public sealed partial class FleetStopTests : IDisposable
     }
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     int pendingReads;
-    FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false) => new(Folder, key, () => "123", Device, credentials,
-        new(source, new(Device, "fixture", "windows", "1"), stops: stops, launcher: launcher ?? new Worker(fleetWorker)), source, stops,
+    FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
+        StopService? stopper = null) => new(Folder, key, () => "123", Device, credentials,
+        new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null);
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
@@ -1039,7 +1040,7 @@ public sealed partial class FleetStopTests : IDisposable
     void Hung(AttentionKind kind = AttentionKind.NotResponding) => source.Sessions[0] = source.Sessions[0] with
     { Status = SessionStatus.Working, Attention = new Attention { Kind = kind, Since = started, Agent = AgentKind.Copilot } };
     string ProvenancePath => Path.Combine(f.Root, "recovery-provenance.json");
-    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null, bool auditFailure = false)
+    FleetStopCommands Recorded(string kind = "fleet", Action? committed = null, bool auditFailure = false, StopService? stopper = null)
     {
         var record = new LaunchProvenance(ProvenancePath, _ => { });
         var request = launch;
@@ -1053,7 +1054,7 @@ public sealed partial class FleetStopTests : IDisposable
         var launcher = new LaunchService(deliveryGate, source, probe, injector, null!, null!, null!,
             new() { CopilotHome = f.CopilotHome, ClaudeHome = f.Root, CodexHome = f.Root, ProvenanceFile = ProvenancePath });
         launcher.RegistryMetadataCommitted += committed;
-        return Provenance((_, _) => false, launcher: launcher, auditFailure: auditFailure);
+        return Provenance((_, _) => false, launcher: launcher, auditFailure: auditFailure, stopper: stopper);
     }
     [Theory]
     [InlineData("grant", "ended")]
@@ -1185,6 +1186,37 @@ public sealed partial class FleetStopTests : IDisposable
         new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet");
         Assert.True(counters.Reconcile(grant.Id, _ => new(null), _ => new(GrantProcessStatus.Exited)).Accepted);
         Assert.Equal(0, counters.Read(grant.Id, 1).Usage!.Live);
+    }
+    [Fact]
+    public async Task A_recovery_typing_queue_timeout_writes_no_intent_or_holds_and_is_safe_to_replay_after_restart()
+    {
+        Own(); Hung();
+        var request = Guid.NewGuid();
+        var handler = Recorded("grant");
+        await deliveryGate.WaitToTypeAsync();
+        try
+        {
+            var receipt = await End(handler, request).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(("refused", "policy"), (receipt.Outcome, receipt.Reason));
+            var replay = await End(handler, request);
+            Assert.Equal(("refused", "policy"), (replay.Outcome, replay.Reason));
+            Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, row => row.Request == request.ToString() && row.Gate?.Phase == "intent");
+            Assert.Equal((0, 0, 0), (injector.Calls, control.Terminations, control.Trees));
+            new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet", agentOrigin: true);
+            Assert.True(new GrantStore(Folder, key, new(Folder), grant.Scope).Transaction(state =>
+            {
+                Assert.Empty(state.Counters!.RecoveryTargets ?? []);
+                Assert.DoesNotContain(state.Counters.Reservations, row => row.RecoveryPending);
+                return (null, new(GrantStoreProblem.None));
+            }, allowNew: false).Usable);
+        }
+        finally { deliveryGate.DoneTyping(); }
+        var restartedStops = new StopService(deliveryGate, source, f.Processes, probe, injector, control,
+            new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = TimeSpan.FromMilliseconds(10) });
+        var restarted = Recorded("grant", stopper: restartedStops);
+        Assert.Equal("ended", (await End(restarted, request)).Outcome);
+        Assert.Equal("ended", (await End(restarted, request)).Outcome);
+        Assert.Equal(1, injector.Calls);
     }
     [Fact]
     public async Task A_recovery_provenance_save_failure_is_explicitly_audit_unavailable()

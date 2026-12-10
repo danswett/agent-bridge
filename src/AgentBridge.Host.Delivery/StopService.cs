@@ -266,10 +266,10 @@ public sealed class StopService : ISessionStopper
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
         Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
     {
-        StopResult? CheckAgent(bool rootExited = false)
+        StopResult? CheckAgent(bool rootExited = false, bool authorizeDispatch = true)
         {
             var authorize = rootExited ? beforeTreeDispatch : beforeDispatch;
-            if ((rootExited && authorize is null) || authorize?.Invoke(pid, startedAt) == false) { return AuditRefused(); }
+            if (authorizeDispatch && ((rootExited && authorize is null) || authorize?.Invoke(pid, startedAt) == false)) { return AuditRefused(); }
             if (probe.Active() is { } changed) { return Refused(changed); }
             var row = source.GetForStop(session.Id);
             var current = row ?? (rootExited ? session : null);
@@ -308,7 +308,8 @@ public sealed class StopService : ISessionStopper
             catch (OperationCanceledException) when (typingWait.IsCancellationRequested)
             {
                 log($"end of {Short(session.Id)} exhausted its typing queue budget; not terminating");
-                return !personConfirmation && CheckAgent() is { } changed ? changed : Failed("the typing slot stayed busy; the session was not ended");
+                const string reason = "the typing slot stayed busy; the session was not ended";
+                return personConfirmation ? Failed(reason) : CheckAgent(authorizeDispatch: false) ?? Refused(reason);
             }
             catch (InvalidOperationException e)
             { log($"end of {Short(session.Id)} cannot type; continuing to termination: {e.Message}"); }

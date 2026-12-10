@@ -17,6 +17,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
     Func<AgentCredential, string> principal)
 {
     internal const string Op = "fleet.end.batch";
+    internal Action<string, Task>? LeaseAttempted { get; init; }
     internal async Task<FleetEndBatchReceipt> HandleAsync(AgentCredential caller, FleetEndBatchRequest request)
     {
         var input = request with { Sessions = request.Sessions.ToArray() };
@@ -72,8 +73,12 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 var child = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{Op}/1|{input.Request}|{session}"))[..16]);
                 // Conflicting waiters must not occupy execution slots needed by independent targets.
                 using var requestLease = await FleetEndGates.RequestAsync(folder, child, recording.Token);
-                using var sessionLease = await FleetEndGates.SessionAsync(folder, session, recording.Token);
-                using var slot = await FleetEndGates.EnterAsync(folder, "end-batch-dispatch", permits: 8, recording.Token);
+                var sessionWait = FleetEndGates.SessionAsync(folder, session, recording.Token);
+                LeaseAttempted?.Invoke("session", sessionWait);
+                using var sessionLease = await sessionWait;
+                var dispatch = FleetEndGates.EnterAsync(folder, "end-batch-dispatch", permits: 8, recording.Token);
+                LeaseAttempted?.Invoke("dispatch", dispatch);
+                using var slot = await dispatch;
                 if (recording.IsCancellationRequested) { return Missing(session); }
                 FleetStopReceipt receipt;
                 try { receipt = await stop(caller, new(1, child, input.Grant, session, input.Target)); }
@@ -91,20 +96,19 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                         "unconfirmed" when receipt.Reason is { Length: > 0 and <= 200 } => new(session, "unproved", receipt.Reason),
                         _ => new(session, "unproved", "invalid-receipt")
                     };
-                try
+                using (await FleetEndGates.EnterAsync(folder, "end-batch-binding"))
                 {
-                    using var commit = await FleetEndGates.EnterAsync(folder, "end-batch-binding");
-                    using var bindingLock = AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch"));
-                    if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? "")))
-                    { recording.Cancel(); return Missing(session); }
+                    try
+                    {
+                        using var bindingLock = AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch"));
+                        if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? "")))
+                        { recording.Cancel(); return Missing(session); }
+                        return result;
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { recording.Cancel(); }
                 }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                {
-                    audit.Say("fleet end batch session outcome unproved: result commit unavailable");
-                    recording.Cancel();
-                    return Missing(session);
-                }
-                return result;
+                audit.Say("fleet end batch session outcome unproved: result commit unavailable");
+                return Missing(session);
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
