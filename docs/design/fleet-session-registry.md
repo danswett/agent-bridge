@@ -1,9 +1,5 @@
 # Fleet session registry and name lookup
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 Status: design note (slice 3a of the Home Assistant retirement epic, #1396);
 partially implemented, as recorded below.
 Revised after Engineering and Trust review (PR #1422). Feeds #1400 (roster fields), #1412 (agent
@@ -547,8 +543,8 @@ from, who can set one, and how it is marked.
 The stable key is `node` (`agent_bridge_<16 hex>`, [local-pipe](../protocol/local-pipe.md#agentsend-ap5-lite)),
 the id used by `agent.send`.
 `id` (16 hex) is the session id. Lookup is a filter over the same list, not a second source of
-truth. The host-owned fleet name is the canonical lookup key; routing still uses the
-resolved machine/node, never a node ID typed by a person.
+truth. Exact-ID lookup uses the published execution binding; fleet names are display only.
+Routing uses the resolved machine/node.
 
 ```
 { "op": "fleet.find", "data": { "sessionId": "<live node, bare 16-hex or published full UUID>", "machine": "<optional device id>" } }
@@ -561,7 +557,7 @@ resolved machine/node, never a node ID typed by a person.
 -> { "result": "notFound",   "fleetScope": "<account id>" }
 ```
 
-**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. Unknown, stale or offline IDs now produce a loud `refused:` reason naming the ID, not the legacy `notFound`/`offline` responses above. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. Fresh, complete, trusted absence returns `notFound`; stale, offline or otherwise uncertain evidence refuses with `lookupUnavailable`, while unresolved publication lag refuses with `registryIncomplete`. The legacy `offline` response above is historical. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
 
 Every `session` and candidate holds typed fields only; **the session name is never echoed back**.
 Where a reply includes a machine object, session or candidate, it may also carry `machineName`
@@ -589,8 +585,9 @@ not today's roster-verified behavior. Own-account messaging uses the distinct tr
    the target machine/channel ([roster scale](roster-scale.md)).
 4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
    absence is unknown. A machine pin restricts this check too.
-5. Otherwise refuse the unknown, stale or offline ID explicitly; legacy `offline`/`notFound`
-   below are historical name-selector responses, not current ID lookup results.
+5. Otherwise return `notFound` only for fresh, complete, trusted absence (including a confirmed
+   dead or ended ID). Missing records, stale/offline rows and uncertain matching states refuse
+   with `lookupUnavailable`; a missing or changing publication is never authoritative absence.
 
 * **Name-only is not identity proof.** A verified same-account machine can claim another
   session's name while the original is offline. Removing the first pin does not solve

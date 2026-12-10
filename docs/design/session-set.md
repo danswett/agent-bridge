@@ -1,9 +1,5 @@
 # Session set from the relay account registry (roaming D1)
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 Design only, for https://github.com/danswett/agent-bridge/issues/759.
 Owner direction, Dec 2, 2026, 09:21 PT: the relay account registry supplies the session
 set; one sealed, revisioned account record supplies order, pins, groups, names and

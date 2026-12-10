@@ -228,13 +228,11 @@ public class AttemptLedgerTests
         Assert.Null(new AttemptLedger(path).Claim("first", Guid.NewGuid()));
 
         using var hold = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
-        // A thread of its own: the claim blocks this one, and a busy thread pool (other tests running at
-        // once) can be slow to run a task, which outlasted the retry's whole budget on CI.
-        var letGo = new Thread(() => { Thread.Sleep(100); hold.Dispose(); });
-        letGo.Start();
-        var restarted = new AttemptLedger(path);
+        // Release at the retry boundary, not on a thread whose scheduling can outlast the retry budget.
+        var retries = 0;
+        var restarted = new AttemptLedger(path) { RetryWait = _ => { retries++; hold.Dispose(); } };
         Assert.Null(restarted.Claim("second", request));
-        letGo.Join();
+        if (OperatingSystem.IsWindows()) { Assert.Equal(1, retries); }
 
         Assert.Equal(AnswerOutcome.Unconfirmed, new AttemptLedger(path).Outcome(request)!.Outcome);
     }
@@ -251,10 +249,10 @@ public class AttemptLedgerTests
         Assert.Null(ledger.Claim("first", Guid.NewGuid()));
 
         using var hold = new FileStream(path + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None);
-        var letGo = new Thread(() => { Thread.Sleep(100); hold.Dispose(); });
-        letGo.Start();
-        Assert.Null(ledger.Claim("second", request));
-        letGo.Join();
+        var retries = 0;
+        var restarted = new AttemptLedger(path) { RetryWait = _ => { retries++; hold.Dispose(); } };
+        Assert.Null(restarted.Claim("second", request));
+        if (OperatingSystem.IsWindows()) { Assert.Equal(1, retries); }
 
         Assert.Equal(AnswerOutcome.Unconfirmed, new AttemptLedger(path).Outcome(request)!.Outcome);
     }
