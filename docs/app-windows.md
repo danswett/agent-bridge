@@ -621,6 +621,12 @@ controls consume that same contract; this extraction does not disable or remove 
   off; every merge to main publishes one, below), or a folder or URL holding
   `releases.<channel>.json` (`releases.win.json` for x64, `releases.win-arm64.json` for Arm64) in
   `%LOCALAPPDATA%\AgentBridge\app\feed.txt` (for testing on a VM).
+  If a GitHub release download returns HTTP 618 (`jwt:expired`), the app's downloader renews
+  that same asset once with a cache-busting query, including after Velopack's lowercase fallback,
+  without selecting another release or digest.
+  The existing bounded download fallback remains; persistent failures stay failures. HTTP 403/429
+  and non-project URLs get no renewal. Velopack's checksum and the app's DownloadMark/handoff
+  checks still reject tampered bytes before readiness or activation.
 * **Release discovery** (#530, `ReleaseDiscovery` in `AgentBridge.Host.Core/Updates`). The only
   request that counts against GitHub's API limit is the release list
   (`api.github.com/repos/danswett/agent-bridge/releases`), and it is made unauthenticated: 60 an
@@ -1125,7 +1131,11 @@ controls consume that same contract; this extraction does not disable or remove 
     the app re-attaches, at once and then backing off to every 30 minutes, and logs what it did
     at most hourly. A connected link is asked for the host's status again. Otherwise, when the
     host answers on its pipe, the link's attempt under way is ended and a new one started
-    (`HostConnection.Reconnect`, which never runs two attempts at once). The updater never starts
+    (`HostConnection.Reconnect`, which never runs two attempts at once). A cancelled reattachment
+    also wakes that loop instead of leaving a hung attempt until the updater's next retry.
+    Reconnection reconciles the host's authoritative session list by full ID, including removals;
+    the list stays incomplete until the host finishes its snapshot, including a resumed one.
+    The updater never starts
     a host: whether one runs is the person's, and the app's own start's.
   * A release check the feed refuses for its rate limit (GitHub's unauthenticated 60 requests an
     hour per address, which machines behind one address share) holds the checks off. GitHub's

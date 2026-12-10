@@ -24,6 +24,10 @@ type only a small pointer and let the agent read the queued messages from the ho
 
 ## Summary
 
+**Convergence invariant:** Exactly one path types into a session; everything else goes through the mailbox.
+Quality rejects PRs that break it. `InjectorArchitectureTests` enforces the composer
+boundary with an explicit, shrinking allow-list of legacy callers tracked to their removal slices.
+
 - The host types a short fixed-format **doorbell** (about 130 ASCII characters: a ring tag, counts,
   sequence numbers and the session's own id; no sender or content).
 - Message bodies stay in a host-owned **mailbox**: the existing protected queue store, new
@@ -385,8 +389,10 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 
 ## 5. Fallback and migration
 
-**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off` (default), `fleet` or `all`.
-Fleet enables it by config. It covers every sender class at once; there is no per-class switch.
+**Setting (Q5).** A new host setting `messageDelivery.mailbox`: `off`, `fleet` or `all` (default
+since #6344, so a release update alone turns the doorbell on; a person sets `off` at the machine
+to keep typed delivery, and a section the host cannot read is `off`).
+It covers every sender class at once; there is no per-class switch.
 Copilot CLI sessions first: Claude sessions keep the typed route under any value until a later
 leaf qualifies Claude's reader and adds it.
 
@@ -411,7 +417,7 @@ when the setting is off, the session lacks a proven reader, or only the mailbox-
 unavailable (index folder, lock). If the shared payload store or journal fails, or `storeFull`
 applies, both routes refuse or hold exactly as today; fallback never bypasses a cap or a closed
 journal. Typed fallback is today's typed path with today's limits and framing, owner messages
-included. Its backlog policy (fyi/normal TTL, per-sender topic supersede and a summary line) is the
+included. Its backlog policy (fyi TTL, per-sender topic supersede and a summary line) is the
 typed route's own (#6158, [message-delivery.md](../message-delivery.md) Hygiene); #3574 rules 1-2 remain
 a prerequisite for fallback-heavy fleets beyond that. If the
 mailbox breaks after acceptance, its messages stay held and visible; they are never retyped.

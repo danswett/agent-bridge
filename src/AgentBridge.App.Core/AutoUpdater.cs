@@ -1387,7 +1387,7 @@ public sealed class AutoUpdater
         reattachWait = reattachWait * 2 < ReattachAtMost ? reattachWait * 2 : ReattachAtMost;
         try
         {
-            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10), time);
             if (host.State == LinkState.Connected)
             {
                 SayReattach("status", "the app's link to the host is connected but has no status from it; asked the host for its status again", now);
@@ -1402,6 +1402,11 @@ public sealed class AutoUpdater
                 return;
             }
             SayReattach("absent", $"the host does not answer on its pipe (the app's link to it: {link}); not starting it, as only the person or the app's own start does", now);
+        }
+        catch (OperationCanceledException)
+        {
+            host.Reconnect();
+            SayReattach("cancelled", "re-attaching to the host was cancelled; reconnecting to read the host's session list again", now);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
