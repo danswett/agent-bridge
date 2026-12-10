@@ -16,7 +16,9 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 6607, head: 8171b2f358b1b1d30ea9f618010efc8ecad9a5a3, reason: 'Owner S44 14:3x PT Dec 9 fix-round ceiling 800 WHOLE (ENG405), 794 WHOLE, exact head only, void on growth' }
     - { pr: 5309, head: a1a6d621e34795b40bc3c0c3e1479961a496face, reason: 'Chief S34 01:40 PT Dec 5 head-specific size exception, up to 713 WHOLE, exact head only, void on growth' }
+    - { pr: 6612, head: 70270426727748e32a5cd2c40971879c958ac159, reason: 'Owner exact-head size exception 964 WHOLE (owner-queue-20261204.txt, Dec 9 14:0x PT; ENG398 Dispatch.cs consolidation replacing 6599, 6446, 6350), exact head only, void on growth' }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and

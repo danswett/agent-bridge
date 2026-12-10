@@ -200,9 +200,11 @@ positive halts remain. The separate 64 KiB policy-asset limit and digest checks 
 **Cost.** The read moves into `ReleaseDiscovery`'s file and lock, so it is once per machine, not per
 process, and becomes conditional (ETag). Machines are unauthenticated, so a 304 is **not** exempt: it
 costs one of the 60 an hour per IP, as does the 6-hourly revalidation. The budget is therefore **at
-most one policy read per machine per hour**, and an install decision uses the stored policy while it is
+most one successful policy renewal per machine per hour**, and an install decision uses the stored policy while it is
 fresh (below) rather than reading again. Ten machines behind one IP spend about 10 of 60 an hour on
-policy plus revalidation, leaving the rest for checks. If GitHub refuses (403/429) the read follows
+policy plus revalidation, leaving the rest for checks. Failed renewal attempts instead use persisted exponential
+backoff from one minute to an hour, plus up to a minute of jitter; this can spend more requests during an outage,
+but never skips the shared rate-limit deadline. If GitHub refuses (403/429) the read follows
 `NotBefore`; the policy then ages to stale after 6 hours and automatic installs and Update all hold,
 with the plain message of §2. Nothing relaxes the 6-hour deadline and the relay's list is never used in
 its place. Reading with a token would restore the exemption, but a credential on every machine is an
