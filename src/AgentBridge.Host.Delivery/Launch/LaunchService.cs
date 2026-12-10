@@ -1852,7 +1852,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // The transcript proves this assigned id ran. Keep the known launch identity even if
         // discovery never lists it; follow a running launcher until discovery can refine it.
         provenance.Bound(p.Key, p.SessionId, process is { StartedAt: not null } ? process : new SessionProcess(p.Started.ProcessId, p.Started.StartedAt));
-        Startup?.ReleaseHandle(p.Key);
         p.Ready = process is { StartedAt: not null };
         if (p.StartedDecided == 0) { log($"launch {Short(p.Key)}: {p.Launcher.Label} one-shot turn started as session {Short(p.SessionId)}"); }
         Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = p.SessionId, Launched = p.Launched });
@@ -2076,7 +2075,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var process = source.ProcessOf(id);
         if (process is { StartedAt: not null })
         {
-            try { provenance.Bound(p.Key, id, process); Startup?.ReleaseHandle(p.Key); }
+            try { provenance.Bound(p.Key, id, process); }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }

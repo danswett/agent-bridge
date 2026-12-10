@@ -17,11 +17,10 @@ public interface IStartupProcessTree : IDisposable
 }
 
 // Separate from discovery and registered provenance; no prompt, credential or session id.
-public sealed class StartupLaunches(string folder, Func<Started, IStartupProcessTree?>? open = null, Action<string>? log = null) : IDisposable
+public sealed class StartupLaunches(string folder, Func<Started, IStartupProcessTree?>? open = null, Action<string>? log = null)
 {
     sealed record Entry(int Version, Started? Process, StartupExit? Exit = null, bool StopRequested = false);
     readonly Lock gate = new();
-    readonly Dictionary<Guid, IStartupProcessTree> held = [];
     readonly Func<Started, IStartupProcessTree?> opener = open ?? (p => OperatingSystem.IsWindows() ? WindowsStartupTree.Open(p) : null);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -36,14 +35,10 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
         lock (gate)
         {
             if (!Valid(process)) { throw new IOException("startup tree identity is unavailable"); }
-            var tree = opener(process);
-            try
-            {
-                if (tree?.Matches(process) != true) { throw new IOException("startup tree ownership is unverified"); }
-                Write(request, new(1, process), replace: false);
-                held.Add(request, tree);
-            }
-            catch { tree?.Dispose(); throw; }
+            // Verify, then close: the bootstrap's handle must stay the job's last for kill-on-close.
+            using (var tree = opener(process))
+            { if (tree?.Matches(process) != true) { throw new IOException("startup tree ownership is unverified"); } }
+            Write(request, new(1, process), replace: false);
         }
     }
 
@@ -51,7 +46,6 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
     public void NoProcess(Guid request) { lock (gate) { Write(request, new(1, null, StartupExit.NoProcess), replace: false); } }
     public StartupExit Observe(Guid request) => Check(request, null);
     public StartupExit Abort(Guid request, Func<StartupSafety> freshSafety) => Check(request, freshSafety);
-    public void ReleaseHandle(Guid request) { lock (gate) { if (held.Remove(request, out var tree)) { tree.Dispose(); } } }
 
     StartupExit Check(Guid request, Func<StartupSafety>? safety)
     {
@@ -63,12 +57,8 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
                 if (entry?.Exit is { } proof) { return proof; }
                 if (entry?.Process is not { } process) { return StartupExit.AbortUnverified; }
                 if (safety is not null && !safety().CanAbort) { return StartupExit.Kept; }
-                if (!held.TryGetValue(request, out var tree))
-                {
-                    tree = opener(process);
-                    if (tree is null) { return StartupExit.AbortUnverified; }
-                    held.Add(request, tree);
-                }
+                using var tree = opener(process);
+                if (tree is null) { return StartupExit.AbortUnverified; }
                 if (!tree.Matches(process) || tree.ActiveProcesses() is not { } active) { return StartupExit.AbortUnverified; }
                 if (active != 0)
                 {
@@ -81,9 +71,8 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
                     entry = entry with { StopRequested = true };
                     if (!tree.Terminate() || tree.ActiveProcesses() != 0) { return StartupExit.AbortUnverified; }
                 }
-                var outcome = entry.StopRequested ? StartupExit.Aborted : StartupExit.Exited;
+                var outcome = active != 0 ? StartupExit.Aborted : StartupExit.Exited;
                 Write(request, entry with { Exit = outcome }, replace: true);
-                ReleaseHandle(request);
                 return outcome;
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or Win32Exception)
@@ -118,5 +107,4 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
         }
         finally { if (File.Exists(temp)) { File.Delete(temp); } }
     }
-    public void Dispose() { lock (gate) { foreach (var tree in held.Values) { tree.Dispose(); } held.Clear(); } }
 }

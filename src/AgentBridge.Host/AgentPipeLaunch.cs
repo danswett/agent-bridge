@@ -219,8 +219,8 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
             try { LocalApi.AuditRefusal(principal, caller.Chain, LaunchProtocol.Launch, data, audit, result.Reason ?? "the launch service refused", refusals); }
             catch (InvalidOperationException) { }
         }
-        else if (result.Outcome == LaunchOutcome.Failed) { Failed(id); }
-        // Unconfirmed stays launching and holds its live slot: the launcher's registration or failure settles
+        else if (result is { Outcome: LaunchOutcome.Failed, Code: not "abort-unverified" }) { Failed(id); }
+        // Unconfirmed (and an abort whose tree is not proven gone) stays launching and holds its live slot: the launcher's registration or failure settles
         // both, and one it stops following without either keeps them until the host restarts (closed, not open).
         return result;
     }

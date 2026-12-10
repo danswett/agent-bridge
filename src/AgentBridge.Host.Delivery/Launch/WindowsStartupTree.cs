@@ -12,11 +12,16 @@ internal sealed class WindowsStartupTree(SafeFileHandle job, SafeFileHandle proc
     {
         if (!StartupLaunches.Valid(identity)) { return null; }
         var job = OpenJobObjectW(0xC, false, identity.Tree!);
+        var missing = job.IsInvalid && Marshal.GetLastWin32Error() == 2;
         var process = OpenProcess(0x101000, false, (uint)identity.ProcessId);
         if (!job.IsInvalid && !process.IsInvalid) { return new WindowsStartupTree(job, process); }
+        // A kill-on-close job that no longer exists lost its last handle, which ended every member.
+        var gone = missing && (process.IsInvalid ? Marshal.GetLastWin32Error() == 87
+            : !GetProcessTimes(process, out var created, out _, out _, out _) || DateTimeOffset.FromFileTime(created) != identity.StartedAt || WaitForSingleObject(process, 0) == 0);
         job.Dispose(); process.Dispose();
-        return null;
+        return gone ? new Ended() : null;
     }
+    sealed class Ended : IStartupProcessTree { public bool Matches(Started s) => true; public uint? ActiveProcesses() => 0; public bool Terminate() => true; public void Dispose() { } }
     public bool Matches(Started identity) =>
         GetProcessTimes(process, out var created, out _, out _, out _)
         && IsProcessInJob(process, job, out var member)

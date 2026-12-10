@@ -874,6 +874,23 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(new GrantCaps(3, 10, 2), receipt.Caps);
     }
 
+    // An abort whose tree is not proven gone may leave processes running: the request stays launching and the slot held.
+    [Fact]
+    public async Task An_unverified_abort_keeps_the_request_launching_and_its_grant_live_slot()
+    {
+        launcher.Result = new(LaunchOutcome.Failed, "the launch was stopped") { Code = "abort-unverified" };
+        var plain = Open();
+        Assert.Equal(LaunchOutcome.Failed, (await Launch(plain, Body())).Outcome);
+        Assert.Equal("launching", (await Status(plain, StatusBody())).State);
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, new(10, 10, 1));
+        var first = GrantBody(grant);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, first)).Result.Outcome);
+        launcher.Result = null;
+        var second = JsonSerializer.SerializeToElement(first.Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Request = Guid.NewGuid() }, ProtocolJson.Options);
+        Assert.Equal("grant-exhausted", (await GrantedLaunch(pipe, second)).Reason);
+    }
+
     [Fact]
     public async Task Reviewer_existing_uncertain_reservations_obey_receiver_live_cap_after_restart()
     {
@@ -1951,6 +1968,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public Action? BeforeDispatch, BeforePrepare;
         public string? RegisteredSession;
         public bool LateRegistration;
+        public LaunchResult? Result;
         public Func<IDisposable>? TerminalFailure;
         public Action? RegisterPending;
         public event Action<Guid, string>? RequestRegistered;
@@ -1989,6 +2007,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             BeforePrepare?.Invoke();
             if (prepare(Guid.Parse(request.Request)) is not { } registered) { return Task.FromResult(new LaunchResult(LaunchOutcome.Refused, "audit")); }
             var count = Interlocked.Increment(ref Launches);
+            if (Result is { } fixedResult) { return Task.FromResult(fixedResult); }
             var session = RegisteredSession ?? (BeforeTerminal is null ? $"session-{count}" : Guid.NewGuid().ToString("D"));
             Peers.Add(peer);
             void Register()

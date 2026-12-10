@@ -9,7 +9,7 @@ public sealed partial class LaunchReplyActivityTests
     [InlineData(false)]
     public async Task Proven_precreation_failure_is_distinct_from_an_uncertain_starter_exception(bool proven)
     {
-        await using var r = new Rig(remote: false, startupTree: _ => new StartupTree());
+        await using var r = new Rig(remote: false, startupTree: _ => new StartupLaunchTests.Tree());
         r.StartFailure = proven ? new AgentNotCreatedException(new SessionConsoleUnavailableException(new IOException())) : new IOException();
         var request = Guid.NewGuid();
         var result = await r.Launcher.LaunchAsync(new LaunchRequest { Request = request.ToString(), Agent = "copilot", Resume = Rig.Id }, "fixture");
@@ -21,7 +21,7 @@ public sealed partial class LaunchReplyActivityTests
     [Fact]
     public async Task Discovery_never_registering_does_not_prevent_durable_startup_capture_or_its_guarded_abort()
     {
-        var tree = new StartupTree();
+        var tree = new StartupLaunchTests.Tree();
         await using var r = new Rig(remote: false, startupTree: _ => tree) { Registers = false };
         var failures = 0;
         r.Launcher.RequestFailed += _ => failures++;
@@ -33,14 +33,5 @@ public sealed partial class LaunchReplyActivityTests
         Assert.Equal(0, failures);
         Assert.Equal(StartupExit.Kept, store.Abort(r.LastRequest, () => new(true, false)));
         Assert.Equal(StartupExit.Aborted, store.Abort(r.LastRequest, () => new(false, false)));
-    }
-
-    sealed class StartupTree : IStartupProcessTree
-    {
-        uint active = 2;
-        public bool Matches(Started started) => true;
-        public uint? ActiveProcesses() => active;
-        public bool Terminate() { active = 0; return true; }
-        public void Dispose() { }
     }
 }

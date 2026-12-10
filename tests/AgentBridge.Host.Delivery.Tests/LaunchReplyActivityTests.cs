@@ -518,7 +518,6 @@ public sealed partial class LaunchReplyActivityTests
             stopping.Cancel();
             await FinishFollowingAsync();
             await source.DisposeAsync();
-            Launcher.Startup?.Dispose();
             stopping.Dispose();
             f.Dispose();
         }

@@ -126,8 +126,8 @@ The bootstrap authenticates both pipe ends, preserves commands/cwd/environment/t
 Pipe connection waits never lock discovery; only client creation through startup-record publication delays a scan, without locking existing session state. Console exit cancels startup, with no fallback.
 Machine setting: `launch.hiddenConsole` (default true; a person at the machine can run `agent-bridge-host config set launch.hiddenConsole false` and restart the host for visible consoles). CLI sign-in stays visible.
 
-The bootstrap holds an unnamed, non-inheritable kill-on-close job until its entire job
-empties, not merely until its launcher exits: Agency/Copilot may hand off to a child.
+The bootstrap holds a uniquely named (`Local\AgentBridge.Startup.<guid>`), non-inheritable kill-on-close job until its entire job empties, not merely until its launcher exits: Agency/Copilot may hand off to a child.
+The host opens that job only briefly to verify, observe or abort it, so the bootstrap's handle stays its last; a vanished job whose root process is gone proves the whole tree exited.
 Closing the console or terminating its bootstrap kills all members, including detached
 descendants. The existing guarded `session.stop` still targets the agent process alone.
 The session-long bootstrap runs from a content-addressed runtime copy under the user's
