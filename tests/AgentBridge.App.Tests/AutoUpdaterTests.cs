@@ -3366,9 +3366,10 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         {
             if (Interlocked.Increment(ref connects) == 2)
             {
-                using var registered = ct.Register(() => cancelled.TrySetResult());
                 hung.TrySetResult();
-                await Task.Delay(Timeout.Infinite, ct);
+                // A cancelled await can unwind and dispose its registration before that callback runs.
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { cancelled.TrySetResult(); throw; }
             }
             return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromSeconds(1), ct);
         };
