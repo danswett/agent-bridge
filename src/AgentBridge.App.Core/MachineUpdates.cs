@@ -47,7 +47,7 @@ public sealed class MachineUpdateViewModel : Observable
                 UpdatePhase.Checking => "Checking for updates\u2026",
                 UpdatePhase.Downloading => $"Downloading {s.Available ?? "the update"}{(s.Progress is { } p ? $" ({p}%)" : "")}\u2026",
                 UpdatePhase.Installing => $"Installing {s.Available ?? "the update"}: its app and host restart\u2026",
-                UpdatePhase.Waiting => $"{s.Available ?? "The update"} installs when it can: {s.Waiting ?? "a session is busy"}.",
+                UpdatePhase.Waiting => $"Update ready \u00b7 {s.Available ?? "the update"} \u00b7 {Line(s.Waiting ?? "a session is busy")}",
                 _ when s.Available is { } next => $"{next} is available (running {s.Current}).",
                 // No check has finished there yet (automatic updates off, or the first one failed):
                 // nothing newer found is not the same as nothing newer.
