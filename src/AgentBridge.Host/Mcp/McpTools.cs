@@ -99,7 +99,7 @@ public static class McpTools
         return result;
     }
 
-    // Reads one session. With since (what reply returned) the answer is done only once the turn marker has moved and the session is no
+    // Reads one session. With since (what an earlier read returned) the answer is done only once the turn marker has moved and the session is no
     // longer working, so a stale answer is never handed back as the reply.
     public static async Task<JsonObject> ReadSessionAsync(IMcpCalls host, string id, string? since, double waitSeconds, Func<TimeSpan, Task>? sleep = null, CancellationToken ct = default)
     {
@@ -126,29 +126,6 @@ public static class McpTools
             }
             await sleep(TimeSpan.FromMilliseconds(Math.Min(1000, Math.Max(50, (deadline - DateTime.UtcNow).TotalMilliseconds))));
         }
-    }
-
-    public static async Task<JsonObject> ReplyAsync(IMcpCalls host, string id, string text, CancellationToken ct = default)
-    {
-        var before = Node(await host.CallAsync("session.get", new { id }, ct: ct));
-        if (before is not JsonObject b || b["missing"] is not null) { return new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = "No such session." }; }
-        var sent = Encoding.UTF8.GetByteCount(text);
-        var since = TurnMarker(b);
-        JsonObject? result;
-        try { result = Node(await host.CallAsync("session.reply", new { id, request = Guid.NewGuid().ToString(), text }, ct: ct))?.AsObject(); }
-        catch (McpToolException e)
-        {
-            // A timeout leaves the reply possibly delivered: say so, with since, rather than throwing.
-            return e.Kind == McpFailure.Unavailable
-                ? new JsonObject { ["id"] = id, ["outcome"] = "unknown", ["reason"] = e.Message, ["sent"] = sent, ["since"] = since }
-                : new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = e.Message, ["sent"] = sent };
-        }
-        var outcome = result?["outcome"] is JsonValue o && o.TryGetValue<string>(out var ov) ? ov : null;
-        var answer = new JsonObject { ["id"] = id, ["outcome"] = outcome };
-        if (result?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
-        answer["sent"] = sent;
-        if (outcome != "refused") { answer["since"] = since; }
-        return answer;
     }
 
     const string NoGrant = "00000000-0000-0000-0000-000000000000";
