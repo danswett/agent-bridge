@@ -39,6 +39,10 @@ public sealed class ReplyOptions
 
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
 
+    // How long a person's reply waits, before its turn, for a whole input box the reader
+    // cannot place to become one it can (#6307).
+    public TimeSpan UnreadableBoxPatience { get; init; } = TimeSpan.FromSeconds(2);
+
     // How much longer a reply that timed out unrecorded is watched for, without changing its
     // outcome, so its confirmation line can be followed by when it was recorded after all
     // (#1025): how late "late" is. The host sets five minutes (Program.cs); zero watches no
@@ -485,7 +489,27 @@ public sealed partial class ReplyService : ISessionReplier
         // refused here: a screen without one may be asking something (a permission prompt, or
         // the folder-trust question before a transcript exists), which the checks in the turn
         // name better, and still refuse before any key.
-        if (await InputBoxAsync(pid) is { Seen: true, Problem: { } early } occupied && request.ClearConfirmation is null) { return Done(Unverified(request, early, occupied.State)); }
+        // A box drawn whole that cannot be placed, such as one over a turn's row that shows
+        // neither of its hints between tool calls, is read again for a moment before the turn
+        // rather than refused at once (#6307); nothing is typed meanwhile, and one that is
+        // still unplaceable is refused by the read in the turn as before. The moment is elapsed
+        // time, reads included, so a slow read cannot stretch it, and a zero poll cannot spin.
+        var screen = await InputBoxAsync(pid);
+        var patienceFrom = options.Time.GetTimestamp();
+        while (screen is { Box: null, Seen: false, State.Complete: true } && request.ClearConfirmation is null
+            && stillCurrent is null && request.HandoffText is null)
+        {
+            var left = options.UnreadableBoxPatience - options.Time.GetElapsedTime(patienceFrom);
+            if (left <= TimeSpan.Zero) { break; }
+            var poll = options.PollInterval > TimeSpan.Zero ? options.PollInterval : TimeSpan.FromMilliseconds(50);
+            await Task.Delay(poll < left ? poll : left, options.Time);
+            left = options.UnreadableBoxPatience - options.Time.GetElapsedTime(patienceFrom);
+            if (left <= TimeSpan.Zero) { break; }
+            try { screen = await InputBoxAsync(pid).WaitAsync(left, options.Time); }
+            // The read may still own the worker's semaphore; never take the typing turn behind it.
+            catch (TimeoutException) { return Done(Unverified(request, screen.Problem!)); }
+        }
+        if (screen is { Seen: true, Problem: { } early } && request.ClearConfirmation is null) { return Done(Unverified(request, early, screen.State)); }
         // Caught up before the typing turn is taken, so the first reply to a session with a
         // long transcript reads it without holding up every other delivery; the read in the
         // turn only covers what has been written since.
