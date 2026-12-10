@@ -388,20 +388,41 @@ static partial class MergeRuleCommand
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null)
     {
         var counted = new GitHubApiCallCounter(github);
+        var drainFailures = new List<Exception>();
+        Exception? failure = null;
         try
         {
             var result = 0;
             var widened = false;
             bool dirty;
-            do { result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, ref widened, out dirty); } while (dirty);
+            do { result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty); } while (dirty);
             return result;
         }
-        finally { output.WriteLine($"GitHub API calls: {counted.Calls}."); }
+        catch (Exception error)
+        {
+            failure = error;
+            throw;
+        }
+        finally
+        {
+            if (failure is not null && drainFailures.Count > 0)
+                failure.Data["MergeRule drain failures"] = new AggregateException(drainFailures);
+            try
+            {
+                foreach (var error in drainFailures)
+                    output.WriteLine($"Read failures while draining merge-rule assessments: {error}");
+                output.WriteLine($"GitHub API calls: {counted.Calls}.");
+            }
+            catch (Exception error) when (failure is not null)
+            {
+                failure.Data["MergeRule diagnostic output failure"] = error;
+            }
+        }
     }
 
     static int RunPass(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout,
         Func<DateTimeOffset>? utcNow, Func<string, string?>? variable,
-        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, ref bool widened, out bool dirty)
+        Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, List<Exception> drainFailures, ref bool widened, out bool dirty)
     {
         dirty = false;
         var clock = Stopwatch.StartNew();
@@ -606,9 +627,9 @@ static partial class MergeRuleCommand
             heads.Insert(0, first);
         }
         // Finish the shared scoped head before starting the rest, regardless of read completion order.
-        var assessments = scoped < 0 ? AssessCompleted(session, heads, clock, output)
-            : AssessCompleted(session, heads.Take(1).ToList(), clock, output)
-                .Concat(AssessCompleted(session, heads.Skip(1).ToList(), clock, output));
+        var assessments = scoped < 0 ? AssessCompleted(session, heads, clock, drainFailures)
+            : AssessCompleted(session, heads.Take(1).ToList(), clock, drainFailures)
+                .Concat(AssessCompleted(session, heads.Skip(1).ToList(), clock, drainFailures));
         foreach (var answer in assessments)
         {
             if (sweep && session.Now() - probedAt >= TimeSpan.FromSeconds(20) && EvidenceChanged())
@@ -745,7 +766,7 @@ static partial class MergeRuleCommand
     /// Refill only after the caller's fresh reread/post, reserving that finished read's slot
     /// for the single writer so assessment plus revalidation never exceeds HeadsAtOnce.
     /// </summary>
-    static IEnumerable<HeadAssessment> AssessCompleted(Session session, List<IGrouping<string, PullRequestFacts>> heads, Stopwatch clock, TextWriter output)
+    static IEnumerable<HeadAssessment> AssessCompleted(Session session, List<IGrouping<string, PullRequestFacts>> heads, Stopwatch clock, List<Exception> drainFailures)
     {
         var pending = new List<Task<HeadAssessment>>();
         var next = 0;
@@ -763,19 +784,19 @@ static partial class MergeRuleCommand
                     }));
                 }
                 var done = Task.WhenAny(pending).GetAwaiter().GetResult();
-                var answer = done.GetAwaiter().GetResult();
                 pending.Remove(done);
+                var answer = done.GetAwaiter().GetResult();
                 yield return answer;
             }
         }
         finally
         {
             // No reads or counter writes may outlive Run, even if a reader or the writer throws.
-            // Report drain failures without replacing the reader/writer exception already propagating.
+            // Defer diagnostics until Run can preserve both the primary failure and any output failure.
             Task drain = Task.WhenAll(pending);
             drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
             if (drain.Exception is { } error)
-                output.WriteLine($"Read failures while draining merge-rule assessments: {error.Flatten()}");
+                drainFailures.AddRange(error.Flatten().InnerExceptions);
         }
     }
 
