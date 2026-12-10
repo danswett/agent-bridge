@@ -40,7 +40,8 @@ for any name that is not a GUID), the CLI version, the anchor code, rows read an
 row's length, then at most the last 80 rows of 240 characters, every letter and digit masked
 except whole footer labels the CLI itself draws on the row under a whole box, so typed, drafted
 or reply text, tokens and paths keep only their shape. The newest 20 samples are kept; when
-the oldest cannot be deleted, no new sample is written.
+the oldest cannot be deleted, no new sample is written. A sample that cannot be made is only
+logged; it never changes the lane's reading or what delivery does.
 Generating turns, unknown/unreadable screens, drafts and questions keep the item waiting.
 After two continuous minutes of positively observed draft blocking, the session card
 says "Queue blocked by a draft in the input box". Session list/get and subscriptions

@@ -25,16 +25,18 @@ internal sealed partial class ComposerSamples(string folder, TimeProvider time, 
             foreach (var stale in written.Where(e => time.GetElapsedTime(e.Value) >= Every).Select(e => e.Key).ToList()) { written.Remove(stale); }
             if (written.ContainsKey(session)) { return; }
             written[session] = time.GetTimestamp();
-            var target = Target(session);
-            var kept = rows.Skip(Math.Max(0, rows.Count - MaxRows)).ToList();
-            var footer = FooterRow(kept);
-            var text = new StringBuilder()
-                .Append(CultureInfo.InvariantCulture, $"composer sample v1\nat={time.GetUtcNow():O}\ntarget={target}\ncli={Cli(session) ?? "unknown"}\n")
-                .Append(CultureInfo.InvariantCulture, $"anchor={string.Concat(anchor.Take(64).Where(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '='))}\n")
-                .Append(CultureInfo.InvariantCulture, $"rowsRead={rows.Count} longestRow={(rows.Count == 0 ? 0 : rows.Max(r => r.Length))} rowsKept={kept.Count}\n---\n");
-            for (var i = 0; i < kept.Count; i++) { text.Append(Mask(kept[i], footer: i == footer)).Append('\n'); }
+            // The sample is evidence only: nothing in it may throw into the lane's read and change what delivery sees (the CLI
+            // version probe throws on a transcript whose first line is JSON but not an object).
             try
             {
+                var target = Target(session);
+                var kept = rows.Skip(Math.Max(0, rows.Count - MaxRows)).ToList();
+                var footer = FooterRow(kept);
+                var text = new StringBuilder()
+                    .Append(CultureInfo.InvariantCulture, $"composer sample v1\nat={time.GetUtcNow():O}\ntarget={target}\ncli={Cli(session) ?? "unknown"}\n")
+                    .Append(CultureInfo.InvariantCulture, $"anchor={string.Concat(anchor.Take(64).Where(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '='))}\n")
+                    .Append(CultureInfo.InvariantCulture, $"rowsRead={rows.Count} longestRow={(rows.Count == 0 ? 0 : rows.Max(r => r.Length))} rowsKept={kept.Count}\n---\n");
+                for (var i = 0; i < kept.Count; i++) { text.Append(Mask(kept[i], footer: i == footer)).Append('\n'); }
                 Directory.CreateDirectory(folder);
                 // Room is made first, so a file that cannot be deleted stops new samples rather than the cap.
                 var old = Directory.GetFiles(folder, "*.txt").Order(StringComparer.Ordinal).ToList();
@@ -42,7 +44,7 @@ internal sealed partial class ComposerSamples(string folder, TimeProvider time, 
                 if (Directory.GetFiles(folder, "*.txt").Length >= MaxFiles) { log?.Invoke("composer sample not kept: full"); return; }
                 File.WriteAllText(Path.Combine(folder, $"{time.GetUtcNow():yyyyMMdd'T'HHmmssfff'Z'}-{target}.txt"), text.ToString());
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log?.Invoke($"composer sample not kept: {e.GetType().Name}"); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log?.Invoke($"composer sample not kept: {e.GetType().Name}"); }
         }
     }
 
