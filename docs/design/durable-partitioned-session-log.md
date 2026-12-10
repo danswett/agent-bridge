@@ -71,7 +71,7 @@ same durable transaction. Lease time alone never fences an isolated old writer.
 The storage adapter must provide a durable, replicated commit and conditional
 transactions within a partition; process memory, local disk, eventual blob
 overwrite and Redis pub/sub do not satisfy it. Before adapter slice 3, Engineering
-records a backend choice, atomic fence/append/result feasibility tests, measured
+records a backend choice, atomic fence/append/result/floor-and-eviction feasibility tests, measured
 write amplification and per-partition rate/byte budgets. Provisioning follows
 existing resource admission; neither this design nor the choice creates a service.
 An ingress replica forwards appends to the lease holder with the original operation
@@ -86,9 +86,12 @@ acknowledged events or let field churn starve lifecycle/end admission.
 Answer success only after durable commit under that backend's replication
 contract, never after enqueueing a background flush. An ambiguous timeout reports
 an unknown/pending outcome; lookup or retry the SAME operation ID and immutable
-content. An identical committed retry returns the prior offset/result; an ID
-with different content or scope refuses explicitly. Never mint a new ID merely
-because the acknowledgement was lost. Producer cursors and identity fences
+content. While its result is retained under section 5, an identical committed retry
+returns the prior offset/result; an ID with different content or scope refuses
+explicitly. An expired result returns `retry-expired`, not success or a new append.
+Lifecycle/field operation IDs derive from their immutable scoped producer sequence;
+an ID presented with another sequence refuses. Never mint a new ID or sequence
+merely because the acknowledgement was lost. Producer cursors and identity fences
 survive compaction and restart; an older publisher cannot overwrite a newer one.
 Wall-clock timestamps describe observation, never decide cross-writer order.
 
@@ -113,7 +116,7 @@ completeness and requires resync.
 ## 3. Projection, freshness and replica failover
 
 Checkpoints contain the reduced session rows/field versions, signed terminal
-evidence, producer/dedupe cursors and exact last applied offset. Publish one
+evidence, producer high-water/rejection floors, dedupe cursors and exact last applied offset. Publish one
 atomically with its fence and integrity/version metadata, only after all referenced
 entries are committed. A replacement loads a valid checkpoint and replays its
 committed suffix. A missing/corrupt checkpoint rebuilds from retained log; if
@@ -245,6 +248,41 @@ never downgrade to new-ID typed delivery.
 
 ## 5. Retention, privacy and bounded failure
 
+Lifecycle/field result retention is separate from row lifetime and message custody.
+Keep results for at most 24 hours from durable commit, bounded additionally to
+4,096 results and 4 MiB per partition, split equally into lifecycle/end and field
+pools. Each pool retires its own oldest committed-offset prefix at its age/count/
+byte limit; field churn cannot evict lifecycle/end results. Retries never renew
+retention. These are maximums, not a guaranteed 24-hour lookup window.
+Append and lookup expire results using store time before returning a retained result.
+Backpressure if a single bounded result cannot fit; never append without capacity
+for its atomic result/floor transaction. Message IDs retain section 4's existing
+request-binding, receipt and tombstone rules, not lifecycle producer sequences.
+
+Before removing any result, atomically advance a durable `rejectedThroughSequence`
+floor through its sequence for that partition/membership/class/incarnation.
+Evict only contiguous producer prefixes in bounded adapter-sized chunks; each chunk
+advances its floor and deletes its mappings in one fenced transaction. Every append checks that floor, including
+after restart or compaction: a sequence at/below it returns `retry-expired` without
+appending, even if its operation ID is no longer indexed. Above it, a missing result
+at/below the committed producer high-water mark returns `unknown` and holds for
+reconciliation, never re-appends or fabricates the original offset/result.
+Unavailable floor/cursor state returns unavailable. A caller cannot turn either
+expired or unknown into a fresh operation merely by choosing another ID/sequence.
+`retry-expired` identifies a retired committed sequence, not proof of the supplied
+content or its original result. For it or `unknown`, the host publisher retains its
+original outbox and requests an authoritative scope/high-water/current-projection
+read. Only matching operation-bound state or signed-end proof settles the outbox;
+otherwise it stays visibly pending for storage/recovery reconciliation, never
+re-signed as a new end. Missing reconciliation blocks publisher activation.
+Floors/high-water marks are committed metadata carried through checkpoints, suffix
+replay and compaction; deletion cannot outrun their recoverable durable coverage.
+Retire old producer cursors only behind a durable membership/incarnation fence
+that rejects their entire scope; never accumulate an unbounded cursor per restart.
+Fake-clock/store tests must cover retries just before/at expiry, count/byte eviction,
+changed-content/sequence retries, missing results, and crashes around floor/deletion,
+then restart/compaction: expired operations never append twice or claim old results.
+
 Live and last-known offline session rows survive log compaction in current-state
 checkpoints until authenticated end or explicit authorized forget/revocation/
 account deletion. No timeout-based offline deletion policy is selected here.
@@ -347,11 +385,11 @@ no network, real host or console keys.
 
 | Order | Bounded slice and proposed seam | WHOLE | Depends on / acceptance |
 |---|---|---|---|
-| 1 | **First code slice: fenced partition append core** in `AgentBridge.Relay`, a new store interface and fake-store xUnit tests | 280-380 | This design; commit-before-ack, stale-fence refusal, identical-ID replay, conflicting-ID refusal and crash before/after commit |
-| 2 | Pure lifecycle/field reducer and checkpoint contract | 260-380 | 1; disconnected-host recovery, omission/finished never end, gaps/corruption, retained offline rows and signed-end/generation vectors |
-| 3 | Durable backend adapter: conditional append and operation-result transaction only | 260-390 | 1; recorded backend feasibility/rate/byte budget; replicated commit/CAS, fake SDK faults and ambiguous commit, no provisioning |
-| 4 | Durable checkpoint, suffix replay and safe compaction adapter | 260-390 | 2-3; crash at checkpoint publication/deletion, dedupe/terminal fences survive compaction |
-| 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable identity/sequence; startup signs ends only with exact-process-ended proof, otherwise retains quota-bound rows; no PID/omission inference |
+| 1 | **First code slice: fenced partition append core** in `AgentBridge.Relay`, a new store interface and fake-store xUnit tests | 280-380 | This design; commit-before-ack, stale-fence refusal, retained identical-ID replay, conflicting-ID refusal, bounded results/rejection-floor expiry and crash before/after commit |
+| 2 | Pure lifecycle/field reducer and checkpoint contract | 260-380 | 1; disconnected-host recovery, omission/finished never end, gaps/corruption, retained offline rows, high-water/rejection-floor and signed-end/generation vectors |
+| 3 | Durable backend adapter: conditional append/result and bounded floor/eviction transactions | 260-390 | 1; recorded backend feasibility/rate/byte/transaction-chunk budgets; replicated commit/CAS, atomic floor-plus-delete chunks, fake SDK faults and ambiguous commit, no provisioning |
+| 4 | Durable checkpoint, suffix replay and safe compaction adapter | 260-390 | 2-3; crash at checkpoint publication/deletion, rejection-floor/high-water and dedupe/terminal fences survive result eviction, compaction and restart |
+| 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable identity/sequence; lost-ack end expiry reconciles signed proof after field bursts; unknown holds original outbox; startup signs ends only with exact-process-ended proof, otherwise retains quota-bound rows; no PID/omission inference |
 | 5b | Paged publication staging and atomic manifest admission, dark | 260-390 | 3-4,5a; all/missing/reordered legacy pages, independent producer classes, lifecycle reserve, no heartbeat-only appends |
 | 5c | Single-replica cutover marker and startup compatibility fence, dark | 240-380 | 5b; crash-safe baseline, minimum storage/protocol version, unavailable store/old binary refuses service |
 | 6 | Negotiated durable roster cursors/baseline vectors and relay framing | 240-380 | 2,5c; membership-vector race, bounded gap resync, adjacent-version refusal; no client activation |
