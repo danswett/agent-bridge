@@ -1116,8 +1116,8 @@ supersedes the base-v1 agent rule "nothing queued; working-session reply refused
 This applies to authorized agent senders using the mode-capable `session.reply` path;
 all other agent guards remain. Hosts without that capability retain the old rule and
 may refuse `notIdle`; a sender reports that refusal, not delivery. AP5-lite (#1353)
-is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only except
-for the guarded Copilot [background-only wait](agent-lite.md#copilot-background-only-wait).
+is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only; the Copilot
+[background-only wait](agent-lite.md#copilot-background-only-wait) is not idle (#6307).
 
 Some shipped clients still label `typed` plus `working` as Queued. That legacy UI
 is not queue evidence; updating those receipts belongs to later #2468 client work.
@@ -1143,6 +1143,13 @@ those characters, with no attachments, is `refused` as empty.
 
 Result: `{ "outcome", "reason", "mode", "stage"? }`, the outcomes of `session.answer`,
 with `timings` for a request that asked for progress, and optional `attachments`.
+An authenticated person's Copilot text reply may also return `outcome: "queued"`:
+its protected payload and journal are durable, but no typing is claimed. It waits
+in the existing typed lane for a verified-empty safe point and survives a host restart;
+the same UUID returns its current queue outcome without a second send.
+This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
+Older clients read this new outcome as `unconfirmed`. Attachments and signed clears
+keep their existing direct path; app/PWA wording follows in the second slice.
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.
@@ -2142,7 +2149,7 @@ is for disposable evaluation, not production service enrollment.
 | `model` | string? | The model used for the latest turn, e.g. `claude-opus-5.5` |
 | `effort` | string? | The agent's own effort option id for the running session (as in `v1-launch.md` `efforts`), when the host knows it: at most 64 characters, plain text. Absent rather than empty or too long; older hosts send none, and older clients ignore it (#1327). Absent means unknown, never a guess; a host with nothing to report leaves it out, and a patch changing only `effort` is a normal `session.patch` |
 | `context` | string? | The agent's own context option id (as in `v1-launch.md` `contexts`, e.g. `1000000` or `long_context`), under the same rules as `effort`. Clients show it in Details after Model; a bare number is left out of the row, and a size such as `1M` reads `1M tokens` |
-| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` \| `"errored"` | `waiting` exactly when `question` is present, unless `ending`. `errored` overlays a lane error only without other attention or questions, including unreadable or nonempty composers without ownership proof; its `attention.code` is `lane-parked` and `attention.reason` is the closed `queueDeferral.laneError`. Delivery guards retain the underlying state. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. Unknown statuses read as `idle` |
+| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` \| `"errored"` | `waiting` exactly when `question` is present, unless `ending`. A lane error never changes session status or creates terminal-fault attention: unreadable, stale or nonempty composer evidence is not proof the session failed (#6566). `queueDeferral.laneError` retains the separate delivery problem for clients and stop recovery; delivery guards retain the underlying session state. Existing transcript error attention is preserved. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. Unknown statuses read as `idle` |
 | `statusSince` | time | When `status` last changed |
 | `startedAt` | time? | Omitted when the host cannot prove the session start. Process birth, workspace creation, `statusSince` and subscription cursors are not substitutes, including across resumes and host restarts |
 | `updatedAt` | time | When something a client shows last changed. Events that change nothing visible (hook runs, usage records, model internals) do **not** move it, so they never cause an upsert |

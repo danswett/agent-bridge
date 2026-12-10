@@ -50,6 +50,37 @@ public sealed class McpInboxTests
     const string List = """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""";
     static string Text(JsonNode reply) => (string)reply["result"]!["content"]![0]!["text"]!;
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_crash_before_output_or_after_flush_replays_the_same_id_flagged_then_dedupes(bool afterFlush)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        var conn = new Conn("agent:m/s1", "inbox.read");
+        conn.Answer = op => op == "inbox.commit" ? throw new McpToolException("lost", McpFailure.Unavailable)
+            : new JsonObject { ["text"] = Page.Replace("end page=", "[ab:from=user|id=m1] secret\n\nend page="), ["page"] = "p1" };
+        async Task<string> Read(MemoryStream output)
+        {
+            await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output);
+            return Text(JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!);
+        }
+        try
+        {
+            using var crashed = new CrashOutput(afterFlush);
+            await Assert.ThrowsAsync<OperationCanceledException>(() => Read(crashed));
+            Assert.Equal(afterFlush, Encoding.UTF8.GetString(crashed.ToArray()).Contains("secret"));
+            Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
+            Assert.Contains("|id=m1|replay=true] secret", await Read(new MemoryStream()));
+            Assert.DoesNotContain("secret", await Read(new MemoryStream()));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    sealed class CrashOutput(bool afterFlush) : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) =>
+            afterFlush ? base.WriteAsync(buffer, ct) : throw new OperationCanceledException("crash before output");
+        public override Task FlushAsync(CancellationToken ct) { base.Flush(); throw new OperationCanceledException("crash after flush"); }
+    }
+
     [Fact]
     public async Task It_is_listed_only_for_an_agent_session_principal_with_the_inbox_read_capability()
     {
@@ -88,7 +119,64 @@ public sealed class McpInboxTests
     public async Task A_result_that_cannot_be_written_is_never_committed_so_its_messages_stay_unread()
     {
         var conn = new Conn("agent:m/s1", "inbox.read");
-        await Assert.ThrowsAnyAsync<IOException>(() => new McpServer(() => Task.FromResult<IMcpConnection?>(conn)).RunAsync(Lines(Call(2)), new Broken()));
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        await Assert.ThrowsAnyAsync<IOException>(() => new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), new Broken()));
+        Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
+        new InboxIngestLog(folder, "s1").Dispose(); // the session's log is released too, so a later reader in this process can read it again
+    }
+
+    [Fact]
+    public async Task With_an_ingest_folder_a_page_served_again_before_its_commit_landed_shows_each_body_once()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        const string framed = "[ab:section=owner]\nMessages from your user...\n\n[ab:from=user|id=m1|seq=1|at=t|pri=normal|n=1] SECRET-BODY\n\nend page=p1 through=m1 more=false\n";
+        var conn = new Conn("agent:m/s1", "inbox.read");
+        conn.Answer = op => op == "inbox.commit" ? throw new McpToolException("closed", McpFailure.Unavailable) : new JsonObject { ["text"] = framed, ["page"] = "p1" };
+        async Task<string> Read()
+        {
+            var output = new MemoryStream();
+            await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output);
+            return Text(JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!);
+        }
+        Assert.Equal(framed, await Read());
+        Assert.Equal("No unread messages.\n\nend page=p1 through=m1 more=false\n", await Read());
+        Assert.Equal(["inbox.read", "inbox.commit", "inbox.read", "inbox.commit"], conn.Calls.Select(c => c.Op));
+        conn.Answer = op => op == "inbox.commit" ? new JsonObject { ["page"] = "p1" } : new JsonObject { ["text"] = framed, ["page"] = "p1" };
+        await Read();
+        Assert.DoesNotContain("SECRET-BODY", string.Concat(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Select(File.ReadAllText)));
+    }
+
+    // A page fetched before the log is held could be shown after another reader's later page, so the second read fetches nothing.
+    [Fact]
+    public async Task A_read_while_another_read_of_the_session_is_fetching_requests_no_page()
+    {
+        var (folder, inner, conn) = (Directory.CreateTempSubdirectory().FullName, new MemoryStream(), new Conn("agent:m/s1", "inbox.read"));
+        conn.OnCall = op => { if (op == "inbox.read") { conn.OnCall = null; new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(3)), inner).GetAwaiter().GetResult(); } };
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), new MemoryStream());
+        Assert.True((bool)JsonNode.Parse(Encoding.UTF8.GetString(inner.ToArray()))!["result"]!["isError"]!);
+        Assert.Equal(["inbox.read", "inbox.commit"], conn.Calls.Select(c => c.Op));
+    }
+
+    // AGENT_BRIDGE_PIPE can reach a host while AGENT_BRIDGE_PROFILE names no folder: with no ingest log, nothing is fetched or shown.
+    [Fact]
+    public async Task Without_a_profile_folder_for_its_ingest_log_read_inbox_is_unavailable_and_requests_nothing()
+    {
+        var (conn, output) = (new Conn("agent:m/s1", "inbox.read"), new MemoryStream());
+        await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), "").RunAsync(Lines(Call(2)), output);
+        Assert.True((bool)JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["isError"]!);
+        Assert.Empty(conn.Calls);
+    }
+
+    [Fact]
+    public async Task A_failed_ingest_publication_shows_no_body_and_commits_nothing()
+    {
+        var (folder, conn, output) = (Directory.CreateTempSubdirectory().FullName, new Conn("agent:m/s1", "inbox.read"), new MemoryStream());
+        InboxIngestLog.SyncDirectory.Value = _ => throw new IOException("publication failed");
+        conn.Answer = _ => new JsonObject { ["text"] = Page.Replace("end page=", "[ab:from=user|id=m1] secret\n\nend page="), ["page"] = "p1" };
+        try { await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output); }
+        finally { InboxIngestLog.SyncDirectory.Value = null; Directory.Delete(folder, recursive: true); }
+        Assert.True((bool?)JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!["result"]!["isError"]);
+        Assert.DoesNotContain("secret", Encoding.UTF8.GetString(output.ToArray()));
         Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
     }
 
