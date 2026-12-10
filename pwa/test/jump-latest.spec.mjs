@@ -1,7 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { open } from './nav.mjs';
-const ID = 'jump-latest';
-const N = 12;
+const ID = 'jump-latest', N = 12;
 const later = (ms = 1000) => new Date(Date.now() + ms).toISOString();
 const turn = (i) => ({
   id: `${ID}-${i}`, at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(),
@@ -45,8 +44,7 @@ const top = (v) => pane(v).evaluate((el) => el.scrollTop);
 const gap = (v) => pane(v).evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
 const client = (v) => pane(v).evaluate((el) => el.clientHeight);
 const settle = (v) => pane(v).evaluate((sc) => new Promise((resolve) => {
-  let at = sc.scrollTop;
-  let still = 0;
+  let at = sc.scrollTop, still = 0;
   const tick = () => { still = sc.scrollTop === at ? still + 1 : 0; at = sc.scrollTop; if (still >= 15) { resolve(); } else { requestAnimationFrame(tick); } };
   requestAnimationFrame(tick);
 }));
@@ -61,25 +59,28 @@ async function wheel(page, v, dy) {
   await settle(v);
 }
 const emitWheel = (target, options) => target.evaluate((el, options) => el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...options })), options);
-async function tracksFoot(target) {
-  const gaps = await target.evaluate(async (button) => {
-    const root = button.closest('.conversation'), sc = root.querySelector('.stream-scroll'), slot = root.querySelector('.reply-slot');
-    const gaps = [];
-    for (const delta of [80, -40]) {
-      await new Promise((resolve) => {
-        sc.addEventListener('scroll', () => requestAnimationFrame(() => requestAnimationFrame(resolve)), { once: true });
-        sc.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: delta })); sc.scrollTop += delta;
-      });
+async function tracksFoot(target, question = false) {
+  const gaps = await target.evaluate(async (button, question) => {
+    const root = button.closest('.conversation'), sc = root.querySelector('.stream-scroll'), slot = root.querySelector('.reply-slot'), gaps = [];
+    for (const delta of question ? [-40, 80] : [80, -40]) {
+      sc.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: delta })); sc.scrollTop += delta;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const animations = [slot, button].flatMap((el) => el.getAnimations().filter((a) => ['transform', 'bottom'].includes(a.transitionProperty)));
-      for (const a of animations) { a.pause(); a.currentTime = a.effect.getTiming().duration / 2; }
-      gaps.push([animations.length, slot.getBoundingClientRect().top - button.getBoundingClientRect().bottom]);
+      for (const progress of [0.5, 1]) {
+        for (const a of animations) { a.pause(); a.currentTime = a.effect.getTiming().duration * progress; }
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const r = button.getBoundingClientRect();
+        const clear = getComputedStyle(button).visibility === 'hidden' || [...root.querySelectorAll('.question-slot button, .question-slot input, .question-slot textarea')].every((el) => { const c = el.getBoundingClientRect(); return !c.width || !c.height || c.left >= r.right || c.right <= r.left || c.top >= r.bottom || c.bottom <= r.top; });
+        gaps.push([animations.length, slot.getBoundingClientRect().top - r.bottom, clear]);
+      }
       for (const a of animations) { a.finish(); }
     }
     return gaps;
-  });
-  for (const [transitions, gap] of gaps) {
-    expect(transitions, 'the footer and indicator both animate in each direction').toBe(2);
-    expect(gap, 'the indicator tracks the reply area halfway through unfolding and folding').toBeCloseTo(8, 0);
+  }, question);
+  for (const [transitions, gap, clear] of gaps) {
+    expect(transitions, `the footer and indicator both animate in each direction: ${JSON.stringify(gaps)}`).toBe(2);
+    if (!question) { expect(gap, 'the indicator tracks the reply area during and after unfolding and folding').toBeCloseTo(8, 0); }
+    expect(clear, 'the moving indicator never covers an answer').toBe(true);
   }
 }
 const swipes = (target, sequences) => target.evaluate((el, sequences) => sequences.map((events) => {
@@ -123,8 +124,7 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await page.addInitScript(() => Object.defineProperties(navigator, { standalone: { value: true }, userAgentData: { value: null }, userAgent: { value: 'iPhone' } }));
     });
     for (const action of ['Enter', 'Send']) test(`${action} returns to latest without submitting a keyboard jump's draft or losing focus`, async ({ page }) => {
-      const v = await session(page);
-      const reply = v.locator('form.reply'), input = reply.getByRole('textbox', { name: 'Reply' });
+      const v = await session(page), reply = v.locator('form.reply'), input = reply.getByRole('textbox', { name: 'Reply' });
       await input.fill('kept draft');
       await wheel(page, v, -Math.round((await client(v)) * 3));
       await expect(pill(v)).toBeVisible();
@@ -150,8 +150,7 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await wheel(page, v, -Math.round(screen * 1.5));
       await expect(v.getByRole('button', { name: 'Jump to latest' })).toBeVisible();
       expect(await client(v), 'the pill takes no room from the conversation').toBe(screen);
-      const p = await pill(v).boundingBox();
-      const at = await pane(v).boundingBox();
+      const p = await pill(v).boundingBox(), at = await pane(v).boundingBox();
       expect(p.height, 'a 44 px touch target').toBeGreaterThanOrEqual(44);
       expect(Math.abs(p.x + p.width / 2 - (at.x + at.width / 2))).toBeLessThan(2);
       const above = (target = pill(v)) => target.evaluate((el) => {
@@ -165,12 +164,10 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await expect.poll(above).toEqual([true, true]);
       await pill(v).hover();
       const before = await top(v);
-      await page.mouse.wheel(0, -120);
-      await settle(v);
+      await page.mouse.wheel(0, -120); await settle(v);
       expect(before - (await top(v))).toBe(120);
       const lineAt = await top(v);
-      await emitWheel(pill(v), { deltaY: -3, deltaMode: 1 });
-      await settle(v);
+      await emitWheel(pill(v), { deltaY: -3, deltaMode: 1 }); await settle(v);
       expect(lineAt - (await top(v)), 'three lines match the floating header').toBe(48);
       const position = await top(v);
       for (const extra of [{ ctrlKey: true }, { deltaX: 240 }]) {
@@ -209,27 +206,31 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       }
     });
     test('a tall question keeps its visible answer buttons clear of the pill', async ({ page }) => {
-      const v = await session(page);
-      const fields = [{ ...choices.fields[0], options: Array.from({ length: 60 }, (_, i) => ({ value: `${i}`, label: `Answer ${i}` })) }];
+      const v = await session(page), fields = [{ ...choices.fields[0], options: Array.from({ length: 60 }, (_, i) => ({ value: `${i}`, label: `Answer ${i}` })) }];
       await ask(page, { ...choices, fields });
       await wheel(page, v, 100000);
-      await pane(v).evaluate((el) => { el.scrollTop = 0; });
-      await settle(v);
+      await pane(v).evaluate((el) => { el.scrollTop = 0; }); await settle(v);
       await expect(pill(v)).toBeVisible();
-      await pill(v).focus();
       const answer = v.locator('.question-slot .choice').nth(30);
+      if (name === 'on a phone') {
+        await answer.evaluate((el) => {
+          const root = el.closest('.conversation'), sc = el.closest('.stream-scroll');
+          for (const c of root.querySelectorAll('.choice')) { c.style.marginBottom = '100px'; }
+          sc.scrollTop += el.getBoundingClientRect().top - (root.querySelector('.jump-latest').getBoundingClientRect().bottom - el.offsetHeight - 54);
+        });
+        await wheel(page, v, 80); await tracksFoot(pill(v), true);
+        await answer.evaluate((el) => { for (const c of el.closest('.question').querySelectorAll('.choice')) { c.style.marginBottom = ''; } el.closest('.stream-scroll').scrollTop = 0; });
+        await settle(v);
+      }
+      await pill(v).focus();
       await answer.evaluate((el) => {
-        const sc = el.closest('.stream-scroll');
-        const r = el.getBoundingClientRect();
+        const sc = el.closest('.stream-scroll'), r = el.getBoundingClientRect();
         sc.scrollTop += r.top + r.height / 2 - (sc.getBoundingClientRect().top + sc.clientHeight / 2);
       });
       await settle(v);
       await expect(pill(v)).toBeHidden();
       await expect(pane(v)).toBeFocused();
-      await expect.poll(() => answer.evaluate((el) => {
-        const r = el.getBoundingClientRect();
-        return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
-      })).toBe(true);
+      await expect.poll(() => answer.evaluate((el) => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); })).toBe(true);
       await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
       await answer.click();
       await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length)).toBe(1);

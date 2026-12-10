@@ -1887,7 +1887,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     (§5.3), and nothing pops (#659). Choosing it scrolls smoothly to the end, as Scroll to a
     question does (§5.3). At the end, the view follows new messages; sending a message always goes to the end.
     - **Built in the PWA (#1720).** The pill shares a zero-height row with "Question waiting"; swapping them never resizes the conversation.
-      Both indicators stay 8 px above the visible reply area, folded or expanded. Send jumps immediately; choosing the pill stays smooth. When either focused indicator hides, focus stays in the transcript, never the reply draft or the page.
+      Both indicators stay 8 px above the visible reply area, folded or expanded. The pill moves clear of answer controls throughout footer motion, hiding if no safe space remains. Send jumps immediately; choosing the pill stays smooth. When either focused indicator hides, focus stays in the transcript, never the reply draft or the page.
   - **H3a A question while reading back:** a question or approval that arrives while the person
     reads history is added at the end like any message, and the pill reads "Question · Jump to
     latest" in Needs you's text colour. Nothing scrolls on its own (Scroll to a question never

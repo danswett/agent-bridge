@@ -469,6 +469,7 @@ export class SessionCard {
   #s = null;
   #last = {};
   #columnSize = null;
+  #jumpFrame = 0;
   // Arrival identity survives machine-metadata redraws.
   #arrival = null;
   #history = { loaded: false, loading: false };
@@ -1601,6 +1602,7 @@ export class SessionCard {
     this.detail.dispose();
     this.#moves?.stop();
     this.collapse?.destroy();
+    cancelAnimationFrame(this.#jumpFrame);
     this.#phone?.removeEventListener('change', this.#onPhone);
     clearTimeout(this.#history.timer);
     this.#unwatch?.();
@@ -2044,6 +2046,7 @@ export class SessionCard {
   }
 
   #placeJump() {
+    cancelAnimationFrame(this.#jumpFrame);
     const e = this.els, jump = e.jump;
     if (jump.hidden) { return; }
     const rect = jump.getBoundingClientRect(), base = rect.bottom + (parseFloat(jump.style.marginBottom) || 0);
@@ -2056,6 +2059,8 @@ export class SessionCard {
     const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
     if (hidden && jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
     jump.style.visibility = hidden ? 'hidden' : '';
+    // Footer motion changes position, not size: keep checking until it settles.
+    if (this.view.classList.contains('fanimating')) { this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
   }
 
   #syncWaiting() {
