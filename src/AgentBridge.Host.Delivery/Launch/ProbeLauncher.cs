@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using AgentBridge.Host.Core.Usage;
 
@@ -10,17 +11,49 @@ namespace AgentBridge.Host.Delivery.Launch;
 // starts one. Unlike CommandRunner it never kills what it started, on a timeout or otherwise: an
 // agent ended part-way through refreshing its sign-in can lose the rotated token and sign the
 // machine out (spike #197, E4). Disposing a probe lets go of it; the process runs on.
-public sealed class ProbeLauncher : IProbeLauncher
+public sealed class ProbeLauncher(Func<(string Program, IReadOnlyList<string> Arguments, IDisposable? Hold)>? custodian = null) : IProbeLauncher
 {
     // Enough for `claude auth status`; the probes' own output is not read for anything.
     const int MaxOutput = 16 * 1024;
 
+    // A probe in custody runs under this host's executable copied out of the package (#6729), as a
+    // session console does: Velopack ends every process in the package, and a copy is never locked
+    // into it. The startup lease is held only until it has started; its loaded image keeps it after.
+    public static ProbeLauncher Custodied() => new(() =>
+    {
+        var image = SessionConsoleImage.Prepare();
+        return (image.Executable, [], image);
+    });
+
     public IProbeProcess? Start(ProbeCommand command)
     {
-        ProcessStartInfo start;
-        if (OperatingSystem.IsWindows() && WindowsCommandLine.IsBatch(command.Program))
+        if (command.Custody is { } custody && custodian is not null) { return StartInCustody(command, custody, custodian); }
+        if (Info(command.Program, command.Arguments, command) is not { } start) { return null; }
+        return Launch(start, command.Stdio, custodied: false);
+    }
+
+    // Never started directly when its custodian cannot be: that is the very probe an update would
+    // cut off. The custodian is given the lease file only once this host has let go of it.
+    static IProbeProcess? StartInCustody(ProbeCommand command, ProbeCustody custody, Func<(string Program, IReadOnlyList<string> Arguments, IDisposable? Hold)> custodian)
+    {
+        (string Program, IReadOnlyList<string> Arguments, IDisposable? Hold) runtime;
+        try { runtime = custodian(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException) { return null; }
+        using (runtime.Hold)
         {
-            if (WindowsCommandLine.For(command.Program, command.Arguments, out _) is not { } line) { return null; }
+            var ceiling = ((long)custody.Ceiling.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
+            if (Info(runtime.Program, [.. runtime.Arguments, "--probe-custodian", custody.LeaseFile, ceiling, command.Program, .. command.Arguments], command) is not { } start) { return null; }
+            custody.Handed.Dispose();
+            return Launch(start, command.Stdio, custodied: true);
+        }
+    }
+
+    static ProcessStartInfo? Info(string program, IReadOnlyList<string> arguments, ProbeCommand command)
+    {
+        ProcessStartInfo start;
+        if (OperatingSystem.IsWindows() && WindowsCommandLine.IsBatch(program))
+        {
+            if (WindowsCommandLine.For(program, arguments, out _) is not { } line) { return null; }
             // .NET writes the program back in quotes ahead of Arguments, as the line begins (For
             // builds it so); a line that did not would be cut in the wrong place, so it is not run.
             var prefix = $"\"{line.Application}\" ";
@@ -29,8 +62,8 @@ public sealed class ProbeLauncher : IProbeLauncher
         }
         else
         {
-            start = new ProcessStartInfo(command.Program);
-            foreach (var a in command.Arguments) { start.ArgumentList.Add(a); }
+            start = new ProcessStartInfo(program);
+            foreach (var a in arguments) { start.ArgumentList.Add(a); }
         }
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
@@ -43,21 +76,28 @@ public sealed class ProbeLauncher : IProbeLauncher
             if (value is null) { start.Environment.Remove(name); }
             else { start.Environment[name] = value; }
         }
+        return start;
+    }
+
+    static IProbeProcess? Launch(ProcessStartInfo start, bool stdio, bool custodied)
+    {
         Process process;
         // Through the host's shared gate, as every Windows host start is: a start beside it could
         // otherwise inherit, and hold open, the pipes of a version check started at the same moment.
         try { process = AgentBridge.Host.Core.Processes.ProcessLaunch.Start(start) ?? throw new InvalidOperationException(); }
         catch (Exception e) when (e is Win32Exception or InvalidOperationException or IOException or UnauthorizedAccessException or PlatformNotSupportedException) { return null; }
-        return new Started(process, command.Stdio);
+        return new Started(process, stdio, custodied);
     }
 
     sealed class Started : IProbeProcess
     {
         readonly Process process;
+        readonly bool custodied;
 
-        public Started(Process process, bool stdio)
+        public Started(Process process, bool stdio, bool custodied)
         {
             this.process = process;
+            this.custodied = custodied;
             Id = process.Id;
             // Read and dropped, so a probe that writes to standard error never blocks on a full pipe.
             _ = Drain(process.StandardError);
@@ -84,7 +124,13 @@ public sealed class ProbeLauncher : IProbeLauncher
 
         public void CloseInput()
         {
-            try { process.StandardInput.Close(); }
+            try
+            {
+                // A custodian takes the end of its input for this host gone, and keeps Codex's open
+                // (#6729); this host's own close says so first.
+                if (custodied) { process.StandardInput.BaseStream.Write([ProbeCustodian.Close]); }
+                process.StandardInput.Close();
+            }
             catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
         }
 

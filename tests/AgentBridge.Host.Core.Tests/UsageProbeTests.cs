@@ -41,7 +41,7 @@ public sealed class UsageProbeTests : IDisposable
         DaemonConnectTimeout = daemonConnect ?? TimeSpan.FromSeconds(5),
     };
 
-    UsageProbes Probes(ICodexDaemon? daemon = null, FakeLeases? leases = null, string? seen = null) => new()
+    UsageProbes Probes(ICodexDaemon? daemon = null, FakeLeases? leases = null, string? seen = null, Func<string, string>? leaseFile = null) => new()
     {
         ClaudeAccountSeen = seen,
         Launcher = launcher,
@@ -51,6 +51,7 @@ public sealed class UsageProbeTests : IDisposable
         Daemon = daemon ?? new FakeDaemon(null),
         ParentOf = _ => null,
         Lease = leases is null ? _ => new FakeLeases.Held(() => { }) : leases.Take,
+        LeaseFile = leaseFile,
     };
 
     void Log(string line) { lock (log) { log.Add(line); } }
@@ -1175,6 +1176,23 @@ public sealed class UsageProbeTests : IDisposable
         await Until(() => leases.Count == 0);
         Assert.Equal(CodexProbeKind.Reading, (await RunToEnd(new CodexUsageProbe(Options(), Probes(leases: leases), time, Log).Start())).Kind);
         Assert.Equal(2, launcher.Started.Count);
+    }
+
+    [Fact]
+    public async Task A_launcher_that_keeps_the_app_server_is_handed_its_lease_and_the_file_to_take_it_over_with()
+    {
+        var leases = new FakeLeases();
+        AppServer();
+        var probe = new CodexUsageProbe(Options(), Probes(leases: leases, leaseFile: key => Path.Combine(f.Root, key + ".lock")), time, Log).Start();
+        await Until(() => launcher.Started.Count == 1);
+
+        var custody = launcher.Started.Single().Command.Custody!;
+        Assert.Equal(Path.Combine(f.Root, UsageProbes.LeaseKey(AgentKind.Codex, f.CodexHome) + ".lock"), custody.LeaseFile);
+        Assert.Equal(Options().CodexCeiling, custody.Ceiling);
+        Assert.Equal(1, leases.Count);
+        custody.Handed.Dispose();
+        Assert.Equal(0, leases.Count);
+        await RunToEnd(probe);
     }
 
     [Fact]

@@ -1097,8 +1097,9 @@ controls consume that same contract; this extraction does not disable or remove 
   * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
     the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
-    Codex's allowance is still answering or in its grace: the app-server's input goes with the
-    host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
+    Codex's allowance is still answering or in its grace: cutting an app-server's input mid-refresh
+    can sign Codex out, which its custodian guards against when the host goes first (#6729). A host
+    that cannot say, or is still busy
     after 11 minutes, is neither stopped nor ended; the stop fails and says why.
     Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
     skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
