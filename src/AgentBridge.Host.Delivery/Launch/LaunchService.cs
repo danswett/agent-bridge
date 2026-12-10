@@ -294,7 +294,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         this.options = options;
         this.log = log ?? (_ => { });
         provenance = new LaunchProvenance(options.ProvenanceFile, this.log, () => RegistryMetadataCommitted?.Invoke());
-        if (starter.SupportsStartupTrees && options.ProvenanceFile is { } provenanceFile)
+        if (starter is { SupportsStartupTrees: true } && options.ProvenanceFile is { } provenanceFile)
         { Startup = new StartupLaunches(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(provenanceFile))!, "launch-startup"), options.StartupTreeOpener, this.log); }
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
@@ -1845,7 +1845,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed, $"{label} in {p.Where} was not seen to start; check its window") { Launched = p.Launched });
-            RequestFollowingEnded?.Invoke(p.Key, p.RegisteredAt is not null || p.RegisteredLate ? p.LiveId ?? p.SessionId : null);
+            if (!p.AbortUnverified) { RequestFollowingEnded?.Invoke(p.Key, p.RegisteredAt is not null || p.RegisteredLate ? p.LiveId ?? p.SessionId : null); }
         }
     }
 
@@ -2044,7 +2044,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (result.Outcome == LaunchOutcome.Started && Interlocked.Exchange(ref p.StartedDecided, 1) != 0) { return; }
         if (result.Outcome == LaunchOutcome.Failed && Startup is not null
             && Startup.Observe(p.Key) is not (StartupExit.NoProcess or StartupExit.Exited or StartupExit.Aborted))
-        { result = result with { Code = "abort-unverified" }; }
+        { result = result with { Code = "abort-unverified" }; p.AbortUnverified = true; }
         PublishStatus(p.Principal, p.Key, result.Outcome.ToString().ToLowerInvariant(), result);
         // Before the outcome is told, so the record has it by the time anyone hears of the session.
         if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
@@ -2515,6 +2515,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public bool HandedOn { get; set; }
         public bool RegisteredLate { get; set; }
         public int StartedDecided;
+        public volatile bool AbortUnverified;
         public string? Bound { get; set; }
     }
 

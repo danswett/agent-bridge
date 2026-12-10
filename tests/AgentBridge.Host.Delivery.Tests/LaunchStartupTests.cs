@@ -23,14 +23,15 @@ public sealed partial class LaunchReplyActivityTests
     {
         var tree = new StartupLaunchTests.Tree();
         await using var r = new Rig(remote: false, startupTree: _ => tree) { Registers = false };
-        var failures = 0;
+        int failures = 0, ended = 0;
         r.Launcher.RequestFailed += _ => failures++;
+        r.Launcher.RequestFollowingEnded += (_, _) => ended++;
         await r.BeginAsync(followed: false);
         var store = Assert.IsType<StartupLaunches>(r.Launcher.Startup);
         Assert.Equal(r.LastStartedAt, store.Identity(r.LastRequest)!.StartedAt);
         r.Gone = true;
         await r.EndFollowingAsync();
-        Assert.Equal(0, failures);
+        Assert.Equal((0, 0), (failures, ended));
         Assert.Equal(StartupExit.Kept, store.Abort(r.LastRequest, () => new(true, false)));
         Assert.Equal(StartupExit.Aborted, store.Abort(r.LastRequest, () => new(false, false)));
     }

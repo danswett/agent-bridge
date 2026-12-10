@@ -242,7 +242,7 @@ public sealed class AgentPipeLaunch
             catch (InvalidOperationException) { }
         }
         else if (result is { Outcome: LaunchOutcome.Failed, Code: not "abort-unverified" }) { Failed(id); }
-        // Unconfirmed holds its slot only while followed; abort-unverified keeps it (closed, not open). Registration, failure, or the end of following settles it.
+        // Unconfirmed holds its slot only while followed. Registration, failure, or the end of following settles it.
         return result;
     }
 
