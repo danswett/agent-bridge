@@ -13,36 +13,67 @@ public sealed record SessionJobCaps(int CpuPercent = 0, int MemoryMiB = 0);
 internal sealed class SessionJob : IDisposable
 {
     readonly SafeFileHandle handle;
+    readonly SafeFileHandle? containment;
+    readonly Action<nint> release;
     nint storage;
-    readonly bool initialized;
     public nint Attributes => storage;
 
     public SessionJob(SessionJobCaps caps, string? name = null)
+        : this(caps, name, Create, Allocate, Release) { }
+
+    internal SessionJob(SessionJobCaps caps, string? name, Func<SessionJobCaps, string?, SafeFileHandle> create,
+        Func<SafeFileHandle[], nint> allocate, Action<nint> release)
     {
-        handle = CreateJobObjectW(0, name);
+        this.release = release;
+        handle = create(caps, name);
         try
         {
-            if (handle.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            if (name is not null && Marshal.GetLastWin32Error() == 183) { throw new IOException("startup job already exists"); }
-            var limits = LimitsFor(caps);
-            if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf<Limits>())) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            if (caps.CpuPercent > 0)
-            {
-                var rate = new CpuRate { Flags = 5, Rate = checked((uint)caps.CpuPercent * 100) };
-                if (!SetInformationJobObject(handle, 15, ref rate, (uint)Marshal.SizeOf<CpuRate>())) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            }
-            nuint size = 0;
-            InitializeProcThreadAttributeList(0, 1, 0, ref size);
-            if (size == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            storage = Marshal.AllocHGlobal(checked((int)size + IntPtr.Size));
-            if (!InitializeProcThreadAttributeList(storage, 1, 0, ref size)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-            initialized = true;
-            var jobs = storage + checked((int)size);
-            Marshal.WriteIntPtr(jobs, handle.DangerousGetHandle());
-            if (!UpdateProcThreadAttribute(storage, 0, 0x2000D, jobs, (nuint)IntPtr.Size, 0, 0)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            // Only the bootstrap can hold the unnamed outer job; retained verification cannot delay its kill-on-close.
+            if (name is not null) { containment = create(new(), null); }
+            storage = allocate(containment is null ? [handle] : [containment, handle]);
         }
         catch { Dispose(); throw; }
     }
+
+    static SafeFileHandle Create(SessionJobCaps caps, string? name)
+    {
+        var job = CreateJobObjectW(0, name);
+        try
+        {
+            if (job.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (name is not null && Marshal.GetLastWin32Error() == 183) { throw new IOException("startup job already exists"); }
+            var limits = LimitsFor(caps);
+            if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<Limits>())) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (caps.CpuPercent > 0)
+            {
+                var rate = new CpuRate { Flags = 5, Rate = checked((uint)caps.CpuPercent * 100) };
+                if (!SetInformationJobObject(job, 15, ref rate, (uint)Marshal.SizeOf<CpuRate>())) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            }
+            return job;
+        }
+        catch { job.Dispose(); throw; }
+    }
+
+    static nint Allocate(SafeFileHandle[] handles)
+    {
+        nuint size = 0;
+        InitializeProcThreadAttributeList(0, 1, 0, ref size);
+        if (size == 0) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        var storage = Marshal.AllocHGlobal(checked((int)size + IntPtr.Size * handles.Length));
+        var initialized = false;
+        try
+        {
+            if (!InitializeProcThreadAttributeList(storage, 1, 0, ref size)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            initialized = true;
+            var jobs = storage + checked((int)size);
+            for (var i = 0; i < handles.Length; i++) { Marshal.WriteIntPtr(jobs, i * IntPtr.Size, handles[i].DangerousGetHandle()); }
+            if (!UpdateProcThreadAttribute(storage, 0, 0x2000D, jobs, (nuint)(IntPtr.Size * handles.Length), 0, 0)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            return storage;
+        }
+        catch { if (initialized) { DeleteProcThreadAttributeList(storage); } Marshal.FreeHGlobal(storage); throw; }
+    }
+
+    static void Release(nint storage) { DeleteProcThreadAttributeList(storage); Marshal.FreeHGlobal(storage); }
 
     internal static Limits LimitsFor(SessionJobCaps caps)
     {
@@ -62,7 +93,8 @@ internal sealed class SessionJob : IDisposable
     public void Dispose()
     {
         var released = Interlocked.Exchange(ref storage, 0);
-        if (released != 0) { if (initialized) { DeleteProcThreadAttributeList(released); } Marshal.FreeHGlobal(released); }
+        if (released != 0) { release(released); }
+        containment?.Dispose();
         handle.Dispose();
     }
 

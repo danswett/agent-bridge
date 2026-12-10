@@ -35,12 +35,70 @@ public sealed partial class LaunchReplyActivityTests
         Assert.Equal(StartupExit.Aborted, store.Abort(r.LastRequest, () => new(false, false)));
     }
 
+    [Fact]
+    public async Task Discovery_before_readiness_keeps_verification_until_the_exited_tree_is_reconciled()
+    {
+        var tree = new StartupTree();
+        await using var r = new Rig(remote: false, startupTree: _ => tree.Disposed ? null : tree);
+        var failures = 0;
+        r.Launcher.RequestFailed += _ => failures++;
+        await r.BeginAsync(followed: false);
+        Assert.False(tree.Disposed);
+        tree.Active = 0;
+        r.Gone = true;
+        await r.LeaveAsync();
+        await r.EndFollowingAsync();
+        Assert.Equal(1, failures);
+        Assert.Equal(StartupExit.Exited, r.Launcher.Startup!.Observe(r.LastRequest));
+        Assert.True(tree.Disposed);
+    }
+
+    [Fact]
+    public async Task Discovery_without_readiness_releases_verification_when_following_ends_without_claiming_exit()
+    {
+        var tree = new StartupTree();
+        await using var r = new Rig(remote: false, startupTree: _ => tree.Disposed ? null : tree);
+        var failures = 0;
+        r.Launcher.RequestFailed += _ => failures++;
+        await r.BeginAsync(followed: false);
+        Assert.False(tree.Disposed);
+        await r.EndFollowingAsync();
+        Assert.True(tree.Disposed);
+        Assert.Equal(0, failures);
+        Assert.Equal(StartupExit.AbortUnverified, r.Launcher.Startup!.Observe(r.LastRequest));
+    }
+
+    [Fact]
+    public async Task Missing_startup_storage_is_a_proven_precreation_failure()
+    {
+        await using var r = new Rig(remote: false, startupTree: _ => new StartupTree(), startupStorage: false);
+        var result = await r.Launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Resume = Rig.Id }, "fixture");
+        Assert.Equal(LaunchOutcome.Failed, result.Outcome);
+        Assert.NotEqual("abort-unverified", result.Code);
+        Assert.Equal(default, r.LastStartedAt);
+    }
+
+    [Fact]
+    public async Task Unwritable_no_process_proof_does_not_escape_the_start_failure_cleanup()
+    {
+        await using var r = new Rig(remote: false, startupTree: _ => new StartupTree());
+        r.StartFailure = new AgentNotCreatedException(new IOException());
+        var request = Guid.NewGuid();
+        Directory.CreateDirectory(r.StartupFolder);
+        Directory.CreateDirectory(Path.Combine(r.StartupFolder, request.ToString("N") + ".json"));
+        var result = await r.Launcher.LaunchAsync(new LaunchRequest { Request = request.ToString(), Agent = "copilot", Resume = Rig.Id }, "fixture");
+        Assert.Equal(LaunchOutcome.Failed, result.Outcome);
+        Assert.NotEqual("abort-unverified", result.Code);
+        Assert.Contains(r.Logged, line => line.Contains("no-process proof", StringComparison.Ordinal));
+    }
+
     sealed class StartupTree : IStartupProcessTree
     {
-        uint active = 2;
+        public uint Active = 2;
+        public bool Disposed;
         public bool Matches(Started started) => true;
-        public uint? ActiveProcesses() => active;
-        public bool Terminate() { active = 0; return true; }
-        public void Dispose() { }
+        public uint? ActiveProcesses() => Active;
+        public bool Terminate() { Active = 0; return true; }
+        public void Dispose() { Disposed = true; }
     }
 }

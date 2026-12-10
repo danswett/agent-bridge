@@ -125,16 +125,52 @@ public sealed class StartupLaunchTests : IDisposable
         Assert.Equal(0, tree.Stops);
     }
 
+    [WindowsFact]
+    public void Intact_stop_intent_after_failed_rollback_is_not_confirmed_termination()
+    {
+        using var store = Store();
+        store.Capture(request, identity);
+        FileStream? blocked = null;
+        var reads = 0;
+        try
+        {
+            Assert.Equal(StartupExit.AbortUnverified, store.Abort(request, () =>
+            {
+                if (++reads != 2) { return new(false, false); }
+                blocked = File.Open(Path.Combine(folder, request.ToString("N") + ".json"), FileMode.Open, FileAccess.Read, FileShare.Read);
+                return new(true, false);
+            }));
+        }
+        finally { blocked?.Dispose(); }
+        Assert.Equal(0, tree.Stops);
+        tree.Active = 0;
+        Assert.NotEqual(StartupExit.Aborted, store.Observe(request));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Only_confirmed_termination_can_classify_a_later_whole_tree_exit_as_aborted(bool confirmed)
+    {
+        using var store = Store();
+        store.Capture(request, identity);
+        tree.ExitOnStop = false;
+        tree.StopSucceeded = confirmed;
+        Assert.Equal(StartupExit.AbortUnverified, store.Abort(request, () => new(false, false)));
+        tree.Active = 0;
+        Assert.Equal(confirmed, store.Observe(request) == StartupExit.Aborted);
+    }
+
     public void Dispose() => Directory.Delete(folder, true);
 
     sealed class Tree : IStartupProcessTree
     {
-        public bool MatchesIdentity = true, ExitOnStop = true;
+        public bool MatchesIdentity = true, ExitOnStop = true, StopSucceeded = true;
         public uint? Active = 2;
         public int Stops;
         public bool Matches(Started started) => MatchesIdentity;
         public uint? ActiveProcesses() => Active;
-        public bool Terminate() { Stops++; if (ExitOnStop) { Active = 0; } return true; }
+        public bool Terminate() { Stops++; if (ExitOnStop) { Active = 0; } return StopSucceeded; }
         public void Dispose() { }
     }
 }

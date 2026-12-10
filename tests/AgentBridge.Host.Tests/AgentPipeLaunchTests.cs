@@ -320,6 +320,38 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.NotNull(failed.KeptUntil);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unverified_tree_keeps_pipe_and_grant_reservations_until_proven_failure(bool granted)
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, store) = Granted(key);
+        var settings = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(settings, File.ReadAllText(settings).Replace("\"liveAgentLaunched\":6", "\"liveAgentLaunched\":1"));
+        launcher.Failure = new(LaunchOutcome.Failed) { Code = "abort-unverified" };
+        var body = granted ? GrantBody(grant) : Body();
+        if (granted)
+        {
+            var receipt = await GrantedLaunch(pipe, body);
+            Assert.Equal(1, receipt.Usage!.Live);
+            Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
+        }
+        else { Assert.Equal("abort-unverified", (await Launch(pipe, body)).Code); }
+        Assert.Equal("launching", (await Status(pipe, StatusBody())).State);
+        Assert.StartsWith("live-limit:", pipe.Credentials.LaunchGate.CheckLaunch("probe", Guid.NewGuid().ToString(), "fixture").Reason);
+        var id = AgentPipeLaunch.LaunchId(pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!), request);
+        pipe.Launch.Failed(id);
+        Assert.Equal("failed", (await Status(pipe, StatusBody())).State);
+        Assert.True(pipe.Credentials.LaunchGate.CheckLaunch("probe", Guid.NewGuid().ToString(), "fixture").Allowed);
+        if (granted)
+        {
+            var input = body.Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+            var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)));
+            Assert.Equal(0, new GrantCounters(store).Lookup(grant.Id, input.Request, grant.Subjects[0], binding).Usage!.Live);
+        }
+    }
+
     [Fact]
     public async Task Launch_status_refuses_an_unknown_request_and_one_that_is_not_a_uuid()
     {
@@ -1594,6 +1626,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public IReadOnlyList<LaunchStatus> LaunchStatuses() => Statuses;
         public Action<LaunchRequest, string, string>? BeforeTerminal, AfterTerminal;
         public bool SkipTerminal;
+        public LaunchResult? Failure;
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new LaunchOptions
         { Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Models = ["small"], Efforts = ["medium"], Contexts = ["default"] }],
             Workspaces = [new() { Label = "App", Path = "unused", Isolate = true }], Defaults = new() { Permissions = "ask" } });
@@ -1614,6 +1647,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             var count = Interlocked.Increment(ref Launches);
             var session = RegisteredSession ?? (BeforeTerminal is null ? $"session-{count}" : Guid.NewGuid().ToString("D"));
             Peers.Add(peer);
+            if (Failure is { } failure) { return Task.FromResult(failure); }
             void Register()
             {
                 if (RegisteredSession is not null)

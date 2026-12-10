@@ -487,6 +487,42 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(3, pauses);
     }
 
+    [WindowsTheory]
+    [InlineData("none")]
+    [InlineData("create")]
+    [InlineData("attributes")]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public void Bootstrap_containment_is_private_even_while_named_verification_is_retained(string failure)
+    {
+        var handles = new List<Microsoft.Win32.SafeHandles.SafeFileHandle>();
+        var names = new List<string?>();
+        SessionJob Create() => new(new(25, 512), "verification", (caps, name) =>
+        {
+            names.Add(name);
+            if (names.Count == 2 && failure == "create") { throw new IOException("fake create"); }
+            Assert.Equal(name is null ? new SessionJobCaps() : new(25, 512), caps);
+            var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(handles.Count + 1, ownsHandle: false);
+            handles.Add(handle);
+            return handle;
+        }, jobs =>
+        {
+            Assert.Equal(2, jobs.Length);
+            Assert.Equal(new[] { handles[1], handles[0] }, jobs);
+            Assert.Equal(new string?[] { "verification", null }, names);
+            if (failure == "attributes") { throw new IOException("fake attributes"); }
+            return 0;
+        }, _ => throw new InvalidOperationException("no native allocation in a fake"));
+        if (failure == "none")
+        {
+            using var bootstrap = Create();
+            using var retained = new Microsoft.Win32.SafeHandles.SafeFileHandle(3, ownsHandle: false);
+            bootstrap.Dispose();
+            Assert.False(retained.IsClosed);
+        }
+        else { Assert.Throws<IOException>(() => Create()); }
+        Assert.All(handles, handle => Assert.True(handle.IsClosed));
+    }
+
     [WindowsFact]
     public void A_session_long_bootstrap_never_locks_an_image_in_the_updatable_package()
     {

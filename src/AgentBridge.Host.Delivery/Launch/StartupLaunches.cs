@@ -4,7 +4,7 @@ using AgentBridge.Host.Delivery.Staging;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
-public enum StartupExit { AbortUnverified, NoProcess, Exited, Aborted, Kept }
+public enum StartupExit { AbortUnverified, NoProcess, Exited, Aborted, Kept, ExitedUnknownCause }
 public readonly record struct StartupSafety(bool? QuestionPending, bool? TurnStarted)
 {
     public bool CanAbort => QuestionPending == false && TurnStarted == false;
@@ -19,7 +19,7 @@ public interface IStartupProcessTree : IDisposable
 // Separate from discovery and registered provenance; no prompt, credential or session id.
 public sealed class StartupLaunches(string folder, Func<Started, IStartupProcessTree?>? open = null, Action<string>? log = null) : IDisposable
 {
-    sealed record Entry(int Version, Started? Process, StartupExit? Exit = null, bool StopRequested = false);
+    sealed record Entry(int Version, Started? Process, StartupExit? Exit = null, bool StopRequested = false, bool StopConfirmed = false);
     readonly Lock gate = new();
     readonly Dictionary<Guid, IStartupProcessTree> held = [];
     readonly Func<Started, IStartupProcessTree?> opener = open ?? (p => OperatingSystem.IsWindows() ? WindowsStartupTree.Open(p) : null);
@@ -79,9 +79,13 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
                     finally { if (!allowed) { Write(request, entry, replace: true); } }
                     if (!allowed) { return StartupExit.Kept; }
                     entry = entry with { StopRequested = true };
-                    if (!tree.Terminate() || tree.ActiveProcesses() != 0) { return StartupExit.AbortUnverified; }
+                    if (!tree.Terminate()) { return StartupExit.AbortUnverified; }
+                    entry = entry with { StopConfirmed = true };
+                    Write(request, entry, replace: true);
+                    if (tree.ActiveProcesses() != 0) { return StartupExit.AbortUnverified; }
                 }
-                var outcome = entry.StopRequested ? StartupExit.Aborted : StartupExit.Exited;
+                var outcome = entry.StopConfirmed ? StartupExit.Aborted
+                    : entry.StopRequested ? StartupExit.ExitedUnknownCause : StartupExit.Exited;
                 Write(request, entry with { Exit = outcome }, replace: true);
                 ReleaseHandle(request);
                 return outcome;
@@ -102,7 +106,7 @@ public sealed class StartupLaunches(string folder, Func<Started, IStartupProcess
         { throw new IOException("startup record is not private or bounded"); }
         var entry = JsonSerializer.Deserialize<Entry>(stream, Json);
         if (entry is not { Version: 1 } || (entry.Process is null ? entry.Exit != StartupExit.NoProcess
-            : !Valid(entry.Process) || entry.Exit is not (null or StartupExit.Exited or StartupExit.Aborted)))
+            : !Valid(entry.Process) || entry.Exit is not (null or StartupExit.Exited or StartupExit.Aborted or StartupExit.ExitedUnknownCause)))
         { throw new IOException("invalid startup record"); }
         return entry;
     }

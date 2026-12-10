@@ -196,10 +196,15 @@ With `--wait`, the CLI returns one of the following:
 S5's `StartupLaunches` adapter now retains exact identities in the private profile's
 `launch-startup` folder before the suspended client resumes. A per-launch named Windows job
 contains the client and its descendants, never its console host; PID/start-time and job
-membership are checked through retained handles. Abort requires fresh, explicitly negative
+membership are checked through retained handles until readiness or verified exit, not mere
+discovery. Ending follow releases handles without inventing exit proof or removing identity.
+A bootstrap-private unnamed outer kill-on-close job contains that named job;
+retaining verification cannot defeat bootstrap teardown. Abort requires fresh, explicitly negative
 question/turn evidence, rechecked immediately before stopping, and zero active job processes
 before persisting exit proof. Unknown capture or exit remains `abort-unverified`; positive
-pre-creation failure, natural tree exit and aborted tree exit are distinct. Deadline-driven
+pre-creation failure, natural tree exit and confirmed aborted tree exit are distinct.
+Persisted stop intent alone proves no abort: a later verified exit without confirmed
+termination has unknown cause, but still proves the tree is gone. Deadline-driven
 invocation, restart reconciliation and lifecycle/claim release remain S6, S4 and S9 work.
 
 **Startup reconciliation (S4 using S5's ownership/exit verifier; lifecycle wiring in S6, claims in S9).** Startup identity records survive terminal receipts and host restarts until verified tree exit. After restart and on later registration/exit events, S4 reconciles every unresolved startup record, including `restarted` and `abort-unverified`, retaining request-keyed identity/exit observations. S6 transfers the retained metadata, including `restarted` records, into lifecycle state; S9 depends on S4 and applies this reconciliation to its claim index. A later registered session that freshly matches that launch's exact process-tree identity is then bound to the held claim and lifecycle metadata without changing its failed receipt or starting anything again. Verified natural or aborted whole-tree exit releases the live reservation and, once S9 is present, the claim; positive no-process evidence permits the same. Each consumer verifies current evidence before binding or release. Missing identity, reused PID, unknown descendants or unavailable evidence keeps the hold. Reconciliation alone authorizes no stop and never infers exit from a missing roster row.

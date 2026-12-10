@@ -167,7 +167,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 && GateLaunchAudit.Started(folder, sourceRequest, principal, context.Input.Grant.ToString("D"), id) is { } target
                 && (result.Launched?.Permissions ?? launcher.LaunchStatuses().FirstOrDefault(s => s.Session == id)?.Permissions) is { } used && used == context.Request!.Permissions)
             { moved = counters.Commit(context.Input.Request, target, used); }
-            else if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed or LaunchOutcome.Busy)
+            else if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy
+                || result is { Outcome: LaunchOutcome.Failed, Code: not "abort-unverified" })
             { moved = counters.Complete(context.Input.Request, result.Outcome == LaunchOutcome.Failed ? GrantLaunchOutcome.Failed : GrantLaunchOutcome.Refused, Reason(result)); }
             else { moved = counters.Abandon(context.Input.Request, false); }
             if (!moved.Accepted) { return Receipt(context, new(LaunchOutcome.Unconfirmed), null, "audit-unavailable"); }

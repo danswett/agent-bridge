@@ -335,11 +335,12 @@ public sealed partial class LaunchReplyActivityTests
         public IReadOnlyList<string>? Rows = [];
         public Func<IReadOnlyList<string>?>? ReadRows;
         public string Events { get; }
+        public string StartupFolder => Path.Combine(f.Root, "launch-startup");
 
         public Rig() : this(false) { }
 
         public Rig(bool remote, int mostListed = 16, TimeSpan? screenAfter = null, TimeSpan? readyWait = null,
-            Func<Started, IStartupProcessTree?>? startupTree = null)
+            Func<Started, IStartupProcessTree?>? startupTree = null, bool startupStorage = true)
         {
             SupportsStartupTrees = startupTree is not null;
             Remote = remote;
@@ -369,7 +370,7 @@ public sealed partial class LaunchReplyActivityTests
                 PollInterval = TimeSpan.FromSeconds(1),
                 FollowFor = TimeSpan.FromMinutes(1),
                 ExitGrace = TimeSpan.Zero,
-                ProvenanceFile = Path.Combine(f.Root, "provenance.json"),
+                ProvenanceFile = startupStorage ? Path.Combine(f.Root, "provenance.json") : null,
                 StartupTreeOpener = startupTree,
             }, log: Logged.Enqueue, account: this);
             Replier = new(gate, source, f.Processes, this, this, this, new ReplyOptions

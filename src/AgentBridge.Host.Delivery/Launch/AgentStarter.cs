@@ -176,12 +176,10 @@ public sealed class WindowsAgentStarter(bool hidden = false, SessionJobCaps? cap
                 if (!SetConsoleTitleW(client.Application)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 var tree = "Local\\AgentBridge.Startup." + Guid.NewGuid().ToString("N");
                 job = new SessionJob(client.Caps ?? new(), tree);
-                var extended = new StartupInfoEx { Startup = info, Attributes = job?.Attributes ?? 0 };
+                var extended = new StartupInfoEx { Startup = info, Attributes = job.Attributes };
                 extended.Startup.Size = Marshal.SizeOf<StartupInfoEx>();
                 var command = new StringBuilder(client.CommandLine);
-                var created = job is null
-                    ? CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4, 0, null, ref info, out child)
-                    : CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4 | 0x80000, 0, null, ref extended, out child);
+                var created = CreateProcessW(client.Application, command, 0, 0, false, CreateUnicodeEnvironment | 4 | 0x80000, 0, null, ref extended, out child);
                 if (!created) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
                 return Finish(child) with { Tree = tree };
             }, () =>
