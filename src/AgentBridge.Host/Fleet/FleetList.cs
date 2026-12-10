@@ -18,6 +18,7 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [property: JsonIgnore] (string Epoch, long Seq, DateTimeOffset At)? Order = null)
 {
     [JsonIgnore] internal string? MessagingTrust { get; init; }
+    [JsonIgnore] internal bool Rehydrated { get; init; }
     JsonElement? launch;
     [JsonIgnore] public JsonElement? Launch { get => Online && HasRegistryRecord ? launch : null; init => launch = value; }
     MachineHealth? health;
@@ -108,7 +109,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             if (enforceFreshness && m.HasRegistryRecord && (m.Order is not { } order || (order.At - clock.GetUtcNow()).Duration() > FleetRegistryReader.LiveWindow))
             { machines[i] = m = m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }; }
             FleetMachine? held = cache.TryGetValue(m.Id, out var c) ? c.Machine : null;
-            if (m.Online && m.HasRegistryRecord && (held?.Order is not { } a || m.Order is { } b && (a.Epoch == b.Epoch ? b.Seq >= a.Seq : b.At > a.At)))
+            if (m.Rehydrated && held is null || m.Online && m.HasRegistryRecord && (held?.Rehydrated == true || held?.Order is not { } a || m.Order is { } b && (a.Epoch == b.Epoch ? b.Seq >= a.Seq : b.At > a.At)))
             {
                 cache[m.Id] = (m, now);
             }
@@ -214,6 +215,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         Func<RosterVerifier?>? healthSource, Func<int, JsonElement, FleetSession?>? reuse)
     {
         var name = MachineName(header);
+        var stale = header.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True;
         var sessions = new List<FleetSession>();
         var truncated = false;
         var hasRegistryRecord = false;
@@ -222,7 +224,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         JsonElement? healthRecord = null;
         if (rec is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("sessions", out var list) && list.ValueKind == JsonValueKind.Array)
         {
-            hasRegistryRecord = true;
+            hasRegistryRecord = !stale;
             truncated = r.TryGetProperty("truncated", out var tr) && tr.ValueKind == JsonValueKind.True;
             // The relay's own format (RosterFields): a 16-digit lowercase hex epoch and seq from 1.
             if (r.TryGetProperty("epoch", out var ep) && ep.ValueKind == JsonValueKind.String && ep.GetString() is { Length: 16 } epoch && epoch.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))
@@ -235,11 +237,11 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             {
                 sessions.Add(reuse?.Invoke(sessions.Count, s) ?? ReadSession(s));
             }
-            launch = r.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
-            healthRecord = r.TryGetProperty("health", out _) ? r.Clone() : null;
+            launch = hasRegistryRecord && r.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
+            healthRecord = hasRegistryRecord && r.TryGetProperty("health", out _) ? r.Clone() : null;
         }
-        return new FleetMachine(id, header.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(header), HasRegistryRecord: hasRegistryRecord, Order: order)
-        { Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null };
+        return new FleetMachine(id, !stale && header.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(header), HasRegistryRecord: hasRegistryRecord, Order: order)
+        { Rehydrated = stale, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null };
     }
 
     // A pure function of the row's bytes, so the reducer may reuse it for an identical row.
