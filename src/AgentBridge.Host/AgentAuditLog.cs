@@ -857,15 +857,15 @@ public sealed partial class AgentAuditLog
             if (day >= today) { break; }
             if (day > anchor.AddDays(-KeepDays) && (archive || total <= maxBytes)) { break; }
             if (batchDays.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds batch replay evidence"); break; }
+            if (expected is not null && !archive && !ClassifiedDay(info.FullName))
+            {
+                SayOnce($"agent audit retention kept {info.Name}: it holds unknown or incomplete evidence");
+                break;
+            }
             // Active-run evidence never leaves the live files (#2971): not deleted and not archived. Stopping here keeps the oldest-first order.
             var runs = scanned ??= ScanRuns(folder, now);
             if (runs.Active > 0) { SayOnce($"agent audit: {runs.Active} active gate run(s), {runs.Abandoned} abandoned (no seal after {AbandonedAfter.TotalDays:0} days); none is expired"); }
             if (runs.Held.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds rows of an active gate run or unreadable/batch replay evidence ({runs.Active} active, {runs.Abandoned} abandoned)"); break; }
-            if (expected is not null)
-            {
-                SayOnce($"agent audit retention kept {info.Name}: anchored evidence requires authenticated compaction");
-                break;
-            }
             var size = info.Length;
             string? destination = null;
             if (archive)

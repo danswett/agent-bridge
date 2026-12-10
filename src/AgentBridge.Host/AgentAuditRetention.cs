@@ -35,6 +35,25 @@ public sealed partial class AgentAuditLog
         (name is "agent.send" or "agent.reply" or "send" && row["coverage"] is null ||
             name == CheckpointAction && row["coverage"] is JsonObject);
 
+    readonly Dictionary<string, (long Length, DateTime Write)> unclassifiedDays = [];
+    bool ClassifiedDay(string file)
+    {
+        var info = new FileInfo(file);
+        var stamp = (info.Length, info.LastWriteTimeUtc);
+        if (unclassifiedDays.TryGetValue(file, out var held) && held == stamp) { return false; }
+        bool classified;
+        try
+        {
+            classified = File.ReadLines(file).Skip(1).All(raw =>
+                JsonNode.Parse(raw) is JsonObject row && Known(row) && (Optional(row) ||
+                    row["action"] is JsonValue action && action.TryGetValue<string>(out var name) &&
+                    name is "session.stop" or "session.answer" or "gate.start" or "gate.pause" or "gate.reset" or "gate.seal"));
+        }
+        catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException) { classified = false; }
+        if (!classified) { unclassifiedDays[file] = stamp; }
+        return classified;
+    }
+
     string Mac<T>(T value, string domain) => DeviceKey is { } key
         ? Convert.ToHexString(DeviceMacFile.Mac(JsonSerializer.SerializeToUtf8Bytes(value, Json), key, Encoding.UTF8.GetBytes(domain)))
         : throw new IOException("audit compaction requires the device key");

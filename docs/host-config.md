@@ -860,8 +860,11 @@ durable recovery plan. Interrupted replacement refuses readers until recovery co
 changed recovery images and stale plans refuse recovery. Orphan images are removed on
 the next write. Two fixed working-image paths (`compaction.image` and its `.new`) can temporarily
 add twice the agents budget. No compaction bypasses broken or unverifiable evidence.
-Unanchored closed days still target 30 days; anchored evidence is never expired for age.
-Whole-day anchored retirement and completion reservations are separate follow-up work.
+Closed days still target 30 days; unknown actions, incomplete rows and active-run evidence
+are not expired. Only optional messaging and stop/answer/gate-control days are classified
+for deletion; other known actions are conservatively retained too. Held-day classification
+is cached until its length or write time changes. Quota-driven settled-day retirement and
+completion reservations are separate follow-up work.
 If retained evidence cannot fit, appending refuses the audited action
 instead of growing past the budget. Sticky `audit-incomplete` still refuses launches.
 Age pruning does not trust a clock jump; unreadable oldest evidence is held. A torn line is not joined to

@@ -60,6 +60,10 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         File.AppendAllText(file, "{\"torn\":");
         Assert.True(Writer(32000).Append(Optional()));
         Assert.True(Writer(32000).Append(Optional()));
+        clock.Advance(TimeSpan.FromDays(31));
+        Assert.True(Writer(32000).Append(Optional()));
+        clock.Advance(TimeSpan.FromDays(31));
+        Assert.True(Writer(32000).Append(Optional()));
         Assert.Contains("\"previousTailIncomplete\":true", File.ReadAllText(file));
         Assert.False(GateAuditProjection.Load(Profile).Complete);
     }
@@ -113,6 +117,7 @@ public sealed partial class AuditStorageBoundTests : IDisposable
         PublishRow(row => (field == "futureCoverage" ? row["coverage"]! : row)[field] = true, checkpoint);
         Assert.True(writer.Verify().Intact);
         Assert.True(writer.Append(Optional()));
+        Assert.True(writer.Append(Optional()), string.Join("\n", messages));
         Assert.True(writer.Append(Optional()), string.Join("\n", messages));
         var evidence = GateAuditProjection.Load(Profile);
         Assert.Contains($"\"{field}\":true", string.Concat(Directory.GetFiles(Audit, "agents-*.jsonl").Select(File.ReadAllText)));
