@@ -10,8 +10,6 @@ namespace AgentBridge.Host;
 
 public sealed partial class StandaloneHooks
 {
-    public McpSetupNotice? McpNotice { get; private set; }
-
     async Task<Func<CancellationToken, Task>> PlanMcpAsync(string agent, TextWriter output, CancellationToken ct)
     {
         var host = Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe");
@@ -19,11 +17,11 @@ public sealed partial class StandaloneHooks
         if (agent != "codex")
         {
             var plan = CopilotMcpRegistration.Plan(Home(agent), profile, host, true,
-                agent == "claude" ? UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit) : null);
+                configPath: UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit));
             return _ =>
             {
                 plan.Apply(output);
-                if (plan.Changed) { McpNotice = new(plan.Path, plan.BackupPath, plan.Migrating); }
+                McpRegistration = plan.Notice;
                 return Task.CompletedTask;
             };
         }
@@ -84,7 +82,7 @@ public sealed partial class StandaloneHooks
                 if (actual.Length != 1 || (string?)actual[0]["name"] != "slipgates"
                     || (bool?)actual[0]["enabled"] != true || !JsonNode.DeepEquals(actual[0]["transport"], transport))
                     throw new InvalidOperationException("Codex did not save the requested MCP entry; inspect its config and backup before retrying.");
-                McpNotice = new(config, backup, migrating);
+                McpRegistration = new(config, backup, migrating);
                 output.WriteLine($"Registered slipgates MCP server in {config}.");
             }
             var saved = new JsonObject { ["profile"] = profile, ["transport"] = transport.DeepClone() };

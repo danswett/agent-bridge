@@ -6,7 +6,7 @@ namespace AgentBridge.App.Core;
 // have their own AutomationIds, and its setup's result sits on the row, so Narrator and UI tests can
 // tell which agent a button or a result is about (#678; #670's design review).
 public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = false, bool canInstall = false, AgentSetupNote? note = null, HookSetup? setup = null, AgentSetupNote? shared = null,
-    AgentInstallProgress? install = null, bool installOffered = true, bool canSignIn = false, bool canSetupMcp = false)
+    AgentInstallProgress? install = null, bool installOffered = true, bool canSignIn = false, bool mcpSetup = false)
 {
     // Agency runs on Copilot CLI's hooks: the host sets them up and removes them as Copilot's
     // (AgentSetupService), so what a setup on either row left is evidence for both (#705 review).
@@ -84,7 +84,7 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
         (_, HookSetup.Incomplete) or (ReadinessState.Failed, _) => "Repair",
         (ReadinessState.Missing or ReadinessState.NeedsAction, _) => "Set up",
         (ReadinessState.Unknown, HookSetup.NotSetUp) => "Set up",
-        _ => null,
+        _ => mcpSetup && !agent.HookMigrated && HooksOf(Id) == "copilot" ? "Set up MCP" : null,
     };
     // Set up, with nothing to do until a new session shows the hooks work. Never "Ready": a finished
     // setup isn't evidence that hooks work (#783 D2).
@@ -106,10 +106,12 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     // removal the host reads as a setup that didn't finish.
     internal bool Keeps(AgentSetupNote note) => note.Removed && Setup == HookSetup.Incomplete;
     public bool ShowSetUp => SetUpVerb is not null && !Offered;
+    public bool NeedsHookSetup => SetUpVerb is not (null or "Set up MCP");
     public bool CanSetUp => canManage && ShowSetUp;
     public string SetUpName => $"{SetUpVerb ?? "Set up"} {Label}";
     public string SetUpId => $"SetUpAgent_{Id}";
-    public bool ShowSetUpMcp => canSetupMcp && (!agent.HookMigrated || Id == "codex") && Installed && !Blocked && Setup == HookSetup.Completed && SetUpVerb is null;
+    public bool SupportsMcpSetup => mcpSetup;
+    public bool ShowSetUpMcp => mcpSetup && (!agent.HookMigrated || Id == "codex") && Installed && !Blocked && Setup == HookSetup.Completed && SetUpVerb is null;
     public bool CanSetUpMcp => canManage && ShowSetUpMcp;
     public string SetUpMcpName => $"Set up MCP for {Label}";
     public string SetUpMcpId => $"SetUpMcpAgent_{Id}";
@@ -133,8 +135,8 @@ public sealed class AgentReadinessRow(AgentReadiness agent, bool canManage = fal
     // The last setup's progress or result on this row, or what the row can't act on and why: a
     // polite live region in the view.
     public string Status => note?.Text
-        ?? (NotTested && SetUpVerb is null ? "Not tested yet"
-            : Installed && Setup == HookSetup.Completed && !Blocked && !CannotRepair && !OlderHost && SetUpVerb is null && agent.LastHookHandledAt is not null ? "Ready"
+        ?? (NotTested && !NeedsHookSetup ? "Not tested yet"
+            : Installed && Setup == HookSetup.Completed && !Blocked && !CannotRepair && !OlderHost && !NeedsHookSetup && agent.LastHookHandledAt is not null ? "Ready"
             : Blocked ? AgentWords.ReadOnly(agent.Hooks.Detail)
             : CannotRepair ? AgentWords.HooksProblem(agent.Hooks.Detail)
             : OlderHost ? AgentWords.OlderHost

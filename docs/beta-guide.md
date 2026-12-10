@@ -215,14 +215,15 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
    This is the same host-authorized, same-person send, not `reply_to_agent_session`.
 
-   **Settings > Agents > Set up / Repair** registers the
-   [packaged .NET MCP server](https://github.com/danswett/agent-bridge/pull/5429) as
-   `slipgates` in Copilot CLI (also Agency), Claude Code or Codex after your confirmation.
-   Healthy standalone hook rows (also migrated Codex) offer **Set up MCP**. Setup backs up prior config privately,
-   migrates an exact or previously owned `agent-bridge` entry, and shows its config/backup notice.
-   Repair leaves an already-correct registration unchanged; foreign/edited entries, including Codex settings beyond command/args/env, are refused.
-   Without an approved registration route for your test build,
-   MCP checks are blocked; hooks alone are not MCP proof. Never save a token in the entry's `env`.
+   **Copilot CLI / Agency setup:** with messaging on, confirm **Set up / Repair** (or **Set up MCP**
+   on a healthy row) in Settings to register the packaged .NET server as `slipgates`.
+   Existing config is backed up before changing it; migration and backup paths appear in the result.
+   Turning messaging on also asks for registration consent; turning it off removes only the owned entry.
+   Updates refresh prior consent, never silently register a new profile. No repo or Node install is needed.
+   **Claude Code / Codex setup:** confirm **Set up / Repair** (or **Set up MCP** on a healthy
+   standalone row, also migrated Codex) to register the same packaged server. Repair leaves a matching
+   registration unchanged; foreign/edited entries, including extra Codex settings, are refused.
+   Hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers
    without a token; content reads can include folders/questions. Register only if you accept
    that scope. At your PC, withdraw with `copilot mcp remove slipgates` or

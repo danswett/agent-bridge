@@ -183,14 +183,14 @@ public sealed class StandaloneHooksTests : IDisposable
         var service = new AgentSetupService(Setup, () => null);
         var installed = await service.ApplyAsync(new(agent, "install", RegisterMcp: true));
         Assert.True(installed.Completed, installed.Detail);
-        Assert.NotNull(installed.Mcp);
-        Assert.Equal(config, installed.Mcp.ConfigPath);
-        Assert.Equal(mode == "legacy", installed.Mcp.Migrated);
-        if (mode == "fresh") { Assert.Null(installed.Mcp.BackupPath); }
+        Assert.NotNull(installed.McpRegistration);
+        Assert.Equal(config, installed.McpRegistration.ConfigPath);
+        Assert.Equal(mode == "legacy", installed.McpRegistration.Migrated);
+        if (mode == "fresh") { Assert.Null(installed.McpRegistration.BackupPath); }
         else
         {
-            Assert.Equal(original, File.ReadAllText(installed.Mcp.BackupPath!));
-            Assert.True(DeviceMacFile.IsPrivate(installed.Mcp.BackupPath!));
+            Assert.Equal(original, File.ReadAllText(installed.McpRegistration.BackupPath!));
+            Assert.True(DeviceMacFile.IsPrivate(installed.McpRegistration.BackupPath!));
         }
         var registered = File.ReadAllBytes(config);
         if (agent != "codex")
@@ -203,7 +203,7 @@ public sealed class StandaloneHooksTests : IDisposable
         }
         var repeated = await service.ApplyAsync(new(agent, "install", RegisterMcp: true));
         Assert.True(repeated.Completed, repeated.Detail);
-        Assert.Null(repeated.Mcp);
+        Assert.Null(repeated.McpRegistration);
         Assert.Equal(registered, File.ReadAllBytes(config));
         Assert.Equal(mode == "fresh" ? 0 : 1, Directory.GetFiles(home, "*.bak").Length);
     }
@@ -216,7 +216,7 @@ public sealed class StandaloneHooksTests : IDisposable
     {
         var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new(agent, "install"));
         Assert.True(result.Completed, result.Detail);
-        Assert.Null(result.Mcp);
+        Assert.Null(result.McpRegistration);
         Assert.DoesNotContain(Directory.GetFiles(root, "*", SearchOption.AllDirectories),
             p => Path.GetFileName(p) is "mcp-config.json" or ".claude.json" or "config.toml");
     }
@@ -260,7 +260,7 @@ public sealed class StandaloneHooksTests : IDisposable
         codex.FailMcpAdd = !foreign;
         var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("codex", "install", true));
         Assert.False(result.Completed);
-        Assert.Null(result.Mcp);
+        Assert.Null(result.McpRegistration);
         Assert.Equal(mode == "migration" ? personal : original, File.ReadAllText(codex.McpConfig));
         Assert.DoesNotContain("private fixture output", result.Detail);
         Assert.Equal(!foreign, File.Exists(Owner("codex")));

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Migration;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -25,7 +26,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     static byte[] Edit(byte[] bytes, int start, int end, byte[] replacement)
         => [.. bytes.AsSpan(0, start), .. replacement, .. bytes.AsSpan(end)];
 
-    public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, string? configPath = null)
+    public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, bool refreshOnly = false, string? configPath = null)
     {
         var path = configPath ?? System.IO.Path.Combine(home, "mcp-config.json");
         var ownerPath = System.IO.Path.Combine(home, "agent-bridge-mcp.json");
@@ -59,12 +60,18 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         Owner? owner = null;
         if (ownerBefore != null)
         {
-            try { owner = JsonSerializer.Deserialize<Owner>(ownerBefore); }
-            catch (JsonException) { throw new InvalidOperationException("Invalid Bridge MCP ownership record; no changes made."); }
-            if (owner == null || !StandaloneHooks.Same(owner.Profile, profile) || owner.Entry.ValueKind != JsonValueKind.Object)
-                throw new InvalidOperationException("Foreign Bridge MCP ownership record; no changes made.");
+            try
+            {
+                owner = JsonSerializer.Deserialize<Owner>(ownerBefore);
+                if (owner == null || string.IsNullOrWhiteSpace(owner.Profile) || !StandaloneHooks.Same(owner.Profile, profile) || owner.Entry.ValueKind != JsonValueKind.Object)
+                    throw new InvalidOperationException("Foreign or invalid Bridge MCP ownership record; no changes made.");
+            }
+            catch (Exception e) when (e is JsonException or ArgumentException)
+            { throw new InvalidOperationException("Invalid Bridge MCP ownership record; no changes made.", e); }
         }
         var existing = property == null ? (JsonElement?)null : document.RootElement.GetProperty("mcpServers").GetProperty(property.Name);
+        if (install && refreshOnly && (owner is null || existing is null))
+            throw new InvalidOperationException("The owned Copilot MCP entry is missing; confirm setup to register it again.");
         if (existing is { } current && (owner == null
                 ? !(install && (JsonElement.DeepEquals(current, entry) || JsonElement.DeepEquals(current, manual)))
                 : !JsonElement.DeepEquals(current, owner.Entry)
@@ -115,8 +122,10 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         return plan;
     }
 
-    public bool Changed => Before == null ? After != null : After == null || !Before.AsSpan().SequenceEqual(After);
-    public string? BackupPath => Before == null ? null : Path + ".slipgates-" + MigrationRecord.Hash(Before) + ".bak";
+    bool Changed => Before == null ? After != null : After == null || !Before.AsSpan().SequenceEqual(After);
+    string BackupPath => Path + ".slipgates-" + MigrationRecord.Hash(Before!) + ".bak";
+    public AgentMcpRegistrationNotice? Notice => OwnerAfter != null && Changed
+        ? new(Path, Before == null ? null : BackupPath, Migrating) : null;
     public void Describe(TextWriter output, bool dryRun = false)
     {
         if (OwnerAfter != null && Changed)

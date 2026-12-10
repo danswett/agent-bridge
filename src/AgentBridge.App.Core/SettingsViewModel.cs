@@ -178,7 +178,7 @@ public sealed partial class SettingsViewModel : Observable
             if (!HostRunning || !host.Can(HostOps.AgentReadinessCapability) || Status?.Agents is not { } report) { return []; }
             AgentReadinessRow[] rows = [.. report.Agents.Select(a => new AgentReadinessRow(a, CanManageAgents, CanInstallAgents, agentNotes.GetValueOrDefault(a.Id),
                 shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents,
-                canSetupMcp: host.Can(HostOps.AgentMcpSetupCapability)))];
+                mcpSetup: host.Can(HostOps.AgentMcpSetupCapability) && (AgentReadinessRow.HooksOf(a.Id) != "copilot" || AgentMessagingSamePerson)))];
             // Never on a host that is read-only or beside agent-ha-bridge: the row's own words say why
             // there (Review migration, Read-only), and the card would offer what can't be done.
             var mayOffer = Status?.ReadOnly is null && Status?.AgentHaBridge is null;
@@ -383,6 +383,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Asked before turning messaging off, which cuts every agent's messages at once; null where nothing can ask (tests).
     public Func<Task<bool>>? ConfirmAgentMessagingOff { get; set; }
+    public Func<Task<bool>>? ConfirmAgentMessagingOn { get; set; }
+    public string AgentMessagingMcpNotice => AgentWords.McpNotice(Status?.McpRegistration);
     public bool AgentMessagingSamePerson
     {
         get => Status?.Settings.AgentMessagingScope == "same-person";
@@ -392,12 +394,14 @@ public sealed partial class SettingsViewModel : Observable
             var scope = value ? "same-person" : "off";
             _ = RunAsync(async () =>
             {
+                var registerMcp = value && host.Can(HostOps.AgentMcpSetupCapability) && ConfirmAgentMessagingOn is not null;
+                if (registerMcp && !await ConfirmAgentMessagingOn!()) { Raise(nameof(AgentMessagingSamePerson)); return; }
                 if (!value && ConfirmAgentMessagingOff is { } confirm && !await confirm())
                 {
                     Raise(nameof(AgentMessagingSamePerson));
                     return;
                 }
-                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope));
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: registerMcp));
                 if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
             });
@@ -983,7 +987,7 @@ public sealed partial class SettingsViewModel : Observable
         await host.RefreshStatusAsync();
     });
 
-    public Task SetUpAgentAsync(string agent, bool remove = false, bool registerMcp = false) => RunAsync(async () =>
+    public Task SetUpAgentAsync(string agent, bool remove = false, bool mcpConsent = false) => RunAsync(async () =>
     {
         var verb = Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb;
         // A press refused before the host is asked still ends on its own row, not only in the page's
@@ -998,10 +1002,11 @@ public sealed partial class SettingsViewModel : Observable
             Note(agent, new(AgentWords.SetupFailed(remove, verb, Status.AgentHaBridge is not null ? "agent-ha-bridge" : "read-only"), Tone.Bad));
             throw new InvalidOperationException($"Agent setup is unavailable: {Status.ReadOnly ?? Status.AgentHaBridge}");
         }
-        if (registerMcp && (remove || !host.Can(HostOps.AgentMcpSetupCapability)))
-            throw new InvalidOperationException("This host does not support MCP setup. Update the app and restart the host.");
         // Agency's removal takes Copilot CLI's hooks, whose card it is that must not come back.
         var offered = AgentReadinessRow.HooksOf(agent);
+        var registerMcp = mcpConsent && !remove && (offered != "copilot" || AgentMessagingSamePerson);
+        if (registerMcp && !host.Can(HostOps.AgentMcpSetupCapability))
+            throw new InvalidOperationException("Update the app and restart the host before setting up the messaging MCP server.");
         var version = Agents.FirstOrDefault(a => a.Id == offered)?.Version;
         var gone = hostsGone;
         Note(agent, new(remove ? "Removing…" : verb == "Repair" ? "Repairing…" : "Setting up…", Tone.Progress));
@@ -1009,7 +1014,7 @@ public sealed partial class SettingsViewModel : Observable
         try
         {
             result = await host.CallAsync<AgentSetupResult>(HostOps.AgentsSetup,
-                new AgentSetupRequest(agent, remove ? "remove" : "install", registerMcp), SetupTimeout);
+                new AgentSetupRequest(agent, remove ? "remove" : "install", RegisterMcp: registerMcp), SetupTimeout);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -1023,9 +1028,7 @@ public sealed partial class SettingsViewModel : Observable
         if (result.Detail.Length > 0) { LogTo($"agents: {agent}: {(remove ? "removal" : "setup")}: {result.Detail}"); }
         if (gone == hostsGone)
         {
-            var notice = result.Mcp is not { } mcp ? "" : $" MCP: {(mcp.Migrated ? "migrated agent-bridge to slipgates" : "registered slipgates")} in {mcp.ConfigPath}."
-                + (mcp.BackupPath == null ? " New config." : $" Prior config backup: {mcp.BackupPath}.");
-            Note(agent, new(AgentWords.SetupResult(remove, verb, result) + notice, result.Completed ? Tone.Ok : Tone.Bad, Removed: remove && result.Completed));
+            Note(agent, new(AgentWords.SetupResult(remove, verb, result), result.Completed ? Tone.Ok : Tone.Bad, Removed: remove && result.Completed));
         }
         // Removing the connection is the person's choice: the agent is not offered back at this version.
         if (remove && result.Completed && version is not null) { Dismiss(offered, version); }
@@ -1047,7 +1050,7 @@ public sealed partial class SettingsViewModel : Observable
         // A press the host called done that left the row offering the same verb changed nothing the
         // bridge can see; say so instead of a success the row contradicts (#1473). A setup that
         // needs a restart keeps reporting the old state until then, so that is not "nothing".
-        if (!remove && result.Mcp is null && !result.RestartRequired && verb is not null && gone == hostsGone && Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb == verb)
+        if (!remove && result.McpRegistration is null && !result.RestartRequired && verb is not (null or "Set up MCP") && gone == hostsGone && Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb == verb)
         {
             Note(agent, new(AgentWords.SetupChangedNothing(verb), Tone.Warn));
         }

@@ -823,7 +823,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
             Assert.True(data.GetProperty("registerMcp").GetBoolean());
             return new AgentSetupResult(true, "Registered", restart, new("fixture-config", "fixture-backup", true));
         });
-        await settings.SetUpAgentAsync("claude", registerMcp: true);
+        await settings.SetUpAgentAsync("claude", mcpConsent: true);
         if (supported)
         {
             Assert.Single(host.Sent(HostOps.AgentsSetup));
@@ -853,7 +853,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public void Migrated_rows_offer_MCP_setup_only_where_the_backend_supports_it(string agent, bool supported)
     {
         var row = new AgentReadinessRow(Agent(agent, agent, ReadinessState.Unknown, setup: HookSetupState.Completed)
-            with { HookMigrated = true }, canManage: true, canSetupMcp: true);
+            with { HookMigrated = true }, canManage: true, mcpSetup: true);
         Assert.Equal(supported, row.ShowSetUpMcp);
         Assert.Equal(supported, row.CanSetUpMcp);
         Assert.Equal("Not tested yet", row.Status);
@@ -873,7 +873,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.True(row.CanSetUpMcp);
         Assert.Equal(seen ? "Ready" : "Not tested yet", row.Status);
         host.On(HostOps.AgentsSetup, _ => new AgentSetupResult(true, "MCP already matches", false));
-        await settings.SetUpAgentAsync("claude", registerMcp: true);
+        await settings.SetUpAgentAsync("claude", mcpConsent: true);
         Assert.Equal(Tone.Ok, settings.Agents.Single().StatusTone);
     }
 
