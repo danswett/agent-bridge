@@ -895,7 +895,7 @@ controls consume that same contract; this extraction does not disable or remove 
     It sends only `now`, never plain Install. Confirmation takes at most 40 seconds, the whole dispatch (including queued sends) 15, with a shared 55-second click budget even when the host asks for fresh confirmation.
     A deadline cancels queued dispatch; an unconfirmed send may have reached the machine, so feedback says to check its status before trying again. Nothing retries automatically.
     Accepted state lasts until a newer event/connection; without progress, "Update requested." never invents it. Refusals show without retry/bypass; `confirm` shows the host's current busy sessions and requires fresh consent.
-    Disabled controls explain absent/unknown reasons; disconnected confirmations leave page feedback. Results and download start/finish/restart announce politely, not every percent.
+    Disabled controls explain absent/unknown reasons; disconnected or presence-offline confirmations leave page feedback until the machine returns. Each new press clears its result announcement, so identical later outcomes announce again; download start/finish/restart announce politely, not every percent.
   * **Ready:** a banner over every page, "Version *v* is ready. Restart to update." with
     **Restart to update** (an `InfoBar` with no close button, like the other app banners, so it
     stays while the release waits), and the same line and button in Settings. No toast: toasts
@@ -1077,7 +1077,12 @@ controls consume that same contract; this extraction does not disable or remove 
     Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
     skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
-    The delivery/typing stop lease and package/file checks remain. An install going
+    The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
+    because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
+    is cut; an install going ahead by itself keeps its press and starts no backoff for it (#6493),
+    and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
+    logged when the refused release changes, not once per retry. Local Restart to update and
+    an Update now whose host has already departed still report stop failures. An install going
     ahead by itself (a device's Install, or Install between turns at a gap or at the backstop)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
@@ -1093,7 +1098,7 @@ controls consume that same contract; this extraction does not disable or remove 
     of one that ended while another was waited for is held in turn (another profile's) or refuses
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
-    probe, so a host already stopped for the update is started again within Quit's 25 s.
+    probe. Quit's bounded recovery attempt can time out before the host returns (see below).
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
@@ -1190,12 +1195,16 @@ controls consume that same contract; this extraction does not disable or remove 
     offered. A release downloaded and waiting, with no install claimed, is still replaced by the
     next check's newer one, as before. The host restart onto its installed files (#4107) and the
     bounded apply retry (#4093) are unchanged.
-  * The host is never left down (`HostManager.StopAndApplyAsync`, one install at a time: a second
+  * **Failed-install recovery** (`HostManager.StopAndApplyAsync`, one install at a time: a second
     Restart to update, or a device's Install, while one installs is refused): an install that
-    fails starts it again and waits for the next check; quitting the app while the host is
-    stopping for an update, or stopped and not yet updated, waits for the stop to finish, applies
-    nothing, and starts the host on the way out; and an app killed meanwhile starts it at its next
-    start, as every start does, with the host's logon task at sign-in behind that.
+    fails attempts recovery before reporting the failure. After a possibly accepted Stop, recovery
+    waits for the original PID and start time to depart, even if its pipe closed or still answers;
+    only then does the unchanged startup budget begin. After 10 minutes the failure is reported,
+    but recovery stays pending while the app runs: late departure starts the replacement without
+    another install or Start. The old host is never ended. A later Stop cancels recovery, retaining
+    that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
+    Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
+    not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo
@@ -1922,7 +1931,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   page's choices, every setting and the whole prompt sent, resume, Codex's first prompt,
   busy, failed and Try again, a lost response sent again with the same request, no approved folder,
   profile and context, and a launch on another machine, including one whose machine leaves or drops out; and the app reaching another
-  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, the host never left down and never started by it, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle with a
+  host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle (`HostManagerTests`: failed-install recovery and its Quit bound) with a
   fake task scheduler and launcher, the Markdown model and the demo host. Platform-neutral,
   so they run on Linux too.
 * CI (`app` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on

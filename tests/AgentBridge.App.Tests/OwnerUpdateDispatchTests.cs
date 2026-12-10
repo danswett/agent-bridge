@@ -241,6 +241,56 @@ public sealed class OwnerUpdateDispatchTests
         fixture.Clock.Advance(TimeSpan.FromMinutes(2));
         Assert.Equal("Updated to 0.2.0.", fixture.Row.LastAnnouncement);
     }
+    [Theory]
+    [InlineData(UpdateOutcome.Updated, "Updated to 0.2.0.")]
+    [InlineData(UpdateOutcome.Refused, "Not updated: the machine refused it.")]
+    public async Task Identical_async_results_are_announced_once_for_each_actual_press(UpdateOutcome outcome, string expected)
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        fixture.Dispatch.Install = (_, _) => Task.FromResult(new UpdateCommandResult(UpdateAck.Accepted));
+        fixture.Connection.Changed += fixture.Row.Changed;
+        var announcements = new List<string?>();
+        fixture.Row.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(fixture.Row.LastAnnouncement)
+                && (announcements.Count == 0 || announcements[^1] != fixture.Row.LastAnnouncement))
+            { announcements.Add(fixture.Row.LastAnnouncement); }
+        };
+        await fixture.PressAsync();
+        await fixture.PublishAsync(fixture.Dispatch.State with { Last = new UpdateResult { Request = fixture.Requests[0], Outcome = outcome, To = "0.2.0", At = Make.T0 } });
+        Assert.Equal(expected, fixture.Row.LastAnnouncement);
+        await fixture.PressAsync();
+        Assert.Null(fixture.Row.LastAnnouncement);
+        await fixture.PublishAsync(fixture.Dispatch.State with { Last = new UpdateResult { Request = fixture.Requests[1], Outcome = outcome, To = "0.2.0", At = Make.T0 } });
+        Assert.Equal(new string?[] { null, expected, null, expected }, announcements);
+        Assert.Equal(2, fixture.Dispatch.Presses.Count);
+    }
+    [Fact]
+    public async Task Presence_loss_keeps_failure_visible_until_the_connected_machine_returns()
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        var main = new MainViewModel(fixture.Machine, new UsageViewModel(fixture.Clock)) { Time = fixture.Clock };
+        var update = Assert.Single(main.MachineUpdates);
+        await main.InstallMachineUpdateNowAsync(update, prompt =>
+        {
+            fixture.Machine.GoOffline(fixture.Clock.GetUtcNow());
+            main.SetOffline([new(fixture.Machine.Key, "Desk PC", "host", Make.T0)], (_, _) => Task.FromResult<string?>(null), fixture.Clock);
+            main.Restale(fixture.Machine);
+            return Task.FromResult(true);
+        });
+        Assert.Equal(LinkState.Connected, fixture.Connection.State);
+        Assert.Null(Assert.Single(main.MachineRows).Update);
+        Assert.Contains(UpdateNowWords.NotSent, main.UpdateAnnouncement);
+        await fixture.PublishAsync(fixture.Dispatch.State with { Progress = 1 });
+        Assert.Contains(UpdateNowWords.NotSent, main.FleetNote);
+        Assert.Empty(fixture.Dispatch.Presses);
+        fixture.Machine.BackOnline();
+        main.SetOffline([], (_, _) => Task.FromResult<string?>(null), fixture.Clock);
+        main.Restale(fixture.Machine);
+        await fixture.PublishAsync(fixture.Dispatch.State);
+        Assert.NotNull(Assert.Single(main.MachineRows).Update);
+        Assert.Null(main.UpdateAnnouncement);
+    }
     sealed class Fixture : IAsyncDisposable
     {
         public FakeTimeProvider Clock { get; } = new(Make.T0);
@@ -251,6 +301,7 @@ public sealed class OwnerUpdateDispatchTests
         public bool CanSign { get; set; } = true;
         public SignedCommand Signed { get; } = new() { Body = "fake", By = "fake", Mac = "fake" };
         public List<MachineUpdateNowChoice> Choices { get; } = [];
+        public List<string> Requests { get; } = [];
         Fixture()
         {
             var ui = new InlineDispatcher();
@@ -269,6 +320,8 @@ public sealed class OwnerUpdateDispatchTests
                 {
                     Assert.True(Guid.TryParse(request, out _));
                     Choices.Add(choice);
+                    Requests.Add(request);
+                    if (CanSign) { Machine.NowPresses.Add(request); }
                     return CanSign ? Signed : null;
                 },
             };

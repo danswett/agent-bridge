@@ -214,7 +214,7 @@ public sealed partial class MainViewModel : Observable
     void SyncUpdate(Machine m)
     {
         var row = MachineUpdates.FirstOrDefault(u => u.Key == m.Key);
-        var shown = !m.IsLocal && machines.Contains(m) && m.Host.State == LinkState.Connected && m.Host.Can(UpdateProtocol.Capability) && m.Host.Update is not null;
+        var shown = !m.IsLocal && !m.Offline && machines.Contains(m) && m.Host.State == LinkState.Connected && m.Host.Can(UpdateProtocol.Capability) && m.Host.Update is not null;
         if (updateNote?.Key == m.Key && (shown || !machines.Contains(m))) { SetUpdateNote(null); }
         if (!shown)
         {
@@ -248,9 +248,8 @@ public sealed partial class MainViewModel : Observable
     }
     public async Task InstallMachineUpdateNowAsync(MachineUpdateViewModel update, Func<MachineUpdateNowPrompt, Task<bool>> confirm)
     {
-        SetUpdateNote(null);
         await update.InstallNowAsync(confirm);
-        if (!MachineUpdates.Any(u => u.Key == update.Key) && machines.Any(m => m.Key == update.Key) && update.Note is { } note) { SetUpdateNote((update.Key, $"{update.Name}: {note}")); }
+        if (!MachineRows.Any(r => r.Update == update && r.Status != "Offline") && machines.Any(m => m.Key == update.Key) && update.Note is { } note) { SetUpdateNote((update.Key, $"{update.Name}: {note}")); }
     }
 
     // Raised on the UI thread when a machine comes or goes, or what one offers may have changed.

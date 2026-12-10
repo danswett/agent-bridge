@@ -17,6 +17,8 @@ public sealed class MachineUpdateViewModel : Observable
     readonly TimeProvider time;
     bool busy;
     bool nowInFlight;
+    bool nowStarted;
+    string? nowRequest;
     bool requestNote;
     string? note;
     UpdateState? replyState;
@@ -78,7 +80,8 @@ public sealed class MachineUpdateViewModel : Observable
         _ => $"The update failed: {Words.Sentence(l.Reason ?? "no reason given")}",
     };
     public bool HasLast => LastText is not null;
-    public string? LastAnnouncement => State?.Last is { } last && machine.NowPresses.Contains(last.Request) ? LastText : null;
+    public string? LastAnnouncement => State?.Last is { } last && machine.NowPresses.Contains(last.Request)
+        && (!nowStarted || last.Request == nowRequest) ? LastText : null;
 
     // What the last press came to.
     string? CannotUpdateNow => State is { Available: not null, CanUpdateNow: false, RequestNow: false } s
@@ -179,6 +182,7 @@ public sealed class MachineUpdateViewModel : Observable
     {
         if (busy || nowInFlight) { return; }
         nowInFlight = true;
+        (nowStarted, nowRequest) = (true, null);
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(55), time);
         requestNote = false;
         note = null;
@@ -194,9 +198,11 @@ public sealed class MachineUpdateViewModel : Observable
                     return;
                 }
                 budget.Token.ThrowIfCancellationRequested();
+                var request = Guid.NewGuid().ToString();
                 if (TakeNow(prompt, confirmed: true) is not { } choice
-                    || SignNow?.Invoke(choice, Guid.NewGuid().ToString()) is not { } signed)
+                    || SignNow?.Invoke(choice, request) is not { } signed)
                 { note = UpdateNowWords.NotSent; return; }
+                nowRequest = request;
                 var result = await SendAsync(UpdateProtocol.Install, new UpdateCommand { Now = signed }, budget.Token);
                 if (result is not { Outcome: UpdateAck.Confirm }) { return; }
                 prompt = PrepareNow(result, choice);
