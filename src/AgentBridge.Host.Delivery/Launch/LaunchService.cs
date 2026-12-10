@@ -192,6 +192,7 @@ public sealed class LaunchServiceOptions
     // The profile's launch-provenance.json, independent of credential storage.
     public string? ProvenanceFile { get; init; }
     public string? StatusFolder { get; init; }
+    public Action<string, string, DateTimeOffset>? RecordOwner { get; init; }
 }
 
 // Launches and resumes agent sessions as agent-ha-bridge's Launch button does
@@ -2080,8 +2081,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
         }
-        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null)) { return; }
+        if (p.NotedId == id || (SessionStarted is null && SessionOwned is null && options.RecordOwner is null)) { return; }
         p.NotedId = id;
+        try { options.RecordOwner?.Invoke(id, p.Principal, process?.StartedAt ?? p.Started.StartedAt); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record writer could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         try { SessionStarted?.Invoke(id, p.Launched); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {id[..Math.Min(8, id.Length)]}: {e.Message}"); }
         try { SessionOwned?.Invoke(id, p.Principal); }

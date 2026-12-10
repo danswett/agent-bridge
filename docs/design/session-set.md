@@ -1,5 +1,9 @@
 # Session set from the relay account registry (roaming D1)
 
+**Pending split implementation:** Registry recovery, incremental reduction and
+authoritative exact-ID lookup changes below are staged from
+[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
+
 Design only, for https://github.com/danswett/agent-bridge/issues/759.
 Owner direction, Dec 2, 2026, 09:21 PT: the relay account registry supplies the session
 set; one sealed, revisioned account record supplies order, pins, groups, names and
@@ -26,7 +30,7 @@ Their revisioned stream is not a durable, complete or universally verified catal
 |---|---|---|
 | Local Windows sessions, including while signed out or sharing off | Only the subset the local host publishes while connected/sharing; the local pipe itself does not need the registry | [Machines.cs:7-20][machines], [FleetPublisher.cs:34-40][publisher] |
 | Other machines of this account | Live, publishable rows only; not necessarily every row a channel lists | [FleetPublisher.cs:38-103][publisher], [ISessionSource.cs:6-19][source] |
-| Offline machines and previously observed rows | No durable session inventory; relay records are in memory, disappear on disconnect/restart, and become offline after 60 seconds without a heartbeat | [RosterFields.cs:110-173][registry], [RelayHub.cs:258][hub-drop] |
+| Offline machines and previously observed rows | No durable session inventory; relay records are in memory, disappear on disconnect, and become offline after 60 seconds without a heartbeat. A restarted relay shows its last snapshot as stale rows for at most that minute (#6420) | [RosterFields.cs:110-173][registry], [RelayHub.cs:258][hub-drop] |
 | Ended rows visible in clients | No: the publisher reads live sessions. Both clients retain up to 20 Ended rows in memory, not a roaming history | [session-order.js:11-12,32,358-388][pwa-order], [SessionOrder.cs:35-48,361-370][win-order] |
 | Another account's shared host/sessions | No: registry reads/fanout are own-account only. Current discovery follows its account; the decided Collaborators section uses separate link-grant projections, not this registry | [RelayHub.cs:453-525][hub], [Machines.cs:124-138][machines], [ui.md:723-729,2518-2565][ui] |
 
