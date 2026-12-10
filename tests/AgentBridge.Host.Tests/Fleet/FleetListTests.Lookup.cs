@@ -90,6 +90,35 @@ public sealed partial class FleetListTests
         Assert.Equal(["fleet.find outcome=" + (seconds == 0 ? "notFound" : "unavailable")], lookupLines);
     }
 
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_fresh_complete_online_registry_with_an_offline_bystander_cannot_prove_an_unknown_id_absent()
+    {
+        var connection = new LocalFleetRegistryTests.Connection();
+        var clock = new FakeTimeProvider(connection.RegistrySnapshot!.Frames[0].GetProperty("record").GetProperty("at").GetDateTimeOffset());
+        var reader = new RelayFleetRoster(time: clock);
+        reader.AttachRegistry(connection);
+        var reads = 0;
+        var source = new LookupRoster(async () =>
+        {
+            reads++;
+            var snapshot = await reader.ReadForIdAsync(Node, null, default);
+            return snapshot with { Machines = snapshot.Machines.Select(m => m with { MessagingTrust = LiteFleetRoster.Trust }).ToList() };
+        });
+        var op = Lookup(source);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        var request = Body($$"""{"sessionId":"{{Node}}"}""");
+        var absent = JsonSerializer.SerializeToElement(await op.FindAsync(caller, request), Web);
+        Assert.Equal("notFound", absent.GetProperty("result").GetString());
+        connection.Presence(new(connection.Snapshot.Presence, [new(OtherDevice, "offline-bystander", "host", Started)]));
+        reads = 0;
+        lookupLines.Clear();
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(caller, request));
+        Assert.Equal("refused: lookupUnavailable", failure.Message);
+        Assert.Equal(4, reads);
+        Assert.Equal(new[] { 1, 2, 4 }.Select(s => TimeSpan.FromSeconds(s)), lookupDelays);
+        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+    }
+
     [Theory, InlineData("unverified"), InlineData("no-record"), InlineData("empty"), InlineData("unknown"),
         InlineData("ending"), InlineData("stale-session"), InlineData("stale-ended"), InlineData("stale-dead")]
     public async Task Missing_registry_or_uncertain_session_evidence_is_unavailable_not_authoritative_absence(string missing)
