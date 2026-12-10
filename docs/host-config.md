@@ -150,11 +150,10 @@ Exits: 0 one live match; 2 invalid selector/usage; 4 ambiguous (all candidate ma
 5 refused with reason; 6 unreachable/invalid host response with stage and reason.
 Fleet scripts will call this command in S5; this change does not update those scripts.
 
-**Pending split implementation:** the [exact-ID lookup design](protocol/agent-operations.md#fleetfind)
+**Exact-ID lookup:** the [exact-ID lookup design](protocol/agent-operations.md#fleetfind)
 distinguishes authoritative `notFound` (a fresh, complete trusted registry lacks the
 live ID, including an ended session) from `lookupUnavailable`/`registryIncomplete`
-when evidence is uncertain. This docs-only slice does not ship that host change;
-the ID CLI's refusal envelope and exit 5 remain unchanged.
+when evidence is uncertain; the ID CLI's refusal envelope and exit 5 remain unchanged.
 
 `agent-bridge-host fleet list [--json] [--profile <name>]` reads the existing
 paged `fleet.list` snapshot, including native fleet names, offline machines and
