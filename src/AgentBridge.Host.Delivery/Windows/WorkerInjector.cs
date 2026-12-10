@@ -37,11 +37,10 @@ public sealed class WorkerInjector : IConsoleInjector
         if (!File.Exists(path)) { return Nothing($"the injector is missing beside the host ({FileName})"); }
         try { await One.WaitAsync(cancellationToken); }
         // No worker was started, so none can be typing.
-        catch (Exception e) { throw new InjectorWorkerException(e, Task.CompletedTask) { Unstarted = true }; }
+        catch (Exception e) { throw new InjectorWorkerException(e, Task.CompletedTask); }
         try
         {
-            try { if (plan.Proceed?.Invoke() is { } stop) { return Nothing($"stopped before typing: {stop}"); } }
-            catch (Exception e) { throw new InjectorWorkerException(e, Task.CompletedTask) { Unstarted = true }; }
+            if (plan.Proceed?.Invoke() is { } stop) { return Nothing($"stopped before typing: {stop}"); }
             return await RunAsync(processId, plan, cancellationToken);
         }
         catch (Exception e) when (e is not InjectorWorkerException) { throw new InjectorWorkerException(e, Task.CompletedTask); }
@@ -234,7 +233,7 @@ public sealed class WorkerInjector : IConsoleInjector
 
     async Task<InjectionResult> RunAsync(int processId, KeyPlan plan, CancellationToken cancellationToken)
     {
-        if (cancellationToken.IsCancellationRequested) { throw new InjectorWorkerException(new OperationCanceledException(cancellationToken), Task.CompletedTask) { Unstarted = true }; }
+        cancellationToken.ThrowIfCancellationRequested();
         using var patience = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         patience.CancelAfter(plan.Duration + TimeSpan.FromSeconds(15));
         var start = new ProcessStartInfo(path)

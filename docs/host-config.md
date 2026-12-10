@@ -139,15 +139,22 @@ uses this machine's local host pipe and the session's `AGENT_BRIDGE_TOKEN`, with
 the same own-account lite identity, off and kill gates as `fleet.find`; no HA fallback.
 IDs are exact live `agent_bridge_` nodes, bare 16 lowercase hex digits, or full canonical
 UUIDs explicitly published and bound to the node by the roster. ID selectors still refuse
-names, fragments and normalization, and are never retried or retargeted.
+names, fragments and normalization; lookup recovery never changes or retargets the requested ID.
 Only idle, working, waiting, agents and shell sessions on online machines qualify.
 `--machine` pins an exact device ID (32 hex digits), never a displayed machine name.
 The CLI validates every returned candidate against the requested ID and pin.
 Each match has `node`, `machine` (display label when available), `state`; JSON has `result` and `matches`.
-Unknown, stale or offline IDs are loud refusals naming the ID, including legacy notFound replies.
+The CLI reports absent, stale or offline IDs as loud refusals naming the ID,
+including `notFound` replies; its refusal envelope is distinct from the host's lookup outcome.
 Exits: 0 one live match; 2 invalid selector/usage; 4 ambiguous (all candidate machines shown);
 5 refused with reason; 6 unreachable/invalid host response with stage and reason.
 Fleet scripts will call this command in S5; this change does not update those scripts.
+
+**Pending split implementation:** the [exact-ID lookup design](protocol/agent-operations.md#fleetfind)
+distinguishes authoritative `notFound` (a fresh, complete trusted registry lacks the
+live ID, including an ended session) from `lookupUnavailable`/`registryIncomplete`
+when evidence is uncertain. This docs-only slice does not ship that host change;
+the ID CLI's refusal envelope and exit 5 remain unchanged.
 
 `agent-bridge-host fleet list [--json] [--profile <name>]` reads the existing
 paged `fleet.list` snapshot, including native fleet names, offline machines and
