@@ -107,9 +107,11 @@ internal sealed partial class MailboxStore
                 if (!save(item)) { throw new InvalidDataException("Mailbox payload does not match its UUID."); }
             }
             catch { Forget(pending); throw; }
-            if (current?.Invoke() == false)
+            bool accepted;
+            try { accepted = journal.Mailboxed(item, senderClass, priority, size, current); }
+            catch { if (!journal.Uncertain) { remove(item.Request); Forget(pending); } throw; }
+            if (!accepted)
             { remove(item.Request); Forget(pending); log("mailbox offer refused: reason=authorityChanged"); return MailboxAdmission.AuthorityChanged; }
-            journal.Mailboxed(item, senderClass, priority, size);
             Forget(pending);
             WriteIndex(item.Target);
             return MailboxAdmission.Queued;

@@ -2,9 +2,7 @@ using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
-
 namespace AgentBridge.Host;
-
 // #5874, design Q1: eligible person text is owner mail; null preserves the existing typed path.
 // Filed mail uses session/account/host authority, not the sending channel's lifetime.
 internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource source, Func<string?> account, IAgentHaBridgeProbe readOnly, TimeProvider time,
@@ -15,23 +13,21 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
     readonly Dictionary<Guid, (bool Mailed, DateTimeOffset At)> routes = [];
     readonly Dictionary<Guid, DeliveryQueueItem> doubted = [];
     readonly object claim = new();
-    internal ReplyResult? Offer(ReplyRequest request, string peer, out bool repeat)
+    internal ReplyResult? Offer(ReplyRequest request, string peer, out bool repeat, Func<bool>? disconnected = null)
     {
         repeat = false;
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return null; }
         lock (claim)
         {
-            try { return Claim(request, id, peer, out repeat); }
+            try { return Claim(request, id, peer, out repeat, disconnected); }
             catch (Exception e) when (Unavailable(e))
             { return new(AnswerOutcome.Refused, "the delivery journal or mailbox store is unavailable; nothing was typed"); }
         }
     }
-
     static bool Unavailable(Exception e) => e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException or
         System.Text.Json.JsonException or System.Security.Cryptography.CryptographicException;
     static ReplyResult Doubted() => new(AnswerOutcome.Unconfirmed, "the mailbox write may have landed; check the session's mail before sending again");
-
-    ReplyResult? Claim(ReplyRequest request, Guid id, string peer, out bool repeat)
+    ReplyResult? Claim(ReplyRequest request, Guid id, string peer, out bool repeat, Func<bool>? disconnected)
     {
         repeat = false;
         var now = time.GetUtcNow();
@@ -43,7 +39,8 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         var plain = person && request.Attachments is not { Count: > 0 } && request.Clear is null;
         var body = DeliveryEnvelope.NormalizeBody(request.Text ?? "");
         if (plain && lane.Status(id, request.Id, sender) is { } known && lane.SameBody(id, body) &&
-            (!lane.Mailed(id) || lane.SameAccount(id, account())))
+            (!lane.Mailed(id) || account() is { Length: > 0 } owner && source.ProcessOf(request.Id) is { } incarnation &&
+                lane.SameMail(new(id, request.Id, request.Id, sender, body, owner, incarnation, now))))
         { repeat = true; return Map(known, lane.Mailed(id)); }
         if (plain && doubted.TryGetValue(id, out var doubt) && doubt.Sender == sender && doubt.Body == body &&
             doubt.Target == request.Id && doubt.Account == account() && doubt.Process == source.ProcessOf(request.Id))
@@ -62,26 +59,24 @@ internal sealed class PersonReplyMailbox(LaneComposition lane, ISessionSource so
         var chosen = lane.PersonRoute(durable);
         if (chosen == MessageRoute.Typed) { return Route(id, mailed: false); }
         if (chosen == MessageRoute.Refused) { return new(AnswerOutcome.Refused, "lane delivery cannot choose a route now; nothing was typed"); }
-        bool Revoked() => account() is { Length: > 0 } now && now != signedIn ||
+        var filed = lane.MailedProbe(id);
+        bool Revoked() => !filed() && disconnected?.Invoke() == true || account() is { Length: > 0 } now && now != signedIn ||
             source.ProcessOf(request.Id) is { Id: > 0, StartedAt: not null } live && live != process;
         // The person's pin must hold until the lane has filed the reply; filed mail is then delivered on the session's authority.
-        var filed = false;
         bool Current() => readOnly.Active() is null && account() == signedIn && source.ProcessOf(request.Id) == process &&
             source.GetForDelivery(request.Id) is { ProcessId: { } still } live && still == pid &&
-            (filed || request.Intent == ReplyIntent.Steer && live.Question is null && held?.Invoke(request.Id) is null);
+            (filed() || request.Intent == ReplyIntent.Steer && live.Question is null && held?.Invoke(request.Id) is null);
         Route(id, mailed: true);
         DeliveryOfferStatus offered;
-        try { offered = lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable); filed = lane.Mailed(id); }
+        try { offered = lane.Offer(id, request.Id, sender, body, Current, Revoked, durable: durable, recoverTyped: false); }
         catch (Exception e) when (Unavailable(e)) { doubted[id] = durable; return Doubted(); }
         return Map(offered, lane.Mailed(id), fresh: true);
     }
-
     ReplyResult? Route(Guid id, bool mailed)
     {
         routes[id] = (mailed, time.GetUtcNow());
         return null;
     }
-
     static ReplyResult Map(DeliveryOfferStatus status, bool mailed, bool fresh = false) => status.State switch
     {
         DeliveryOfferState.Delivered => new(AnswerOutcome.Delivered, status.Reason),
