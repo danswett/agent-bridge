@@ -98,6 +98,26 @@ If a future delivery-store cut assumes this direct-reply responsibility, it must
 explicitly replace or atomically compose with this ledger; do not maintain two
 independent authorities for one handoff.
 
+## Person replies (#6411)
+
+The host also composes this ledger into `ReplyService` for authenticated person
+replies, including the phone's `session.reply` reconnect path. These claims use
+`person:<canonical UUID>` in the existing per-session ledger, separate from Lite/HA
+IDs. Their content hash binds the authenticated device, target, exact text,
+ordered attachment references, requested mode and signed clear command. Progress
+subscriptions do not change message identity. No payload or cleared composer is
+persisted. An in-memory repeat checks the same binding.
+
+History is checked before current delivery gates, including after restart or
+memory-cache expiry. A new claim is flushed before entering the delivery body.
+Delivered stays delivered; surviving claimed/unconfirmed records return uncertainty,
+never another typing attempt. Proven `NoKeysSent` results release only their own
+generation; unavailable evidence never falls back to memory. Existing 24-hour
+retention and per-session capacity limits apply, covering the clients' retry horizon.
+The host-local state follows the placement and departure rules above. Answers keep
+their separate `AttemptLedger`; mailbox-filed replies retain their mailbox receipt
+authority and are looked up there first, not retyped through this claim.
+
 ## Durable claim contract
 
 Use a versioned framed journal in the private profile directory, not an indefinitely

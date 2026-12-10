@@ -9,7 +9,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
-public enum ReplyClaimState { Acquired, Claimed, Delivered, Unconfirmed, Released, Expired, RequestReused, Stale, Full, Unavailable }
+public enum ReplyClaimState { Acquired, Claimed, Delivered, Unconfirmed, Released, Expired, RequestReused, Stale, Full, Unavailable, Missing }
 public sealed record ReplyClaimResult(ReplyClaimState State, Guid Generation = default);
 
 // Immediate local reply authority only: no payload, queue, injector evidence or network state.
@@ -94,7 +94,13 @@ public sealed partial class ReplyClaimLedger
         return true;
     }, false);
 
-    public ReplyClaimResult Acquire(string session, string request, string textHash, string attachmentHash)
+    public ReplyClaimResult Acquire(string session, string request, string textHash, string attachmentHash) =>
+        Read(session, request, textHash, attachmentHash, acquire: true);
+
+    public ReplyClaimResult Find(string session, string request, string textHash, string attachmentHash) =>
+        Read(session, request, textHash, attachmentHash, acquire: false);
+
+    ReplyClaimResult Read(string session, string request, string textHash, string attachmentHash, bool acquire)
     {
         Validate(session, request);
         if (!Digest(textHash) || !Digest(attachmentHash)) { throw new ArgumentException("reply hashes must be SHA-256 hex"); }
@@ -108,6 +114,7 @@ public sealed partial class ReplyClaimLedger
                 { return new(old.State, old.Generation); }
                 log("reply claim refused (request-reused)"); return new(ReplyClaimState.RequestReused);
             }
+            if (!acquire) { return new(ReplyClaimState.Missing); }
             if (state.Rows.Values.Count(r => r.Session == session && Live(r)) >= maxClaims)
             { log("reply claim refused (capacity)"); return new(ReplyClaimState.Full); }
             if (old is not null && old.State is not (ReplyClaimState.Released or ReplyClaimState.Expired))
