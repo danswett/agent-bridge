@@ -1023,6 +1023,13 @@ app is not running. For an Update now the app also sends `host.update.depart` wi
 `request` once it is ready to go ([Going](#going-the-lease-and-the-departure), step 3); only the
 app may send that either.
 
+An unacknowledged progress report lost to a transport error is retried after five seconds,
+using the updater's latest phase and its already-persisted outcome, even without another
+state change. Reconnection still sends the current state at once. A host refusal is not a
+transport failure and does not start this retry timer. Reporting never starts an install or
+turns a failed send into an installed/healthy outcome. This does not yet add a durable
+phase journal across app-process loss.
+
 ## Clients
 
 The PWA follows `update.subscribe` on each machine shown and reads `update.get` with its
