@@ -41,9 +41,7 @@ public sealed partial class FleetStopTests
         Assert.All(rows, r => Assert.Equal("agent", r.Gate!.ActorKind));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [Theory, InlineData(false), InlineData(true)]
     public async Task Self_end_denied_before_intent_has_no_attempt_to_end(bool throws)
     {
         Assert.Equal(StopOutcome.Refused, (await SelfEndDelivery((_, _) => throws ? throw new IOException("authority unavailable") : false)).Outcome);
