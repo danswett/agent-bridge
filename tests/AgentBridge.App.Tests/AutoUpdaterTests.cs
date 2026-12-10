@@ -4995,6 +4995,20 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_new_signed_Update_now_does_not_inherit_an_earlier_delivery_backoff()
+    {
+        shared = new ObservedUpdater(updater, time);
+        prefs = prefs with { UpdateDeliveryRetry = new("0.2.0", shared.Source, 4, time.GetUtcNow().AddMinutes(5)) };
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(Committed);
+        await NowAsync(accept: OneTurn, life: TimeSpan.FromSeconds(30));
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
+        Assert.Equal(Press, prefs.UpdateRequest);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task An_Update_now_ask_with_another_profile_running_is_refused_before_anything_is_downloaded()
     {
         prefs = prefs with { AutoUpdate = false };

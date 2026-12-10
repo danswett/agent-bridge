@@ -719,7 +719,6 @@ public sealed class AutoUpdater
     string? GoAhead(bool asked, DateTimeOffset now)
     {
         if (Pending is null) { return null; }
-        if (DeliveryRetryAt(Pending, updater.Source, now) is not null) { return null; }
         // An Update now goes at once, skipping IdleFor and the backstop: the person confirmed what
         // it goes over, and the host compares that with what is busy when it acts. Sent back to
         // wait by the host, it goes at the next quiet moment: no turn running and no question
@@ -734,6 +733,7 @@ public sealed class AutoUpdater
         // A device's Install keeps its own rule whatever the mode: nobody at the machine was warned,
         // so the host idle for IdleFor, never a settled gap or the backstop (Copilot, r4488279902).
         // Install between turns governs only what installs unasked.
+        if (DeliveryRetryAt(Pending, updater.Source, now) is not null) { return null; }
         if (asked) { return Due(now) ? $"another device asked for it and no session has been busy for {IdleFor.TotalMinutes:0} minutes" : null; }
         if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }

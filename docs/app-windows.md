@@ -1103,6 +1103,7 @@ controls consume that same contract; this extraction does not disable or remove 
     presses still end on app restart rather than authorizing an install over unobserved sessions.
     Local Restart to update waits on the same backoff, retaining its checked release, source and
     accepted warning without a second press; every retry checks the package and machine again.
+    A fresh signed Update now keeps its immediate/departure rules, without inheriting that backoff.
     Repeated delivery refusals keep that install queued; the delivery hold is logged when the
     refused release changes, not once per retry. An Update now whose host has already departed
     and unrelated stop failures still report failure. An install going
