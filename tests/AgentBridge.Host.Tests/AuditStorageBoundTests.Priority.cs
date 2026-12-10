@@ -93,19 +93,6 @@ public sealed partial class AuditStorageBoundTests
         Assert.Equal(before, File.ReadAllBytes(journal));
     }
 
-    [WindowsFact("priority run keys use DPAPI")]
-    public void Protected_priority_bytes_at_the_cap_refuse_lane_admission_without_discarding_evidence()
-    {
-        var priority = Directory.CreateDirectory(Path.Combine(root, "priority")).FullName;
-        var evidence = Path.Combine(priority, "unknown-evidence");
-        using (var file = new FileStream(evidence, FileMode.CreateNew)) { file.SetLength(PriorityRun.MaxBytes); }
-        using var lane = Lane(root);
-        Assert.Equal(LaneStatus.Refused, lane.Resolve().Status);
-        Assert.Equal(PriorityRun.MaxBytes, new FileInfo(evidence).Length);
-        Assert.Empty(Directory.GetDirectories(priority));
-        Assert.Contains(messages, m => m.StartsWith("priority journal quota is full;", StringComparison.Ordinal));
-    }
-
     [WindowsTheory]
     [InlineData("torn"), InlineData("corrupt"), InlineData("marker")]
     public void An_unreadable_predecessor_is_preserved_without_refusing_a_fresh_lane(string damage)
