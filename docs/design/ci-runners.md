@@ -1,15 +1,27 @@
 # CI Windows runner reservation
 
-Until the owner sets repository variable `AB_CI_RUNNER_POOLS` to `true`, `ci.yml` keeps
-[#5177](https://github.com/danswett/agent-bridge/pull/5177)'s routing: main product pushes take
-`[self-hosted, windows, x64, ab-ci]`; same-repository PR shards 3-4 join them only while
+Main product pushes require `[self-hosted, windows, x64, ab-ci, ab-ci-main]`;
+same-repository PR shards 3-4 require the disjoint `ab-ci-pr` label only while
 `AB_CI_PR_SHARDS` is `true`; PR shards 1-2, forks, manual runs, Linux, Arm64 and app jobs stay
 hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
 
+Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
+([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of
+`AB_CI_RUNNER_POOLS`, so hosted PR jobs cannot starve their admission. See
+[Quality's priority and trusted-main guard](../../quality/README.md#4-choosing-tests-from-what-changed).
+This does not preempt main product jobs or move Linux/Arm workloads.
+The privileged evaluator stays on fresh GitHub-hosted Ubuntu machines: pool labels are scheduling
+selectors, not access restrictions, so same-repository PR workflows can select the persistent runners.
+Main-only checkout and environment protection do not remove state left by an earlier job.
+Moving the evaluator requires enforced trusted-workflow runner access or fresh-machine isolation;
+its hosted-capacity starvation remains outside this reservation.
+Each reserved runner account must have GitHub CLI `gh` on PATH for planning/backstop API calls.
+The [smoke workflow](../../.github/workflows/ab-ci-smoke.yml) requires it; SRE qualifies the runners before enablement.
+
 With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswett/agent-bridge/issues/5034)),
-those same jobs also need a disjoint pool label: `ab-ci-main` for main, `ab-ci-pr` for PR shards 3-4.
-Never put both pool labels on one runner. Before turning it on, the owner/SRE must label the
-reserved runners `ab-ci-main` and the rest `ab-ci-pr`, and create repository secret
+product also checks idle capacity before admission. Never put both pool labels on one runner.
+Before enabling self-hosted routing, the owner/SRE must label the
+reserved runners `ab-ci-main` and the rest `ab-ci-pr`. Inventory admission additionally requires repository secret
 `AB_CI_AUTOMATION_APP_PRIVATE_KEY` with automation App 6005029's private key (its installation
 must grant administration read). This change does not alter runners, secrets or variables.
 
@@ -29,7 +41,7 @@ guard, not live runner or credential qualification.
 
 The final step writes one summary line with eligible `ab-ci-main` and `ab-ci-pr` counts
 and a fixed hosted-fallback reason. Unavailable inventory is `unknown`, not zero;
-disabled pools explicitly retain legacy routing. The summary runs after skipped/failed
+disabled inventory admission retains the pool labels without the idle snapshot ("legacy routing" in the summary). The summary runs after skipped/failed
 credential, token or inventory steps, without receiving a token or exporting new job outputs.
 
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
@@ -127,10 +139,9 @@ claimed here.
 
 8. **Roll back through the owner, then verify new routing.** The owner sets
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
-   This restores legacy routing, not all-hosted routing: main uses `ab-ci`,
-   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If PR shards
-   crowded main, the owner explicitly decides whether to disable
-   `AB_CI_PR_SHARDS`; disabling pools does not restore main's reservation. If all-hosted
+   This disables product's idle-capacity snapshot, not the pool reservation:
+   main still requires `ab-ci-main`, and opted-in PR shards 3-4 require `ab-ci-pr`.
+   Main planning and Merge rule's backstop keep their reserved control route; the evaluator stays hosted. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
    labels and the secret unchanged unless separately authorized. Existing
