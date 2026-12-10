@@ -1,6 +1,6 @@
 # Host-native session supervisor
 
-**Status: proposed design, Dec 1, 2026 PT; no runtime or policy activation.**
+**Status: design with native dry-run evidence; no lifecycle policy activation.**
 Part of [the supervisor umbrella][supervisor] and [HA retirement][retirement].
 The supervisor watches session lifecycle without model tokens or recurring
 coordinator sweeps. The reaper is its first policy, not a second fleet controller.
@@ -147,17 +147,25 @@ that evidence discontinuity rather than supply a fabricated age.
 
 **Reaper dry-run composition:** with `reaper.stalePolicy` (default off), the
 session reaper passes each cycle's verified health facts through the shared dry-run
-planner at a 15-minute threshold on its own cadence, and records the proposed intents
-in its receipt. It performs no probe, mark, notice or end. Until a verified native
-health producer supplies the exact launch and host-run identity, cycles record a
-`staleProblem` and no intents. Disabling the policy, unverified or lost evidence, or
+planner at a 15-minute threshold on the reaper's one-minute cadence. Receipts
+record state, currentness, age, next action and intents; no effects are dispatched.
+Disabling the policy, unverified or lost evidence, or
 a cycle without a written receipt discards the prior states, reconciling the
 discontinuity rather than carrying an age across it.
 
-**Runtime execution remains outside this slice:** there is no verified native fact
-producer and no audited, episode-deduplicated probe/notify executor. Nothing changes
-the wire schema or `fleet.list`'s status `since`/`secondsInState`; no second timer,
-borrowed credential or HA fallback.
+**Native producer:** read-only evidence binds a recorded launch UUID, exact live PID/UTC
+start and stable runtime UUID. Missing/expired/revoked/adopted/unbound credentials,
+incomplete transcripts or unsupported agents stay unknown; work/questions/classified
+parser faults exclude idle, and watchdog/Ending proves neither probe exhaustion nor exit.
+Accepted native boundaries, separate from reduction time, restart but never backdate age.
+Acquisition keeps its start timestamp/two-minute budget, non-overlap and cancellation.
+Probes precede discovery outside credential locks; snapshots revalidate metadata only.
+With stalePolicy off, no health acquisition, probes or health fields.
+Retention caps are 256 files/16 MiB/seven days (about 4.3 hours at one/minute).
+
+**Runtime effects remain outside this slice:** no probe/notice executor, wire or
+`fleet.list` `since`/`secondsInState` changes, second timer, borrowed credential or HA fallback.
+Roster/app visibility, role policies, recovery, backlog supervision and atomic caps remain open.
 
 No automatic agent-error end bypasses an unresolved work-preservation check.
 [Recovery work][recovery-a], [its continuation][recovery-b] and
@@ -252,7 +260,8 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    atomic receipts, two-minute bounded config/snapshot acquisition, non-overlap
    after timeout and shutdown cancellation. It has no stop adapter, leaves native
    roles/stop intents unproved and keeps every real session, even with live set.
-   Its 15-minute prototype cadence does NOT meet the supervisor timing target.
+   The former 15-minute prototype cadence is now one minute, sharing the same
+   timer; this establishes a dry-run tick, not end-to-end supervisor acceptance.
 3. **Native evidence and common scheduler:** gather verifiable roles, current
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
