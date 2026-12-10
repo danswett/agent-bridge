@@ -135,6 +135,32 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Null(control.Status().McpRegistration);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Read_only_messaging_changes_skip_implicit_MCP_but_explicit_setup_still_refuses(bool owned)
+    {
+        PersonalConfig();
+        if (owned) { Assert.True((await Install()).Completed); }
+        var before = File.ReadAllBytes(Config);
+        var owner = Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json");
+        var ownerBefore = File.Exists(owner) ? File.ReadAllBytes(owner) : null;
+        readOnly = "fixture read-only";
+        Assert.Null(setup.MessagingMcp(true, ownedOnly: true));
+        var control = Control();
+        foreach (var scope in new[] { "off", "same-person", "off", "off" })
+        {
+            var result = Assert.IsType<SettingsResult>(await Scope(control, scope));
+            Assert.Equal(scope, result.Settings.AgentMessagingScope);
+            Assert.Null(result.McpRegistration);
+            Assert.Null(control.Status().McpRegistration);
+        }
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "same-person", consent: true));
+        Assert.Contains("read-only", error.Message);
+        Assert.Equal(before, File.ReadAllBytes(Config));
+        Assert.Equal(ownerBefore, File.Exists(owner) ? File.ReadAllBytes(owner) : null);
+    }
+
     [Fact]
     public void Update_refreshes_a_consented_registration_but_never_opts_an_unowned_profile_in()
     {

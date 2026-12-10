@@ -18,7 +18,11 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
         try
         {
             McpRegistration = null;
-            if (readOnly() is { } why) { throw new InvalidOperationException($"MCP setup is unavailable while this host is read-only: {why}"); }
+            if (readOnly() is { } why)
+            {
+                if (ownedOnly) { return null; }
+                throw new InvalidOperationException($"MCP setup is unavailable while this host is read-only: {why}");
+            }
             return McpRegistration = hooks.MessagingMcp(enabled, ownedOnly);
         }
         finally { mutations.Release(); }
