@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Authentication;
 using System.Text.Json;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Protocol;
@@ -97,6 +98,53 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         github.Answer = _ => Ok(ListOf(version), "\"v1\"");
         using var direct = new ReleaseDiscovery(folder, github, time, random: () => 0, cdn: false);
         await direct.ReleasesAsync(Url, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stale_kept_relay_copy_refreshes_without_losing_the_persisted_GitHub_retry(bool freshAvailable)
+    {
+        await GitHubAnswered();
+        time.Advance(ReleaseDiscovery.Interval);
+        var until = time.GetUtcNow() + TimeSpan.FromMinutes(30);
+        github.Answer = _ => new(HttpStatusCode.TooManyRequests) { Headers = { RetryAfter = new(TimeSpan.FromMinutes(30)) } };
+        using (var direct = new ReleaseDiscovery(folder, github, time, random: () => 0, cdn: false))
+        {
+            await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => direct.ReleasesAsync(Url, CancellationToken.None));
+        }
+        github.Answer = _ => Cdn("0.1.2", TimeSpan.FromMinutes(9));
+        using (var cached = Discovery())
+        {
+            Assert.Equal(ListOf("0.1.2"), await cached.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+        }
+        time.Advance(TimeSpan.FromMinutes(2));
+        github.Answer = _ => freshAvailable ? Cdn("0.1.3", TimeSpan.Zero) : new(HttpStatusCode.ServiceUnavailable);
+        using var restarted = Discovery();
+
+        if (freshAvailable)
+        {
+            Assert.Equal(ListOf("0.1.3"), await restarted.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+            Assert.Equal(time.GetUtcNow(), restarted.FetchedAt);
+        }
+        else
+        {
+            var held = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() =>
+                restarted.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+            Assert.Equal(until, held.RetryAt);
+        }
+        Assert.Equal(2, github.Requests.Count(r => r.Url == ReleaseDiscovery.CdnList));
+        Assert.Equal(2, github.Requests.Count(r => r.Url == Url));
+        using (var saved = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, ReleaseDiscovery.FileName))))
+        {
+            Assert.Equal(until, saved.RootElement.GetProperty("notBefore").GetDateTimeOffset());
+            Assert.Equal(Now, saved.RootElement.GetProperty("gitHubAnsweredAt").GetDateTimeOffset());
+        }
+
+        time.Advance(until - time.GetUtcNow());
+        github.Answer = r => r.RequestUri!.AbsoluteUri == Url ? Ok(ListOf("0.1.4"), "\"v2\"") : new(HttpStatusCode.ServiceUnavailable);
+        Assert.Equal(ListOf("0.1.4"), await restarted.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.2", "win"));
+        Assert.Equal(3, github.Requests.Count(r => r.Url == Url));
     }
 
     // Owner, Nov 22: a person's press reads the CDN first, fresh (at most five minutes old), then GitHub.
@@ -562,6 +610,60 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         var second = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => discovery.ReleasesAsync(Url, CancellationToken.None));
         Assert.Equal(time.GetUtcNow() + 2 * ReleaseDiscovery.FirstBackoff, second.RetryAt);
         Assert.Equal(2, github.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task A_TLS_check_failure_keeps_its_phase_and_retry_across_restart_without_trusting_an_answer(bool nested, bool recovers)
+    {
+        await GitHubAnswered();
+        time.Advance(ReleaseDiscovery.Interval);
+        const string privateDetail = "fixture-private certificate detail";
+        var failure = nested
+            ? new HttpRequestException("SSL failed", new IOException("transport", new AuthenticationException(privateDetail, new IOException("native TLS failure"))))
+            : new HttpRequestException(HttpRequestError.SecureConnectionError, privateDetail);
+        github.Answer = _ => throw failure;
+        using (var first = Discovery())
+        {
+            var failed = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => first.ReleasesAsync(Url, CancellationToken.None));
+            Assert.StartsWith("TLS failed while checking GitHub's release list.", failed.What);
+            Assert.Same(failure, failed.InnerException);
+            Assert.Equal(Now, failed.LastSuccess);
+            Assert.False(failed.Limited);
+        }
+        var until = time.GetUtcNow() + ReleaseDiscovery.FirstBackoff;
+        using var restarted = Discovery();
+        var held = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => restarted.ReleasesAsync(Url, CancellationToken.None));
+        Assert.StartsWith("TLS failed while checking GitHub's release list.", held.What);
+        Assert.Equal(until, held.RetryAt);
+        Assert.Equal(2, github.Requests.Count);
+        var saved = File.ReadAllText(Path.Combine(folder, ReleaseDiscovery.FileName));
+        Assert.DoesNotContain(privateDetail, saved);
+        using (var state = JsonDocument.Parse(saved))
+        {
+            Assert.Equal(ListOf("0.1.2"), state.RootElement.GetProperty("body").GetString());
+            Assert.Equal(Now, state.RootElement.GetProperty("fetchedAt").GetDateTimeOffset());
+        }
+
+        time.Advance(ReleaseDiscovery.FirstBackoff);
+        github.Answer = _ => recovers ? Ok(ListOf("0.1.3"), "\"v2\"") : throw failure;
+        if (recovers)
+        {
+            Assert.Equal(ListOf("0.1.3"), await restarted.ReleasesAsync(Url, CancellationToken.None));
+            Assert.Equal(time.GetUtcNow(), restarted.FetchedAt);
+        }
+        else
+        {
+            var stillFailed = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => restarted.ReleasesAsync(Url, CancellationToken.None));
+            Assert.Equal(time.GetUtcNow() + 2 * ReleaseDiscovery.FirstBackoff, stillFailed.RetryAt);
+            Assert.StartsWith("TLS failed while checking GitHub's release list.", stillFailed.What);
+            Assert.Equal(Now, restarted.FetchedAt);
+        }
+        Assert.Equal(3, github.Requests.Count);
+        Assert.All(github.Requests, r => Assert.Equal(Url, r.Url));
     }
 
     [Fact]
