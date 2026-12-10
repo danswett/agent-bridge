@@ -98,6 +98,22 @@ public sealed class MailboxMigrationTests : IDisposable
     }
 
     [Fact]
+    public void A_queued_owner_reply_stays_typed_while_plain_messages_migrate_even_after_restart()
+    {
+        var reply = Typed(new("me", Owner: true), "owner reply");
+        blobs[reply.Request] = reply with { Owner = new("me", Local: true) };
+        var message = Typed(new("peer"), "agent words");
+
+        Assert.Equal(1, Migrate(Store()));
+        Assert.Equal([message.Request], journal.Mailbox(S).Select(e => e.Id));
+        Assert.Equal([reply.Request], Pending(journal));
+        using var replayed = Replayed();
+        Assert.Equal(0, Restored(replayed).MigrateToMailbox(S, Store(j: replayed), id => blobs.GetValueOrDefault(id)));
+        Assert.Equal([reply.Request], Pending(replayed));
+        Assert.Equal([message.Request], replayed.Mailbox(S).Select(e => e.Id));
+    }
+
+    [Fact]
     public void An_agent_posing_as_the_owner_moves_as_agent_and_a_lane_class_its_sender_lacks_stays_typed()
     {
         var store = Store();
