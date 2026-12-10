@@ -50,6 +50,8 @@ Custom-command runs use the .NET expectations: `reply_to_agent_session` is absen
 with `sessions.reply`, and every legacy reply call must return an unknown-tool error,
 no structured success and zero host operations. The default Node run retains its legacy
 reply listings and call expectations until its separate retirement slice.
+The JSON's `tools` and `expect` fields state the retired-tool contract directly;
+`nodeTools` and `nodeExpect` preserve only the legacy Node differences.
 Custom-command runs otherwise require the same shared tools and permit only the .NET
 `send_to_agent_session` extension, only for an accepted agent principal; missing other
 shared tools, other extras and unattributed send access still fail. This does not establish
