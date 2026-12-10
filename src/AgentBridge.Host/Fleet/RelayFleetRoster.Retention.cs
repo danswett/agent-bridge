@@ -99,7 +99,7 @@ public sealed partial class RelayFleetRoster
             var rows = view.Rows.Where(r => r.Expires > now).Select(r => r with
             { Machine = DisplayOnly(r.Machine) with { Order = r.Order is { } o ? (o.Epoch, o.Seq, o.At) : null } }).ToImmutableArray();
             foreach (var row in rows)
-            { cache[row.Machine.Id] = (row.Machine, clock.GetTimestamp() - (long)((CacheAge - (row.Expires - now)).TotalSeconds * clock.TimestampFrequency)); }
+            { cache[row.Machine.Id] = (row.Machine with { ConnectionUnavailable = false }, clock.GetTimestamp() - (long)((CacheAge - (row.Expires - now)).TotalSeconds * clock.TimestampFrequency)); }
             previousRegistry = new(view.Generation, view.Revision,
                 rows.Select(r => JsonSerializer.SerializeToElement(new { machine = r.Machine.Id })).ToImmutableArray());
             Volatile.Write(ref retained, new(view with { CapturedAt = now, Rows = rows }, clock.GetTimestamp()));

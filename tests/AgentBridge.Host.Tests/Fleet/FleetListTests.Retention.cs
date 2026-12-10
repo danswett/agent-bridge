@@ -100,6 +100,7 @@ public sealed partial class FleetListTests
         var stale = Assert.Single(await reader.ReadAsync(default));
         Assert.False(stale.Online);
         Assert.False(stale.HasRegistryRecord);
+        Assert.False(stale.ConnectionUnavailable);
         Assert.Equal(2, stale.Order!.Value.Seq);
         replay.RegistrySnapshot = source.RegistrySnapshot;
         replay.Registry();
@@ -149,7 +150,8 @@ public sealed partial class FleetListTests
         var mode = new RetentionMode();
         var lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account", gate, reader);
         Assert.Single((await lite.ReadDisplayAsync(default)).Machines);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => lite.ReadForIdAsync("aaaaaaaaaaaaaaaa", null, default));
+        var reconnect = await Assert.ThrowsAsync<LiteFleetRoster.ReconnectPending>(() => lite.ReadForIdAsync("aaaaaaaaaaaaaaaa", null, default));
+        Assert.StartsWith("refused: notConnected:", reconnect.Message);
         var captured = await lite.ReadDisplayAsync(default);
         mode.On = false;
         await Assert.ThrowsAsync<InvalidOperationException>(() => lite.ReadDisplayAsync(default));
