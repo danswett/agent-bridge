@@ -182,15 +182,12 @@ never-handed-off enqueue/demotion, including a keys-marked handoff whose missing
 any other historical handoff cannot become new submissions. Production opens it only with
 enabled lane delivery. Payload flush precedes enqueue-journal flush and the `queued`
 answer; recovery rechecks current authority and resumes journal FIFO, not file order.
-After a durable authenticated `delivered` terminal, the typed payload is removed;
-queries and unchanged retries retain that outcome without its body. Startup also
-collects proven-delivered blobs; pending, mailbox-owned and uncertain bodies stay.
-Every unresolved raw record holds unmatched blobs, even after overwrite or terminal
-suppression. Normal delivery removes its body, so healthy retained history alone can
-hold orphan GC indefinitely across restarts; direct proven-delivered cleanup still works.
-Failed deletion is logged and leaves the body
-for a later cleanup; a failed orphan deletion is retried only after restart, so
-readmission of the UUID cannot lose its newly queued body.
+Authenticated `delivered` terminals collect typed bodies; queries/retries retain their outcome.
+Startup collects proven-delivered blobs, keeping pending, mailbox-owned and uncertain bodies.
+Unresolved raw records (even priority quarantine, overwrite or terminal suppression) hold unmatched
+blobs. Missing historical bodies can hold orphan GC indefinitely, not direct delivered cleanup.
+Delete failures are logged and retained; orphan deletes retry only at restart, so readmission
+cannot lose a new queued body.
 Unknown evidence holds; positive account/incarnation revocation drops through the journal.
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
@@ -206,17 +203,17 @@ The burst budget is 16 KiB UTF-8 including framing and maximum sequence-stamp sp
 an existing oversized single head still goes alone. This is not an admission cap:
 the remainder stays queued for subsequent safe points. Each member retains its
 original sender, UUID, body, timestamp and sequence, all final authority fences must
-pass, and every handoff reservation flushes before any batch keys go. Lane
-reservations are recorded `keys-marked` (#6414): just before the first key the
-replier's `KeysGoing` call flushes a `typed` marker for each member, and a marker
-that is not durable sets journal uncertainty and stops every key. Replay exposes
-only uninterrupted marked reservations and demotions, with increasing sequences,
-to body-backed recovery; all their MACs must verify before Unconfirmed clears.
-The original UUID, FIFO position and enqueue time survive; sequences stay spent.
-Any possible-send record permanently disqualifies recovery, even if authentic
-metadata repeats. Every dispatcher must call `KeysGoing` before its first key.
-Partial reservation failure types nothing; only histories without a durable
-Unconfirmed record recover, while never-reserved items remain recoverable.
+pass. Before any batch key, reservations flush as `keys-marked` (#6414), then `KeysGoing`
+durably writes each `typed` marker. Marker failure latches uncertainty and stops all keys.
+Replay returns only uninterrupted marked reservations/demotions with rising sequences;
+every chain MAC must verify before Unconfirmed clears. UUID, original FIFO/enqueue time
+survive; sequences stay spent. Possible-send history disqualifies its UUID regardless of order.
+Domain-separated `ReplayHmac` independently authenticates new handoff/typed/unconfirmed metadata.
+Legacy markers reconcile with retained bodies before marked recovery; unmatched identities
+(including changed UUID/session) hold all marked candidates Unconfirmed, possibly indefinitely
+when legacy bodies are missing. Every dispatcher calls `KeysGoing` before its first key.
+Partial reservation failures type nothing; histories with durable Unconfirmed never replay,
+while never-reserved items remain recoverable.
 One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor

@@ -13,6 +13,22 @@ public sealed partial class DeliveryJournal
     readonly Dictionary<(string, string), List<DeliveryJournalRecord>> keysMarked = [];
     long position;
 
+    static bool PossibleSend(DeliveryJournalRecord record) => record.State is "handoff" or "typed" or "unconfirmed";
+
+    bool ReplayIdentity(DeliveryJournalRecord record)
+    {
+        try { return record.ReplayHmac is not null && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+            Convert.FromBase64String(record.ReplayHmac), Mac(record with { ReplayHmac = null }, "typed-replay-identity-v1")); }
+        catch (FormatException) { return false; }
+    }
+
+    internal void ReconcileHandoffs(IReadOnlyDictionary<Guid, DeliveryQueueItem> payloads)
+    {
+        lock (gate) { replayEvidence.RemoveWhere(r => PossibleSend(r) &&
+            Guid.TryParseExact(r.Header.Id, "D", out var id) && payloads.TryGetValue(id, out var saved) &&
+            Matches(r, DeliveryEnvelope.NormalizeBody(saved.Body))); }
+    }
+
     internal DeliveryJournalRecord[] PendingRecords()
     {
         lock (gate) { return latest.Values.Where(record => record.State is "enqueued" or "demoted" && !Migrated(record.Header.Id))
@@ -88,7 +104,8 @@ public sealed partial class DeliveryJournal
             record.Capability is not null || record.PriorityReason is not null ||
             record.PriorityPrevious is not null || record.PriorityBinding is not null ||
             record.Header.Seq is not null || !Matches(record, words) ||
-            keysMarked.TryGetValue(key, out var chain) && !chain.All(handoff => Matches(handoff, words)))
+            keysMarked.TryGetValue(key, out var chain) &&
+                (!chain.All(handoff => Matches(handoff, words)) || replayEvidence.Any(r => PossibleSend(r) && !Matches(r, words))))
         { return null; }
         return record;
     }

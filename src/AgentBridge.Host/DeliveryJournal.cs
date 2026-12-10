@@ -14,6 +14,7 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? PriorityPrevious { get; init; }
     public string? PriorityBinding { get; init; }
     public string? TerminalHmac { get; init; }
+    public string? ReplayHmac { get; init; }
     public MailboxFields? Mailbox { get; init; }
 }
 
@@ -92,7 +93,8 @@ public sealed partial class DeliveryJournal : IDisposable
                 r.Header == prior.Header with { Seq = r.Header.Seq })
             { beforeHandoff[id] = (prior, unverified.Contains(id), laneOrder.GetValueOrDefault(id), firstEnqueue.GetValueOrDefault(id), [prior, r]); }
             // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
-            if (validState && state == DeliveryState.Handoff) { handoffHistory.Add(id); }
+            if (validState && state is DeliveryState.Handoff or DeliveryState.Typed or DeliveryState.Unconfirmed)
+            { handoffHistory.Add(id); }
             if (validState && state == DeliveryState.Priority) { ReplayPriority(r, facts); continue; }
             var refused = RefusePriorityChain(r, facts);
             if (refused) { beforeHandoff.Remove(id); }
@@ -108,7 +110,7 @@ public sealed partial class DeliveryJournal : IDisposable
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
-            if (r.Header.N != 0 && r.TerminalHmac is null || refused) { replayEvidence.Add(r); }
+            if (r.Header.N != 0 && r.TerminalHmac is null && !ReplayIdentity(r) || refused) { replayEvidence.Add(r); }
             SetLatest(r);
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
@@ -248,10 +250,16 @@ public sealed partial class DeliveryJournal : IDisposable
         }
     }
 
-    internal DeliveryJournalRecord? Find(Guid request)
+    internal DeliveryJournalRecord? Find(Guid request, string? session = null)
     {
-        lock (gate) { return terminals.GetValueOrDefault(request.ToString("D")) ??
-            latest.Values.SingleOrDefault(r => r.Header.Id == request.ToString("D")); }
+        lock (gate)
+        {
+            if (terminals.TryGetValue(request.ToString("D"), out var terminal)) { return terminal; }
+            var matches = latest.Values.Where(r => r.Header.Id == request.ToString("D")).ToArray();
+            if (matches.Length > 1) { log("delivery UUID has conflicting sessions; explicit target binding required"); }
+            return matches.Length > 1 && session is null ? null :
+                matches.FirstOrDefault(r => r.Session == session) ?? matches.FirstOrDefault();
+        }
     }
 
     internal bool MatchesOffer(DeliveryJournalRecord record, string body)
@@ -301,6 +309,8 @@ public sealed partial class DeliveryJournal : IDisposable
             var record = new DeliveryJournalRecord(session, header, state.ToString().ToLowerInvariant(),
                 DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds()), "", injectorResult, boxClear, reason);
             record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
+            if (PossibleSend(record))
+            { record = record with { ReplayHmac = Convert.ToBase64String(Mac(record, "typed-replay-identity-v1")) }; }
             if (state is DeliveryState.Delivered or DeliveryState.Dropped or DeliveryState.Refused)
             { record = record with { TerminalHmac = Convert.ToBase64String(TerminalMac(record)) }; }
             try { append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options)); }
@@ -348,7 +358,7 @@ public sealed partial class DeliveryJournal : IDisposable
         }
         try
         {
-            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "", TerminalHmac = null }, body));
+            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "", TerminalHmac = null, ReplayHmac = null }, body));
         }
         catch (EncoderFallbackException)
         {

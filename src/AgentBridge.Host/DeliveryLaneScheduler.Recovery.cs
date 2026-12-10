@@ -17,6 +17,7 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             var items = payloads.ToDictionary(item => item.Request);
+            journal.ReconcileHandoffs(items);
             // Lane-entry order includes demotions, even when receipt timestamps tie.
             foreach (var record in journal.PendingRecords())
             {

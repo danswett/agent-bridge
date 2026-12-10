@@ -54,7 +54,7 @@ internal sealed partial class DeliveryLaneScheduler
         List<LaneNotice> notices = [];
         try { lock (sync)
         {
-            if (journal.Find(request) is { } prior)
+            if (journal.Find(request, target) is { } prior)
             {
                 if (!SameSender(prior, target, sender) || !journal.MatchesOffer(prior, body))
                 { return new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body."); }
@@ -170,7 +170,7 @@ internal sealed partial class DeliveryLaneScheduler
                 var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
-            var found = journal.Find(request);
+            var found = journal.Find(request, target);
             // #5865: a message routed straight to the mailbox has no typed record; its mailbox entry binds target and sender.
             // #5979 F3: an authentic acceptance whose outcome is held or unproven waits, never refuses.
             if (found is null && journal.MailboxOwns(request))

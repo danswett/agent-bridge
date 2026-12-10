@@ -182,7 +182,8 @@ public sealed class DeliveryJournalTests : IDisposable
             Assert.True(retry.RecoverPending("s", request, "secret words", out _));
             retry.ReserveHandoff("s", header, "secret words", 'q', marked: true);
         }
-        foreach (var history in new[] { records.Concat(records.Take(2)), records.Append(records[0]).Concat(next), records.Take(2).Append(records[1]) })
+        foreach (var history in new[] { records.Concat(records.Take(2)), records.Append(records[0]).Concat(next),
+            records.Take(2).Append(records[1]), new[] { records[2], records[0], records[1] }, new[] { records[3], records[0], records[1] } })
         {
             using var replay = new DeliveryJournal(new byte[32], _ => Assert.Fail("No replay writes."), _ => { }, history);
             Assert.False(replay.RecoverPending("s", request, "secret words", out _));

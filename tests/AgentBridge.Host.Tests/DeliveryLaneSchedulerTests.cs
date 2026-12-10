@@ -119,22 +119,35 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Theory]
-    [InlineData(false), InlineData(true)]
-    public void Invalid_pre_key_evidence_stays_unconfirmed_on_query_and_reoffer(bool damageEnqueue)
+    [InlineData("enqueue"), InlineData("handoff")]
+    [InlineData("typed-uuid"), InlineData("typed-session")]
+    [InlineData("unconfirmed-uuid"), InlineData("unconfirmed-session")]
+    public void Invalid_pre_key_evidence_stays_unconfirmed_on_query_and_reoffer(string damage)
     {
         var request = Guid.NewGuid();
         var body = "body " + request;
         using var original = new Fake(dispatch: true, batch: true);
         Assert.True(original.Add(request.ToString()));
-        original.Journal.ReserveHandoff("target", Assert.Single(original.Journal.PendingRecords()).Header, body, 'q', marked: damageEnqueue);
-        var records = original.Records.Select(r => damageEnqueue && r.State == "enqueued" ? r with { Hmac = "" } :
-            !damageEnqueue && r.State == "handoff" ? r with { Reason = DeliveryJournal.KeysMarked } : r).ToArray();
-        using var restarted = new Fake(records, dispatch: true, batch: true);
-        Assert.False(restarted.Journal.RecoverPending("target", request, body, out _));
-        Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(request, "target", new("user")).State);
-        var retry = restarted.Scheduler.Offer(request, "target", new("user"), body, () => true);
-        Assert.Equal(damageEnqueue ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Refused, retry.State);
-        Assert.Empty(restarted.Records);
+        var handoff = original.Journal.ReserveHandoff("target", Assert.Single(original.Journal.PendingRecords()).Header, body, 'q', marked: damage != "handoff");
+        if (damage.StartsWith("typed", StringComparison.Ordinal) || damage.StartsWith("unconfirmed", StringComparison.Ordinal))
+        { original.Journal.Write("target", handoff, body, damage.StartsWith("typed", StringComparison.Ordinal) ? DeliveryState.Typed : DeliveryState.Unconfirmed); }
+        var records = original.Records.Select(r => damage == "enqueue" && r.State == "enqueued" ? r with { Hmac = "" } :
+            damage == "handoff" && r.State == "handoff" ? r with { Reason = DeliveryJournal.KeysMarked } :
+            damage == r.State + "-uuid" ? r with { Header = r.Header with { Id = Guid.NewGuid().ToString("D") } } :
+            damage == r.State + "-session" ? r with { Session = "changed" } : r).ToArray();
+        foreach (var history in new[] { records, records.Select(r => r with { ReplayHmac = null }).ToArray() })
+        {
+            using var restarted = new Fake(history, dispatch: true, batch: true);
+            Assert.False(restarted.Journal.RecoverPending("target", request, body, out _));
+            Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(request, "target", new("user")).State);
+            Assert.True(restarted.Journal.Routed(request));
+            Assert.Equal(DeliveryOfferState.Refused, restarted.Scheduler.Query(request, "unknown", new("user")).State);
+            if (damage.EndsWith("-session", StringComparison.Ordinal))
+            { Assert.Null(restarted.Scheduler.BoundTarget(request, new("user"))); }
+            var retry = restarted.Scheduler.Offer(request, "target", new("user"), body, () => true);
+            Assert.Equal(damage == "handoff" ? DeliveryOfferState.Refused : DeliveryOfferState.Unconfirmed, retry.State);
+            Assert.Empty(restarted.Records);
+        }
     }
 
     [Theory]

@@ -167,7 +167,8 @@ public sealed partial class DeliveryJournal
     }
 
     // The pending-marker sweep knows no session, so damaged history keeps every blob.
-    internal bool Routed(Guid id) { lock (gate) { return mailboxDamaged || Mailed(id.ToString("D"), "", true) || Find(id) is not null; } }
+    internal bool Routed(Guid id) { lock (gate) { return mailboxDamaged || Mailed(id.ToString("D"), "", true) ||
+        terminals.ContainsKey(id.ToString("D")) || latest.Values.Any(r => r.Header.Id == id.ToString("D")); } }
 
     // #6428: the restore sweep reads the records once, not once per payload as Find would.
     // A UUID two sessions share counts as routed here, where Find would throw.
