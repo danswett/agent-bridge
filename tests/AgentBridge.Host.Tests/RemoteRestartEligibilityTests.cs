@@ -1,5 +1,7 @@
 using AgentBridge.Host;
+using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Local;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -7,8 +9,12 @@ using Xunit;
 // #1454: a remote restart is blocked by a sign-in flow that is running, not by the entrypoint being on.
 public sealed class RemoteRestartEligibilityTests
 {
-    [Fact]
-    public async Task Update_recovery_reads_current_remote_management_read_only_and_sign_in_authority()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Update_recovery_reads_current_remote_management_read_only_and_sign_in_authority(bool batch, bool uncheckedPolicy)
     {
         using var folder = new Fixture();
         using var key = P256KeyPair.Generate();
@@ -26,6 +32,24 @@ public sealed class RemoteRestartEligibilityTests
         enabled = true; signingIn = true; Assert.False(CanRecover());
         signingIn = false; readOnly = true; Assert.False(CanRecover());
         readOnly = false; Assert.True(CanRecover());
+        var terms = new UpdateNowAsk("0.2.0", null, DateTimeOffset.UtcNow + TimeSpan.FromMinutes(15), batch, uncheckedPolicy);
+        HaltPolicySnapshot protection = new(new(1, "{}", []), DateTimeOffset.UtcNow, true);
+        var policyUpdates = new UpdateService("0.1.0")
+        {
+            Now = composed.UpdateNow(sessions, folder.Root),
+            ReadOnly = () => null,
+            ReadHaltPolicy = _ => Task.FromResult(protection),
+        };
+        Assert.True((await policyUpdates.RecoveryForAppAsync(terms)).Allowed);
+        foreach (var stale in new[] { true, false })
+        {
+            protection = stale ? protection with { At = DateTimeOffset.UtcNow.AddHours(-7) } : new(null, null, false);
+            var answer = await policyUpdates.RecoveryForAppAsync(terms);
+            Assert.Equal(!batch && uncheckedPolicy, answer.Allowed);
+            Assert.Equal(answer.Allowed ? null : "policy-unreadable", answer.Code);
+        }
+        protection = new(new(1, "{}", ["0.2.0"]), null, false);
+        Assert.Equal("halted", (await policyUpdates.RecoveryForAppAsync(terms)).Code);
     }
 
     sealed class Flow(Func<bool> running) : IAgentSignInDeparture

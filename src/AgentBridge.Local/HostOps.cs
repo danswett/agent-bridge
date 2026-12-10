@@ -68,6 +68,7 @@ public static class HostOps
     // lane owns: wired here, minimally, to the contract the design gives it. An older host answers
     // "unknown op", and the press ends refused.
     public const string UpdateDepart = "host.update.depart";
+    public const string UpdateRecovery = "host.update.recovery";
     // Approve-gesture enrollment (#3450, brief 184): this host's v1 enrollment descriptor and the
     // state of its one open attempt. For the app alone, like every management op; never the relay's.
     public const string EnrollDescribe = "host.enroll.describe";
@@ -94,6 +95,7 @@ public sealed record UpdateDepartRequest(string Request);
 public enum UpdateDepartOutcome { Committed, Waiting, Refused }
 
 public sealed record UpdateDepartResult(UpdateDepartOutcome Outcome, string? Code = null, string? Transition = null);
+public sealed record UpdateRecoveryResult(bool Allowed = false, string? Code = null);
 
 // host.probes.hold's answer. Busy: a probe whose process goes with the host is running or in its
 // grace; Why says which, for the app's log.
@@ -109,7 +111,7 @@ public sealed record UpdateAsk(string Request, UpdateAskKind Kind, string By, Da
 // An Update now's terms, as the person signed them: the release they were shown, what they
 // confirmed it may go over (absent on a quiet machine), and the end of the press's life (15 minutes
 // from its signature), after which the app drops it expired.
-public sealed record UpdateNowAsk(string Release, UpdateBusy? Accept, DateTimeOffset Until);
+public sealed record UpdateNowAsk(string Release, UpdateBusy? Accept, DateTimeOffset Until, bool Batch = false, bool Unchecked = false);
 
 // An unknown kind reads as Check, which changes nothing on the machine.
 [UnknownAs(Check)]

@@ -185,6 +185,8 @@ public sealed class UpdateReporterTests
     internal sealed class ReportChannel : IClientChannel
     {
         public HostStatus Status = FakeHost.StatusOf();
+        public string? RecoveryCode;
+        public int RecoveryChecks;
         readonly Channel<ChannelEvent> events = Channel.CreateUnbounded<ChannelEvent>();
         readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly TaskCompletionSource<JsonElement> pendingReport = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -212,6 +214,8 @@ public sealed class UpdateReporterTests
                 result = new HelloResult(1, new MachineInfo("host-id", "Test PC", "windows", "0.1.0"), [HostOps.Capability]);
             }
             else if (op is HostOps.Subscribe or HostOps.Status) { result = Status; }
+            else if (op == HostOps.ProbeHold) { result = new ProbeHoldResult(false); }
+            else if (op == HostOps.UpdateRecovery) { RecoveryChecks++; result = new UpdateRecoveryResult(RecoveryCode is null, RecoveryCode); }
             else if (op == HostOps.UpdateReport)
             {
                 Interlocked.Increment(ref attempts);

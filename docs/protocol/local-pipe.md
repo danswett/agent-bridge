@@ -88,6 +88,10 @@ transcripts directly.
 `host.status` includes `updateRecoveryEligible`: the host's current Update-purpose authority
 (remote management on, not read-only, no agent sign-in). Recovery of a consumed signed
 departure requires `true`; absent/false is not permission and never consumes another departure.
+The app-only `host.update.recovery` takes the retained `UpdateNowAsk` (including signed
+`batch` and `unchecked`, absent means false) and returns `{allowed, code?}` after refreshing
+host policy and authority. Known halts always refuse; stale/unreadable policy permits only
+an explicitly unchecked single press. This check grants no departure or restart slot.
 
 The same shapes as a relay channel (v1-sessions.md, Channel framing):
 

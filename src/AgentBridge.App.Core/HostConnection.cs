@@ -575,6 +575,7 @@ public sealed class HostConnection : IAsyncDisposable
             if (update is not null && Interlocked.Read(ref updateEvents) == heardUpdate) { Update = update; changed = true; }
             if (status is not null && Interlocked.Read(ref statusEvents) == heardStatus && Status is { } now
                 && (now.AgentHaBridge != status.AgentHaBridge || now.RestartRequired != status.RestartRequired
+                    || now.UpdateRecoveryEligible != status.UpdateRecoveryEligible
                     || !(now.AgentVerifications ?? []).SequenceEqual(status.AgentVerifications ?? [])))
             {
                 Status = status;

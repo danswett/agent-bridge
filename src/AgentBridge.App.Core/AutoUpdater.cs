@@ -273,10 +273,10 @@ public sealed class AutoUpdater
     // A release downloaded is said by the app's banner and Settings, never a toast: toasts are
     // for what waits on the person, and an update can wait (Creative, #231 for a found agent).
     public AutoUpdater(IUpdater updater, HostConnection host, HostManager manager, Func<AppPreferences> prefs, Action<AppPreferences> save, Action<string> log,
-        Func<int?, string?> othersInPackage,         TimeProvider? time = null, IUiDispatcher? ui = null,
+        Func<int?, string?> othersInPackage, TimeProvider? time = null, IUiDispatcher? ui = null,
                 Func<CancellationToken, string?>? preflight = null)
     {
-                this.preflight = preflight;
+        this.preflight = preflight;
         this.updater = updater as ObservedUpdater ?? new ObservedUpdater(updater, time);
         this.updater.Changed += Changed;
         seenSource = this.updater.Source;
@@ -1274,6 +1274,7 @@ public sealed class AutoUpdater
 
     async Task<string?> WhyNotNowAsync(bool asked = false) => (await VetAsync(asked)).Why;
 
+    HostStatus? recoveryStatus, recoveryBaseline;
     sealed class StatusReadDeferredException : Exception { }
 
     void ResetStatusReadRetry() => (statusReadFailures, statusReadRetryAt, statusReadExhaustedAt, statusReadFailure) = (0, null, null, null);
@@ -1318,6 +1319,7 @@ public sealed class AutoUpdater
             return (why, ManageReason.Unavailable);
         }
         HostStatus? fresh = host.Status;
+        var baseline = fresh;
         if (host.State == LinkState.Connected)
         {
             try { fresh = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
@@ -1328,6 +1330,12 @@ public sealed class AutoUpdater
                 log($"local update recovery: the host's status could not be refreshed: {e.Message}");
             }
             if (retry) { ResetStatusReadRetry(); }
+        }
+        if (!local && interruptedDeparture is not null && installNow is { } terms)
+        {
+            var recovery = await host.CallAsync<UpdateRecoveryResult>(HostOps.UpdateRecovery, terms, timeout: TimeSpan.FromSeconds(10));
+            if (!recovery.Allowed) { return (RecoveryDenied, recovery.Code ?? ManageReason.Unavailable); }
+            (recoveryStatus, recoveryBaseline) = (fresh, baseline);
         }
         // A press from another device is not carried out on a machine that has become read-only
         // for other devices since (an automatic update still is: the rule guards other devices).
@@ -1944,7 +1952,7 @@ public sealed class AutoUpdater
             if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
             if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { throw new InstallRefusedException(why, ManageReason.Unavailable); }
             if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
-            if (recovering && host.Status?.UpdateRecoveryEligible != true) { throw new InstallRefusedException(RecoveryDenied, ManageReason.Unavailable); }
+            if (recovering && (ReferenceEquals(host.Status, recoveryBaseline) ? recoveryStatus : host.Status)?.UpdateRecoveryEligible != true) { throw new InstallRefusedException(RecoveryDenied, ManageReason.Unavailable); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
             // #6481 (51 seen): a turn, question or session that came or went after the person chose

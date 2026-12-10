@@ -318,6 +318,9 @@ public sealed class HostControl
             case HostOps.UpdateDepart when options.Updates is not null:
                 return await options.Updates.DepartForAppAsync(Read<UpdateDepartRequest>(data)?.Request
                     ?? throw new ArgumentException($"{HostOps.UpdateDepart} needs the press's request"));
+            case HostOps.UpdateRecovery when options.Updates is not null:
+                return await options.Updates.RecoveryForAppAsync(Read<UpdateNowAsk>(data)
+                    ?? throw new ArgumentException($"{HostOps.UpdateRecovery} needs the retained terms"));
             case HostOps.ProbeHold:
                 return options.HoldProbes() is { } why ? new ProbeHoldResult(true, why) : new ProbeHoldResult(false);
             case HostOps.EnrollDescribe when options.EnrollDescribe is not null:

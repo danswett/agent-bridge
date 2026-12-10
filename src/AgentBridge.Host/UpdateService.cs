@@ -543,7 +543,7 @@ public sealed class UpdateService
                 // Otherwise keep the command so its departure can be verified again after a restart.
                 record!.Answer(press.Request, "accepted", null, null, whenIdle ? null : signed);
                 asks.Add(new UpdateAsk(press.Request, UpdateAskKind.Install, press.By, time.GetUtcNow(),
-                    whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until)));
+                    whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until, args.Batch == true, args.Unchecked == true)));
             }
         }
         if (refused is not null) { return RefusedNow(peer, ManageReason.Busy, refused); }
@@ -759,6 +759,16 @@ public sealed class UpdateService
         : null;
 
     public bool RecoveryEligible(string? readOnly) => now is { } parts && Ineligible(parts, () => readOnly) is null;
+
+    // Recheck the retained signed terms without consuming another departure or restart slot.
+    public async Task<UpdateRecoveryResult> RecoveryForAppAsync(UpdateNowAsk terms)
+    {
+        var protection = await RefreshPolicyAsync();
+        var code = time.GetUtcNow() >= terms.Until ? ManageReason.Expired
+            : now is not { } parts ? ManageReason.Unavailable
+            : Ineligible(parts) ?? PolicyCode(protection, terms.Release, terms.Batch, terms.Unchecked);
+        return new(code is null, code);
+    }
 
     // Under the gate: the exact instant the oldest counted press ages out, or null if allowed.
     DateTimeOffset? Limited(string peer, string kind)

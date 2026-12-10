@@ -5,6 +5,35 @@ using Xunit;
 
 public sealed partial class AutoUpdaterTests
 {
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Recovery_uses_fresh_authority_and_rechecks_policy_without_departing(bool policyRefused, bool revoked)
+    {
+        await MemoryUpdaterAsync(recovery: true, eligible: false);
+        recoveryChannel.Status = recoveryChannel.Status with { UpdateRecoveryEligible = true };
+        recoveryChannel.RecoveryCode = policyRefused ? UpdateCode.PolicyUnreadable : null;
+        var path = Path.Combine(app, "recovery-terms.json");
+        prefs = prefs with { UpdateDeparture = prefs.UpdateDeparture! with { Terms = prefs.UpdateDeparture.Terms with { Batch = true, Unchecked = true } } };
+        prefs.Save(path);
+        Assert.Equal(prefs.UpdateDeparture, AppPreferences.Load(path).UpdateDeparture);
+        var scans = 0;
+        preflight = () =>
+        {
+            if (revoked && ++scans == 2) { recoveryChannel.Status = recoveryChannel.Status with { UpdateRecoveryEligible = false }; connection.RefreshStatusAsync().GetAwaiter().GetResult(); }
+            return null;
+        };
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.EndSnapshot();
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.IdleFor);
+        await auto.TickAsync();
+        Assert.Equal(policyRefused, prefs.LastUpdate?.Code == UpdateCode.PolicyUnreadable);
+        Assert.Equal(!policyRefused && !revoked, log.Any(l => l.StartsWith("auto-update: installing 0.2.0", StringComparison.Ordinal)));
+        Assert.True(recoveryChannel.RecoveryChecks > 0);
+    }
+
     [Fact]
     public async Task Remote_recovery_revocation_does_not_remove_the_local_owners_restart_choice()
     {
@@ -71,6 +100,7 @@ public sealed partial class AutoUpdaterTests
         Assert.Equal(timeout, observed.RetryAt is not null);
     }
 
+    UpdateReporterTests.ReportChannel recoveryChannel = null!;
     async Task MemoryUpdaterAsync(bool recovery = false, bool connected = true, bool? eligible = true)
     {
         prefs = prefs with
@@ -81,10 +111,11 @@ public sealed partial class AutoUpdaterTests
             UpdateDeparture = recovery ? new(Press, new("0.2.0", null, time.GetUtcNow() + UpdateProtocol.NowLife), null) : null
         };
         var channel = new UpdateReporterTests.ReportChannel { Status = FakeHost.StatusOf() with { UpdateRecoveryEligible = eligible } };
+        recoveryChannel = channel;
         connection = new HostConnection(_ => Task.FromResult<AgentBridge.Transport.IClientChannel>(channel), InlineDispatcher.Instance) { Subscribes = false };
         manager = new HostManager(new InstallLayout(app, host.Folder, "test"), tasks, processes,
             _ => throw new InvalidOperationException("no host management in a memory-only test"));
-        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time, preflight: _ => null);
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time, preflight: _ => preflight?.Invoke());
         if (connected) { connection.Start(); await connection.WhenConnectedAsync(); }
     }
 
