@@ -211,9 +211,10 @@ public sealed class AutoUpdater
     DateTimeOffset? reattachAt;
     TimeSpan reattachWait = ReattachFirst;
     readonly Dictionary<string, DateTimeOffset> reattachSaid = new(StringComparer.Ordinal);
-    // Release checks held off after the feed's rate limit refused them, and why.
+    // Release checks held off by discovery or the feed's rate limit, and why.
     DateTimeOffset? checksHeldUntil;
     string? checksHeld;
+    bool discoveryHeld;
     // A refused press replaces LastUpdate, not the Current fact loaded at startup,
     // before this process has been able to complete a successful check.
     bool knownCurrent;
@@ -460,7 +461,7 @@ public sealed class AutoUpdater
         var now = time.GetUtcNow();
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
-        return StatusRetryWaiting ?? Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
+        return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
     // The reminder while an automatic install waits for a question: Creative's words on #719
@@ -1011,17 +1012,19 @@ public sealed class AutoUpdater
             if (why is not null && Chosen(why) && Asked(UpdateAskKind.Check) is null) { Refused(why); idleSince = null; Changed(); return; }
             var now = time.GetUtcNow();
             Due(now);
-            // Held off by the feed's rate limit: due at the hold's end, however recently a press was
+            // Held off by discovery or the feed's rate limit: due at the hold's end, however recently a press was
             // answered with it, and the hold over then (rateLimited still doubles the next one);
             // otherwise every CheckEvery.
             bool checkDue;
+            var discoveryDue = false;
             if (checksHeldUntil is { } heldUntil)
             {
                 checkDue = now >= heldUntil;
+                discoveryDue = checkDue && discoveryHeld;
                 // Its cached failure goes with it: answered from that, the check at the hold's end
                 // (a reset under CheckAgainAfter away) never reached the feed, and the next waited
                 // CheckEvery more.
-                if (checkDue) { (checksHeldUntil, checksHeld, lastCheckAt, lastCheckFailed) = (null, null, null, null); }
+                if (checkDue) { (checksHeldUntil, checksHeld, discoveryHeld, lastCheckAt, lastCheckFailed) = (null, null, false, null, null); }
             }
             // Or one put off while a download or an install was under way: a newer release is looked for as soon as it ends.
             else { checkDue = checkedAt is null || now - checkedAt >= (hostFailed ? CheckAfterFailedHost : CheckEvery) || updater.CheckDeferred; }
@@ -1031,7 +1034,7 @@ public sealed class AutoUpdater
                 var previous = (At: checkedAt, Copy: updater.DiscoveredAt, Probed: relayChanged && !checkNow);
                 checkNow = false;
                 checkedAt = now;
-                await CheckAsync(now);
+                await CheckAsync(now, discoveryDue);
                 // A rejected relay refresh answered by the old shared copy must not postpone the reminder.
                 if (previous.Probed && previous.Copy is not null && updater.DiscoveredAt == previous.Copy) { checkedAt = previous.At; }
             }
@@ -1043,6 +1046,9 @@ public sealed class AutoUpdater
                 if (updater.Ready == found) { Downloaded(found); }
                 Changed();
             }
+            // A transient recheck kept the accepted install and its target, but did not confirm
+            // them. No host is stopped until discovery can complete that check.
+            if (discoveryHeld) { Changed(); return; }
             // A connected host whose sessions are still not read in full holds a device's Install
             // (Due) as the machine's refusal, told as one, though the press stays queued (#800).
             // Not an Update now: the host compares what is busy with the confirmation when it acts,
@@ -1211,16 +1217,17 @@ public sealed class AutoUpdater
         return relayChanged;
     }
 
-    async Task CheckAsync(DateTimeOffset now)
+    async Task CheckAsync(DateTimeOffset now, bool discoveryDue)
     {
         // The presses this check answers; any that come while it runs get a check of their own.
         var check = Asked(UpdateAskKind.Check);
         var install = Asked(UpdateAskKind.Install);
+        var waitingForDiscovery = false;
         string? found;
         try
         {
-            // Retry the known download without making it depend on another feed check.
-            if (install is not null && updater.RetryAt is not null && updater.Found is { } retry)
+            // Retry the known download, except when discovery's held recheck is now due.
+            if (!discoveryDue && install is not null && updater.RetryAt is not null && updater.Found is { } retry)
             {
                 found = retry;
             }
@@ -1228,13 +1235,21 @@ public sealed class AutoUpdater
             // has succeeded since, or the relay's list has moved since.
             else if (!relayChanged && lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
             {
-                if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at)) { throw new InvalidOperationException(failed); }
+                if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at))
+                {
+                    waitingForDiscovery = discoveryHeld;
+                    throw new InvalidOperationException(failed);
+                }
                 found = updater.Found;
             }
             else
             {
                 // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
-                if (!relayChanged && checksHeldUntil is { } until && now < until) { throw new InvalidOperationException(checksHeld); }
+                if (!relayChanged && checksHeldUntil is { } until && now < until)
+                {
+                    waitingForDiscovery = discoveryHeld;
+                    throw new InvalidOperationException(checksHeld);
+                }
                 var from = updater.Source;
                 var (changed, copy) = (relayChanged, updater.DiscoveredAt);
                 polledAt = now;
@@ -1245,10 +1260,11 @@ public sealed class AutoUpdater
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
                 {
-                    if (RateLimited(e, out var retryAt))
+                    if (CheckHeld(e, out var retryAt, out var limited))
                     {
                         relayChanged = false;
-                        var held = HoldChecks(now, retryAt, e.Message);
+                        waitingForDiscovery = !limited;
+                        var held = HoldChecks(now, retryAt, e.Message, limited);
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);
                     }
@@ -1256,7 +1272,7 @@ public sealed class AutoUpdater
                     (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, e.Message, from);
                     throw;
                 }
-                if (checksHeldUntil is null || updater.CheckedAsOf > heldAt) { (rateLimited, checksHeldUntil, checksHeld) = (0, null, null); }
+                if (checksHeldUntil is null || updater.CheckedAsOf > heldAt) { (rateLimited, checksHeldUntil, checksHeld, discoveryHeld) = (0, null, null, false); }
                 // As of when it was asked: a press after that, a minute on, asks again.
                 (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, null, from);
             }
@@ -1267,7 +1283,7 @@ public sealed class AutoUpdater
         {
             var outcome = checksHeldUntil is { } until && now < until && KnownCurrent(prefs().LastUpdate) ? UpdateOutcome.Refused : UpdateOutcome.Failed;
             Finish(ref checkRequest, check, outcome, e.Message);
-            Finish(ref installRequest, install, outcome, e.Message);
+            if (!waitingForDiscovery) { Finish(ref installRequest, install, outcome, e.Message); }
             throw;
         }
         if (found is not null) { Downloaded(found); }
@@ -1418,7 +1434,7 @@ public sealed class AutoUpdater
         (lastCheckAt, lastCheckFailed, checkedAt, Pending) = (null, null, null, null);
         // A rate-limit hold is the old source's answer too (a feed.txt elsewhere has no such
         // limit); rateLimited stays, so a GitHub source that refuses again is held off longer.
-        (checksHeldUntil, checksHeld) = (null, null);
+        (checksHeldUntil, checksHeld, discoveryHeld) = (null, null, false);
         // The new source's release waits from when it is found.
         foundAt = null;
         ResetStatusReadRetry();
@@ -1525,26 +1541,28 @@ public sealed class AutoUpdater
         log($"auto-update: {line}");
     }
 
-    // A check the feed refused for its rate limit (GitHub's 403 "rate limit exceeded", or a 429):
+    // Discovery's retry deadline, or a check the feed refused for its rate limit:
     // none until what it asked (Retry-After, X-RateLimit-Reset), or else twice the last hold, from
     // CheckEvery*2 up to CheckBackoffAtMost. Said to the devices once each time (State.Last),
     // unless a press is being answered, which ends with it.
-    string HoldChecks(DateTimeOffset now, DateTimeOffset? retryAt, string failure)
+    string HoldChecks(DateTimeOffset now, DateTimeOffset? retryAt, string failure, bool limited)
     {
         // A relay retry that re-reads the same active hold is not a new refusal.
-        if (checksHeldUntil is { } held && now < held && retryAt == held && checksHeld is { } remembered) { return remembered; }
-        rateLimited++;
-        var backoff = TimeSpan.FromTicks(CheckEvery.Ticks * (1L << Math.Min(rateLimited, 8)));
+        if (checksHeldUntil is { } held && now < held && retryAt == held && discoveryHeld == !limited && checksHeld is { } remembered) { return remembered; }
+        if (limited) { rateLimited++; }
+        var backoff = limited ? TimeSpan.FromTicks(CheckEvery.Ticks * (1L << Math.Min(rateLimited, 8))) : ReleaseDiscovery.FirstBackoff;
         var until = retryAt is { } r && r > now && r - now <= CheckHintAtMost ? r
             : now + (backoff < CheckBackoffAtMost ? backoff : CheckBackoffAtMost);
         checksHeldUntil = until;
+        discoveryHeld = !limited;
         // Its end, not its start: only a check that succeeded after the refusal ends its hold
         // (Copilot, 31b83040). The shared updater now runs checks one at a time (ObservedUpdater),
         // so Settings' can no longer succeed while this one is under way.
         heldAt = time.GetUtcNow();
         log($"auto-update: checks held until {until.ToUniversalTime():O} UTC: {failure}");
         // Cached PWAs classify a held check by this prefix, not a protocol code.
-        checksHeld = "the release feed's rate limit refused the check; checking again soon";
+        checksHeld = limited ? "the release feed's rate limit refused the check; checking again soon"
+            : "the release list could not be checked; checking again soon";
         // Not over an outcome the devices may not have seen yet: the update just made (its first
         // check, right after the restart, is the likeliest to be refused) or a press answered.
         var last = prefs().LastUpdate;
@@ -1566,23 +1584,24 @@ public sealed class AutoUpdater
     {
         if (checksHeldUntil is null || heldAt is not { } failed || updater.CheckedAt is not { } ok || ok <= failed
             || updater.CheckedAsOf is not { } fresh || fresh <= failed) { return; }
-        (checksHeldUntil, checksHeld, heldAt, rateLimited, lastCheckFailed) = (null, null, null, 0, null);
+        (checksHeldUntil, checksHeld, heldAt, rateLimited, lastCheckFailed, discoveryHeld) = (null, null, null, 0, null, false);
         (lastCheckAt, checkedAt) = (ok, ok);
     }
 
-    // Whether a check failed for the feed's rate limit, and until when it asked to be left alone.
+    // Whether discovery or the feed's rate limit held a check, and until when.
     // GitHub's list comes through the machine's ReleaseDiscovery (#530), which says a limit as
     // Limited with when it will ask again: GitHub's reset when GitHub sent one, else its own
     // backoff (a minute, doubling to an hour), which every app and host on the machine keeps to, so
     // the hold here ends with it rather than telling the devices a second, different time. A 403 or
     // 429 straight from a feed (a release's releases.<channel>.json) counts too, a 403 only when it
     // says so: GitHub refuses other things with 403 too.
-    static bool RateLimited(Exception e, out DateTimeOffset? retryAt)
+    static bool CheckHeld(Exception e, out DateTimeOffset? retryAt, out bool limited)
     {
         retryAt = null;
+        limited = true;
         for (var x = e; x is not null; x = x.InnerException)
         {
-            if (x is ReleaseDiscoveryException { Limited: true } limited) { retryAt = limited.RetryAt; return true; }
+            if (x is ReleaseDiscoveryException discovery) { (retryAt, limited) = (discovery.RetryAt, discovery.Limited); return true; }
             if (x is HttpRequestException { StatusCode: System.Net.HttpStatusCode.TooManyRequests }) { return true; }
             if (x is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Forbidden } && x.Message.Contains("rate limit", StringComparison.OrdinalIgnoreCase)) { return true; }
         }
