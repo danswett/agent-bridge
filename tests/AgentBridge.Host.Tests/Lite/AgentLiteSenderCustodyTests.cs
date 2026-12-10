@@ -217,10 +217,9 @@ public partial class AgentLiteSenderTests
 
     // Expiry pruning by another send used to drop an id still in flight, so other words could take it and the old attempt's
     // delivered answer then released them.
-    [Fact]
+    [WindowsFact("sender custody uses DPAPI")]
     public async Task Expiry_never_prunes_a_request_still_in_flight()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
         try
         {
