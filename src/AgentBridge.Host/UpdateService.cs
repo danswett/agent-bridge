@@ -530,6 +530,7 @@ public sealed class UpdateService
         }
         var until = press.IssuedAt + UpdateProtocol.NowLife;
         string? refused = null;
+        var refusalCode = ManageReason.Busy;
         lock (gate)
         {
             Prune();
@@ -543,13 +544,17 @@ public sealed class UpdateService
                 // Otherwise keep the command so its departure can be verified again after a restart.
                 if (!record!.Answer(press.Request, "accepted", null, null, whenIdle ? null : signed))
                 {
-                    return RefusedNow(peer, ManageReason.Unavailable, "this machine could not record acceptance, so the app was not asked");
+                    refused = "this machine could not record acceptance, so the app was not asked";
+                    refusalCode = ManageReason.Unavailable;
                 }
-                asks.Add(new UpdateAsk(press.Request, UpdateAskKind.Install, press.By, time.GetUtcNow(),
-                    whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until)));
+                else
+                {
+                    asks.Add(new UpdateAsk(press.Request, UpdateAskKind.Install, press.By, time.GetUtcNow(),
+                        whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until)));
+                }
             }
         }
-        if (refused is not null) { return RefusedNow(peer, ManageReason.Busy, refused); }
+        if (refused is not null) { return RefusedNow(peer, refusalCode, refused); }
         if (NotChecked(protection) is { } notChecked)
         {
             log($"update now: Bad-release protection could not be checked on this machine ({notChecked}); {press.By} pressed Update now through the warning");

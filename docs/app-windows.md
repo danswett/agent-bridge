@@ -904,12 +904,12 @@ controls consume that same contract; this extraction does not disable or remove 
     and its own "Restart to update now?" dialog (the phone's confirmation stands in), but nothing
     else: another profile running, a build folder, the probes' hold and the checked package copy
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
-    while an answer or reply is being typed. Once confirmed, turns, questions and approvals never
-    hold the update, even if the snapshot changes (owner correction, 2026-11-30 in the protocol).
+    while an answer or reply is being typed. Once durably accepted, turns, questions and approvals never
+    hold the update, even after a quiet-machine press without a dialog (#6513 in the protocol).
     The press expires after 15 minutes from its signature. A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
-    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
-    question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
+    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a Codex usage
+    check, held at most 11 minutes; older hosts may also report session-activity holds), and
     how it ended as one too (`last.code`), which they word themselves; the app's log names the
     device that pressed it and what it went over.
     On this app's Machines page, another machine reporting `installing` with `requestNow`

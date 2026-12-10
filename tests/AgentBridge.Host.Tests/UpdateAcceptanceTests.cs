@@ -47,13 +47,21 @@ public sealed class UpdateAcceptanceTests
             Activity = new Activity { Response = "the turn is still running" },
         };
         var sessions = new Sessions();
+        var transcript = f.CopilotSession(session.Id, 100);
+        void StartTurn()
+        {
+            if (sessions.Get(session.Id) is not null) { return; }
+            Fixture.Append(transcript, Copilot.User("continue", 1), Copilot.Assistant(session.Activity!.Response!, 2));
+            f.Processes.Run(AgentKind.Copilot, 100);
+            sessions.Set(session);
+        }
         var delivery = new DeliveryGate(time);
         var accepted = false;
         var composed = ManageComposition.For(new HostSettings(true), host, f.Root, delivery,
             () => null, null, () => throw new InvalidOperationException("no host process may restart"), null, "Fake host",
             time: time, otherHosts: () =>
             {
-                if (accepted && duringDeparture) { sessions.Set(session); }
+                if (accepted && duringDeparture) { StartTurn(); }
                 return null;
             });
         composed.Manage.Start();
@@ -93,7 +101,7 @@ public sealed class UpdateAcceptanceTests
         Assert.NotNull(saved.Command);
         Assert.Equal(request, Assert.Single(updates.Asks).Request);
         accepted = true;
-        if (!duringDeparture) { sessions.Set(session); }
+        if (!duringDeparture) { StartTurn(); }
 
         var result = await updates.DepartAsync(request);
 
@@ -102,6 +110,12 @@ public sealed class UpdateAcceptanceTests
         Assert.Same(session, Assert.Single(sessions.Snapshot()));
         Assert.Equal(SessionStatus.Working, session.Status);
         Assert.Equal("the turn is still running", session.Activity!.Response);
+        await using var reconnected = f.Source();
+        await reconnected.RefreshAsync();
+        var restored = Assert.Single(reconnected.Snapshot());
+        Assert.Equal(session.Id, restored.Id);
+        Assert.Equal(session.Status, restored.Status);
+        Assert.Equal(session.Activity.Response, restored.Activity!.Response);
         Assert.True(new UpdateNowRecord(f.Root, Now, _ => { }).Find(request, Now)!.Done);
         Assert.Equal(ManageReason.Changed, (await updates.DepartAsync(request)).Code);
     }

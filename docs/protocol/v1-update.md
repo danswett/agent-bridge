@@ -412,7 +412,7 @@ from the app's report:
   person sees what will be interrupted. The snapshot describes the warning, not limits on
   what Update anyway may go over.
 
-**Covered by the confirmation**, checked at the press and again when the host acts:
+**Covered by the confirmation**, checked at the press before durable acceptance:
 a person's **Update anyway** (`accept` present) covers every running turn, waiting question,
 approval and unknown snapshot, including new sessions, changed states and increased counts.
 None of these holds a confirmed update. Restarting the bridge does not end the agents, and
@@ -423,8 +423,8 @@ questions and approvals rehydrate when the app returns (owner, 2026-11-30). An
 to `working` plus `waiting`. So a client can't skip the list on a machine with 32 or fewer
 busy, where both are absent and every busy session must be listed in the warning.
 These are payload-shape checks, not a comparison with later busyness. A press with no
-`accept` is covered only while the machine is quiet and its sessions are known; otherwise
-it gets `confirm` at the press or returns to `waiting` when the host acts.
+`accept` is covered only while the machine is quiet and its sessions are known at admission;
+otherwise it gets `confirm`. After acceptance, new activity does not revoke the press (#6513).
 
 Ids and states only: never a session's title, prompt text, question text or answer. The devices
 that may read `update.*` already see those sessions, with their names, through `sessions.*`, so
@@ -673,8 +673,8 @@ That transport isn't built yet (`UnnegotiatedPlannedStateTransport`), and #805 l
 person's `RemoteRestart` and `RemoteStop` leave on a `Legacy` receipt without it; an automatic
 update never may. **Until it lands, a signed Update now leaves on a `Legacy` receipt too, as a
 remote restart does** (SRE, settled decision 2), and no automatic update ever does. That
-replaces only the announcement, never the quiet check: it still waits for #805's quiet lease and
-for what is busy to be covered by the person's confirmation, and it still counts against the
+replaces only the announcement, never the delivery/typing lease: consent is checked before
+durable acceptance, and the departure still counts against the
 shared cap of 2 restarts in 6 hours, checked when the update commits (Update now's own extra
 allowance of 1 in 6 hours, the owner's, is on top: settled Q7). The old way carries no reason a
 restart could be traced to an update by (`Legacy` sends no planned state), so the host writes
@@ -898,13 +898,12 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    forced, never carried out later (owner, Q-O7)" to "never forced; a restart is never carried
    out later (owner, Q-O7); an update a person asks for now (#1159, owner 2026-11-07) waits for
    its download, up to 11 minutes for a Codex usage check and up to a minute for the lease, lives at most 15 minutes from its signature,
-   and, without confirmation, keeps the download if the machine became busier meanwhile
-   and installs at the next quiet moment within that life; Update anyway covers all
-   session churn (owner correction, 2026-11-30)". Vectors in `update.json`
+   and checks consent before durable acceptance; later session activity does not defer
+   an accepted update (#6513)". Vectors in `update.json`
    and `signed-command.json`. Tests, among others: "Update now on a quiet machine is accepted on
    one press"; "Update now with a turn running and no accept is answered confirm and asks the
    app nothing"; "Update anyway covers new turns, questions, approvals and unknown discovery
-   at admission and both departure checks"; "with 40 busy sessions, confirmation still covers
+   at admission and throughout departure"; "with 40 busy sessions, confirmation still covers
    more turns and a listed session's new question"; "with more than 32 busy, an unlisted turn
    gaining an approval is covered"; "with 32 listed approvals and 1 left-out question, that
    question becoming an approval is covered"; "an accept with left-out numbers and a short list, or
@@ -918,25 +917,25 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    refused restart-cap"; "busy names a waiting approval as an approval and never carries any text"; "the departure is refused
    while an answer is being typed, and nothing is typed twice"; "an Update now press with no
    signed request is refused, never taken as an Install"; "a plain Install can't be replayed as an
-   Update now"; "a turn started after a press without accept sends Update now back to waiting, with its
-   download, when the host acts"; "a request the host verified is refused as the same press
+   Update now"; "a turn started after durable acceptance without accept does not defer departure";
+   "a failed acceptance write asks nothing of the app"; "a request the host verified is refused as the same press
    after the host restarts"; "a press carrying request beside now is refused bad-args"; "an
    Update now past 15 minutes from its signature is dropped expired, spending no cap slot and
    cancelling no sign-in"; "a committed update departure
    refuses new deliveries until the host exits".
 2. **App.** `AutoUpdater` takes a `now` ask: refuses another profile or a build folder at once,
    downloads and checks, holds the probes, skips `IdleFor` (using the settled
-   gap only while waiting for a quiet moment), leaves through the departure op, and reports
+   gap only for an older host's quiet-moment hold), leaves through the departure op, and reports
    `last` with its code, and `waitingCode` while it waits, through `host.update.report`. It reports that it
    can carry Update now. Tests: "an Update now ask installs without waiting for the machine to be
    idle"; "an Update now ask with another profile running is refused before anything is
    downloaded"; "a refused departure starts nothing and keeps the release offered"; "a quiet
-   press that finds a turn running after the download keeps the download, installs nothing and
-   waits with turn-running"; "a waiting Update now installs at the next quiet moment"; "an
+   press accepted before a new turn still departs after download"; "an older host's waiting
+   Update now installs at the next quiet moment"; "an
    Update now pressed again while one waits replaces it without downloading again"; "a waiting
    Update now 15 minutes past its signature is dropped expired and keeps the download offered";
    "an Update now waits in usage-check while a Codex usage check runs, spending no restart slot";
-   "when the usage check ends, busy is compared with the confirmation again before the lease";
+   "when the usage check ends, an accepted press proceeds without another session-activity check";
    "an Update now still held by a usage check after 11 minutes ends refused usage-check"; "an
    Update now whose 15 minutes run out during the usage-check wait ends expired, not
    usage-check"; "a new press during the usage-check hold replaces the first without restarting
@@ -983,7 +982,7 @@ Order: 0 (Update now ships only once it has landed), 1, then 2, then 3 and 4 tog
    Specified in [Announced as planned](#announced-as-planned-498).
 - **Q3. A machine that turns busy during the download** (historical Product ruling,
    2026-11-07, on #1161; superseded for confirmed presses by the owner's 2026-11-30
-   correction above): "finish the
+   correction above, and for all accepted presses by #6513): "finish the
    download but do NOT install. The phone shows 'Update ready - waiting for the current turn to
    finish'. It installs at the next quiet moment, or the person presses Update now again and sees
    the confirmation again. Never interrupt a running turn without a fresh confirmation, and never
@@ -1000,7 +999,8 @@ Order: 0 (Update now ships only once it has landed), 1, then 2, then 3 and 4 tog
    Install." No new relay work: the relay carries the Noise channel's bytes and reads no
    `update.*`. Specified in [Ops](#ops) (the request only inside the signature, so an older
    host refuses), [The press](#the-press) (what the signature binds) and
-   [Going](#going-the-lease-and-the-departure) step 3 (the check when the host acts).
+   [Going](#going-the-lease-and-the-departure) step 3. The departure-time busyness condition
+   is superseded by #6513: consent is checked before durable acceptance, not again at departure.
 - **Q8. A question or approval waiting before #954 lands** (Product, 2026-11-07, on #1161): "Warn
    about a waiting approval or question even before #954 lands: if the bridge knows of one, the
    confirmation names it; if it cannot tell, treat the machine as busy and show the
