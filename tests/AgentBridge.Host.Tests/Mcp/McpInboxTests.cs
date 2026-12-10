@@ -50,6 +50,37 @@ public sealed class McpInboxTests
     const string List = """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""";
     static string Text(JsonNode reply) => (string)reply["result"]!["content"]![0]!["text"]!;
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_crash_before_output_or_after_flush_replays_the_same_id_flagged_then_dedupes(bool afterFlush)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        var conn = new Conn("agent:m/s1", "inbox.read");
+        conn.Answer = op => op == "inbox.commit" ? throw new McpToolException("lost", McpFailure.Unavailable)
+            : new JsonObject { ["text"] = Page.Replace("end page=", "[ab:from=user|id=m1] secret\n\nend page="), ["page"] = "p1" };
+        async Task<string> Read(MemoryStream output)
+        {
+            await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), folder).RunAsync(Lines(Call(2)), output);
+            return Text(JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!);
+        }
+        try
+        {
+            using var crashed = new CrashOutput(afterFlush);
+            await Assert.ThrowsAsync<OperationCanceledException>(() => Read(crashed));
+            Assert.Equal(afterFlush, Encoding.UTF8.GetString(crashed.ToArray()).Contains("secret"));
+            Assert.Equal(["inbox.read"], conn.Calls.Select(c => c.Op));
+            Assert.Contains("|id=m1|replay=true] secret", await Read(new MemoryStream()));
+            Assert.DoesNotContain("secret", await Read(new MemoryStream()));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    sealed class CrashOutput(bool afterFlush) : MemoryStream
+    {
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default) =>
+            afterFlush ? base.WriteAsync(buffer, ct) : throw new OperationCanceledException("crash before output");
+        public override Task FlushAsync(CancellationToken ct) { base.Flush(); throw new OperationCanceledException("crash after flush"); }
+    }
+
     [Fact]
     public async Task It_is_listed_only_for_an_agent_session_principal_with_the_inbox_read_capability()
     {

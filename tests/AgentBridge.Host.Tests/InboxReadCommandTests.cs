@@ -36,6 +36,37 @@ public sealed class InboxReadCommandTests : IDisposable
     static Func<string, object?, Task<JsonElement>> Lost(Func<string, object?, Task<JsonElement>> host) => (op, data) => op == "inbox.commit" ? throw new IOException("lost") : host(op, data);
     string Logged() => string.Concat(Directory.GetFiles(folder, "*.log", SearchOption.AllDirectories).Select(File.ReadAllText));
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_crash_before_output_or_after_flush_replays_the_same_id_flagged_then_dedupes(bool afterFlush)
+    {
+        using var crashed = new CrashOutput(afterFlush);
+        await Assert.ThrowsAsync<OperationCanceledException>(() => Ingest(folder, Host(Served(Page)), crashed));
+        Assert.Equal(afterFlush, crashed.ToString().Contains("SECRET-BODY"));
+        Assert.DoesNotContain("inbox.commit", events);
+        using var replay = new StringWriter(); using var repeated = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.Uncommitted, await Ingest(folder, Lost(Host(Served(Page))), replay));
+        Assert.Contains("|id=y|seq=m2|at=t|pri=normal|n=1|replay=true] SECRET-BODY", replay.ToString());
+        Assert.Equal(InboxReadCommand.Exit.Empty, await Ingest(folder, Host(Served(Page)), repeated));
+        Assert.DoesNotContain("SECRET-BODY", repeated.ToString());
+    }
+
+    sealed class CrashOutput(bool afterFlush) : StringWriter
+    {
+        public override void Write(string? value) { if (!afterFlush) { throw new OperationCanceledException("crash before output"); } base.Write(value); }
+        public override void Flush() { base.Flush(); throw new OperationCanceledException("crash after flush"); }
+    }
+
+    [Fact]
+    public async Task An_unconfirmed_whole_emission_flags_a_part_after_another_pages_commit_compacts_the_log()
+    {
+        await Assert.ThrowsAsync<OperationCanceledException>(() => Ingest(folder, Host(Served(Page)), new CrashOutput(true)));
+        var agent = Page.IndexOf("[ab:section=agent]");
+        Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page[..agent] + "end page=" + Token)), TextWriter.Null));
+        using var output = new StringWriter();
+        Assert.Equal(InboxReadCommand.Exit.Ok, await Ingest(folder, Host(Served(Page[agent..].Replace("|n=1]", "|n=1|part=1/2]"))), output));
+        Assert.Contains("|id=y|seq=m2|at=t|pri=normal|n=1|part=1/2|replay=true] SECRET-BODY", output.ToString());
+    }
+
     [Fact]
     public async Task Pages_served_again_before_their_commit_landed_print_each_body_once()
     {

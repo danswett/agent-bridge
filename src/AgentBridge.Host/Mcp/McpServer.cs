@@ -98,7 +98,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             if (commit is { } c)
             {
                 commit = null;
-                // A crash before the mark shows these frames once more, never drops one; an unrecorded showing is not committed.
+                // A crash before the mark replays these frames flagged with the same ids; an unrecorded showing is not committed.
                 try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
                 if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
             }

@@ -12,7 +12,7 @@ namespace AgentBridge.Host;
 // A read prints the host's page, flushes stdout, and only then commits it, so a page the agent never saw stays unread.
 // A --page replay commits nothing. Every outcome has its own fixed exit code; stderr carries closed words only.
 // The host serves a page again until its commit lands, so before printing, each frame is durably ingested in a local
-// log (#6400): a frame already printed is dropped, and one never printed stays on its uncommitted page.
+// log (#6400): a confirmed emission is dropped; an unconfirmed intent replays flagged with the same id, never loses a body.
 public static class InboxReadCommand
 {
     public const string Usage = "agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]";
@@ -83,7 +83,7 @@ public static class InboxReadCommand
         try { output.Write(text); output.WriteLine(); output.Flush(); }
         catch (Exception e) when (e is IOException or ObjectDisposedException)
         { error.WriteLine("inbox read: could not print the page; it was not committed"); return Exit.PrintFailed; }
-        // A crash before the mark prints these frames once more, never drops one; an unrecorded print is not committed.
+        // A crash before the mark replays these frames flagged with the same ids; an unrecorded print is not committed.
         try { log?.MarkEmitted(keys); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { error.WriteLine("inbox read: the page was printed but could not be recorded; it was not committed"); return Exit.Uncommitted; }

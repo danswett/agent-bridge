@@ -7,7 +7,7 @@ using AgentBridge.Host.Delivery.Staging;
 namespace AgentBridge.Host;
 
 // Durably ingest complete frames before output, record emission after output flush, then commit (#6400).
-// The session lock serializes readers; ingested-only frames replay, emitted frames dedupe. Neither proves processing.
+// The session lock serializes readers; unconfirmed emit intents replay flagged, emitted frames dedupe. Neither proves processing.
 internal sealed class InboxIngestLog : IDisposable
 {
     internal static readonly AsyncLocal<Action<string>?> SyncDirectory = new();
@@ -17,7 +17,7 @@ internal sealed class InboxIngestLog : IDisposable
     readonly string path;
     readonly string? ancestor;
     readonly TimeProvider time;
-    readonly HashSet<string> ingested = new(StringComparer.Ordinal), emitted = new(StringComparer.Ordinal), paged = new(StringComparer.Ordinal);
+    readonly HashSet<string> ingested = new(StringComparer.Ordinal), intended = new(StringComparer.Ordinal), emitted = new(StringComparer.Ordinal), paged = new(StringComparer.Ordinal);
     readonly FileStream held;
 
     internal InboxIngestLog(string profile, string session, TimeProvider? time = null)
@@ -70,7 +70,10 @@ internal sealed class InboxIngestLog : IDisposable
             paged.Add(key);
             if (emitted.Contains(key) || emitted.Contains(key.Split('|')[0]) || shown.Any(s => s.Key == key)) { changed = true; continue; }
             if (ingested.Add(key)) { records.Append(Record("i", now.ToString(CultureInfo.InvariantCulture), cls!, key, line)); }
-            shown.Add((cls!, key, line));
+            var replay = intended.Contains(key) || intended.Contains(key.Split('|')[0]);
+            if (intended.Add(key)) { records.Append(Record("o", key)); } // emit intent must be durable before any output
+            changed |= replay;
+            shown.Add((cls!, key, replay ? line.Insert(line.IndexOf("] ", StringComparison.Ordinal), "|replay=true") : line));
         }
         Append(records.ToString());
         if (!changed) { return (page, shown.Select(s => s.Key).ToArray()); }
@@ -123,9 +126,10 @@ internal sealed class InboxIngestLog : IDisposable
         foreach (var f in File.ReadLines(path).Select(line => line.Split('\t')))
         {
             if (f is ["i", var ms, _, var key, _, ""] && long.TryParse(ms, NumberStyles.None, CultureInfo.InvariantCulture, out var at)) { if (at >= cutoff) { ingested.Add(key); } else { expired = true; } }
+            else if (f is ["o", var intent, ""]) { intended.Add(intent); }
             else if (f is ["e", var done, ""]) { emitted.Add(done); }
         }
-        emitted.IntersectWith(ingested); if (expired) { Compact(); } // keys only, streamed; expired bodies go even if no commit lands
+        intended.IntersectWith(ingested); emitted.IntersectWith(ingested); if (expired) { Compact(); } // keys only, streamed; expired bodies go even if no commit lands
     }
 
     // Called with this read's page only after its commit is confirmed: the host never serves those messages again, so the log is
@@ -139,7 +143,7 @@ internal sealed class InboxIngestLog : IDisposable
             File.Delete(path + ".tmp");
             using (var stream = PrivateFolder.CreateNew(path + ".tmp"))
             {
-                foreach (var line in File.ReadLines(path).Where(l => (l.Split('\t') is ["i", _, _, var k, _, ""] ? k : l.Split('\t') is ["e", var d, ""] ? d : null) is { } key
+                foreach (var line in File.ReadLines(path).Where(l => (l.Split('\t') is ["i", _, _, var k, _, ""] ? k : l.Split('\t') is ["e" or "o", var d, ""] ? d : null) is { } key
                     && ingested.Contains(key) && !paged.Contains(key))) { stream.Write(Encoding.UTF8.GetBytes("\n" + line)); }
                 stream.Flush(flushToDisk: true);
             }

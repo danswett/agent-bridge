@@ -683,9 +683,9 @@ the page has been printed.
 
 **Ingest log (#6400).** The host serves a page again until its commit lands, so a lost commit would show the same bodies twice. Both reader doors (`inbox read` and the MCP `read_inbox`) therefore keep
 a consumer-side log at `<profile>\inbox-ingest\<hash of session>.log`. Before showing a page they durably sync `i` (ingested) records, including recovered ones, keyed by message id and part; file-name
-publication and new parent links must also be durable, and a failed barrier shows and commits nothing. After writing and flushing the output they write an `e` (emitted) record, then commit.
+publication and new parent links must also be durable, and a failed barrier shows and commits nothing. An `o` (emit intent) record is synced before output; only after writing and flushing the output do they write an `e` (emitted) record, then commit.
 A frame already emitted, or a part whose whole message was emitted, is left out of a page served again. A frame ingested but not emitted stays on its uncommitted page and is shown when the host
-serves that page again. If the emitted record cannot be written, the door does not commit, so the host serves the page again. One reader of a session holds the log at a time, from before it requests
+serves that page again. An intent without emission confirmation replays with the same id and `|replay=true` in the frame header: a crash window may duplicate output, never discard an unprinted body (Phase 1 at-least-once, no recipient ACK). If the emitted record cannot be written, the door does not commit. One reader of a session holds the log at a time, from before it requests
 the page until it commits; a second concurrent read waits about a second, then is refused as unavailable without requesting a page. MCP `read_inbox` is unavailable when `AGENT_BRIDGE_PROFILE` names no profile folder.
 The log, in a folder private to the user, holds bodies only while the host may serve them: a confirmed commit rewrites it without that page's frames, and records past 7 days are dropped. A read only loads
 the keys, and deletes another session's log, and any rewrite temp a crash left, idle that long. The states stay distinct: the host's claim (served, not committed), the door's ingested and emitted
