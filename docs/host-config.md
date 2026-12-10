@@ -152,8 +152,9 @@ Fleet scripts will call this command in S5; this change does not update those sc
 
 **Pending split implementation:** the [exact-ID lookup design](protocol/agent-operations.md#fleetfind)
 distinguishes authoritative `notFound` (a fresh, complete trusted registry lacks the
-live ID, including an ended session) from `lookupUnavailable`/`registryIncomplete`
-when evidence is uncertain. This docs-only slice does not ship that host change;
+live ID, including an ended session) from `coverageUnknown`, `targetUnreachable`,
+`lookupUnavailable` and `registryIncomplete` when evidence is uncertain.
+This docs-only slice does not ship that host change;
 the ID CLI's refusal envelope and exit 5 remain unchanged.
 
 `agent-bridge-host fleet list [--json] [--profile <name>]` reads the existing
@@ -379,7 +380,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
 | `launch.hiddenConsole` | `true` | Hide host-launched Windows consoles; a person at the machine can select visible consoles with `agent-bridge-host config set launch.hiddenConsole false`. Restart the host to apply; CLI sign-in stays visible |
-| `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
+| `launch.workspaces` | `[]` | **The approved folders.** A new session starts only in one of these, and a session is resumed only if it ran in one of these folders itself (or in a worktree this host or agent-ha-bridge made for an isolated one, or in its `.agent-bridge-workspace` start folder, [host-launch.md](host-launch.md)), as agent-ha-bridge has it: not in a folder below one. Each is a path, or `{ "path", "label", "isolate" }`. `path` is absolute (`~` is the home folder); `label` defaults to the folder's name, and is what a client names; `isolate: true` starts each new session in a git worktree of its own ([host-launch.md](host-launch.md#isolation)). A folder that does not exist, or a system folder (Windows, Program Files, ProgramData, temp, a drive root), is not offered. At most 64 |
 | `launch.defaultWorkspace` | first | The label a launch gets when it names none |
 | `launch.defaultAgent` | `auto` | `auto` (the first installed of Agency, Copilot, Claude, Codex) or one of `agency`, `copilot`, `claude`, `codex` |
 | `launch.permissions` | `ask` | What a launch that does not say gets: `ask` keeps permission prompts; `allowAll` launches without them. A client may choose either per launch |

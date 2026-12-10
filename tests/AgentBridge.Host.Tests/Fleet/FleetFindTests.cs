@@ -161,7 +161,7 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Equal("notFound", (await Find(Op(machine with { Sessions = [successor] }), new { sessionId = id })).GetProperty("result").GetString());
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine with
         { Sessions = [renamed with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, successor] }), new { sessionId = id }));
-        Assert.Equal("refused: lookupUnavailable", refusal.Message);
+        Assert.Equal("refused: targetUnreachable", refusal.Message);
     }
 
     [Theory]
@@ -192,7 +192,7 @@ public sealed partial class FleetFindTests : IDisposable
         var renamed = M(device, true, "SG Quality", verified: true) with { Name = "Renamed" };
         var successor = M(new string('b', 32), true, "SG Quality", verified: true) with { Name = device };
         Assert.Equal(device, (await Find(Op(renamed, successor), new { sessionId = Node, machine = device })).GetProperty("session").GetProperty("machine").GetString());
-        Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(successor), new { sessionId = Node, machine = device }))).Message);
+        Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(successor), new { sessionId = Node, machine = device }))).Message);
     }
 
     [Theory, InlineData(Node), InlineData("1234567890abcdef"), InlineData(Uuid)]
@@ -242,13 +242,13 @@ public sealed partial class FleetFindTests : IDisposable
     [InlineData("shell", false, "found")]
     [InlineData("ended", false, "notFound")]
     [InlineData("dead", false, "notFound")]
-    [InlineData("idle", true, "lookupUnavailable")]
+    [InlineData("idle", true, "targetUnreachable")]
     public async Task Only_active_nonstale_rows_qualify(string state, bool stale, string expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "SG Lead", state, Started, Evidence: SessionEvidence.Read(Body(new { stale })));
-        if (expected == "lookupUnavailable")
-        { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node }))).Message); return; }
+        if (expected == "targetUnreachable")
+        { Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node }))).Message); return; }
         var result = await Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node });
         Assert.Equal(expected, result.GetProperty("result").GetString());
         if (expected == "notFound") { return; }
@@ -479,7 +479,7 @@ public sealed partial class FleetFindTests : IDisposable
         if (state is "absent-host" or "non-host")
         {
             var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node }));
-            Assert.Equal("refused: lookupUnavailable", refusal.Message);
+            Assert.Equal("refused: targetUnreachable", refusal.Message);
             Assert.Null(Assert.Single((await own.ReadScopedAsync(default)).Machines).MessagingTrust);
         }
         else
@@ -770,7 +770,7 @@ public sealed partial class FleetFindTests : IDisposable
         { LookupRetryDelay = (_, _) => Task.CompletedTask };
         var query = new { sessionId = "agent_bridge_aaaaaaaaaaaaaaaa", account = "account-b", fleetScope = "account-b" };
         if (!ownMatch)
-        { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, query))).Message); return; }
+        { Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, query))).Message); return; }
         var result = await Find(op, query);
         Assert.Equal(expected, result.GetProperty("result").GetString());
         Assert.Equal("account-a", result.GetProperty("fleetScope").GetString());
@@ -932,7 +932,7 @@ public sealed partial class FleetFindTests : IDisposable
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root))
             { LookupRetryDelay = (_, _) => Task.CompletedTask },
             new { sessionId = "agent_bridge_" + hex, fleetScope = other.Relay.AccountId, account = other.Relay.AccountId }));
-        Assert.Equal("refused: lookupUnavailable", refusal.Message);
+        Assert.Equal("refused: coverageUnknown", refusal.Message);
         Assert.NotEqual(own.Relay.AccountId, other.Relay.AccountId);
         Assert.DoesNotContain(other.Relay.AccountId, refusal.Message);
     }
@@ -976,7 +976,7 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Equal("unverified", r.GetProperty("result").GetString());
         Assert.DoesNotContain("node", r.GetRawText());
         Assert.Equal("unverified", (await Find(op, new { sessionId = Node, machine = impostor })).GetProperty("result").GetString());
-        Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node, machine = orig }))).Message);
+        Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node, machine = orig }))).Message);
         Assert.Equal([AgentProtocol.Principal("machine1", "sess-1")], audited.Distinct());
     }
 
