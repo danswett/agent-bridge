@@ -1370,6 +1370,7 @@ public sealed class AutoUpdater
         }
     }
 
+    // A successful independent status read does not mean the main link has reconnected.
     bool DeferInstallForReconnect(string? expected = null)
     {
         lock (asks)
