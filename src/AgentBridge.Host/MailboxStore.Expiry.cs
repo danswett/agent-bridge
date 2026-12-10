@@ -67,7 +67,7 @@ internal sealed partial class MailboxStore
     }
 
     // Journal times are whole milliseconds: one TTL batch per millisecond keeps a summary's Through exact.
-    bool TtlBatchedNow(string session)
+    internal bool TtlBatchedNow(string session)
     {
         var now = DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds());
         return journal.Mailbox(session).Any(e => e.Reason == "ttl" && e.Closed >= now);
