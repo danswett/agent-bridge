@@ -958,6 +958,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
       - name: Only the publish path builds a release host
         # The packed host is a release build exactly when this run publishes: dev here on a pull
         # request. And the property the publish path sets does make one, on this commit.

@@ -37,6 +37,7 @@ public sealed class CiMainPathTests
             step.Children.TryGetValue("with", out var options) && options is YamlMappingNode with &&
             with.Children.TryGetValue("name", out var name) && name.ToString() == "${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}");
         Assert.False(upload.Children.ContainsKey("if"));
+        Assert.Equal("true", upload["with"]["overwrite"].ToString());
         var download = Assert.Single(testSteps, step =>
             step.Children.TryGetValue("uses", out var uses) && uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal));
         var input = (YamlMappingNode)download["with"];
