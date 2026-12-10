@@ -116,8 +116,10 @@ R1 adds the "waiting 5+ min" escalation and replaces neither. Person notices are
 The R1/R4 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
 it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes or still-idle delivered episodes. An empty digest or held discovery is
 dropped, even if subsequent watch passes were quiet. Error/sign-in attention or a pending question also withdraws a finished offer on every retry.
+An observed failure invalidates its idle episode even after attention clears, including offers already retrying.
 A finished or mixed digest opens its first still-current finished session through the existing session link, clearing search and Needs you
-filters that hide it, with the existing Details > End session control and confirmation unchanged. Prompt-only digests still open Needs you.
+filters that hide it, with the existing Details > End session control and confirmation unchanged. Its link replaces subscription routing,
+including Needs-you and sign-in flags. Prompt-only digests still open Needs you.
 The separate "Session watch stopped" notice is not tied to a prompt.
 
 **Owner agent:** `AgentLiteSender` needs a live session or script credential, and a receiver refuses a launcher it did not launch

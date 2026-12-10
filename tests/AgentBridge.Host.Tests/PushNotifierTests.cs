@@ -1120,6 +1120,9 @@ public sealed class PushNotifierTests : IDisposable
     [InlineData("", "")]
     [InlineData("?host=old&session=old&question=old", "")]
     [InlineData("?theme=dark&%68ost=old&session=old&question=old#stale", "theme=dark&")]
+    [InlineData("?needsyou=1", "")]
+    [InlineData("?signin=claude", "")]
+    [InlineData("?theme=dark&%6Eeedsyou=1&%73ignin=claude", "theme=dark&")]
     public async Task Finished_offers_reach_the_person_as_one_push_without_ending_or_replying_to_sessions(string route, string kept)
     {
         Start();
@@ -1170,6 +1173,43 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(change == "idle" ? 2 : 1, sender.Attempts);
         Assert.Equal(change == "idle" ? 1 : 0, Received().Count);
         Assert.Equal(0, notifier.Pending);
+    }
+
+    [Theory]
+    [InlineData(false, AttentionKind.Error)]
+    [InlineData(false, AttentionKind.SignInNeeded)]
+    [InlineData(true, AttentionKind.Error)]
+    [InlineData(true, AttentionKind.SignInNeeded)]
+    public async Task A_failed_finished_offer_stays_withdrawn_after_attention_clears(bool retry, AttentionKind kind)
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = retry;
+        var session = S("aaaaaaaa-1111", SessionStatus.Idle, response: "Delivered.");
+        await QueueFinishedWatch(session);
+        sender.Respond = _ => new PushResult(503, "unavailable");
+        await notifier.PumpAsync();
+        Assert.Equal(retry ? 1 : 0, sender.Attempts);
+        Assert.Equal(1, notifier.Pending);
+
+        source.Sessions[0] = session with { Attention = new Attention { Kind = kind, Since = T } };
+        source.Upsert(source.Sessions[0]);
+        source.Sessions[0] = session;
+        source.Upsert(session);
+        sender.Connected = true;
+        sender.Respond = null;
+        await After(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(retry ? 1 : 0, sender.Attempts);
+        Assert.Empty(Received());
+        Assert.Equal(0, notifier.Pending);
+
+        source.Sessions[0] = session with { StatusSince = T.AddMinutes(1) };
+        WatchNotice[] later = [new(WatchRule.Finished, session.Id, null, TimeSpan.FromMinutes(30), false) { Since = source.Sessions[0].StatusSince }];
+        var digest = WatchDigest.Compose(later, WatchDigest.SessionLabel)!.Value;
+        notifier.NotifyWatch(digest.Title, digest.Body, later);
+        await notifier.PumpAsync();
+        Assert.Single(Received());
     }
 
     [Fact]

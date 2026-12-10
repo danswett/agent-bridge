@@ -196,6 +196,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // delegate's question while the main agent stayed idle ends no turn of its.
         public string? MainKey;
         public bool MainRunning;
+        // Clearing attention does not revive watch offers from the failed idle episode.
+        public DateTimeOffset? FailedWatchEpisode;
         public readonly HashSet<string> Notified = new(StringComparer.Ordinal);
         public readonly Queue<string> NotifiedOrder = new();
         // #913 rule 5: when this needsYou episode's reminder is due, and the devices (with the grant
@@ -395,7 +397,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             Title = title,
             Body = body,
             Navigate = notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) is { } finished
-                ? PushNotice.NavigateMachine(sub.App, machine.Id) + $"&session={Uri.EscapeDataString(finished.Session)}"
+                ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(finished.Session)}"
                 : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, WatchKey),
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
@@ -409,7 +411,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             && s.StatusSince == n.Since && (n.Rule switch
             {
                 WatchRule.Prompt => s.Status == SessionStatus.Waiting && s.Question?.Id == n.Question,
-                WatchRule.Finished => s.Status == SessionStatus.Idle && s.Question is null && !Failed(s),
+                WatchRule.Finished => s.Status == SessionStatus.Idle && s.Question is null && !Failed(s)
+                    && sessions.GetValueOrDefault(s.Id)?.FailedWatchEpisode != n.Since,
                 _ => false,
             })).ToArray() : [];
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
@@ -635,6 +638,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // pending can return early, and every one is checked again as it is made and sent.
         if (Failed(s))
         {
+            t.FailedWatchEpisode = s.StatusSince;
             if (t.Due is { Kind: NoticeKind.Finished }) { t.Due = null; }
             outbox.RemoveAll(o => o.Session == s.Id && o.Kind == NoticeKind.Finished);
             Unreplaced(t, now);
