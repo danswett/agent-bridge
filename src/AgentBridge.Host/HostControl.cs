@@ -402,17 +402,6 @@ public sealed class HostControl
             log($"agent messaging scope not changed by the app: {e.Message}");
             throw;
         }
-        AgentMcpRegistrationNotice? mcp = null;
-        if (request.AgentMessagingScope is not null || request.RegisterMcp)
-        {
-            try { mcp = options.AgentSetup?.MessagingMcp(Configured().AgentMessagingScope == "same-person", ownedOnly: !request.RegisterMcp); }
-            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
-            {
-                Changed();
-                log($"agent messaging scope saved but MCP setup failed: {e.Message}");
-                throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e);
-            }
-        }
         // Answering folder-trust questions from devices applies at once, so it can be allowed
         // while a question waits; the rest when the host restarts.
         if (request.RemoteFolderTrust is { } trust && options.ApplyRemoteFolderTrust is { } apply)
@@ -431,6 +420,18 @@ public sealed class HostControl
         {
             keep(keepAwake);
             lock (gate) { running = running with { DevBoxKeepAwake = keepAwake }; }
+        }
+        // MCP failure must not leave the live host using permissions already revoked in config.
+        AgentMcpRegistrationNotice? mcp = null;
+        if (request.AgentMessagingScope is not null || request.RegisterMcp)
+        {
+            try { mcp = options.AgentSetup?.MessagingMcp(Configured().AgentMessagingScope == "same-person", ownedOnly: !request.RegisterMcp); }
+            catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                Changed();
+                log($"agent messaging scope saved but MCP setup failed: {e.Message}");
+                throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e);
+            }
         }
         log($"settings changed by the app{(request.RemoteApproval is { } r ? $": remote approval {(r ? "on" : "off")}" : "")}{(request.RemoteFolderTrust is { } t ? $"; folder trust from devices {(t ? "on" : "off")}" : "")}{(devices is not null ? $"; devices approved for folder trust: {(devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => d[..8])))}" : "")}{(request.DevBoxKeepAwake is { } k ? $"; Dev Box keep-awake {(k ? "on" : "off")}" : "")}{(request.PhoneSignIn is { } p ? $"; sign-in from devices {(p ? "on" : "off")} at the next start" : "")}{(request.Name is not null ? "; machine name changed" : "")}");
         if (request.FleetLaunchRule is { } launchRule) { log($"fleet name launch rule changed by the app: {launchRule}"); }

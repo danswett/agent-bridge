@@ -108,12 +108,13 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(Config));
     }
 
-    HostControl Control() => new(new HostControlOptions
+    HostControl Control(Action<bool>? trust = null, Action<IReadOnlyList<string>>? devices = null, Action<bool>? keepAwake = null) => new(new HostControlOptions
     {
         Profile = "default", Folder = Profile, Version = "fixture", Running = new(false),
         Machine = new("machine", "Fixture", "windows", "fixture"), AgentSetup = setup,
         SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { },
         Stop = () => { }, Restart = () => { },
+        ApplyRemoteFolderTrust = trust, ApplyRemoteFolderTrustDevices = devices, ApplyDevBoxKeepAwake = keepAwake,
     });
     Task<object?> Scope(HostControl control, string scope, bool consent = false) => control.HandleAsync(null!, HostOps.Settings,
         JsonSerializer.SerializeToElement(new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: consent), ProtocolJson.Options));
@@ -180,15 +181,32 @@ public sealed class CopilotMcpSetupTests : IDisposable
     }
 
     [Fact]
-    public async Task A_failed_MCP_change_keeps_messaging_off_and_reports_the_partial_outcome()
+    public async Task A_failed_MCP_change_applies_saved_trust_revocation_and_reports_the_partial_outcome()
     {
         await Install();
+        bool? trusted = null, keptAwake = null;
+        IReadOnlyList<string>? approved = null;
+        var control = Control(on => trusted = on, ids => approved = ids, on => keptAwake = on);
+        await control.HandleAsync(null!, HostOps.Settings, JsonSerializer.SerializeToElement(new SettingsRequest(
+            RemoteFolderTrust: true, RemoteFolderTrustDevices: [new string('a', 32)],
+            DevBoxKeepAwake: true), ProtocolJson.Options));
+        Assert.True(trusted);
+        Assert.Single(approved!);
+        Assert.True(keptAwake);
         var before = File.ReadAllBytes(Config);
         File.WriteAllText(Config, "{broken");
-        var control = Control();
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "off"));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => control.HandleAsync(null!, HostOps.Settings,
+            JsonSerializer.SerializeToElement(new SettingsRequest(AgentMessagingScope: "off", RemoteFolderTrust: false,
+                RemoteFolderTrustDevices: [], DevBoxKeepAwake: false), ProtocolJson.Options)));
         Assert.Contains("scope was saved", error.Message);
-        Assert.Equal("off", control.Status().Settings.AgentMessagingScope);
+        var savedSettings = control.Status().Settings;
+        Assert.Equal("off", savedSettings.AgentMessagingScope);
+        Assert.False(savedSettings.RemoteFolderTrust);
+        Assert.Empty(savedSettings.RemoteFolderTrustDevices ?? []);
+        Assert.False(savedSettings.DevBoxKeepAwake);
+        Assert.False(trusted);
+        Assert.Empty(approved!);
+        Assert.False(keptAwake);
         Assert.Equal("{broken", File.ReadAllText(Config));
         Assert.Null(control.Status().McpRegistration);
         File.WriteAllBytes(Config, before);
