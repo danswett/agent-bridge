@@ -367,7 +367,7 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal("ambiguous", ambiguous.GetProperty("result").GetString());
         Assert.All(ambiguous.GetProperty("candidates").EnumerateArray(), c => Assert.Equal("build-box", c.GetProperty("machineName").GetString()));
         roster.Machines = [machine with { Online = false }];
-        Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Device))).Message);
+        Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Device))).Message);
         roster.Machines = RoutingFrames(null);
         Assert.False((await Find(Device)).GetProperty("machines")[0].TryGetProperty("machineName", out _));
     }
@@ -592,7 +592,7 @@ public sealed partial class FleetListTests : IDisposable
         Assert.False(Assert.Single(reply.GetProperty("machines").EnumerateArray()).TryGetProperty("lastSeen", out _));
         Assert.Equal(before, JsonSerializer.Serialize(await op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))), Web));
         roster.Machines = ExpiredFrames();
-        Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message);
+        Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message);
     }
 
     [Theory]
