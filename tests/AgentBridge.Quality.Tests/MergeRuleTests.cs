@@ -4599,7 +4599,22 @@ public partial class MergeRuleTests
     // A finished main run with no product evidence is passed over only when nothing it owes failed or is missing (#4104). These read the
     // repository's real merge-rule.yml and catalog.yml, so the required and post-merge job names are the real ones.
     static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "product-complete", "ha-integration",
-        "light", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
+        "light", "app-pack (win-x64)", "app-pack (win-arm64)", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
+
+    [Theory]
+    [InlineData("success", "success")]
+    [InlineData("infra", "success")]
+    [InlineData("failure", "failure")]
+    [InlineData("running", "failure")]
+    [InlineData("absent", "failure")]
+    public void Main_holds_a_failed_or_missing_producer_of_either_architecture_even_when_both_self_tests_pass(string producer, string state)
+    {
+        foreach (var runtime in new[] { "win-x64", "win-arm64" })
+        {
+            var (posted, _) = JudgeRealMain(new() { [6] = With(ProductRun(), $"app-pack ({runtime})", producer) });
+            Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        }
+    }
 
     [Theory]
     [InlineData("green", "success")]
@@ -4644,6 +4659,7 @@ public partial class MergeRuleTests
     static Dictionary<string, string?> NoProductRun() => new()
     {
         ["plan"] = "success", ["product"] = "skipped", ["product-complete"] = "success", ["ha-integration"] = "skipped", ["light"] = "success", [NoApp] = "skipped",
+        ["app-pack (${{ matrix.runtime }})"] = "skipped",
     };
 
     [Theory]
