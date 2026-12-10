@@ -5,6 +5,9 @@ Contract-only cut 2 of [the roster contract](../design/roster-contract.md#ordere
 Cut 1's [metadata groups and observations](fleet-registry-extension.md) remain
 unchanged. This adds no capability advertisement, relay admission/store, stream,
 publisher, consumer, authorization or deployment. Those are subsequent cuts.
+A precursor to cut 3 ([issue 6127](https://github.com/danswett/agent-bridge/issues/6127)) admits pages
+as whole signed records of one revision ([roster.md](roster.md) page sets); it does not yet admit
+this byte-split field-group manifest, tracked in [issue 6463](https://github.com/danswett/agent-bridge/issues/6463).
 
 ## View fence
 

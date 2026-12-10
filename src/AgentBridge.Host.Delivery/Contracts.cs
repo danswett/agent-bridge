@@ -27,6 +27,8 @@ public sealed record InjectionResult(InjectionStatus Status, string Detail)
 public sealed class InjectorWorkerException(Exception inner, Task exited) : Exception(inner.Message, inner)
 {
     public Task Exited { get; } = exited;
+    // Set only where the injector proves no worker was started (its slot was never taken), so nothing was typed.
+    public bool Unstarted { get; init; }
 }
 
 // Types a plan into the console of a process. The real one is the injector worker

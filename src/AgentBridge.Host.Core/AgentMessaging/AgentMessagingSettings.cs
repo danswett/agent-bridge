@@ -64,6 +64,8 @@ public sealed record AgentMessagingSettings
     // #6154: a busy Copilot gets agent messages and doorbell rings queued with Ctrl+Q, and urgent ones steer at most once a minute.
     public bool CopilotBusyQueue { get; init; }
     public IReadOnlyList<string> AllowAllTargetSessions { get; init; } = [];
+    // Phase 1 (#6382): agents.restrictions off, from the same config.json read (HostSettings.CurrentAgentMessaging); false keeps them on.
+    public bool RestrictionsOff { get; init; }
 
     public bool RemoteEnabled => Remote == OwnAccount;
 

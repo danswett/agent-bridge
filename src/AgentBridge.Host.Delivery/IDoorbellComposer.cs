@@ -9,6 +9,8 @@ internal enum DoorbellKeys { Submitted, Interrupted, Uncertain, NotTyped }
 internal interface IDoorbellComposer
 {
     bool CanType(string session, string text) => true;
+    // #6412: false when a fresh read shows the text plus cursor cannot fit the composer's one row; null when unknown.
+    bool? Fits(string session, string text) => null;
     // #5968: re-reads the console fresh and runs `paste` (the caller's full fence) right before paste. Before Enter it proves a fresh
     // read holds exactly its own complete text in the composer (never an Empty screen), then runs `enter` (cancellation, uncertainty,
     // target identity). NotTyped: no key landed; a refusal after any key is Interrupted or Uncertain. The caller holds the session's
