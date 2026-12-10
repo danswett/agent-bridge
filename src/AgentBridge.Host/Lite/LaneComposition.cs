@@ -80,6 +80,10 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
+    // #5672: the same fence a restored item gets, so a relay offer is held to it at admission and drain too.
+    internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? Recovery => recovery;
+    // The same fence for the admission check only, where a displayed question queues the message; unset, it refuses.
+    internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? RelayAdmission { get; init; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
