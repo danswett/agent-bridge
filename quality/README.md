@@ -1133,8 +1133,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      with no 45 second wait and no build: the evaluator is restored from a cache keyed by a hash of
      its source, and built (then saved) only when main changed it. With `FLEET_MERGERULE`
      not `off`, `pull_request_target` admission in `.github/workflows/merge-rule.yml`
-     is per pull request and other scoped events' per head, retaining the active run plus the newest
-     waiting run without cancelling a writer that may promote itself to recovery. Main sweeps, cron and
+     is per pull request and other scoped events' per head. `cancel-in-progress` replaces superseded
+     scoped runs even when their job is waiting for the writer lock. The running writer's `always()`
+     job guard and explicit `always() && !failure()` step guards survive workflow cancellation,
+     including promotion to all-head recovery; failed setup still prevents token minting/posting. Its global
+     lock prevents a newer verdict from overtaking it. [GitHub's cancellation contract](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
+     distinguishes running jobs from queued work; this also means ordinary manual cancellation
+     does not interrupt an active writer (the ten-minute job timeout still bounds it).
+     Main sweeps, cron and
      dispatch have slots of their own and never cancel (#1922, #2130); skipped events have unique
      admission keys, so they cancel nothing.
      Before joining the writer queue, cron checks for other queued, pending or waiting scoped
@@ -1155,15 +1161,25 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `.github/workflows/weekly-report.yml` and the review relay in
      `.github/workflows/merge-rule-review.yml` also cancel in-progress runs per pull request
      (#2577). The run backlog (#4104: up to 30 runs queued on one head, 23 on main's tip) is cut
-     three ways. Admission coalesces waiting duplicates without cancelling active runs; the evaluator's
+     three ways. Admission replaces scoped waiters without interrupting active writers; the evaluator's
      generation checkpoint coalesces duplicate sweeps and promotes recovery in the next writer. CI
      starting on main no longer sweeps (main's verdict is its newest completed evidence); finishing
      still does. A status judges again on any failure, error or pending, but on a success only for
      independent-review, independent-review-2, Copilot's and CodeQL's contexts; the accepted
      residual is an unlisted status going pending to success, which waits for the next event or sweep:
      a slower merge, never a wrong verdict.
+     Actions-owned `check_suite` events also skip both admission and evaluation: their listed
+     `workflow_run` completions already provide the wakeup (GitHub normally suppresses these suites).
+     Unknown/external apps still evaluate, including failed, neutral and skipped completions.
      Every admitted writer still waits in the shared `merge-rule` job group with
      `cancel-in-progress: false` and `queue: max`, reading main only after taking that lock.
+     `queue: max` holds at most 100 waiters: a full queue fails before runner assignment with
+     `Queue is full for concurrency group 'merge-rule'`, as in [the runnerless failure](https://github.com/danswett/agent-bridge/actions/runs/48422069502).
+     Scoped replacement reduces that pressure; it does not make the finite queue unbounded.
+     Local workflow fixtures pin this policy, not hosted scheduler behavior; observe actual
+     supersession and writer completion when validating the rollout.
+     SHA-only events retain head keys, not guessed PR numbers: the evaluator must still judge
+     every PR sharing that head. The off switch retains uncancellable all-head admission.
      Additive native parity: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
      warnings on uncertainty, and prints `proceed=true|false`. It posts nothing; the existing
