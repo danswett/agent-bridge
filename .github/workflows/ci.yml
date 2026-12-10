@@ -75,6 +75,7 @@ jobs:
       pull-requests: read # a run by hand checks its commit is no open pull request's head
       actions: read # main's last passed CI run, the base its plan diffs from
       checks: read # the plan-base annotations of main's passed runs
+      attestations: read # authenticate shadow-only PR-result records
     outputs:
       # 'true' when gated jobs and steps run whatever the selector says, except app and installer:
       # a ready pull request or main's change touches what decides selection, main's base is
@@ -92,6 +93,7 @@ jobs:
       whole-solution: ${{ steps.whole-ring.outputs.whole-ring == 'true' && 'true' || steps.select.outputs.whole-solution }}
       product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
       test-filter: ${{ steps.select.outputs.test-filter }}
+      product-ref: ${{ steps.reuse-head.outputs.ref }}
     steps:
       # A run by hand is Quality's critical release of main's head and nothing else (the apt fallback
       # proof is full.yml's): a reason is required and is checked here, before checkout, so a run that
@@ -116,9 +118,18 @@ jobs:
           # two commits are enough. Main diffs from its last passed commit, which may be any
           # number of commits back, so it fetches the whole history.
           fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+      - name: Use the PR head only when its files equal the merge checkout
+        id: reuse-head
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$PR_HEAD^{tree}")" ]; then
+            echo "ref=$PR_HEAD" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # Before anything from the change runs. A selector, catalog or workflow under change must not
       # choose what tests it: one bug in ChangedFiles, or a line moving quality/** into
       # no_test_paths, once let a change pass a gate that ran nothing (#487). So the paths that
@@ -278,6 +289,15 @@ jobs:
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
       - name: The catalog is complete
         run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll check
+      - name: Shadow PR-result reuse (never skips tests)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AB_CI_RESULT_REUSE: ${{ vars.AB_CI_RESULT_REUSE }}
+          AB_CI_RESULT_REUSE_KILL_SWITCH: ${{ vars.AB_CI_RESULT_REUSE_KILL_SWITCH }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll pr-result-reuse --ci-shadow
       # #4465: the silent-revert guard. A warning, never a failure: for every line this pull request deletes against its base it names the merged pull request that last changed it (git blame at the
       # base, which on a pull request is HEAD^1 of the merge commit) and the public or internal test method on the line right after a deleted [Fact] or [Theory] line, static or not (a method whose attribute line the diff keeps, a [Theory] with [InlineData] between, or another attribute between is not named; see quality/README.md). The plan job has no secrets; blame needs history, so the 2-commit checkout is deepened first.
       - name: Silent-revert guard (a warning only, #4465)
@@ -461,6 +481,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.plan.outputs.product-ref || github.sha }}
       # NuGet's folders and MSBuild's nodes for this job alone: on a reused ab-ci machine nothing outlives the job
       # (the runner empties RUNNER_TEMP for each one), and a hosted runner behaves the same (quality/README.md, warm caches).
       - name: NuGet, .NET tools and MSBuild state for this job only, in a clean workspace
@@ -472,7 +493,7 @@ jobs:
           git clean -ffdx
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # The ab-ci runners can't reach nuget.org (run 45277647321, NU1301). On a self-hosted runner only, this job's
       # restores use a config in RUNNER_TEMP (MSBuild reads RestoreConfigFile from the environment; the tool restore
       # below gets --configfile), written by the dependency-free native bootstrap (NuGetMirrorTests): the
@@ -589,6 +610,17 @@ jobs:
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+      - name: Inspect reusable head tests
+        id: reuse-proof
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && env.WHOLE_SOLUTION == 'true' && env.TEST_FILTER == ''
+        continue-on-error: true
+        shell: pwsh
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll pr-result-reuse --ci-prove
+      - name: Prove reusable head tests
+        if: steps.reuse-proof.outcome == 'success'
+        run: echo "Full unfiltered first-pass tests on the explicit PR head."
       - name: Coverage and timing report
         # Also after a failure: the slowest tests are most useful then. A fault in the report
         # itself must not fail the build, since nothing is gated on coverage yet.
@@ -753,7 +785,7 @@ jobs:
           path: ${{ runner.temp }}/product-results
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
@@ -812,7 +844,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Start a disposable Home Assistant and Mosquitto
         run: |
           docker network create ha
@@ -874,7 +906,7 @@ jobs:
       - &app-sdk
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       # The mirror, as product's (above): this job may run on a reused ab-ci machine (#4104), which can't reach
       # nuget.org, so its restores, publish and vpk go through the runner's mirror there.
       - &app-nuget-mirror
@@ -1076,7 +1108,7 @@ jobs:
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         continue-on-error: true
         shell: bash
@@ -1234,7 +1266,7 @@ jobs:
       - if: env.APP_SIGNING == 'true'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         if: env.APP_SIGNING == 'true'
         continue-on-error: true
@@ -1369,7 +1401,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: SDK and runner image
         continue-on-error: true
         shell: bash
@@ -1537,7 +1569,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'full-red-script') || contains(fromJSON(env.SUITES), 'red-minutes') || contains(fromJSON(env.SUITES), 'post-receipt')) }}
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: The native receipts publisher refuses bad input and preserves exact status bodies
         # A throwaway key and fake HTTP: nothing reaches GitHub or reads the real key.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'post-receipt')) }}
@@ -1567,7 +1599,7 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Restore native Quality dependencies from main's product cache
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1779,7 +1811,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         if: ${{ contains(needs.*.result, 'failure') }}
         with:
-          global-json-file: global.json
+          dotnet-version: '10.0.404'
       - name: Build the native waiver
         if: ${{ contains(needs.*.result, 'failure') }}
         run: dotnet build tools/AgentBridge.Quality -c Release
