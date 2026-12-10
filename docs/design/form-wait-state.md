@@ -1,11 +1,22 @@
 # Form-wait state and remote recovery
 
-**Status: proposed design; no runtime, permission or reaper activation.**
+**Status: F1 observer implemented; F2/F3 remain proposed. No new action authority.**
 Part of [the form-wait issue][issue] and [session launch reliability][epic].
 The incident reported a Copilot question form scrolling out of view, a refused
 phone answer, messages saying busy, and a Waiting session skipped by the reaper.
 This note distinguishes that report from source behavior at the inspected main
 commit; it is not a live reproduction or proof of the installed host's behavior.
+
+F1 implementation: `CopilotInputState.ProtectedInput` now distinguishes a single
+attributable form, permission, competing prompts, resumed leftovers, no protected
+input, and unknown evidence. `ReplyService` implements `IProtectedInputObserver`;
+callers supply the current source revision and full process incarnation on every
+read. Cold reads populate the existing incremental reply cache. File replacement,
+truncation, incomplete reads, changed source/process and undated or pre-process
+forms invalidate the diagnostic. Call identity/owner/time stay internal; no form
+contents are retained in the summary. `None` is not proof of safe idle.
+F2/F3 below remain unimplemented: no sender/wire/client reason, person recovery
+hint, reaper annotation or new action is activated by F1.
 
 ## Current behavior
 
