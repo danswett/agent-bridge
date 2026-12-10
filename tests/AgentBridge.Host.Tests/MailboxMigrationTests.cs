@@ -103,7 +103,6 @@ public sealed class MailboxMigrationTests : IDisposable
         var reply = Typed(new("me", Owner: true), "owner reply");
         blobs[reply.Request] = reply with { Owner = new("me", Local: true) };
         var message = Typed(new("peer"), "agent words");
-
         Assert.Equal(1, Migrate(Store()));
         Assert.Equal([message.Request], journal.Mailbox(S).Select(e => e.Id));
         Assert.Equal([reply.Request], Pending(journal));
