@@ -4,6 +4,23 @@ namespace AgentBridge.Quality.Tests;
 
 public sealed class ProductShardWorkflowTests
 {
+    [Fact]
+    public void Both_shard_callers_use_native_execution_with_the_same_inputs_and_propagate_failure()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
+        var steps = (YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["product"]["steps"];
+        foreach (var name in new[] { "dotnet test, with coverage and per-test times", "Windows product tests retry only failed cases once" })
+        {
+            var step = Assert.Single(steps.Children.Cast<YamlMappingNode>(), s => s.Children.TryGetValue("name", out var n) && n.ToString() == name);
+            var command = step["run"].ToString().Replace("\r\n", "\n", StringComparison.Ordinal);
+            Assert.Contains("agent-bridge-quality.dll product-test-shards --target \"$env:DOTNET_TARGET\" --shard \"$env:PRODUCT_SHARD\" --of 4 --filter \"$env:TEST_FILTER\"", command, StringComparison.Ordinal);
+            Assert.DoesNotContain("product-test-shards.ps1", command, StringComparison.Ordinal);
+            Assert.EndsWith("exit $LASTEXITCODE\n", command, StringComparison.Ordinal);
+        }
+    }
+
     [Theory]
     [InlineData("pull_request", 4)]
     [InlineData("push", 9)]
