@@ -116,7 +116,12 @@ public sealed partial class FleetList
         // The same fence as the first read (own-account mode and account unchanged); a refusal ends the snapshot.
         try
         {
-            var next = kept!.Snapshot.CompleteRead(() => Complete(caller, Recheck(kept.Pages[index], kept.Snapshot, kept.ObservedAt)));
+            var next = kept!.Snapshot.CompleteRead(() =>
+            {
+                if (clock.GetElapsedTime(kept.Taken) >= PageLifetime)
+                { throw new InvalidOperationException("refused: fleet.list page cursor is unknown or expired; ask for the first page again"); }
+                return Complete(caller, Recheck(kept.Pages[index], kept.Snapshot, kept.ObservedAt));
+            });
             laps.Lap("complete");
             return next;
         }
