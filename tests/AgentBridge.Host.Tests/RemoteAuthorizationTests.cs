@@ -610,6 +610,62 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         }
     }
 
+    [Theory]
+    [InlineData(ApnsPushRequest.Subscribe)]
+    [InlineData(ApnsPushRequest.Unsubscribe)]
+    [InlineData(ApnsPushRequest.List)]
+    public async Task Native_requests_cannot_adopt_a_person_grant_reapproved_after_channel_authorization(string op)
+    {
+        Action? readingAccount = null;
+        store = new TrustedPeerStore(Path.Combine(fixture.Root, "native-trust"), host.Key.Public,
+            () => { readingAccount?.Invoke(); return host.Relay.AccountId; }, time);
+        store.Reset();
+        authorization.Dispose();
+        authorization = new RemoteAuthorization(true, store, time);
+        authorization.Attach(host.Hub);
+        var peer = await PeerAsync("app");
+        Pin(peer, TrustedPeerStore.Person);
+        var path = Path.Combine(fixture.Root, "native-subscriptions.json");
+        var subscriptions = PushStore.Load(path, host.Relay.AccountId);
+        await using var push = new PushNotifier(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0"), subscriptions, trust: authorization);
+        var handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0"), push: push));
+        host.Hub.Handler = handler;
+        var accepted = new TaskCompletionSource<SecureChannel>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Hub.Accepted += ch => accepted.TrySetResult(ch);
+        using var encryption = P256KeyPair.Generate();
+        var enrollment = new
+        {
+            token = "0102", target = "prod", keyId = B64Url.Encode(new byte[32]),
+            keys = new { p256dh = B64Url.Encode(encryption.Public), auth = B64Url.Encode(new byte[16]) },
+        };
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        var admitted = await accepted.Task.WaitAsync(Patience);
+        Result(await channel.RequestAsync(ApnsPushRequest.Subscribe, enrollment, Patience));
+        var replacement = Assert.Single(subscriptions.AllApns);
+        var checks = 0;
+        readingAccount = () =>
+        {
+            // First validate the cached channel lease; reapprove at the notifier's next trust lookup.
+            if (++checks != 2) { return; }
+            readingAccount = null;
+            store.Revoke(peer.Key.Public);
+            Pin(peer, TrustedPeerStore.Person);
+            replacement = replacement with { Token = "aabb", Grant = store.Find(peer.Key.Public, host.Relay.AccountId) };
+            subscriptions.PutApns(replacement);
+        };
+        object data = op == ApnsPushRequest.Subscribe ? enrollment
+            : op == ApnsPushRequest.Unsubscribe ? new { target = "prod" } : new { };
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => handler(admitted, op, JsonSerializer.SerializeToElement(data)));
+
+        Assert.Equal(2, checks);
+        Assert.Contains("person grant changed", error.Message);
+        Assert.Equal(replacement, Assert.Single(subscriptions.AllApns));
+        Assert.Equal(replacement, Assert.Single(PushStore.Load(path, host.Relay.AccountId).AllApns));
+        var current = await peer.Hub.OpenAsync(host.Id, Patience);
+        Result(await current.RequestAsync(op, data, Patience));
+    }
+
     [Fact]
     public async Task Push_registration_binds_the_authenticated_channel_key_not_subscription_or_request_keys()
     {

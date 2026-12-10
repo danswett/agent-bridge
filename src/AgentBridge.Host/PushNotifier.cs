@@ -491,10 +491,11 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // an app on this machine needs no Web Push to hear from its own host.
     public Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data) =>
         Task.FromResult(!op.StartsWith("push.", StringComparison.Ordinal) ? null
-            : channel is SecureChannel secure ? Handle(PushPeer.Of(secure), op, data)
+            : channel is SecureChannel secure ? Handle(PushPeer.Of(secure), op, data,
+                op is ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List ? secure : null)
             : throw new InvalidOperationException("notifications are for devices that reach this host through the relay"));
 
-    internal object? Handle(PushPeer peer, string op, JsonElement data)
+    internal object? Handle(PushPeer peer, string op, JsonElement data, SecureChannel? channel = null)
     {
         if (op is not (Ops.PushSubscribe or Ops.PushUnsubscribe or Ops.PushList
             or ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List)) { return null; }
@@ -507,7 +508,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             throw new InvalidOperationException("notifications are only for devices of this host's own account");
         }
-        var grant = trust?.Enabled == true ? trust.Lease(peer.PublicKey, peer.AccountId) : null;
+        var grant = trust?.Enabled == true
+            ? channel is null ? trust.Lease(peer.PublicKey, peer.AccountId) : trust.ChannelLease(channel)
+            : null;
         if (trust?.Enabled == true && (grant?.Role != TrustedPeerStore.Person
             || peer.PublicKey is null || Wire.DeviceId(peer.PublicKey) != peer.Device))
         {

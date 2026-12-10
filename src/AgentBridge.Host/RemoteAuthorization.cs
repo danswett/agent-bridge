@@ -61,6 +61,10 @@ public sealed class RemoteAuthorization : IDisposable
     public TrustedPeerLease? Lease(byte[]? key, string? account) =>
         key is null ? null : Store.Find(key, account);
 
+    // Dispatched work must retain its channel's authorization, never adopt a reapproved pin.
+    internal TrustedPeerLease? ChannelLease(SecureChannel channel) =>
+        leases.TryGetValue(channel, out var lease) ? lease : null;
+
     public bool Allows(SecureChannel channel)
     {
         if (!Enabled) { return true; }
