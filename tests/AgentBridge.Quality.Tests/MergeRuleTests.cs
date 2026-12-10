@@ -2686,22 +2686,27 @@ public partial class MergeRuleTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task A_sweep_drains_its_other_readers_when_an_assessment_or_the_writer_throws(bool writerThrows, bool drainThrows)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task A_sweep_drains_its_other_readers_when_an_assessment_or_the_writer_throws(bool writerThrows, bool drainThrows, bool outputThrows)
     {
         var a = GraphQLPullRequest(Head, number: 42);
         var b = GraphQLPullRequest(Older, number: 7);
         using var blocked = new ManualResetEventSlim(false);
         using var release = new ManualResetEventSlim(false);
         using var throwing = new ManualResetEventSlim(false);
+        var originalFailure = new NotSupportedException("unexpected failure");
         void Fail()
         {
             Assert.True(blocked.Wait(TimeSpan.FromSeconds(20)));
             throwing.Set();
-            throw new NotSupportedException("unexpected failure");
+            throw originalFailure;
         }
         var github = new FakeGitHub(a, listed: [a, b], byNumber: new Dictionary<int, string> { [42] = a, [7] = b },
             beforeRest: path =>
@@ -2716,7 +2721,7 @@ public partial class MergeRuleTests
             },
             onPost: sha => { if (writerThrows && sha == Older) Fail(); });
         var config = WriteConfig();
-        var shown = new StringWriter();
+        var shown = new CleanupWriter(outputThrows);
         var run = Task.Run(() => MergeRuleCommand.Run(["--all", "--config", config, "--post"], shown, github, OnMain));
         try
         {
@@ -2725,14 +2730,69 @@ public partial class MergeRuleTests
             Assert.Same(stillBlocked, await Task.WhenAny(run, stillBlocked));
             release.Set();
             var error = await Assert.ThrowsAsync<NotSupportedException>(async () => { await run.WaitAsync(TimeSpan.FromSeconds(20)); });
-            Assert.Equal("unexpected failure", error.Message);
-            if (drainThrows) Assert.Contains("reader failed while draining", shown.ToString(), StringComparison.Ordinal);
+            Assert.Same(originalFailure, error);
+            if (outputThrows)
+            {
+                Assert.Contains(error.Data.Values.Cast<object>(), value => value is IOException { Message: "diagnostic output failed" });
+                if (drainThrows)
+                    Assert.Contains(error.Data.Values.Cast<object>(), value => value is AggregateException aggregate
+                        && aggregate.InnerExceptions.Any(inner => inner.Message == "reader failed while draining"));
+            }
+            else
+            {
+                Assert.DoesNotContain("unexpected failure", shown.ToString(), StringComparison.Ordinal);
+                Assert.Equal(drainThrows ? 1 : 0, shown.ToString().Split("reader failed while draining", StringSplitOptions.None).Length - 1);
+            }
         }
         finally
         {
             release.Set();
             await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(20)));
             File.Delete(config);
+        }
+    }
+
+    [Fact]
+    public void A_diagnostic_output_failure_still_fails_an_otherwise_successful_sweep()
+    {
+        var config = WriteConfig();
+        try
+        {
+            var error = Assert.Throws<IOException>(() => MergeRuleCommand.Run(["--all", "--config", config],
+                new CleanupWriter(true), new FakeGitHub(GraphQLPullRequest(Head)), OnMain));
+            Assert.Equal("diagnostic output failed", error.Message);
+        }
+        finally { File.Delete(config); }
+    }
+
+    [Fact]
+    public void An_unexpected_diagnostic_output_failure_is_retained_without_replacing_the_reader_failure()
+    {
+        var originalFailure = new NotSupportedException("reader failed");
+        var outputFailure = new FormatException("unexpected diagnostic failure");
+        var github = new FakeGitHub(GraphQLPullRequest(Head), beforeRest: path =>
+        {
+            if (path.EndsWith(Head, StringComparison.Ordinal)) throw originalFailure;
+        });
+        var config = WriteConfig();
+        try
+        {
+            var error = Assert.Throws<NotSupportedException>(() => MergeRuleCommand.Run(["--all", "--config", config],
+                new CleanupWriter(true, outputFailure), github, OnMain));
+            Assert.Same(originalFailure, error);
+            Assert.Contains(error.Data.Values.Cast<object>(), value => ReferenceEquals(value, outputFailure));
+        }
+        finally { File.Delete(config); }
+    }
+
+    sealed class CleanupWriter(bool fail, Exception? failure = null) : StringWriter
+    {
+        public override void WriteLine(string? value)
+        {
+            if (fail && (value?.StartsWith("Read failures while draining", StringComparison.Ordinal) == true
+                || value?.StartsWith("GitHub API calls:", StringComparison.Ordinal) == true))
+                throw failure ?? new IOException("diagnostic output failed");
+            base.WriteLine(value);
         }
     }
 
