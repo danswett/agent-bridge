@@ -16,6 +16,17 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 6425, head: 1dd5cc32c006d97bd29b70cea514fcacd123012f, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (grantless native fleet launch), exact head only, void on growth" }
+    - { pr: 6612, head: 604e30463065f4a339ffff1ac7bfbc02eca0425b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1100 WHOLE (typed pre-key recovery consolidation), exact head only, void on growth" }
+    - { pr: 6461, head: e9097f628ef86dda8f82a83e7979c3a6c45e606b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1113 WHOLE (bound and recover transaction scratch), exact head only, void on growth" }
+    - { pr: 6611, head: a54c6cabb701695376901c8284db9e2903a4ae72, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE (updates interruption vs owner cancel), exact head only, void on growth" }
+    - { pr: 6606, head: 47e6cce58e5a9e8c169cbcb63cfa11e569f2ae0d, reason: "Owner 06:5x PT Dec 10 size ceiling <=690 WHOLE (concurrent fleet end operations), exact head only, void on growth" }
+    - { pr: 6426, head: b079e1b58305b6ad5654de4b627c02c64b5bec52, reason: "Owner 06:5x PT Dec 10 size ceiling <=527 WHOLE (inbox readers durable ingest log), exact head only, void on growth" }
+    - { pr: 6190, head: fce994b7f638230a906a262d1ae2b9f7c4c06342, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (agent sender marks for busy prompts), exact head only, void on growth" }
+    - { pr: 6616, head: bc59426fc03889dbb2234f152414e6aafdd4c94d, reason: "Owner S45 Dec 9 size exception <=620 WHOLE (ENG427 R2), 620 WHOLE, exact head only, void on growth" }
+    - { pr: 6644, head: c6230d7df4cca0d954d8aa6327ab93baf2a0ac35, reason: 'Owner S45 Dec 9 size exception <=560 WHOLE (P0 beta MCP wiring #5880), 527 WHOLE, exact head only, void on growth' }
+    - { pr: 6461, head: f5a47e4d77312e18319c98a74921c735cc133aa3, reason: 'Owner S44 Dec 9 test-guard ceiling 1120 WHOLE (ENG397), 1113 WHOLE, exact head only, void on growth' }
+    - { pr: 6389, head: 4fa849eeba6c0a77b915a3a0cc803abdf79398bb, reason: "Owner Dec 9 12:36 PT size exception <=500 WHOLE (494), exact head only, void on growth" }
     - { pr: 6458, head: ded3815f6aee77f3a0403fd0a0e40b7e06d59d34, reason: "Owner S45 Dec 9 size exception <=500 WHOLE (496 WHOLE), exact head only, void on growth" }
     - { pr: 6607, head: 8171b2f358b1b1d30ea9f618010efc8ecad9a5a3, reason: 'Owner S44 14:3x PT Dec 9 fix-round ceiling 800 WHOLE (ENG405), 794 WHOLE, exact head only, void on growth' }
     - { pr: 5309, head: a1a6d621e34795b40bc3c0c3e1479961a496face, reason: 'Chief S34 01:40 PT Dec 5 head-specific size exception, up to 713 WHOLE, exact head only, void on growth' }

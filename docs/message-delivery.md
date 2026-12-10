@@ -177,10 +177,17 @@ this is not completion of those requirements or permission to enable a flag.
 renamed, flushed DPAPI CurrentUser blob per UUID in the private `delivery-queue`
 directory, binding body, authenticated sender/account and exact target process.
 The metadata journal can authenticate a recovered body only for an unambiguous
-never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops and
-any historical handoff cannot become new submissions. Production opens it only with
+never-handed-off enqueue/demotion, including a keys-marked handoff whose missing
+`typed` marker proves no key went (below). Changed bodies/targets, proven drops and
+any other historical handoff cannot become new submissions. Production opens it only with
 enabled lane delivery. Payload flush precedes enqueue-journal flush and the `queued`
 answer; recovery rechecks current authority and resumes journal FIFO, not file order.
+Authenticated `delivered` terminals collect typed bodies; queries/retries retain their outcome.
+Startup collects proven-delivered blobs, keeping pending, mailbox-owned and uncertain bodies.
+Unresolved raw records (even priority quarantine, overwrite or terminal suppression) hold unmatched
+blobs. Missing historical bodies can hold orphan GC indefinitely, not direct delivered cleanup.
+Delete failures are logged and retained; orphan deletes retry only at restart, so readmission
+cannot lose a new queued body.
 Unknown evidence holds; positive account/incarnation revocation drops through the journal.
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
@@ -196,9 +203,17 @@ The burst budget is 16 KiB UTF-8 including framing and maximum sequence-stamp sp
 an existing oversized single head still goes alone. This is not an admission cap:
 the remainder stays queued for subsequent safe points. Each member retains its
 original sender, UUID, body, timestamp and sequence, all final authority fences must
-pass, and every handoff reservation flushes before any batch keys go. A partial
-reservation failure types nothing; reserved UUIDs stay conservatively unconfirmed
-and never replay, while never-reserved items remain recoverable.
+pass. Before any batch key, reservations flush as `keys-marked` (#6414), then `KeysGoing`
+durably writes each `typed` marker. Marker failure latches uncertainty and stops all keys.
+Replay returns only uninterrupted marked reservations/demotions with rising sequences;
+every chain MAC must verify before Unconfirmed clears. UUID, original FIFO/enqueue time
+survive; sequences stay spent. Possible-send history disqualifies its UUID regardless of order.
+Domain-separated `ReplayHmac` independently authenticates new handoff/typed/unconfirmed metadata.
+Legacy markers reconcile with retained bodies before marked recovery; unmatched identities
+(including changed UUID/session) hold all marked candidates Unconfirmed, possibly indefinitely
+when legacy bodies are missing. Every dispatcher calls `KeysGoing` before its first key.
+Partial reservation failures type nothing; histories with durable Unconfirmed never replay,
+while never-reserved items remain recoverable.
 One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor
@@ -388,7 +403,15 @@ outbox. No relay, grant, pin or policy gate is added.
 
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 
-`Control/TurnControl` cancels the turn the sender saw, or sends a next turn only while the session is idle; it never types Escape or Ctrl+C and adds no vendor hooks. Every control names a fence (runtime epoch, turn id, owner revision) checked against `TurnLedger` after the claim, right before the call. `ControlJournal` keeps one write-through file per control id, publishes it with a no-replace write-through rename on Windows and a hard link on Unix (both fail atomically if the id exists; outcomes then replace it) and flushes its folder and its links (fsync of every ancestor to the root on Unix; `FlushFileBuffers` back to the nearest existing ancestor on Windows, where NTFS logs metadata in order), failing closed if it cannot, before any effect: a claim never overwrites, so one caller in any process owns an id. A replay returns the stored outcome; an unreadable or outcome-less record replays `Uncertain` and is never issued again; the same id with a different request is `IdentityConflict`. A runtime that compares the fence at the effect (`ExactFence`) reports `Cancelled`, `AlreadyCompleted`, `Stale` or `Started`. None does today: Copilot `session.abort`, Claude `interrupt()` and Codex `turn/interrupt` (check and abort not atomic) or `turn/start` (starts or steers). So results are best effort, verified from runtime events: `CancelledUnfenced` or `StartedUnfenced` only for exactly the expected turn, else a labelled `PossiblyAffectedSuccessor` or `SteeredSuccessor`, never a silent hit. A wrapper mutex is not a fence.
+`Control/TurnControl` cancels the turn the sender saw, or sends a next turn only while the session is idle; it never types Escape or Ctrl+C and adds no vendor hooks. Every control names a fence (runtime epoch, turn id, owner revision) checked against `TurnLedger` after the claim, right before the call. `ControlJournal` keeps one write-through file per control id, publishes it with a no-replace write-through rename on Windows and a hard link on Unix (both fail atomically if the id exists; outcomes then replace it) and flushes its folder and its links (fsync of every ancestor to the root on Unix; `FlushFileBuffers` back to the nearest existing ancestor on Windows, where NTFS logs metadata in order), failing closed if it cannot, before any effect: a claim never overwrites, so one caller in any process owns an id. A replay returns the stored outcome; an unreadable or outcome-less record replays `Uncertain` and is never issued again; the same id with a different request is `IdentityConflict`.
+
+Strict cancel and queue-only intake require a runtime that compares the fence at the effect, for both compare-and-cancel and atomic start-if-idle. `ExactFenceSupported` advertises that guarantee. None does today: Copilot `session.abort`, Claude `interrupt()` and Codex `turn/interrupt` (check and abort not atomic) or `turn/start` (starts or steers). A valid request on an unfenceable runtime therefore records `Unsupported` with `ExactFence=false` without calling it; an already-completed or stale request still reports that state. Its correlated result replays after restart, even if the runtime later gains support. Previously recorded best-effort outcomes remain readable, but new requests never fall back to an unfenced interrupt or start-or-steer. A wrapper mutex or another idle check is not a fence. Provider adapters and live wiring remain deferred.
+
+An outcome is acknowledged as settled only after the journal saves it. If that
+write fails, the caller receives `Uncertain`, retaining any observed effect's
+scope, affected turn and remaining work. The claimed id still prevents a second
+effect. A replay without an outcome remains `Uncertain`; if publication succeeded
+before its durability flush failed, a later read may recover that recorded result.
 ## Owner decisions cited
 [Owner decisions](https://github.com/danswett/slipgates-fleet/blob/main/docs/owner-decisions.md#nov-19), Nov 19, 2026 PT:
 - **12:10:** "It should use GUIDs not names to message. Friendly name should be display only."
@@ -563,6 +586,9 @@ pump exception) stops the whole pump. A second pump on one ISessionSource throws
 While stopped, the host publishes `laneDelivery` health and `fleet list --json` shows the machine attention
 `lane delivery stopped: <journal|worker|pump-exception> since <t>` (a failed journal write that throws is `journal`);
 receipts from that host carry the same `attention`. It clears when delivery resumes ([roster.md](protocol/roster.md#session-registry-each-machines-sessions)).
+A queued item's acknowledgement says `accepted; typing at next safe point`; past 30 s a same-ID reoffer's also names the lane's
+deferral and since when, with `lane-stopped` outranking `busy`, `composerNotEmpty`, `screenUnreadable`
+and `lane-parked`, including a parked doorbell ahead of it (audit item 6, [agent-lite.md](protocol/agent-lite.md)).
 Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
 pending items. Their authenticated status and same-UUID sender result retain the cause;
 no pending items means no retry timer. Known deferral diagnostics name `noBinding`,
@@ -767,7 +793,8 @@ Authenticated terminal outcomes keep their existing idempotent first-outcome beh
    never retries; words left after a refused ctrl+q get ctrl+q once idle, never Enter, q1 stays first.
 5. **Fault injection.** A `handoff` record (session, lane, seq, id, at) is flushed before the first key. On
    start, replay classifies before it queues: an item with a `handoff` is `delivered` on a verified
-   transcript sighting, else `unconfirmed` with no keys. Only accepted, recoverable items proven never handed
+   transcript sighting, else `unconfirmed` with no keys, except that a lane `keys-marked` handoff with no
+   later record returns to pending (#6414, above). Only accepted, recoverable items proven never handed
    off re-enter the queue, by id; never-handed-off `pending` ones drop (`dropped: restart`, rule 3); a re-offer never turns uncertainty into a new handoff. `seq` resumes above the highest reserved. Tests: kill
    before the record, between record and keys, and after the first key before `typed` (absent or delayed
    transcript: `unconfirmed`, no second keys); store outage holds. CLI busy: stays queued. Key not accepted:

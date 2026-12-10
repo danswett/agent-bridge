@@ -238,30 +238,41 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.False(gate.Proven(new(S, 43, Started.AddMinutes(1).UtcTicks)));
     }
 
-    sealed class Typed : ISessionReplier { public readonly List<string> Sent = []; public bool Available => true;
-        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null) { Sent.Add(request.Id); throw new InvalidOperationException("typed"); } }
+    sealed class Typed : ISessionReplier { public readonly List<string> Sent = []; public bool Available => true; public bool Complete;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
+        {
+            Sent.Add(request.Id);
+            if (!Complete) { throw new InvalidOperationException("typed"); }
+            if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
+            _ = request.HandoffText!();
+            request.KeysGoing?.Invoke();
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        } }
 
     readonly Typed typed = new(); string mode = MessageDeliverySettings.All;
     int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
+    bool fleet; Func<string, bool>? fleetProof; (bool? Idle, bool? Empty) laneBox = (true, true); InboxReaderAdverts adverts = null!;
+        Action<string>? onLog; void Log(string line) { logs.Add(line); onLog?.Invoke(line); }
 
-    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default")
+    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false)
     {
         var profileFolder = Path.Combine(root, profile);
-        gate = new DeliveryGate(time); var adverts = new InboxReaderAdverts(source);
+        gate = new DeliveryGate(time); adverts = new InboxReaderAdverts(source);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
-            new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), profileFolder, _ => { }, time,
-            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
-                (_, _, _) => true, () => readOnly ? "read-only" : null) };
+            new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,
+            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
+                (_, _, _) => true, () => readOnly ? "read-only" : null, id => fleetProof?.Invoke(id) ?? fleet) };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); if (reader) { adverts.Read(First); }
-        return (lane, new DeliveryDispatchPump(lane, source, _ => { }));
+        return (lane, new DeliveryDispatchPump(lane, source, logs.Add, startHeld: held));
     }
 
-    async Task Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null)
+    async Task<Guid> Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null)
     {
         var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
         var item = new DeliveryQueueItem(request, S, S, sender, words, "account", process ?? source.Process!, time.GetUtcNow());
         Assert.Equal(DeliveryOfferState.Queued, lane.Offer(request, S, sender, words, () => true, durable: item).State); await pump.WhenIdleAsync();
+        return request;
     }
 
     [Fact]
@@ -374,12 +385,18 @@ public sealed partial class MailboxActivationTests : IDisposable
     }
 
     // #6191: a journaled pending ring keeps typing fenced though the mailbox that would settle it did not open.
+    // Audit item 6: that fence stops dispatch before any readiness verdict, so overdue status must name the ring from its record time.
     [Fact]
     public async Task A_pending_ring_fences_typed_delivery_when_the_mailbox_does_not_open()
     {
         if (!OperatingSystem.IsWindows()) { return; } var (lane, pump) = Open(reader: true, mailbox: false); using var owned = lane; await using var pumping = pump;
-        journal!.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow()));
-        await Send(lane, pump, "private words"); Assert.Empty(typed.Sent);
+        var rang = time.GetUtcNow();
+        journal!.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, rang));
+        var request = await Send(lane, pump, "private words"); Assert.Empty(typed.Sent);
+        time.Advance(TimeSpan.FromSeconds(31));
+        var status = lane.Status(request, S, new("peer"))!;
+        Assert.Equal((DeliveryOfferState.Queued, true, new DeliveryDeferral("lane-parked", rang)), (status.State, status.Overdue, status.Deferral));
+        Assert.Equal(rang, lane.ReadDeferral(S)!.Since);
     }
 
     // #6191: a failed inbox commit or sweep append latches the host's delivery gate before it returns.
