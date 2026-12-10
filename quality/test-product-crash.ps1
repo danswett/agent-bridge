@@ -5,7 +5,7 @@ $workflow = Get-Content -Raw (Join-Path $root '.github' 'workflows' 'ci.yml')
 function Require([bool]$ok, [string]$message) { if (-not $ok) { throw $message } }
 $worker = Get-Content -Raw (Join-Path $PSScriptRoot 'product-test-shards.ps1')
 $step = [regex]::Match($worker, '(?m)^\s*(\$command = dotnet \$QualityDll dotnet-test-command .+)$')
-Require ($step.Success -and $workflow.Contains('./quality/product-test-shards.ps1 -Target')) 'The workflow must use the product shard executor.'
+Require ($step.Success -and $workflow.Contains('agent-bridge-quality.dll product-test-shards --target')) 'The workflow must use the native product shard executor.'
 $QualityDll = Join-Path $root 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
 $target = $env:DOTNET_TARGET
 $filter = $env:TEST_FILTER
