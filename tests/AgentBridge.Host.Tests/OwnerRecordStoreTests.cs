@@ -77,21 +77,25 @@ public sealed class OwnerRecordStoreTests : IDisposable
     }
 
     [Theory]
-    [InlineData("phone", "owner record could not be cleared")]
-    [InlineData("agent:fedcba9876543210fedcba9876543210/next", "owner record could not be saved")]
-    public void A_failed_resume_never_inherits_a_previous_runs_owner_even_after_reopening(string principal, string error)
+    [InlineData("phone", "owner record could not be cleared", true)]
+    [InlineData("phone", "owner record could not be cleared", false)]
+    [InlineData("agent:fedcba9876543210fedcba9876543210/next", "owner record could not be saved", true)]
+    [InlineData("agent:fedcba9876543210fedcba9876543210/next", "owner record could not be saved", false)]
+    public void A_failed_resume_never_inherits_a_previous_runs_owner_even_after_reopening(string principal, string error, bool lockExistingFile)
     {
         var store = Open();
         store.Record(Session, Agent, T, Guid.NewGuid());
         store.Ended(Session, T, T.AddHours(1));
         var previous = Assert.IsType<OwnerRecord>(store.Read(Session, T));
         var directory = Path.Combine(root, "owner-records");
+        var path = Assert.Single(Directory.GetFiles(directory));
         var preserved = Path.Combine(root, "preserved");
-        using (var blocked = OperatingSystem.IsWindows()
-            ? File.Open(Assert.Single(Directory.GetFiles(directory)), FileMode.Open, FileAccess.Read, FileShare.Read)
+        using (var blocked = OperatingSystem.IsWindows() && lockExistingFile
+            ? File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)
             : null)
         {
-            if (blocked is null) { Directory.Move(directory, preserved); File.WriteAllText(directory, "temporary storage failure"); }
+            // A file in the parent path makes File.Delete treat the record as already absent.
+            if (blocked is null) { File.Move(path, preserved); Directory.CreateDirectory(path); }
             try
             {
                 store.Record(Session, principal, T.AddHours(2));
@@ -100,7 +104,7 @@ public sealed class OwnerRecordStoreTests : IDisposable
                 Assert.Null(Open().Read(Session, T.AddHours(2)));
                 Assert.Contains(error, logs);
             }
-            finally { if (blocked is null) { File.Delete(directory); Directory.Move(preserved, directory); } }
+            finally { if (blocked is null) { Directory.Delete(path); File.Move(preserved, path); } }
         }
 
         Assert.Equal(previous, Open().Read(Session, T));
