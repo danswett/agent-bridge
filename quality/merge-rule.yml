@@ -17,6 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 6703, head: c47cc360d714af05f5f18301a3f1cd6975314de9, reason: "Owner 08:3x PT Dec 10 size ceiling <=1500 WHOLE (single consolidated ci.yml PR), 1170 WHOLE, exact head only, void on growth" }
     - { pr: 6425, head: 4cf9435fdc162a84f56fe66122bbdf7dcd6cd0e4, reason: "Owner 07:3x PT Dec 10 size ceiling <=700 WHOLE (grantless native fleet launch, beta P0), 662 WHOLE, exact head only, void on growth" }
     - { pr: 6611, head: f81bbf6a7be77bb8e251091249734171bcbfdb2e, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE (updates interruption vs owner cancel), 650 WHOLE, exact head only, void on growth" }
     - { pr: 6458, head: 464ced156e87e6234d53d919e19565934b7deacb, reason: "Owner S45 Dec 9 size exception <=500 WHOLE re-pointed (setup registers MCP, beta P0 #5880), 498 WHOLE, exact head only, void on growth" }

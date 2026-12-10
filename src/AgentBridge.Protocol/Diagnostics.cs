@@ -87,10 +87,13 @@ public enum DiagnosticsCheck { Unknown, Missing, NeedsAction, Working, Blocked, 
 [UnknownAs(Other)]
 public enum DiagnosticsAgentId { Other, Copilot, Claude, Codex }
 
+[UnknownAs(Unknown)]
+public enum DiagnosticsPathState { Unknown, Clear, Overflow, Unavailable }
+
 // A field whose parameter has no default is written even when it is null, though ProtocolJson
 // leaves nulls out: a client reads a snapshot strictly, every such field required.
 public sealed record DiagnosticsHost([property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Version, bool Dev, DateTimeOffset StartedAt, long UptimeSeconds,
-    DiagnosticsMissing? VersionMissing = null);
+    DiagnosticsMissing? VersionMissing = null, DiagnosticsPathState? PathState = null);
 
 // The last restart is this process's start. Cause is why, when the host that left recorded it (a host.restart that says a person asked, asked from a
 // person's device, or by the departure watchdog); otherwise it is null with CauseMissing notRecorded (an update, a crash, a reboot or a stop by hand leave no record, #1964).

@@ -133,6 +133,10 @@ cutover also [4952][i4952]. Reuse the existing self-registering
 [Quality commands][quality-tool], including `nuget-mirror-config`, `plan`,
 `post-receipt`, `red-minutes`, `rerun-known-flakes`, `revert-culprit`,
 `merge-rule-backstop` and `pages-gate`.
+The `merge-rule.yml` cron backstop builds main's Quality tool before exposing its
+read-only token to `merge-rule-backstop`. It logs warnings and exports only the
+`proceed=true/false` verdict. The legacy backstop scripts remain as offline parity
+fixtures; this cutover does not remove them.
 Pure evaluators are not whole gather/publish/execute parity.
 The two `ci.yml` mirror callers use the dependency-free Quality bootstrap,
 which compiles the same `NugetMirrorConfigCommand` source as Quality. It can
