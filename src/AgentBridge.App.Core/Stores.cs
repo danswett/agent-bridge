@@ -132,6 +132,8 @@ public sealed class FoldStore
 [UnknownAs(RestartToUpdate)]
 public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
+public sealed record UpdateDeliveryRetry(string Release, string Source, int Attempts, DateTimeOffset RetryAt);
+
 // The app's own preferences, beside the host's data: what the app shows and does, never what
 // the host may do (that is the host's config.json, changed through host.settings).
 public sealed record AppPreferences
@@ -181,6 +183,8 @@ public sealed record AppPreferences
     public DateTimeOffset? UpdateRetryAt { get; init; }
     // The release those failures were of: a different release pending is not held by them.
     public string? UpdateFailedRelease { get; init; }
+    // Delivery-busy is a safe deferral, not an install failure or permission to resume an old press.
+    public UpdateDeliveryRetry? UpdateDeliveryRetry { get; init; }
     public UpdateResult? LastUpdate { get; init; }
     // The last observed return on the recorded target, kept independently of later press results.
     public UpdateBack? UpdateReturned { get; init; }

@@ -439,7 +439,9 @@ public sealed class AutoUpdater
         var now = time.GetUtcNow();
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // the backstop's time while every look waited on the probe.
-        return StatusRetryWaiting ?? Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
+        return StatusRetryWaiting ?? Skipping(now) ?? NeedsYou(now) ?? lastWhyNot
+            ?? (Pending is { } to && DeliveryRetryAt(to, updater.Source, now) is { } retry ? $"{DeliveryHold}; retrying at {retry.ToLocalTime():t}" : null)
+            ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
     // The update line while the backstop skips for a question waiting: Creative's words on #719
@@ -717,6 +719,7 @@ public sealed class AutoUpdater
     string? GoAhead(bool asked, DateTimeOffset now)
     {
         if (Pending is null) { return null; }
+        if (DeliveryRetryAt(Pending, updater.Source, now) is not null) { return null; }
         // An Update now goes at once, skipping IdleFor and the backstop: the person confirmed what
         // it goes over, and the host compares that with what is busy when it acts. Sent back to
         // wait by the host, it goes at the next quiet moment: no turn running and no question
@@ -740,6 +743,19 @@ public sealed class AutoUpdater
     }
 
     bool InstallFailedLately(DateTimeOffset now) => FailedRetryAt(now) is not null;
+
+    DateTimeOffset? DeliveryRetryAt(string release, string source, DateTimeOffset now)
+    {
+        var retry = prefs().UpdateDeliveryRetry;
+        if (retry is null || retry.Release != release || retry.Source != source) { return null; }
+        // A backwards clock change must not postpone this retry forever.
+        if (retry.RetryAt > now.AddMinutes(5))
+        {
+            retry = retry with { RetryAt = now.AddMinutes(5) };
+            save(prefs() with { UpdateDeliveryRetry = retry });
+        }
+        return retry.RetryAt > now ? retry.RetryAt : null;
+    }
 
     // Bad-release protection here is stale or unreadable (#3307); unknown (null) holds nothing.
     bool PolicyUnchecked => updater.HaltPolicy is { Fresh: false };
@@ -1590,7 +1606,17 @@ public sealed class AutoUpdater
             // Settings may have checked, or changed the feed, meanwhile: still the very release
             // read above, or nothing is stopped.
             if (Stale() || Pending != to) { return Again(to); }
-            return await InstallAsync("the person chose Restart to update", confirm: confirm);
+            var consent = new LocalInstall(to, updater.Source);
+            while (true)
+            {
+                var result = await InstallAsync("the person chose Restart to update", confirm: confirm, consent: consent);
+                if (result != DeliveryHold) { return result; }
+                var now = time.GetUtcNow();
+                if (DeliveryRetryAt(to, consent.Source, now) is { } retryAt)
+                {
+                    await Task.Delay(retryAt - now, time);
+                }
+            }
         }
         finally
         {
@@ -1728,6 +1754,13 @@ public sealed class AutoUpdater
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
 
+    sealed class LocalInstall(string release, string source)
+    {
+        public string Release { get; } = release;
+        public string Source { get; } = source;
+        public bool Accepted { get; set; }
+    }
+
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
     {
         var fileBudget = new InstallationFiles.Budget(time);
@@ -1751,21 +1784,22 @@ public sealed class AutoUpdater
     // not, still on this version with the host back. answers: the press this install answers, as
     // the tick decided it, and whether the host departed for it (an Update now), which it then
     // answers whatever press has come since; else the one being carried out now.
-    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null)
+    async Task<string?> InstallAsync(string because, (string? Request, bool Departed)? answers = null, Func<string, Task<bool>>? confirm = null, InstallationFiles.Budget? fileBudget = null, Action? beforeHandoff = null, LocalInstall? consent = null)
     {
-        var to = Pending!;
-        var source = updater.Source;
+        var to = consent?.Release ?? Pending!;
+        var source = consent?.Source ?? updater.Source;
         var request = answers is { } pinned ? pinned.Request : Asked(UpdateAskKind.Install);
         var departed = answers is { Departed: true } ? request : null;
         var local = answers is null;
         var asked = !local && request is not null;
-        var accepted = false;
+        var accepted = consent?.Accepted == true;
         bool open;
         try { open = WindowOpen(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { open = false; }
         // The host comes back from a failed install, or from the app quitting mid-way (HostManager).
         try
         {
+            if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException("while waiting for delivery"); }
             if (departed is null)
             {
                 fileBudget ??= await WaitForFilesAsync();
@@ -1774,11 +1808,12 @@ public sealed class AutoUpdater
                 lastProbe = null;
                 var vetted = await VetAsync(asked, local);
                 if (vetted.Why is { } why) { throw new InstallRefusedException(why, vetted.Code); }
-                if (local && WaitingOnYou is { } warning)
+                if (local && !accepted && WaitingOnYou is { } warning)
                 {
                     if (confirm is null) { return warning; }
                     if (!await confirm(warning)) { return NotNow; }
                     accepted = true;
+                    if (consent is not null) { consent.Accepted = true; }
                     vetted = await VetAsync(local: true);
                     if (vetted.Why is { } since) { throw new InstallRefusedException(since, vetted.Code); }
                 }
@@ -1809,6 +1844,7 @@ public sealed class AutoUpdater
                 if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(); }
                 // A successful real handoff ends this process, without the tick's finally.
                 beforeHandoff?.Invoke();
+                save(prefs() with { UpdateDeliveryRetry = null });
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
             return null;
@@ -1855,10 +1891,18 @@ public sealed class AutoUpdater
         }
         // #6493: the host would not stop while a delivery or typing outlasted its fence, and is still
         // running. Nothing failed and nothing typing is cut: an install going ahead by itself keeps
-        // its press, starts no backoff and goes at a later tick, so no device has to press again.
-        catch (HostRefusedException e) when (!local && departed is null && e.Message == HostStopRequest.DeliveryBusy)
+        // its press. Back off 1/2/4/5 minutes without recording a failed update. A local install
+        // keeps its package and consent while waiting; an already departed Update now cannot retry.
+        catch (HostRefusedException e) when (departed is null && e.Message == HostStopRequest.DeliveryBusy)
         {
-            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            var p = prefs();
+            var previous = p.UpdateDeliveryRetry;
+            var attempts = previous?.Release == to && previous.Source == source ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
+            save(p with
+            {
+                UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false,
+                UpdateDeliveryRetry = new(to, source, attempts, time.GetUtcNow().AddMinutes(Math.Min(1 << (attempts - 1), 5))),
+            });
             installing = false;
             lastProbe = DeliveryHold;
             if (deliveryHoldLoggedFor != to)
@@ -1866,7 +1910,7 @@ public sealed class AutoUpdater
                 log($"auto-update: waiting to install {to}: {DeliveryHold}");
                 deliveryHoldLoggedFor = to;
             }
-            HoldOver(); Changed(); return NotNow;
+            HoldOver(); Changed(); return local ? DeliveryHold : NotNow;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
