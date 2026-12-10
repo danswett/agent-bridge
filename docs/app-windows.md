@@ -276,6 +276,13 @@ up…", "Repairing…", "Removing…") and result stay on its own row (`AgentSta
 live region named for its agent ("Copilot CLI: Setting up…") and raised again as each is drawn,
 once per status: a raise for a status the row has moved on from is skipped. A failure is in Danger. Successful changes refresh
 readiness evidence, and restart remains a separate person's action. No CLI sign-in, hook trust or workspace approval is implied.
+With messaging on, Copilot/Agency setup explicitly asks to register the packaged `slipgates`
+MCP server in the shared user-wide config, including cross-workspace read scope. Healthy
+non-migrated rows retain **Set up MCP** for explicit repair, independently of hook readiness. A prior config is backed up before changes;
+structured results show the config/backup paths and any legacy-name migration, including
+partial setup failures after registration. Turning messaging on asks for the same consent;
+turning it off removes only an owned entry. Updates refresh existing consent only.
+An older host without `host.agents.setup.mcp` is never sent an MCP opt-in.
 **Sign in / Switch account** separately confirms opening the supported CLI's own browser/
 terminal login flow. It preserves the same agent home and Claude configuration mode as
 future sessions; the refreshed child PATH also includes newly installed runtimes.
