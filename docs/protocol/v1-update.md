@@ -213,8 +213,8 @@ state. This deferral belongs only to that accepted request, not a replacement,
 and does not cover unrelated reconnects after that connection recovers.
 Nothing is stopped or installed until that connection succeeds and all normal
 checks pass again. That request is rechecked while sessions hold it, too, so
-other refusals still end the press rather than waiting for an idle gap. An Update now keeps its
-original expiry. If the app itself exits first, its next start reports the
+other refusals still end the press rather than waiting for an idle gap. An Update
+now keeps its original expiry. If the app itself exits first, its next start reports the
 interrupted press as refused, as before, rather than silently carrying out an old
 press or claiming success.
 

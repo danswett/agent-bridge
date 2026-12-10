@@ -296,7 +296,7 @@ public sealed class AutoUpdater
         host.Sessions.Synced += () => { idleSince = null; Gap(); };
         host.Changed += () =>
         {
-            lock (asks) { if (host.State == LinkState.Connected) { installTpmDeferred = null; } }
+            lock (asks) { if (host.State == LinkState.Connected) { installTpmDeferred = null; } else { DeferInstallForTpm(); } }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -1285,11 +1285,12 @@ public sealed class AutoUpdater
         throw new StatusReadDeferredException();
     }
 
-    bool DeferInstallForTpm()
+    bool DeferInstallForTpm(string? expected = null)
     {
         lock (asks)
         {
             if (installRequest is not { } request
+                || expected is not null && expected != request
                 || !(host.State == LinkState.Refused && host.StateDetail == DeviceKeyNotReadyException.StatusDetail
                     || host.State == LinkState.Connecting && installTpmDeferred == request)) { return false; }
             // Reconnect can replace the TPM refusal with Connecting before the next tick.
@@ -1328,11 +1329,17 @@ public sealed class AutoUpdater
             return (why, ManageReason.Unavailable);
         }
         HostStatus? fresh = host.Status;
+        var request = asked ? Asked(UpdateAskKind.Install) : null;
         if (host.State == LinkState.Connected)
         {
             try { fresh = await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10)); }
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
+                if (request is not null && DeferInstallForTpm(request))
+                {
+                    Refused(HostGone);
+                    throw new StatusReadDeferredException();
+                }
                 if (retry) { return StatusReadFailed(e.Message); }
                 if (!local) { return ($"the host's status could not be read: {e.Message}", ManageReason.Unavailable); }
                 log($"local update recovery: the host's status could not be refreshed: {e.Message}");
@@ -1683,6 +1690,7 @@ public sealed class AutoUpdater
         lock (asks)
         {
             if (installRequest != request || installNow != terms) { return; }
+            if (DeferInstallForTpm(request)) { Refused(HostGone); return; }
             departing = request;
         }
         UpdateDepartResult left;
