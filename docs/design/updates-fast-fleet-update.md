@@ -341,7 +341,7 @@ work not done within 15 minutes. Owner-only presses wait for the roster (#55).
 | Label | Value | Behaviour |
 |---|---|---|
 | Restart to update (default) | `RestartToUpdate` | Downloads, shows `ready`, waits for a press. |
-| Install between turns | `InstallBetweenTurns` | No running-turn wait (#6500); idle snapshots settle briefly, questions/unread sessions still hold. |
+| Install between turns | `InstallBetweenTurns` | No running-turn or pending-question wait (#6500, #6530); idle snapshots settle briefly, unread snapshots still hold. |
 | Install as soon as available | `AsSoonAsReady` (new) | Installs once `ready`, through #805's lease (waits for typing or delivery in flight, not turns). Creative's pause warning sits under it. |
 
 - The third mode departs as Update now does (`DepartAsync`) with an automatic request and a planned
