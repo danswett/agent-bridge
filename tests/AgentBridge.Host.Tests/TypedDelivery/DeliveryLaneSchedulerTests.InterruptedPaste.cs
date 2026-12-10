@@ -23,7 +23,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData("background"), InlineData("busy"), InlineData("turn"), InlineData("typed"), InlineData("idle"), InlineData("narrow"), InlineData("refused")]
     [InlineData("wrapped"), InlineData("incident"), InlineData("authority"), InlineData("question"), InlineData("uncertain"), InlineData("sent"), InlineData("spaced")]
-    [InlineData("capped"), InlineData("unreadable"), InlineData("lapsed")]
+    [InlineData("capped"), InlineData("unreadable"), InlineData("lapsed"), InlineData("lapsed-foreign")]
     public async Task An_interrupted_paste_is_removed_or_completed_and_a_persons_words_are_never_touched(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
@@ -39,7 +39,8 @@ public sealed partial class DeliveryLaneSchedulerTests
             new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
-            _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
+            _ => { }, fixture.Time)
+        { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
         var sender = new DeliverySender("agent"); var original = Guid.NewGuid();
         scheduler.Offer(original, id, sender, wrapped ? string.Join(' ', Enumerable.Repeat("wrapped words", 12)) : "body text", () => current);
         Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync(id)); current = true;
@@ -57,17 +58,24 @@ public sealed partial class DeliveryLaneSchedulerTests
         console.BeforeInject = mode switch
         {
             "authority" => () => current = false,
-            "question" => () => { Fixture.Append(events, Copilot.Event("permission.requested", new { requestId = "r", permissionRequest = new { kind = "shell" } }, 6));
-                Task.Run(() => source.RefreshAsync()).GetAwaiter().GetResult(); },
+            "question" => () =>
+            {
+                Fixture.Append(events, Copilot.Event("permission.requested", new { requestId = "r", permissionRequest = new { kind = "shell" } }, 6));
+                Task.Run(() => source.RefreshAsync()).GetAwaiter().GetResult();
+            }
+            ,
             "uncertain" => () => gate.MarkWorkerUncertain(worker.Task),
             _ => null,
         };
         console.InterruptClear = mode == "sent";
-        if (mode == "lapsed")
+        if (mode is "lapsed" or "lapsed-foreign")
         {
             current = false;
-            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal((partial, 0, null), (console.Text, console.Submits, console.Cleared));
-            Assert.Contains(logs, l => l.EndsWith(" refused=authority", StringComparison.Ordinal));
+            if (mode == "lapsed-foreign") { console.Text = "a person's replacement draft"; }
+            var before = console.Text;
+            Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); Assert.Equal((before, 0, null), (console.Text, console.Submits, console.Cleared));
+            if (mode == "lapsed") { Assert.Contains(logs, l => l.EndsWith(" refused=authority", StringComparison.Ordinal)); }
+            console.Text = partial;
             current = true; await screens.RefreshAsync(id);
         }
         if (mode is "refused" or "authority" or "question" or "uncertain" or "sent")
@@ -88,15 +96,15 @@ public sealed partial class DeliveryLaneSchedulerTests
             console.Footer = null; await screens.RefreshAsync(id);
         }
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
-        var removed = mode is not ("turn" or "typed" or "narrow" or "sent" or "spaced" or "capped");
+        var removed = mode is not ("turn" or "typed" or "narrow" or "sent" or "spaced" or "capped" or "lapsed-foreign");
         Assert.Equal(removed ? "\u001b[1;5F\u0015" : null, console.Cleared);
         Assert.Equal((removed ? "" : mode == "typed" ? partial + " and my own words" : partial, 0),
             (console.Text, console.Submits));
         Assert.Equal(removed, logs.Any(l => l.Contains($"removed {partial.Length} owned characters", StringComparison.Ordinal)));
         Assert.DoesNotContain(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
-        Assert.Equal(mode == "sent", logs.Any(l => l.EndsWith(" refused=not-owned", StringComparison.Ordinal)));
+        Assert.Equal(mode is "sent" or "lapsed-foreign", logs.Any(l => l.EndsWith(" refused=not-owned", StringComparison.Ordinal)));
         if (mode == "capped") { Assert.Contains(logs, l => l.EndsWith(" refused=busy", StringComparison.Ordinal)); }
-        Assert.Equal(mode == "typed" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
+        Assert.Equal(mode is "typed" or "lapsed-foreign" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
         if (!removed) { return; }
         // The next pass finds the box empty and frees the lane; the words are never typed again.
         await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));

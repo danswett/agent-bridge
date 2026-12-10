@@ -162,9 +162,6 @@ public sealed partial class ReplyService
                         return Refuse("unreadable", keep: owned is not null
                             && screen.State is { Main: false, Complete: true, Content.Length: > 0 } drawn && Left(drawn.Content, owned) >= 0);
                     }
-                    // #6307: a lapse seen at this look (a question since answered, a status flicker) keeps ours owned, so a later look
-                    // still takes our own words back out; the clear's fence asks the authority again before any key.
-                    if (!Current(false)) { return Refuse("authority", keep: true); }
                     if (owned is null) { return Refuse("not-owned"); }
                     // A box still drawing shows only the start of the words: they stay owned for the next look (#6110). The
                     // same start on two looks is not drawing (#6307): that prefix alone is ours and is taken back out below.
@@ -180,6 +177,8 @@ public sealed partial class ReplyService
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
+                    // A lapse may keep ours owned, but never undo a keyless observation of replacement text.
+                    if (!Current(false)) { return Refuse("authority", keep: true); }
                     var footer = box.Rows[^1].Row + 1;
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
                     if (clearOnly || text.Length < words.Length || box.Working || !Current(true))
