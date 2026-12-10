@@ -705,7 +705,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - Caches (#468): `ci.yml` saves NuGet packages for `product` and `ha-integration`, keyed by job,
      runner and every `*.csproj`, `Directory.*` file, `nuget.config`, `global.json` and the
      tool manifest, and only on `main`'s push runs; a pull request restores main's, and the
-     nearest older NuGet key when its projects differ. `full.yml` (the FULL lane) only restores:
+     nearest older NuGet key when its projects differ. `workflow-lint.yml` also restores the
+     hosted `product` job's exact NuGet key into its job-local `NUGET_PACKAGES` before building
+     Quality (#6330). It never saves, uses no prefix fallback and always builds and lints,
+     including on a miss or eviction. `WorkflowLintCacheTests` uses a local fake package feed
+     and real NuGet restores: a cold job needs the package source, while a fresh warm job can
+     restore with that source removed. This proves package-fetch avoidance, not hosted timing;
+     no build output, shipping job or test selection changes. `full.yml` (the FULL lane) only restores:
      NuGet for `spikes`, Playwright's browsers (keyed by OS, architecture and all three consumer lockfiles) for `spikes-linux`,
      `pwa-ui` and `pwa-e2e`, and the archives-only apt cache, through the restore-only `playwright-system-packages` action. It runs from a `workflow_run` in the default branch's context, so it never writes a cache (CodeQL's cache-poisoning alerts, S2 piece 4), and no job in `ci.yml` calls the `-save` action any more
       (the jobs that wrote those keys moved into FULL). **The apt archives cache is written by one workflow, `prime-playwright-cache.yml`** (S2; it lands right after this one): automatically on a push to `main` that

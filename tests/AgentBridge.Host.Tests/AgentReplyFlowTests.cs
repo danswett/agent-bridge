@@ -904,10 +904,11 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
     public async Task A_lane_handoff_reserves_once_before_keys_confirms_only_the_reserved_text_and_never_retries_Enter(string id, bool record, bool parked = false)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        // #5301 review: a lane-parked overlay is presentation only; the lane's own handoff still drains once the box is clear.
+        // A lane park stays separate from session status and still drains once the box is clear.
         if (parked) { source.QueueDeferral = _ => new QueueDeferral("draft", Fixture.T0, Fixture.T0, 0, true) { LaneError = "composer-unverified" }; }
         await source.RefreshAsync();
-        Assert.Equal(parked ? SessionStatus.Errored : SessionStatus.Idle, source.Get(id)!.Status);
+        Assert.Equal(SessionStatus.Idle, source.Get(id)!.Status);
+        Assert.Equal(parked ? "composer-unverified" : null, source.Get(id)!.QueueDeferral?.LaneError);
         console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
         var reserved = 0; var typed = "";
         var frame = "journal envelope q1" + new string('x', 110);
@@ -948,8 +949,8 @@ public sealed class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
         Assert.True(scheduler.CanResume(id));
         await source.RefreshAsync();
-        Assert.Equal((SessionStatus.Errored, "lane-parked", "composer-unverified"),
-            (source.Get(id)!.Status, source.Get(id)!.Attention?.Code, source.Get(id)!.Attention?.Reason));
+        Assert.Equal((SessionStatus.Idle, null, "composer-unverified"),
+            (source.Get(id)!.Status, source.Get(id)!.Attention, source.Get(id)!.QueueDeferral?.LaneError));
         Assert.StartsWith("unconfirmed: typed-unconfirmed since ", scheduler.Query(queued, id, sender).Reason);
     }
     // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
