@@ -3,6 +3,8 @@ using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
 using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -26,6 +28,50 @@ public partial class AgentLiteSenderTests
 
     static AgentLiteSender Custodial(Rig rig, ILiteSenderCustody custody) =>
         new(rig.Mode, new CustodialLiteLink(rig.Link, custody), _ => rig.Live, () => rig.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public Task The_host_factory_persists_custody_before_the_link_sends() => HostFactoryCustody(unwritable: false);
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public Task The_host_factory_refuses_an_unwritable_outbox_without_calling_the_link() => HostFactoryCustody(unwritable: true);
+
+    static async Task HostFactoryCustody(bool unwritable)
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(profile);
+            using var rig = new Rig();
+            var credentials = new AgentCredentials(profile, Self, rootAlive: (_, _) => true);
+            var token = credentials.Mint(Caller.Session, Caller.LaunchId, Caller.RootPid, Caller.RootStartUtc, AgentProtocol.ScopeReadReply);
+            var caller = Assert.IsType<AgentCredential>(credentials.Check(token,
+                new ProcessAncestry([new PeerProcess(Caller.RootPid, Caller.RootStartUtc, "agent.exe")], true)).Accepted);
+            var folder = Path.Combine(profile, "lite-outbox");
+            if (unwritable) { File.WriteAllText(folder, "not a directory"); }
+            var request = Guid.NewGuid();
+            LiteCustodyItem[] atSend = [];
+            rig.Link.Reply = (_, _) =>
+            {
+                if (Directory.Exists(folder)) { atSend = new LiteSenderOutbox(profile).ReadAll(); }
+                return Task.FromResult(new LiteAck("queued", null, request.ToString("D"), 0));
+            };
+
+            var sender = AgentLiteSender.ForHost(profile, rig.Mode, rig.Link, credentials, OwnStatic);
+            var outcome = await sender.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "factory custody", Request: request.ToString("D")), default);
+
+            Assert.Equal(unwritable ? LiteKind.Refused : LiteKind.Queued, outcome.Kind);
+            Assert.Equal(unwritable ? 0 : 1, rig.Link.Opened);
+            Assert.Equal(request.ToString("D"), outcome.Request);
+            if (unwritable) { Assert.Equal(LiteSenderOutbox.Unwritable, outcome.Code); Assert.True(outcome.NothingSent); }
+            else
+            {
+                var item = Assert.Single(atSend);
+                Assert.Equal((request, Other, Account, "agent-b2", caller.Session, "factory custody"),
+                    (item.Request, item.Peer, item.Account, item.Session, item.Sender, item.Text));
+            }
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
 
     [Fact]
     public async Task A_lost_acknowledgement_leaves_the_request_and_its_text_in_sender_custody()
