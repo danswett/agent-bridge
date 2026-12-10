@@ -1034,6 +1034,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      an older read could post success after another writer revoked it. Workflow-only partitioning
      cannot prove ordering safety. No arming is added; exact-head publication, main-only evaluator,
      existing admission slots, kill switch and serialized writer queue remain unchanged.
+     The first [publication-barrier](../docs/design/merge-rule-publication-barrier.md) code stage
+     extracts final revalidation and immutable-SHA publication into `MergeRulePublication.cs`.
+     A cancelled POST is unacknowledged, ends the drain with failure, and cannot complete its
+     generation or retry a cached verdict. The next admitted recovery reads fresh facts and
+     attempts one fresh POST for a still-current head whose status needs publication.
+     This is not a cancellation fence: an already submitted request can still land on its
+     original SHA. Cross-job SHA serialization, manifests, complete joins and safe cutover
+     remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
      A CodeQL run that ended `skipped` (a pull request opened seconds before `ready_for_review`,
