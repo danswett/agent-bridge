@@ -11,6 +11,7 @@ public static class HostOps
     public const string AgentReadinessCapability = "host.agents";
     public const string AgentsRefresh = "host.agents.refresh";
     public const string AgentSetupCapability = "host.agents.setup";
+    public const string AgentMcpSetupCapability = "host.agents.setup.mcp";
     public const string AgentsSetup = "host.agents.setup";
     public const string AgentInstallCapability = "host.agents.install";
     public const string AgentsInstall = "host.agents.install";
@@ -230,6 +231,7 @@ public sealed record HostStatus
     // Read-only setup evidence; absent on older hosts and until the first scan completes.
     public AgentReadinessReport? Agents { get; init; }
     public AgentInstallProgress? AgentInstallation { get; init; }
+    public AgentMcpRegistrationNotice? McpRegistration { get; init; }
     // Who can sign an agent in on this machine from their device (#972), read-only, from the
     // machine's person-device roster: none until #55's roster lands. Absent from an older host.
     public SignInDevices? SignInDevices { get; init; }
@@ -251,15 +253,17 @@ public sealed record SignInRequest(string? Relay = null);
 // person's app may send it, and a kill (agentMessaging.remote off) keeps it off, which refuses the change.
 public sealed record SettingsRequest(bool? RemoteApproval = null, string? Name = null, bool? RemoteFolderTrust = null, IReadOnlyList<string>? RemoteFolderTrustDevices = null,
     IReadOnlyList<string>? RemoteFolderTrustDevicesWas = null, bool? DevBoxKeepAwake = null, bool? PhoneSignIn = null, string? FleetLaunchRule = null,
-    string? AgentMessagingScope = null);
+    string? AgentMessagingScope = null, bool RegisterMcp = false);
 
-public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false);
+public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false, AgentMcpRegistrationNotice? McpRegistration = null);
 
-public sealed record AgentSetupRequest(string Agent, string Action);
+public sealed record AgentSetupRequest(string Agent, string Action, bool RegisterMcp = false);
 
 // A failure can leave owned, repairable partial work. Neither completion nor a restart is
 // evidence of authentication, hook trust or a successful fresh session.
-public sealed record AgentSetupResult(bool Completed, string Detail, bool RestartRequired);
+public sealed record AgentSetupResult(bool Completed, string Detail, bool RestartRequired, AgentMcpRegistrationNotice? McpRegistration = null);
+
+public sealed record AgentMcpRegistrationNotice(string ConfigPath, string? BackupPath, bool Migrated);
 
 public sealed record AgentInstallRequest(string Agent, bool AcceptAgreements = false);
 public sealed record AgentInstallResult(bool Completed, string Detail, string? Executable = null);
