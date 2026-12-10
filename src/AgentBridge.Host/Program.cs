@@ -548,6 +548,8 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Started at logon there is no console; the app shows the end of this file.
     HostLog.OpenFile(Path.Combine(folder, "logs", "host.log"));
+    var pathHealth = PathHealth.Capture();
+    if (pathHealth.Warning is { } pathWarning) { Log(pathWarning); }
     using var stop = new CancellationTokenSource();
     void CancelStarting(object? sender, ConsoleCancelEventArgs e) { e.Cancel = true; stop.Cancel(); }
     Console.CancelKeyPress += CancelStarting;
@@ -558,7 +560,7 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             Log(problem);
             if (handover.StoppedFromTheApp(folder)) { stop.Cancel(); }
-        }, stop.Token);
+        }, stop.Token, pathHealth.Warning ?? pathHealth.Summary);
     }
     catch (OperationCanceledException) when (stop.IsCancellationRequested) { return 0; }
     catch (EndpointInUseException e) { Log(e.Message); return 3; }
@@ -870,7 +872,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => source.Held,
         () => settings.ReadOnly ? (settingsProblem is null ? DiagnosticsReadOnly.ConfigReadOnly : DiagnosticsReadOnly.ConfigProblem, null)
             : RemoteDiagnostics.AgentHaBridge(g5),
-        log: Log);
+        log: Log, pathState: pathHealth.State);
     var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
     var hostRoster = new HostRosterReader(HostRosterPinWriter.PinPath(identity.Folder), HostRoster.Now);
     RelayClient? pinRelay = null;
@@ -1063,6 +1065,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ReadOnly = () => ReadOnlyReason() ?? agentHaCached(),
         ReadOnlyNow = ServeReadOnly,
         Disk = new ProfileDisk(serveFolder!, log: Log).StatusLine,
+        PathWarning = () => PathHealth.Capture().Warning,
         Agents = agentReadiness,
         AgentSetup = agentSetup,
         AgentInstall = agentInstall,
