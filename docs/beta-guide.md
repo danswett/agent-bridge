@@ -220,7 +220,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    `slipgates` in Copilot CLI (also Agency), Claude Code or Codex after your confirmation.
    Healthy standalone hook rows (also migrated Codex) offer **Set up MCP**. Setup backs up prior config privately,
    migrates an exact or previously owned `agent-bridge` entry, and shows its config/backup notice.
-   Repair leaves an already-correct registration unchanged; foreign/edited entries are refused.
+   Repair leaves an already-correct registration unchanged; foreign/edited entries, including Codex settings beyond command/args/env, are refused.
    Without an approved registration route for your test build,
    MCP checks are blocked; hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers

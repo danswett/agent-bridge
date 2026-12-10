@@ -24,6 +24,7 @@ public sealed class StandaloneHooksTests : IDisposable
     string? active;
     string Profile => Path.Combine(root, "profiles", "default");
     string Source => Path.Combine(root, "source.exe");
+    string McpHost => Path.Combine(root, "agent-bridge-host.exe");
     string Hook => Path.Combine(Profile, "hooks", "agent-bridge-host-hook.exe");
     string Legacy => Path.Combine(root, "legacy");
     IntakeState.AgentHomes Homes => new(Path.Combine(root, "copilot"), Path.Combine(root, "claude"), Path.Combine(root, "codex"));
@@ -41,6 +42,7 @@ public sealed class StandaloneHooksTests : IDisposable
         this.output = output;
         Directory.CreateDirectory(root);
         File.WriteAllText(Source, "native hook fixture");
+        File.WriteAllText(McpHost, "native host fixture");
         codex.Root = Path.Combine(Profile, "hooks", "codex");
     }
 
@@ -162,18 +164,16 @@ public sealed class StandaloneHooksTests : IDisposable
     [InlineData("codex", "legacy")]
     public async Task Consented_setup_registers_native_MCP_with_backup_notice_and_no_op_repair(string agent, string mode)
     {
-        var host = Path.Combine(root, "agent-bridge-host.exe");
-        File.WriteAllText(host, "native host fixture");
         var home = agent switch { "claude" => Homes.Claude, "codex" => Homes.Codex, _ => Homes.Copilot };
         var config = Path.Combine(home, agent switch { "claude" => ".claude.json", "codex" => "config.toml", _ => "mcp-config.json" });
         var original = agent == "codex" ? "# personal config\nmodel = \"fixture\"\n" : "{\"personal\" : [1, 2]}\r\n";
         if (mode == "legacy")
         {
-            if (agent == "codex") { codex.LegacyMcp(host); original += "[mcp_servers.agent-bridge]\n"; }
+            if (agent == "codex") { codex.LegacyMcp(McpHost); original += "[mcp_servers.agent-bridge]\n"; }
             else
             {
                 var manual = new JsonObject { ["type"] = agent == "claude" ? "stdio" : "local",
-                    ["command"] = host, ["args"] = new JsonArray("mcp") };
+                    ["command"] = McpHost, ["args"] = new JsonArray("mcp") };
                 if (agent != "claude") { manual["tools"] = new JsonArray("*"); }
                 original = new JsonObject { ["mcpServers"] = new JsonObject { ["agent-bridge"] = manual } }.ToJsonString();
             }
@@ -196,7 +196,7 @@ public sealed class StandaloneHooksTests : IDisposable
         if (agent != "codex")
         {
             var entry = Read(config)["mcpServers"]!["slipgates"]!;
-            Assert.Equal(host, (string?)entry["command"]);
+            Assert.Equal(McpHost, (string?)entry["command"]);
             Assert.Equal("mcp", (string?)entry["args"]![0]);
             Assert.Equal("default", (string?)entry["env"]!["AGENT_BRIDGE_PROFILE"]);
             Assert.Equal(agent == "claude" ? "stdio" : "local", (string?)entry["type"]);
@@ -226,14 +226,17 @@ public sealed class StandaloneHooksTests : IDisposable
     [InlineData("disabled_tools", "[\"reply_to_agent_session\"]")]
     [InlineData("startup_timeout_sec", "30")]
     [InlineData("tool_timeout_sec", "120")]
-    public async Task Codex_MCP_customizations_are_refused_before_any_mutation(string field, string value)
+    [InlineData("required", "true", false)]
+    [InlineData("default_tools_approval_mode", "\"approve\"", false)]
+    [InlineData("tools", "{ reply_to_agent_session = { enabled = false } }", false)]
+    [InlineData("\"requ\\u0069red\"", "true", false, "slipgates")]
+    public async Task Codex_MCP_customizations_are_refused_before_any_mutation(string field, string value, bool projected = true, string name = "agent-bridge")
     {
-        var host = Path.Combine(root, "agent-bridge-host.exe");
-        File.WriteAllText(host, "native host fixture");
         codex.McpConfig = Path.Combine(Homes.Codex, "config.toml");
-        Write(codex.McpConfig, $"[mcp_servers.agent-bridge]\n{field} = {value}\n");
-        codex.LegacyMcp(host);
-        codex.Mcp![field] = JsonNode.Parse(value);
+        Write(codex.McpConfig, $"[mcp_servers.{name}]\n{field} = {value}\n");
+        codex.LegacyMcp(McpHost);
+        codex.Mcp!["name"] = name;
+        if (projected) { codex.Mcp[field] = JsonNode.Parse(value); }
         var before = Listing();
         var result = await new AgentSetupService(Setup, () => null).ApplyAsync(new("codex", "install", true));
         Assert.False(result.Completed);
@@ -247,8 +250,6 @@ public sealed class StandaloneHooksTests : IDisposable
     [InlineData(true)]
     public async Task Codex_MCP_refusal_or_CLI_failure_is_not_completed_and_preserves_prior_config(bool foreign)
     {
-        var host = Path.Combine(root, "agent-bridge-host.exe");
-        File.WriteAllText(host, "native host fixture");
         codex.McpConfig = Path.Combine(Homes.Codex, "config.toml");
         const string original = "# unchanged fixture\n";
         Write(codex.McpConfig, original);

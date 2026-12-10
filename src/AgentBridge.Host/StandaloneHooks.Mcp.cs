@@ -4,6 +4,7 @@ using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Migration;
 using AgentBridge.Local;
+using Tomlyn.Model;
 
 namespace AgentBridge.Host;
 
@@ -26,7 +27,7 @@ public sealed partial class StandaloneHooks
                 return Task.CompletedTask;
             };
         }
-        // Let Codex parse and edit its TOML; never maintain a second, partial TOML parser.
+        // Codex owns TOML edits; a complete parser checks what its lossy JSON inventory omits.
         var executable = locator.Find(Launchers.Find("codex")!, LaunchSettings().Agent("codex"))!;
         var config = Path.Combine(homes.Codex, "config.toml");
         var before = File.Exists(config) ? File.ReadAllBytes(config) : null;
@@ -52,12 +53,10 @@ public sealed partial class StandaloneHooks
         var current = entries.SingleOrDefault();
         if (current != null)
         {
-            // Inventory omits tool restrictions; get must prove add will not discard custom settings.
-            var detail = JsonNode.Parse(await RunCodexAsync(executable, ["mcp", "get", (string)current["name"]!, "--json"], ct));
-            var expected = new JsonObject { ["name"] = current["name"]!.DeepClone(), ["enabled"] = true,
-                ["transport"] = current["transport"]?.DeepClone(), ["disabled_reason"] = null, ["enabled_tools"] = null,
-                ["disabled_tools"] = null, ["startup_timeout_sec"] = null, ["tool_timeout_sec"] = null };
-            if (!JsonNode.DeepEquals(detail, expected))
+            if (before == null || !Tomlyn.TomlSerializer.TryDeserialize<TomlTable>(Registrations.Decode(before), out var full)
+                || full == null || !full.TryGetValue("mcp_servers", out var all) || all is not TomlTable servers
+                || !servers.TryGetValue((string)current["name"]!, out var saved) || saved is not TomlTable server
+                || server.Keys.Any(k => k is not ("command" or "args" or "env")))
                 throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made.");
         }
         var manual = transport.DeepClone();
