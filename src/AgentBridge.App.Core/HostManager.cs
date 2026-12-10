@@ -702,6 +702,10 @@ public sealed class HostManager
             catch (Exception again) when (again is not (OutOfMemoryException or StackOverflowException))
             {
                 var detail = bound.IsCancellationRequested ? "recovery is still waiting and continues while the app runs" : $"the host did not start again: {again.Message}";
+                if (bound.IsCancellationRequested && !restart.IsCompleted && ObservedUpdater.InternalCancellation(e))
+                {
+                    throw new OperationCanceledException($"{e.Message}; {detail}", e);
+                }
                 throw new InvalidOperationException($"{e.Message}; {detail}", e);
             }
             throw;

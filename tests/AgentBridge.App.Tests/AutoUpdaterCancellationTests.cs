@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -9,10 +10,17 @@ public sealed partial class AutoUpdaterTests
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(false, true)]
-    public async Task Recovery_uses_fresh_authority_and_rechecks_policy_without_departing(bool policyRefused, bool revoked)
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    public async Task Recovery_uses_fresh_authority_and_rechecks_policy_without_departing(bool policyRefused, bool revoked, bool readOnly = false)
     {
         await MemoryUpdaterAsync(recovery: true, eligible: false);
-        recoveryChannel.Status = recoveryChannel.Status with { UpdateRecoveryEligible = true };
+        if (readOnly)
+        {
+            recoveryChannel.Status = recoveryChannel.Status with { ReadOnly = "stale read-only" };
+            await connection.RefreshStatusAsync();
+        }
+        recoveryChannel.Status = recoveryChannel.Status with { UpdateRecoveryEligible = true, ReadOnly = null };
         recoveryChannel.RecoveryCode = policyRefused ? UpdateCode.PolicyUnreadable : null;
         var path = Path.Combine(app, "recovery-terms.json");
         prefs = prefs with { UpdateDeparture = prefs.UpdateDeparture! with { Terms = prefs.UpdateDeparture.Terms with { Batch = true, Unchecked = true } } };
@@ -21,7 +29,11 @@ public sealed partial class AutoUpdaterTests
         var scans = 0;
         preflight = () =>
         {
-            if (revoked && ++scans == 2) { recoveryChannel.Status = recoveryChannel.Status with { UpdateRecoveryEligible = false }; connection.RefreshStatusAsync().GetAwaiter().GetResult(); }
+            if (revoked && ++scans == 2)
+            {
+                recoveryChannel.Status = recoveryChannel.Status with { UpdateRecoveryEligible = readOnly, ReadOnly = readOnly ? "new read-only" : null };
+                connection.RefreshStatusAsync().GetAwaiter().GetResult();
+            }
             return null;
         };
         connection.Sessions.BeginSnapshot();
@@ -30,6 +42,7 @@ public sealed partial class AutoUpdaterTests
         time.Advance(AutoUpdater.IdleFor);
         await auto.TickAsync();
         Assert.Equal(policyRefused, prefs.LastUpdate?.Code == UpdateCode.PolicyUnreadable);
+        if (revoked && readOnly) { Assert.Equal(ManageReason.ReadOnly, prefs.LastUpdate?.Code); }
         Assert.Equal(!policyRefused && !revoked, log.Any(l => l.StartsWith("auto-update: installing 0.2.0", StringComparison.Ordinal)));
         Assert.True(recoveryChannel.RecoveryChecks > 0);
     }
@@ -68,6 +81,7 @@ public sealed partial class AutoUpdaterTests
         connection.Sessions.EndSnapshot();
         await auto.TickAsync();
         Assert.Equal(eligible == true ? Press : null, auto.State.Request);
+        if (eligible != true) { Assert.Equal(0, recoveryChannel.RecoveryChecks); }
         Assert.False(updater.Applied);
         if (eligible != true) { return; }
         time.Advance(UpdateProtocol.NowLife);
@@ -345,11 +359,25 @@ public sealed partial class AutoUpdaterTests
         Assert.Null(prefs.UpdateDeparture);
     }
 
-    async Task StartCancellationAsync()
+    [Fact]
+    public async Task The_cancellation_fixture_allows_recovery_without_another_departure()
+    {
+        await StartCancellationAsync(connect: false);
+        await using var channel = new UpdateReporterTests.ReportChannel();
+        var terms = new UpdateNowAsk("0.2.0", null, time.GetUtcNow() + UpdateProtocol.NowLife);
+
+        var answer = await host.HandleAsync(channel, HostOps.UpdateRecovery, JsonSerializer.SerializeToElement(terms, ProtocolJson.Options));
+
+        Assert.True(Assert.IsType<UpdateRecoveryResult>(answer).Allowed);
+        Assert.Empty(host.Sent(HostOps.UpdateDepart));
+    }
+
+    async Task StartCancellationAsync(bool connect = true)
     {
         prefs = prefs with { AutoUpdate = false };
         processes.OnStart = () => host.Start();
-        await StartAsync();
+        if (connect) { await StartAsync(); }
+        host.On(HostOps.UpdateRecovery, _ => new UpdateRecoveryResult(true));
     }
 
     async Task InterruptSignedAsync(bool restart = false, bool recorded = false, TimeSpan? life = null)

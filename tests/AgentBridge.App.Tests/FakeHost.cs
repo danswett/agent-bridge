@@ -136,7 +136,7 @@ sealed class FakeHost : IAsyncDisposable
         if (Interlocked.Exchange(ref server, null) is { } s) { await s.DisposeAsync(); }
     }
 
-    Task<object?> HandleAsync(IProtocolChannel ch, string op, JsonElement data)
+    internal Task<object?> HandleAsync(IProtocolChannel ch, string op, JsonElement data)
     {
         Received.Enqueue((op, data.ValueKind == JsonValueKind.Undefined ? default : data.Clone()));
         Channels.Add(ch);

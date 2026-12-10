@@ -1002,6 +1002,9 @@ controls consume that same contract; this extraction does not disable or remove 
     signed lifetime or interrupting newly busy sessions.
     Recovery waits for the initial host snapshot and requires the host's current remote-management,
     read-only and sign-in eligibility; older hosts that cannot report it refuse recovery.
+    Missing or false fresh eligibility refuses before the recovery operation is called.
+    Read-only and eligibility checks use the same fresh snapshot unless a newer cached
+    status arrived after vetting; that newer status can still revoke recovery.
     Non-owner holds log `reason=interrupted`, never proof of an owner cancellation.
     After Restart to update is chosen, another profile running from
     the installation is looked for again, since the dialog may have stayed open a while. A turn,
@@ -1215,6 +1218,9 @@ controls consume that same contract; this extraction does not disable or remove 
     but recovery stays pending while the app runs: late departure starts the replacement without
     another install or Start. The old host is never ended. A later Stop cancels recovery, retaining
     that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
+    An internal cancellation stays distinguishable when the reporting deadline expires while
+    recovery is incomplete, so the accepted update intent can retry. A completed recovery
+    failure or an HTTP timeout remains a failure.
     Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
     not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to

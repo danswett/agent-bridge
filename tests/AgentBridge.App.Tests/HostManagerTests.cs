@@ -58,6 +58,49 @@ public sealed class HostManagerTests : IAsyncLifetime
         Directory.Delete(app, recursive: true);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task Recovery_reporting_deadline_preserves_only_internal_cancellation(bool pending, bool timeout)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        TaskCompletionSource starting = Signal(), release = Signal(), ended = Signal();
+        processes.OnStart = () =>
+        {
+            starting.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+            throw new InvalidOperationException("fake recovery failure");
+        };
+        var m = new HostManager(manager.Layout, tasks, processes, _ => throw new IOException("fake host absent"),
+            userId: "test", userSid: "test")
+        {
+            Time = clock,
+            PackageHosts = () => [],
+            OtherProfiles = () => [],
+            Elevated = () => false,
+            Log = message => { if (message.Contains("fake recovery failure", StringComparison.Ordinal)) { ended.TrySetResult(); } }
+        };
+        Exception interrupted = timeout ? new TaskCanceledException("fake HTTP timeout") : new OperationCanceledException("fake interruption");
+        var update = m.StopAndApplyAsync(() => { }, () => throw interrupted,
+            fileBudget: new InstallationFiles.Budget(clock) { LockedFiles = () => [] });
+        try
+        {
+            await starting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (pending) { clock.Advance(m.RecoveryReportTimeout); }
+            else { release.TrySetResult(); }
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.NotNull(error);
+            Assert.Equal(pending && !timeout, ObservedUpdater.InternalCancellation(error));
+            Assert.Contains(pending ? "recovery is still waiting" : "the host did not start again", error.Message);
+        }
+        finally
+        {
+            release.TrySetResult();
+            await ended.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     // A HostManager a test builds sees only what the test gives it, never the machine it runs on (#4104): an ab-ci
     // runner VM runs a real Slipgates host, which the installation's default process scan took for one of this
     // installation's and an update then waited for on a clock that never moves; and the app's elevation and the

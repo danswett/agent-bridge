@@ -1331,16 +1331,16 @@ public sealed class AutoUpdater
             }
             if (retry) { ResetStatusReadRetry(); }
         }
+        // A press from another device is not carried out on a machine that has become read-only
+        // for other devices since (an automatic update still is: the rule guards other devices).
+        if (asked && fresh?.ReadOnly is { } readOnly) { return ($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
+        if (!local && interruptedDeparture is not null && fresh?.UpdateRecoveryEligible != true) { return (RecoveryDenied, ManageReason.Unavailable); }
         if (!local && interruptedDeparture is not null && installNow is { } terms)
         {
             var recovery = await host.CallAsync<UpdateRecoveryResult>(HostOps.UpdateRecovery, terms, timeout: TimeSpan.FromSeconds(10));
             if (!recovery.Allowed) { return (RecoveryDenied, recovery.Code ?? ManageReason.Unavailable); }
             (recoveryStatus, recoveryBaseline) = (fresh, baseline);
         }
-        // A press from another device is not carried out on a machine that has become read-only
-        // for other devices since (an automatic update still is: the rule guards other devices).
-        if (asked && fresh?.ReadOnly is { } readOnly) { return ($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
-        if (!local && interruptedDeparture is not null && fresh?.UpdateRecoveryEligible != true) { return (RecoveryDenied, ManageReason.Unavailable); }
         if (await Task.Run(() => othersInPackage(fresh?.ProcessId)) is { } others) { return (others, UpdateCode.OtherProfile); }
         return (null, null);
     }
@@ -1951,8 +1951,10 @@ public sealed class AutoUpdater
             if (!local && (Asked(UpdateAskKind.Install) != request || (NowPress && !recovering))) { throw new InstallRefusedException(NotNow); }
             if (othersInPackage(host.Status?.ProcessId) is { } other) { throw new InstallRefusedException(other, UpdateCode.OtherProfile); }
             if (WhyNot(asked || local) is { } why && !(local && why == HostGone)) { throw new InstallRefusedException(why, ManageReason.Unavailable); }
-            if (asked && host.Status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
-            if (recovering && (ReferenceEquals(host.Status, recoveryBaseline) ? recoveryStatus : host.Status)?.UpdateRecoveryEligible != true) { throw new InstallRefusedException(RecoveryDenied, ManageReason.Unavailable); }
+            var status = host.Status;
+            if (recovering && ReferenceEquals(status, recoveryBaseline)) { status = recoveryStatus; }
+            if (asked && status?.ReadOnly is { } readOnly) { throw new InstallRefusedException($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
+            if (recovering && status?.UpdateRecoveryEligible != true) { throw new InstallRefusedException(RecoveryDenied, ManageReason.Unavailable); }
             if (manager.UpdateUnderWay) { throw new UpdateUnderWayException(); }
             if (lastProbe is not null || (!local && GoAhead(asked, time.GetUtcNow()) is null)) { throw new InstallRefusedException(NotNow, hold: true); }
             // #6481 (51 seen): a turn, question or session that came or went after the person chose
