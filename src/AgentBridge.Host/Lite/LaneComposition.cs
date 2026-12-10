@@ -38,6 +38,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     readonly Action<string> log;
     readonly Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? recovery;
     readonly Func<DeliveryQueueStore> openQueue;
+    readonly string folder;
     readonly object sync = new();
     readonly object stopSync = new();
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
@@ -67,6 +68,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         Screens = screens;
         this.log = log;
         this.recovery = recovery;
+        this.folder = folder;
         this.openQueue = openQueue ?? (() => new DeliveryQueueStore(folder));
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
@@ -77,6 +79,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
 
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
+    internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
@@ -165,12 +168,12 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 journal ??= open();
                 priorityJournal = openPriority();
                 priorityJournal.ReceivingAccount = ReceivingAccount;
-                var queue = recovery is null ? null : openQueue();
+                var queue = recovery is null && OwnerRecovery is null ? null : openQueue();
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
                 { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
-                if (queue is not null && recovery is not null)
-                { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = recovery(item); return (() => Enabled() && fence.Current(), fence.Revoked); }); }
+                if (queue is not null)
+                { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); }
                 ready = scheduler;
             }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -306,6 +309,28 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal IDisposable? TryEnterDelivery() => gate.TryEnterDelivery();
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
+    internal DeliveryOfferStatus? Replay(Guid request, string target, DeliverySender sender, string body) =>
+        Built is { } lane && lane.BoundTarget(request, sender) is not null ? lane.Offer(request, target, sender, body, () => false) : null;
+
+    // Read-only even with the lane switched off; never resend an accepted UUID through the legacy path after a restart.
+    internal bool Saved(Guid request)
+    {
+        try { _ = File.GetAttributes(Path.Combine(folder, "delivery-queue", request.ToString("N") + ".bin")); return true; }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+        // Delivery collects the payload, leaving only the journal's record (#6679 review): any mention of the UUID there
+        // means the lane took it, and a journal that cannot be read fails closed rather than risk a second send.
+        try
+        {
+            using var reader = new StreamReader(new FileStream(Path.Combine(folder, "delivery.jsonl"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+            var id = request.ToString("D");
+            for (var line = reader.ReadLine(); line is not null; line = reader.ReadLine())
+            { if (line.Contains(id, StringComparison.OrdinalIgnoreCase)) { return true; } }
+            return false;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
+    }
 
     // Typed while the mailbox is unwired, failed to open, or lane delivery or the mailbox setting is off (6191's behavior, unchanged),
     // or the lane would type it; Mailbox when it is chosen or the shared store refuses (the lane records that refusal, so the cap

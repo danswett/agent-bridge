@@ -106,7 +106,7 @@ internal sealed partial class DeliveryLaneScheduler
             // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
             // #5865: filed mail is never typed; only an agent's urgent request, which a grant may keep typed, stays bounded.
             // The one route decision: sizing and filing never see different proof.
-            var choice = durable is not null ? Mailbox?.Choose(durable) : null;
+            var choice = durable is { Owner: null } ? Mailbox?.Choose(durable) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
             if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
             if (!filed && composerFit is { } fits && !fits(verifiedPrincipal is null
