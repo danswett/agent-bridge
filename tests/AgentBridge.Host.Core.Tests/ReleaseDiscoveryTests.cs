@@ -1069,7 +1069,7 @@ public sealed class ReleaseDiscoveryTests : IDisposable
     }
 
     // #6366: between checks the relay alone is probed, with its ETag: a list like the one served (download counts aside)
-    // confirms it as of the relay's copy; a new one stays changed until a check adopts it, even after a failed read.
+    // confirms it as of the relay's copy; a new one requests a check once, then retries until adopted, even after a failed read.
     [Fact]
     public async Task A_probe_confirms_the_list_served_and_retries_a_new_one_until_the_check_adopts_it()
     {
@@ -1086,7 +1086,7 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         Assert.Equal(new ReleaseProbe(false, Now - age), await discovery.ProbeAsync(CancellationToken.None));
         (relay, tag) = (ListOf("0.1.3"), "\"r2\"");
         Assert.Equal(new ReleaseProbe(true, null), await discovery.ProbeAsync(CancellationToken.None));
-        Assert.Equal(new ReleaseProbe(true, null), await discovery.ProbeAsync(CancellationToken.None));
+        Assert.Equal(new ReleaseProbe(false, null, true), await discovery.ProbeAsync(CancellationToken.None));
         var cdn = ReleaseDiscovery.CdnList;
         Assert.Equal(new (string, string?)[] { (cdn, null), (cdn, "\"r1\""), (cdn, "\"r1\""), (cdn, "\"r2\"") }, github.Requests);
 
@@ -1095,7 +1095,7 @@ public sealed class ReleaseDiscoveryTests : IDisposable
         Assert.Equal(ListOf("0.1.2"), await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win"));
         time.Advance(TimeSpan.FromSeconds(50));
         github.Answer = answer;
-        Assert.Equal(new ReleaseProbe(true, null), await discovery.ProbeAsync(CancellationToken.None));
+        Assert.Equal(new ReleaseProbe(false, null, true), await discovery.ProbeAsync(CancellationToken.None));
         Assert.Equal(ListOf("0.1.3"), await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win"));
         Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
         Assert.Equal(new ReleaseProbe(false, time.GetUtcNow() - age), await discovery.ProbeAsync(CancellationToken.None));
@@ -1185,7 +1185,7 @@ public sealed class ReleaseDiscoveryTests : IDisposable
             Assert.Equal(retry, (await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win"))).RetryAt);
             time.Advance(TimeSpan.FromSeconds(50));
             github.Answer = answer;
-            Assert.Equal(new ReleaseProbe(true, null), await discovery.ProbeAsync(CancellationToken.None));
+            Assert.Equal(new ReleaseProbe(false, null, true), await discovery.ProbeAsync(CancellationToken.None));
             Assert.Equal(ListOf("0.1.3"), await discovery.ReleasesAsync(Url, b => b, CancellationToken.None, "0.1.0", "win"));
         }
         Assert.Equal(2, github.Requests.Count(r => r.Url == Url));
