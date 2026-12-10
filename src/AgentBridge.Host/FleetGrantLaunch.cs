@@ -95,10 +95,13 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal Task<FleetLaunchContext> PrepareRemoteAsync(GrantSubject subject, FleetLaunchInput input) =>
         PrepareAsync(RemoteSubject(subject), subject.Session, input);
 
+    // The launch payload a request id is bound to; a grantless watch carries the same payload plus its deadline.
+    internal static string Bind(FleetLaunchInput input) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input with { WatchUntil = null }, ProtocolJson.Options)));
+
     async Task<FleetLaunchContext> PrepareAsync(GrantSubject subject, string session, FleetLaunchInput input)
     {
-        var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)));
-        var context = new FleetLaunchContext(input, subject, binding);
+        var context = new FleetLaunchContext(input, subject, Bind(input));
         ReleaseEndedWorkers();
         if (context.Ungranted)
         {
@@ -110,7 +113,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
                 FollowingDeadline = input.FollowingDeadline } };
         }
-        var old = counters.Lookup(input.Grant, input.Request, subject, binding);
+        var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }
         if (old.Problem == GrantCounterProblem.Binding) { throw new FleetLaunchDenied("duplicate-id"); }
         if (old.Problem != GrantCounterProblem.NotFound) { throw new FleetLaunchDenied(CounterReason(old)); }

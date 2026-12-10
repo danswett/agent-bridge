@@ -28,17 +28,28 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     Task? localWorker, disposal;
     static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
 
-    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant inbound)
+    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant? inbound)
     {
         var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
         return available && offered.Busy is null && agent is not null
-            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound.AllowAllLaunch)
+            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound?.AllowAllLaunch == true)
             && (query.Agent == "agency"
-                ? (agent.Profiles ?? []).Any(p => inbound.Profiles.Contains(p) && (query.LaunchProfile is null || query.LaunchProfile == p))
+                ? (agent.Profiles ?? []).Any(p => inbound?.Profiles.Contains(p) == true && (query.LaunchProfile is null || query.LaunchProfile == p))
                 : query.LaunchProfile is null or "default")
             && (query.Model is null || agent.Models.Contains(query.Model))
             && (query.Effort is null || agent.Efforts.Contains(query.Effort))
             && (query.Context is null || agent.Contexts.Contains(query.Context));
+    }
+
+    // Mirrors grantless admission (#6382): with agents.restrictions off the inbound agent and workspace lists do not gate;
+    // allowAll and Agency profiles stay the owner's opt-ins, and excluded workspaces stay out.
+    internal static (bool Agent, bool Workspace) Admits(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentPolicy agents)
+    {
+        var inbound = agents.InboundLocal.Launch;
+        var open = !agents.Restrictions;
+        return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound),
+            offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true) && !agents.ExcludedWorkspaces.Contains(query.Workspace)
+            && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
     }
 
     internal static void Restore(LaunchRequestStore? requests)

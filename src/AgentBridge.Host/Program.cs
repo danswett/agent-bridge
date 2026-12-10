@@ -1141,14 +1141,10 @@ async Task<int> ServeAsync(HostHandover handover)
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
             var offered = await launcher.NewLaunchOptionsAsync(ct);
-            var inbound = current.Agents.InboundLocal.Launch;
+            var (agent, workspace) = FleetAutoLaunch.Admits(query, offered, launcher.Available, current.Agents);
             var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled
-                && grantCredentials.FleetGrant.Disk.Refusal() is null
-                && inbound?.Agents.Contains(query.Agent) == true && FleetAutoLaunch.Offers(query, offered, launcher.Available, inbound);
-            var workspace = offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true)
-                && !current.Agents.ExcludedWorkspaces.Contains(query.Workspace)
-                && inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace));
+                && grantCredentials.FleetGrant.Disk.Refusal() is null && agent;
             var device = Wire.DeviceId(identity.Key.Public);
             var report = load.Current;
             return new(device, settings.LoadEnabled && report is not null

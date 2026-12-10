@@ -234,9 +234,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var pipe = Open(grantOnly: true, grantKey: signingKey);
         var caller = pipe.Credentials.Of(pipe.Channel)!;
         var key = AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(caller), request);
-        pipe.Launch.Requests!.Enqueue(key, "fixture");
+        var launched = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+        pipe.Launch.Requests!.Enqueue(key, ungranted ? FleetGrantLaunch.Bind(launched) : "fixture");
         var deadline = DateTimeOffset.UtcNow.AddMinutes(1);
-        var body = ungranted ? JsonSerializer.SerializeToElement(Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { WatchUntil = deadline },
+        var body = ungranted ? JsonSerializer.SerializeToElement(launched with { WatchUntil = deadline },
             ProtocolJson.Options) : JsonSerializer.SerializeToElement(new { request, deadline });
         var watch = pipe.Handle(pipe.Channel, ungranted ? FleetLaunchCommands.WatchOp : LaunchWatch.Op, body);
         Assert.False(watch.IsCompleted);
@@ -567,6 +568,49 @@ public sealed class AgentPipeLaunchTests : IDisposable
                 { Request = Guid.NewGuid(), WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options));
             Assert.Equal((LaunchOutcome.Refused, "scope", 1), (unknown.Result.Outcome, unknown.Reason, launcher.Launches));
         }
+    }
+
+    // A grantless watch is bound to the launched payload: a changed one (allowAll launched, ask watched) is not that request.
+    [Fact]
+    public async Task Phase1_a_grantless_watch_confirms_only_the_payload_its_request_id_launched()
+    {
+        using var key = P256KeyPair.Generate();
+        var path = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true"));
+        var source = new FleetPublisherTests.Source();
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        var launched = Ungranted("allowAll").Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+        Assert.True((await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(launched, ProtocolJson.Options))).Registered);
+        async Task<FleetLaunchReceipt> Watch(FleetLaunchInput input) => Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel,
+            FleetLaunchCommands.WatchOp, JsonSerializer.SerializeToElement(input with { WatchUntil = DateTimeOffset.UtcNow.AddMinutes(1) }, ProtocolJson.Options)));
+        var changed = await Watch(launched with { Permissions = "ask" });
+        Assert.Equal((LaunchOutcome.Refused, "duplicate-id", false), (changed.Result.Outcome, changed.Reason, changed.Registered));
+        var same = await Watch(launched);
+        Assert.Equal((true, "allowAll", 1), (same.Registered, same.Permissions, launcher.Launches));
+    }
+
+    // The launch's own recorded refusal, seen by the CLI's grantless watch, is terminal (refused, exit 5), never pending.
+    [Fact]
+    public async Task Phase1_a_recorded_refusal_seen_by_a_grantless_watch_is_terminal_in_the_CLI()
+    {
+        using var key = P256KeyPair.Generate();
+        launcher.Ledger = new LaunchStatusLedger(null, _ => { });
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true, scope: AgentProtocol.ScopeReadReply, depth: 1, source: source);
+        RegistrationEvidence(pipe, source);
+        var id = AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!), request);
+        var result = await FleetLaunchCommandsTests.Run(["fleet", "launch", "--json", "-", "--wait"], async (op, data) =>
+            {
+                if (op is Ops.Hello or AgentProtocol.Hello) { return JsonSerializer.SerializeToElement(new { }); }
+                if (op == FleetLaunchCommands.WatchOp) { Assert.True(pipe.Launch.Requests!.Refuse(id, "refused")); }
+                return JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
+            }, input: Ungranted().GetRawText());
+        Assert.Equal((5, "refused", false, "policy"), (result.Exit, result.Json.GetProperty("outcome").GetString(),
+            result.Json.GetProperty("uncertain").GetBoolean(), result.Json.GetProperty("reason").GetString()));
     }
 
     [Theory]
@@ -1482,10 +1526,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
             scope: AgentProtocol.ScopeReadReply, depth: 1);
         var input = SenderInput(sender.Grant) with { Grant = Guid.Empty, WatchUntil = DateTimeOffset.UtcNow.AddMinutes(10) };
         var watching = pipe.Handle(pipe.Channel, FleetLaunchCommands.WatchOp, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Reaching the relay signs an envelope and may wait on file locks; a slow CI host gets a wide bound, and an early answer fails with that answer.
+        await Task.WhenAny(entered.Task, watching).WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.False(watching.IsCompleted, watching.IsCompleted ? JsonSerializer.Serialize(await watching, ProtocolJson.Options) : null);
         pipe.Channel.Gone.SetResult();
-        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(LaunchOutcome.Unconfirmed, Assert.IsType<FleetLaunchReceipt>(await watching.WaitAsync(TimeSpan.FromSeconds(5))).Result.Outcome);
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(LaunchOutcome.Unconfirmed, Assert.IsType<FleetLaunchReceipt>(await watching.WaitAsync(TimeSpan.FromSeconds(30))).Result.Outcome);
         Assert.Equal(1, sender.Link.Calls);
     }
 

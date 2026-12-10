@@ -103,7 +103,9 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         var input = context.Input;
         var key = Key(caller.Principal, input.Request.ToString("D"));
         if (store is null) { throw new FleetLaunchDenied("unavailable"); }
-        if (store.Get(key) is null) { throw new FleetLaunchDenied("scope"); }
+        if (store.Get(key) is not { } kept) { throw new FleetLaunchDenied("scope"); }
+        // A watch confirms only the launch it names: a changed payload (permissions, prompt, workspace...) is not that request.
+        if (kept.TextHash != LaunchRequestStore.Hash(context.Binding)) { throw new FleetLaunchDenied("duplicate-id"); }
         // A peer-supplied deadline can hold the watch for at most 15 minutes.
         using var stop = new CancellationTokenSource();
         var watching = store.WatchAsync(key, new[] { input.WatchUntil!.Value, clock.GetUtcNow().AddMinutes(15) }.Min(), stop.Token);
@@ -112,7 +114,10 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         await watching;
         var denied = caller.Credential is { } local ? fleetGrants!.Check(context, local) : fleetGrants!.CheckRemote(context);
         if (denied is not null) { throw new FleetLaunchDenied(denied); }
-        return fleetGrants!.Finish(context, Told(store.Get(key) ?? throw new FleetLaunchDenied("scope")));
+        var record = store.Get(key) ?? throw new FleetLaunchDenied("scope");
+        var receipt = fleetGrants!.Finish(context, Told(record));
+        // The launch's own recorded refusal is terminal: no reason code, so the CLI reports it refused instead of pending.
+        return record.State == LaunchRequestState.Refused ? receipt with { Reason = null } : receipt;
     }
 
     async Task<LaunchResult> LaunchAsync(LaunchCaller caller, JsonElement data, FleetLaunchContext? fleet)

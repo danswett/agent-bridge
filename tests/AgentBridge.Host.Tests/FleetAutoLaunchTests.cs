@@ -96,6 +96,21 @@ public sealed class FleetAutoLaunchTests
         Assert.Equal(eligible, FleetAutoLaunch.Offers(new("repo", "claude", null, null, null), offered, available, new([], ["claude"], [])));
     }
 
+    [Fact]
+    public void With_restrictions_off_placement_admits_what_grantless_launch_admits()
+    {
+        var offered = new LaunchOptions { Defaults = new() { Permissions = "ask" },
+            Workspaces = [new() { Label = "repo", Path = "unused", Isolate = true }, new() { Label = "secret", Path = "unused", Isolate = true }],
+            Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }] };
+        var off = new AgentPolicy { ExcludedWorkspaces = ["secret"] };
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off));
+        Assert.Equal((true, false), FleetAutoLaunch.Admits(new("secret", "claude", null, null, null), offered, true, off));
+        Assert.Equal((false, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, off));
+        Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off with { Restrictions = true }));
+        var listed = off with { Restrictions = true, InboundLocal = new() { Launch = new(["repo"], ["claude"], [], true) } };
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, listed));
+    }
+
     [Theory]
     [InlineData("agency", "worker", "ask", true, true, true)]
     [InlineData("agency", "worker", "ask", false, true, false)]
