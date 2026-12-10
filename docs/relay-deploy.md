@@ -459,15 +459,20 @@ No enforce-flag, kill-switch, repository-setting, variable or credential changes
 
 ## Rollback
 
+### Device-roster storage compatibility
+
 Device-roster storage keeps the complete parent-first V1 `entries` list, including ancestors
 admitted through the byte reserve; `roster-get` returns that same log. A previous relay can
 replay and rewrite it without losing removal parents, but lacks the ordinary-byte reserve
 and larger append-frame limit: rollback does not preserve those new admission bounds.
-Superseded split-format blobs with a nonempty stored `evidence` list are refused as
-`unavailable` by the current relay on reads and appends; enforced admission fails closed,
+As a defensive compatibility check, any stored blob with a nonempty `evidence` list outside
+`entries` is refused as `unavailable` by the current relay on reads and appends; this does
+not imply a released relay wrote that format. Enforced admission fails closed,
 including after restart. Observe-mode transport remains observe. Roll-forward alone does
 not migrate that format. Preserve all signed ancestry for a separately reviewed migration;
 never delete evidence or reset mode to regain availability.
+
+### Image rollback and recovery
 
 - **Failed production smoke:** automatically restore the validated pre-rollout latest-ready digest; RelaySmoke checks its restored version
   and enabled `relay.slipgates.com`. The run stays failed. Inspect errors/summary; failed rollback/recovery smoke needs SRE.

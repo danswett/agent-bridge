@@ -606,11 +606,13 @@ Both messages are text frames from an admitted device of any kind, counted again
   including byte-reserve ancestors. Clients verify the signed entries themselves, without
   relay evidence markers. Older relays can replay and rewrite this log without losing removal
   parents, but lack the ordinary-byte reserve and larger append-frame limit.
-  Superseded split-format data with a nonempty stored `evidence` list is refused as
-  `unavailable` on reads and appends, not reconstructed or silently omitted. For an account
-  stored in `enforce`, admission latches enforce before reconstruction fails and returns
-  `Unavailable`, including after restart; record/message admission also refuses.
-  Observe-mode transport remains observe. This binary does not migrate split-format data:
+  As a defensive compatibility check, any stored blob with a nonempty `evidence` list
+  outside `entries` is refused as `unavailable` on reads and appends, not reconstructed
+  or silently omitted. For an account stored in `enforce`, admission latches enforce
+  before reconstruction fails and returns `Unavailable`, including after restart;
+  record/message admission also refuses.
+  Observe-mode transport remains observe. This check does not imply a released relay wrote
+  that split format. This binary does not migrate split-format data:
   preserve it for a separately reviewed migration retaining all signed ancestry, never
   deleting evidence or resetting mode to regain availability.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
