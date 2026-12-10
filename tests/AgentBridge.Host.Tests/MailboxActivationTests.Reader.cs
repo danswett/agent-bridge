@@ -12,7 +12,7 @@ using Xunit;
 
 public sealed partial class MailboxActivationTests
 {
-    async Task ReaderComposition(Func<MailboxDelivery, InboxReadOps, Task> check)
+    async Task ReaderComposition(Func<MailboxDelivery, InboxReadOps, Task> check, Action<InboxReadOps>? beforeOpen = null)
     {
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "config.json"), """{"messageDelivery":{"mailbox":"all"}}""");
@@ -25,6 +25,7 @@ public sealed partial class MailboxActivationTests
         using var lane = lite.Composition!;
         await using var pump = lite.Pump!;
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time);
+        beforeOpen?.Invoke(lite.Inbox!);
         var mailbox = lane.OpenMailbox!(journal, () => true);
         Assert.NotNull(mailbox);
         using var sweep = mailbox.Sweep;
@@ -81,6 +82,29 @@ public sealed partial class MailboxActivationTests
             await closed;
             Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
         });
+    }
+
+    [WindowsTheory("mailbox reader composition uses Windows process attribution")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_MCP_pipe_with_a_refused_registration_never_creates_CLI_read_proof(bool early)
+    {
+        await using var pipe = ReaderPipe();
+        void Register(InboxReadOps inbox)
+        {
+            var reply = Assert.IsType<InboxReply>(InboxReadOps.HandleRegister(inbox, pipe,
+                JsonSerializer.SerializeToElement(new { session = S, reader = early ? "inbox-reader v1" : "unsupported", verbs = new[] { "read" } }), S, logs.Add));
+            Assert.Equal(early ? "unavailable" : "reader", reply.Refused);
+        }
+        await ReaderComposition(async (mailbox, inbox) =>
+        {
+            if (!early) { Register(inbox); }
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+            ReadInbox(inbox, pipe);
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+            await pipe.DisposeAsync();
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+        }, beforeOpen: early ? Register : null);
     }
 
     [WindowsTheory("mailbox reader composition uses Windows process attribution")]
