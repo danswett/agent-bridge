@@ -282,7 +282,7 @@ non-migrated rows (also migrated Codex) retain **Set up MCP**, a separate Claude
 structured results show the config/backup paths and any legacy-name migration, including
 partial setup failures after registration. Turning messaging on asks for the same consent;
 turning it off removes only an owned Copilot entry. Updates refresh existing consent only. Removing a connection removes only owned Copilot MCP registration; Claude/Codex entries stay.
-An older host without `host.agents.setup.mcp` is never sent an MCP opt-in.
+MCP opt-in requires `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex.
 **Sign in / Switch account** separately confirms opening the supported CLI's own browser/
 terminal login flow. It preserves the same agent home and Claude configuration mode as
 future sessions; the refreshed child PATH also includes newly installed runtimes.

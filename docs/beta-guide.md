@@ -220,17 +220,15 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    Existing config is backed up before changing it; migration and backup paths appear in the result.
    Turning messaging on also asks for registration consent; turning it off removes only the owned entry.
    Updates refresh prior consent, never silently register a new profile. No repo or Node install is needed.
-   **Claude Code / Codex setup:** confirm **Set up / Repair** (or **Set up MCP** on a healthy
-   standalone row, also migrated Codex) to register the same packaged server. Repair leaves a matching
-   registration unchanged; foreign/edited entries, including extra Codex settings, are refused.
-   Codex's raw user entry must match its CLI inventory; project overrides cannot authorize user-config edits.
+   **Claude Code / Codex:** confirm **Set up / Repair** (or **Set up MCP** on a healthy standalone
+   row, also migrated Codex) to register the packaged server idempotently. Foreign/edited entries, including extra Codex settings, are refused.
+   Codex's raw user entry must match its CLI inventory; even dry-run setup queries that CLI. Project overrides cannot authorize user-config edits.
    Hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers
    without a token; content reads can include folders/questions. Register only if you accept
    that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
-   `claude mcp remove --scope user slipgates` or `codex mcp remove slipgates`.
+   `claude mcp remove --scope user slipgates` or `codex mcp remove slipgates`. A read does not prove MCP received a credential.
    Removing the hook connection also removes owned Copilot MCP registration; Claude and Codex MCP entries remain.
-   A read does not prove MCP received a credential.
    Start fresh app-launched sessions. In Copilot use `/mcp list` then `/mcp get slipgates`;
    in Claude use `/mcp`. Confirm a connected server and an actual `list_agent_sessions` /
    `read_agent_session` result, not just a saved entry. Missing command/server: report the
@@ -242,8 +240,7 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    **See or clear messages:** inspect received text in the target CLI and its app/phone
    conversation. Windows session rows can show a queued-count badge, but there is
    no queue-clear control yet ([queue work](https://github.com/danswett/agent-bridge/issues/4891)).
-   **MCP mailbox access is not shipped here:** MCP `read_inbox` is not exposed yet;
-   a direct call reports
+   MCP `read_inbox` is not exposed yet; a direct call reports
    `read_inbox is not available on this connection.` before reaching the mailbox.
    After [mailbox activation](https://github.com/danswett/agent-bridge/issues/5865), reading will mark messages read.
    Marking read is not deletion; do not delete queue files.

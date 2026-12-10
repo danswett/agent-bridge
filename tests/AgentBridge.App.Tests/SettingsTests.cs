@@ -811,19 +811,23 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    public async Task MCP_setup_requires_host_support_and_displays_its_structured_notice(bool supported, bool restart)
+    [InlineData("claude", true, true)]
+    [InlineData("claude", true, false)]
+    [InlineData("codex", true, false)]
+    [InlineData("claude", false, false)]
+    [InlineData("codex", false, false)]
+    public async Task MCP_setup_requires_host_support_and_displays_its_structured_notice(string agent, bool supported, bool restart)
     {
-        if (supported) { await WithMcpSupport(); }
-        await ConnectedWith(FakeHost.StatusOf() with { Agents = Readiness("1.2.3") });
+        await Connected();
+        await OfferMcpAsync(multiAgent: supported);
+        await WithAgents([Agent(agent, agent, ReadinessState.Unknown, setup: HookSetupState.Completed)]);
+        Assert.Equal(supported, settings.Agents.Single().CanSetUpMcp);
         host.On(HostOps.AgentsSetup, data =>
         {
             Assert.True(data.GetProperty("registerMcp").GetBoolean());
             return new AgentSetupResult(true, "Registered", restart, new("fixture-config", "fixture-backup", true));
         });
-        await settings.SetUpAgentAsync("claude", mcpConsent: true);
+        await settings.SetUpAgentAsync(agent, mcpConsent: true);
         if (supported)
         {
             Assert.Single(host.Sent(HostOps.AgentsSetup));
@@ -835,14 +839,6 @@ public sealed partial class SettingsTests : IAsyncLifetime
             Assert.Empty(host.Sent(HostOps.AgentsSetup));
             Assert.Contains("MCP", settings.Error);
         }
-    }
-
-    async Task WithMcpSupport()
-    {
-        await Connected();
-        host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
-        connection.Reconnect();
-        await Wait.UntilAsync(() => settings.HostRunning && connection.Can(HostOps.AgentMcpSetupCapability), "MCP support");
     }
 
     [Theory]
@@ -864,7 +860,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
     [InlineData(false)]
     public async Task Completed_hooks_still_offer_explicit_MCP_setup_without_claiming_hook_failure(bool seen)
     {
-        await WithMcpSupport();
+        await Connected();
+        await OfferMcpAsync(multiAgent: true);
         await WithAgents([Agent("claude", "Claude", ReadinessState.Unknown, setup: HookSetupState.Completed)
             with { LastHookHandledAt = seen ? Make.T0 : null }]);
         var row = Assert.Single(settings.Agents);

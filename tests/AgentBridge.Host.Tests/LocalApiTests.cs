@@ -487,6 +487,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var ch = await ConnectAsync();
         Assert.Contains(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
         Assert.Contains(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.Contains(HostOps.AgentMcpMultiAgentSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         var result = await ch.CallAsync<AgentSetupResult>(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install"));
 
@@ -506,6 +507,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var ch = await ConnectAsync();
         Assert.DoesNotContain(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
         Assert.DoesNotContain(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(HostOps.AgentMcpMultiAgentSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         await Assert.ThrowsAsync<HostErrorException>(() =>
             ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install", true)));
