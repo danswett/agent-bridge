@@ -497,7 +497,7 @@ public sealed class ReplyClearTests
             _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
         h.BeforeKeys = () =>
         {
-            Assert.Equal(laneOn ? DeliveryState.Handoff : (DeliveryState?)null, journal.State(Id, request));
+            Assert.Equal(laneOn ? DeliveryState.Typed : (DeliveryState?)null, journal.State(Id, request));
             Assert.Equal(SessionDrivers.Agent, h.Drivers.For(Id).Driver);
         };
         var offered = await deliver.DeliverAsync(envelope, "hi", default);
