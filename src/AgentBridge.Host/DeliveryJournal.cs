@@ -34,6 +34,7 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly Dictionary<(string, char), long> reserved = [];
     readonly HashSet<(string, string)> replayed = [];
     readonly HashSet<(string, string)> unverified = [];
+    readonly HashSet<DeliveryJournalRecord> replayEvidence = [];
     internal bool Uncertain { get; private set; }
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
@@ -73,20 +74,28 @@ public sealed partial class DeliveryJournal : IDisposable
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
             else { invalidStates++; }
             var id = (r.Session, r.Header.Id);
-            // #6414: remember the pending record a keys-marked handoff replaced, so a crash before its Typed marker can
-            // return the item to pending (below). Any other prior state stays inert. A handoff can follow a handoff only
-            // after an earlier restart restored the item, so a keys-marked re-reservation extends the same chain.
-            if (validState && state == DeliveryState.Handoff && r.Reason == KeysMarked && latest.TryGetValue(id, out var prior))
+            // MACs authenticate records, not their order. Once a chain ends it cannot restart for this UUID.
+            if (beforeHandoff.TryGetValue(id, out var chain))
             {
-                if (prior.State is "enqueued" or "demoted")
-                { beforeHandoff[id] = (prior, unverified.Contains(id), laneOrder.GetValueOrDefault(id), firstEnqueue.GetValueOrDefault(id), [r]); }
-                else if (prior.Reason == KeysMarked && beforeHandoff.TryGetValue(id, out var chain) && chain.Handoffs[^1] == prior)
-                { chain.Handoffs.Add(r); }
+                if (state == DeliveryState.Handoff && r.Reason == KeysMarked && Advancing(r) &&
+                    r.Header == chain.Prior.Header with { Seq = r.Header.Seq }) { chain.Handoffs.Add(r); }
+                else if (state == DeliveryState.Demoted && chain.Prior.State == "enqueued" && r.Reason is not null &&
+                    r.Header == chain.Prior.Header with { Priority = "normal" })
+                {
+                    chain.Handoffs.Add(r);
+                    beforeHandoff[id] = chain with { Prior = r, Order = position + 1 };
+                }
+                else { beforeHandoff.Remove(id); }
             }
+            else if (validState && state == DeliveryState.Handoff && r.Reason == KeysMarked && !handoffHistory.Contains(id) &&
+                latest.TryGetValue(id, out var prior) && prior.State is "enqueued" or "demoted" && Advancing(r) &&
+                r.Header == prior.Header with { Seq = r.Header.Seq })
+            { beforeHandoff[id] = (prior, unverified.Contains(id), laneOrder.GetValueOrDefault(id), firstEnqueue.GetValueOrDefault(id), [prior, r]); }
             // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
             if (validState && state == DeliveryState.Handoff) { handoffHistory.Add(id); }
             if (validState && state == DeliveryState.Priority) { ReplayPriority(r, facts); continue; }
             var refused = RefusePriorityChain(r, facts);
+            if (refused) { beforeHandoff.Remove(id); }
             if (!validState || r.Capability is not null || r.PriorityReason is not null || r.PriorityPrevious is not null ||
                 r.PriorityBinding is not null || r.Header.N == 0 && !Matches(r, ""))
             {
@@ -99,27 +108,22 @@ public sealed partial class DeliveryJournal : IDisposable
             // A MAC-valid zero-body record linked to refused priority evidence is still inert history, never Dropped.
             else if (refused) { unverified.Add(id); }
             else { unverified.Remove(id); }
+            if (r.Header.N != 0 && r.TerminalHmac is null || refused) { replayEvidence.Add(r); }
             SetLatest(r);
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
             _ = DeliveryEnvelope.Format(r.Header, "");
-            handoffs.TryAdd(id, r);
+            handoffs[id] = r;
             var seq = r.Header.Seq!;
             var lane = (r.Session, seq[0]);
             reserved[lane] = Math.Max(reserved.GetValueOrDefault(lane), long.Parse(seq[1..], System.Globalization.CultureInfo.InvariantCulture));
         }
-        // #6414 (Engineering ruling Dec 9 08:42 PT): the lane writes Typed before any key goes, so a keys-marked handoff
-        // that is still the last record typed nothing and is pending again under its original UUID. Its sequence number
-        // stays reserved. A Typed marker or any later record keeps it unconfirmed and never resent. Recovery must still
-        // authenticate each handoff's MAC (which covers the keys-marked reason) against the body, and the item keeps its
-        // original lane position and first enqueue.
+        // Expose candidates to body-backed recovery, but keep the possible-send fence until every record authenticates.
         var restored = 0;
         foreach (var (id, (prior, wasUnverified, order, first, chain)) in beforeHandoff)
         {
-            if (!handoffs.TryGetValue(id, out var handoff) || handoff != chain[0] || !latest.TryGetValue(id, out var last) ||
+            if (!latest.TryGetValue(id, out var last) ||
                 last != chain[^1] || terminals.ContainsKey(id.Item2)) { continue; }
-            handoffs.Remove(id);
-            handoffHistory.Remove(id);
             if (wasUnverified) { unverified.Add(id); } else { unverified.Remove(id); }
             SetLatest(prior);
             if (order != 0 && pendingBySession.TryGetValue(id.Item1, out var pending) && pending.Remove(laneOrder[id]))
@@ -137,6 +141,10 @@ public sealed partial class DeliveryJournal : IDisposable
             log($"delivery journal replay: records={records.Length}; states: {counts}, invalid={invalidStates}; " +
                 $"body unavailable={unavailableBodies}; keys-marked restored={restored}; replay is unconfirmed and inert for authority");
         }
+
+        bool Advancing(DeliveryJournalRecord r) => r.Header.Seq is { Length: > 1 } seq &&
+            long.TryParse(seq.AsSpan(1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) &&
+            n > reserved.GetValueOrDefault((r.Session, seq[0]));
     }
 
     static string JournalFile(string diagnosticsFile) =>

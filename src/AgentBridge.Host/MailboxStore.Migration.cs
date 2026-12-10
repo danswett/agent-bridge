@@ -19,7 +19,8 @@ internal sealed partial class MailboxStore
             if (freeDisk() < caps.DiskFloor) { log("mailbox migration refused: reason=lowDisk"); return []; }
             // Its overdue items expire in the batch itself, and one TTL batch per journal millisecond keeps summaries
             // exact: mail already due expires first, and the move waits for the next millisecond.
-            if (Expire(session) > 0 || TtlBatchedNow(session)) { deferred = true; log("mailbox migration refused: reason=ttlBatch"); return []; }
+            if (Expire(session, () => new HashSet<Guid>(), out deferred) > 0 || deferred || TtlBatchedNow(session))
+            { deferred = true; log("mailbox migration refused: reason=ttlBatch"); return []; }
             var cutoff = Cutoff();
             var sized = items.Select(x => (x.Item, Name: MailboxSenderClass.Name(x.Class), Size: Charge(x.Item))).ToArray();
             // Only an eligible item may claim room: one that stays typed never trims retained mail.

@@ -34,8 +34,10 @@ public sealed partial class DeliveryLaneSchedulerTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
-    [Fact]
-    public async Task Restart_collects_orphaned_and_delivered_payloads_and_keeps_pending_ones()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Restart_collects_orphans_only_when_even_delivered_history_has_a_matching_body(bool deliveredBodyPresent)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var folder = Path.Combine(Path.GetTempPath(), "ab-body-gc-restart-" + Guid.NewGuid().ToString("N"));
@@ -51,18 +53,18 @@ public sealed partial class DeliveryLaneSchedulerTests
             { Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(item.Request, item.Target, item.Sender, item.Body, () => true, durable: item).State); }
             Assert.Equal(LaneResult.HandedOff, await original.Next());
             Assert.Equal(delivered.Request.ToString(), Assert.Single(original.Sent).Id);
-            // A body left by an earlier build, and one saved by an offer that crashed before its journal append.
-            Assert.True(store.Save(delivered));
+            if (deliveredBodyPresent) { Assert.True(store.Save(delivered)); }
             Assert.True(store.Save(orphan));
-            Assert.Equal(3, Bins(folder).Length);
+            Assert.Equal(deliveredBodyPresent ? 3 : 2, Bins(folder).Length);
             using var restarted = new Fake(original.Records, dispatch: true, store: store);
             restarted.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
-            Assert.Equal([pending.Request.ToString("N")], Bins(folder));
+            Assert.Equal(deliveredBodyPresent ? 1 : 2, Bins(folder).Length);
+            Assert.Equal(!deliveredBodyPresent, store.Exists(orphan.Request));
             Assert.Equal(DeliveryOfferState.Delivered, restarted.Scheduler.Query(delivered.Request, delivered.Target, sender).State);
             Assert.Equal(DeliveryOfferState.Queued, restarted.Scheduler.Query(pending.Request, pending.Target, sender).State);
             Assert.Equal(LaneResult.HandedOff, await restarted.Next());
             Assert.Equal(pending.Request.ToString(), Assert.Single(restarted.Sent).Id);
-            Assert.Empty(Bins(folder));
+            Assert.Equal(deliveredBodyPresent ? Array.Empty<string>() : [orphan.Request.ToString("N")], Bins(folder));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
@@ -201,6 +203,36 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
+    public void Overwritten_or_suppressed_damaged_UUID_history_never_makes_the_original_body_an_orphan()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-body-gc-collision-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            var saved = Saved(Guid.NewGuid(), "undelivered body", new("user"));
+            var other = Saved(Guid.NewGuid(), "intact body", new("user"));
+            Assert.True(store.Save(saved)); Assert.True(store.Save(other));
+            using var original = new Fake(dispatch: true);
+            original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true);
+            original.Scheduler.Offer(other.Request, other.Target, other.Sender, other.Body, () => true);
+            var damaged = original.Records[0] with { Header = original.Records[0].Header with { Id = other.Request.ToString("D") } };
+            var pending = original.Records[1];
+            var h = original.Journal.ReserveHandoff(other.Target, pending.Header, other.Body, 'q');
+            original.Journal.Write(other.Target, h, other.Body, DeliveryState.Delivered);
+            foreach (var history in new[] { new[] { damaged, pending }, new[] { damaged }.Concat(original.Records.Skip(1)),
+                original.Records.Skip(1).Append(damaged) })
+            {
+                using var replay = new Fake(history, dispatch: true, store: store);
+                replay.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
+                Assert.Equal(saved, store.TryLoad(saved.Request));
+                Assert.Contains(replay.Logs, l => l.Contains("typed history cannot be reconciled", StringComparison.Ordinal));
+            }
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    [Fact]
     public async Task Restart_sweep_scans_the_journal_once_however_many_payloads_it_checks()
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -228,29 +260,9 @@ public sealed partial class DeliveryLaneSchedulerTests
             // Unverifiable typed history cannot prove that the unmatched blobs are orphans.
             Assert.Equal(retained.Order(), Bins(folder).Order());
             Assert.InRange(latest.Scans, 1, 2);
+            Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(delivered.Request, delivered.Target, sender).State);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
-    [Fact]
-    public async Task Restart_keeps_the_payload_of_a_legacy_delivered_record_without_terminal_proof()
-    {
-        if (!OperatingSystem.IsWindows()) { return; }
-        var folder = Path.Combine(Path.GetTempPath(), "ab-body-gc-legacy-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            var store = new DeliveryQueueStore(folder);
-            var saved = Saved(Guid.NewGuid(), "legacy body", new("user"));
-            using var original = new Fake(dispatch: true, store: store);
-            Assert.Equal(DeliveryOfferState.Queued, original.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true, durable: saved).State);
-            Assert.Equal(LaneResult.HandedOff, await original.Next());
-            // An earlier build wrote Delivered without TerminalHmac and kept the body; replay cannot authenticate that outcome.
-            Assert.True(store.Save(saved));
-            using var restarted = new Fake(original.Records.Select(r => r with { TerminalHmac = null }), dispatch: true, store: store);
-            restarted.Scheduler.Restore(store.ReadAll(Assert.Fail), _ => (() => true, () => false));
-            Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
-            Assert.Equal([saved.Request.ToString("N")], Bins(folder));
-        }
-        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
-    }
 }

@@ -184,9 +184,10 @@ enabled lane delivery. Payload flush precedes enqueue-journal flush and the `que
 answer; recovery rechecks current authority and resumes journal FIFO, not file order.
 After a durable authenticated `delivered` terminal, the typed payload is removed;
 queries and unchanged retries retain that outcome without its body. Startup also
-collects orphaned and proven-delivered blobs, but retains pending, mailbox-owned,
-unverified or uncertain history. Unreconciled typed history also retains unmatched
-blobs: an unauthenticated UUID cannot prove a body is orphaned.
+collects proven-delivered blobs; pending, mailbox-owned and uncertain bodies stay.
+Every unresolved raw record holds unmatched blobs, even after overwrite or terminal
+suppression. Normal delivery removes its body, so healthy retained history alone can
+hold orphan GC indefinitely across restarts; direct proven-delivered cleanup still works.
 Failed deletion is logged and leaves the body
 for a later cleanup; a failed orphan deletion is retried only after restart, so
 readmission of the UUID cannot lose its newly queued body.
@@ -208,12 +209,14 @@ original sender, UUID, body, timestamp and sequence, all final authority fences 
 pass, and every handoff reservation flushes before any batch keys go. Lane
 reservations are recorded `keys-marked` (#6414): just before the first key the
 replier's `KeysGoing` call flushes a `typed` marker for each member, and a marker
-that is not durable sets journal uncertainty and stops every key. A keys-marked
-handoff with no later record therefore proves no key went: replay returns it to
-pending under its original UUID (its `seq` stays spent). A `typed` or any later
-record keeps it unconfirmed and never resent. Every dispatcher must call
-`KeysGoing` before its first key. A partial reservation failure types nothing and
-returns its keys-marked UUIDs to pending, while never-reserved items remain recoverable.
+that is not durable sets journal uncertainty and stops every key. Replay exposes
+only uninterrupted marked reservations and demotions, with increasing sequences,
+to body-backed recovery; all their MACs must verify before Unconfirmed clears.
+The original UUID, FIFO position and enqueue time survive; sequences stay spent.
+Any possible-send record permanently disqualifies recovery, even if authentic
+metadata repeats. Every dispatcher must call `KeysGoing` before its first key.
+Partial reservation failure types nothing; only histories without a durable
+Unconfirmed record recover, while never-reserved items remain recoverable.
 One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor

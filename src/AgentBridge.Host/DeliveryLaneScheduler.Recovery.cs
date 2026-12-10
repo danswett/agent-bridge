@@ -44,7 +44,7 @@ internal sealed partial class DeliveryLaneScheduler
             if (journal.Uncertain || journal.MailboxDamaged) { return; }
             // Only an authenticated terminal counts as delivered: a legacy record without TerminalHmac replays unverified.
             var unrecovered = items.Where(item => !recoverable.Contains(item.Key) && !journal.MailboxOwns(item.Key)).ToArray();
-            var routed = journal.Routed(unrecovered.Select(item => item.Key));
+            var routed = journal.Routed(unrecovered.Select(item => item.Key), items.Values);
             foreach (var (id, saved) in unrecovered)
             {
                 if (routed.Contains(id) && journal.Terminal(id, saved.Target, saved.Sender)?.Outcome != "delivered") { continue; }

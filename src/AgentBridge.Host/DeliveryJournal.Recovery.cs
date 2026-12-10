@@ -69,6 +69,9 @@ public sealed partial class DeliveryJournal
             // A protected body authenticates pending delivery, never quarantined priority authority.
             unverified.Remove(key);
             replayed.Remove(key);
+            handoffs.Remove(key);
+            handoffHistory.Remove(key);
+            keysMarked.Remove(key);
             header = record.Header;
             return true;
         }
@@ -78,7 +81,8 @@ public sealed partial class DeliveryJournal
     DeliveryJournalRecord? Recoverable((string, string) key, Guid request, string body)
     {
         var words = DeliveryEnvelope.NormalizeBody(body);
-        if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
+        if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) ||
+            (handoffs.ContainsKey(key) || handoffHistory.Contains(key)) && !keysMarked.ContainsKey(key) || droppedHistory.Contains(key) ||
             Migrated(key.Item2) || !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
             unverified.Contains(key) && record.Header.N == 0 ||
             record.Capability is not null || record.PriorityReason is not null ||

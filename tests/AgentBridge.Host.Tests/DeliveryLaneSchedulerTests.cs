@@ -119,6 +119,25 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Theory]
+    [InlineData(false), InlineData(true)]
+    public void Invalid_pre_key_evidence_stays_unconfirmed_on_query_and_reoffer(bool damageEnqueue)
+    {
+        var request = Guid.NewGuid();
+        var body = "body " + request;
+        using var original = new Fake(dispatch: true, batch: true);
+        Assert.True(original.Add(request.ToString()));
+        original.Journal.ReserveHandoff("target", Assert.Single(original.Journal.PendingRecords()).Header, body, 'q', marked: damageEnqueue);
+        var records = original.Records.Select(r => damageEnqueue && r.State == "enqueued" ? r with { Hmac = "" } :
+            !damageEnqueue && r.State == "handoff" ? r with { Reason = DeliveryJournal.KeysMarked } : r).ToArray();
+        using var restarted = new Fake(records, dispatch: true, batch: true);
+        Assert.False(restarted.Journal.RecoverPending("target", request, body, out _));
+        Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(request, "target", new("user")).State);
+        var retry = restarted.Scheduler.Offer(request, "target", new("user"), body, () => true);
+        Assert.Equal(damageEnqueue ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Refused, retry.State);
+        Assert.Empty(restarted.Records);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task Ended_target_settlement_removes_only_flushed_items_from_both_lanes_even_if_a_later_append_fails(bool fail)
