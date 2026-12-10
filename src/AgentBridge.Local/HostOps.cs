@@ -78,7 +78,12 @@ public static class HostOps
     public const string EnrollFinish = "host.enroll.finish";
 }
 
-public sealed record HostStopRequest(bool AbandonUsageProbes = false);
+public sealed record HostStopRequest(bool AbandonUsageProbes = false)
+{
+    // The host's refusal while a delivery or typing outlasts its stop fence: the app's updater
+    // keeps the install it was carrying and tries again, rather than failing it (#6493).
+    public const string DeliveryBusy = "a delivery or typing is still in progress; the host was not stopped, try again later";
+}
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying.
 public sealed record UpdateDepartRequest(string Request);

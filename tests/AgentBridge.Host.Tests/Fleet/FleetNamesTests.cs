@@ -26,7 +26,7 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         service = MakeService();
     }
 
-    SessionService MakeService()
+    SessionService MakeService(Func<bool>? restrictionsOff = null)
     {
         var titles = new SessionTitles(fixture.Root);
         source.DisplayTitle = titles.Get;
@@ -35,6 +35,7 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
             SessionTitles = titles,
             FleetNames = new AgentBridge.Host.Fleet.FleetNames(fixture.Root),
             Time = fixture.Time,
+            RestrictionsOff = restrictionsOff,
         };
     }
 
