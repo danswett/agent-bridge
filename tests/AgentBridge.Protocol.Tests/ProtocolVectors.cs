@@ -711,6 +711,7 @@ public static class ProtocolVectors
             .Valid("an-escaped-box", shownBox);
         f.Record<ReplyResult>(Host)
             .Valid("delivered", new ReplyResult(AnswerOutcome.Delivered))
+            .Valid("queued-without-claiming-delivery", new ReplyResult(AnswerOutcome.Queued))
             .Valid("delivered-with-bindings", new ReplyResult(AnswerOutcome.Delivered) { Attachments = [binding] })
             .Valid("refused-without-bindings", new ReplyResult(AnswerOutcome.Refused, "the session is asking a question"))
             .Valid("refused-with-the-box", new ReplyResult(AnswerOutcome.Refused, "something is already typed") { Input = shownBox })

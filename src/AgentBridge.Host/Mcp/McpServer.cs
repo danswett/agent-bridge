@@ -34,9 +34,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send.",
             """{"type":"object","required":["session_id","text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false}}}"""),
-        ("launch_agent_session", "sessions.launch", false, "Start (or resume) an agent session on this machine.",
-            """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label."},"profile":{"type":"string","description":"Agency profile."},"resume":{"type":"string","description":"Id of a resumable session."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"permissions":{"type":"string","enum":["Ask permission","Allow all"]},"role":{"type":"string","description":"Worker role (letters, digits, hyphens). Omitted: default. Cost/context control, not a security boundary. Null or blank roles are rejected."}}}"""),
-        ("read_launch_result", "sessions.launch", false, "What a launch made through this server came to.",
+        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine through the grantless native Phase 1 launch path. Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. Unconfirmed may have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. Resume and worker-role overrides are not supported by this path.",
+            """{"type":"object","required":["agent","workspace"],"properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
+        ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to.",
             """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Ignored."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
         ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
             """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored."}}}"""),
@@ -79,7 +79,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     }
 
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
-        (tool.Needs is null || conn.Has(tool.Needs)) && (conn.Principal is not null || tool.Unattributed)
+        (tool.Needs is null || conn.Has(tool.Needs) || tool.Needs == LaunchProtocol.Launch && conn.Has("sessions.launch"))
+        && (conn.Principal is not null || tool.Unattributed)
         && (tool.Name is not ("read_inbox" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch") || McpInbox.SessionOf(conn.Principal) is not null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
@@ -255,9 +256,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 break;
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);
-                foreach (var key in new[] { "agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role" }) { Str(key, optional: true); }
-                // Blank as JavaScript's trim() sees it, as in server.mjs: U+FEFF is white space there and U+0085 is not.
-                if (a.ContainsKey("role") && ((string)a["role"]!).All(c => c == '\uFEFF' || (c != '\u0085' && char.IsWhiteSpace(c)))) { throw new McpToolException("role must not be blank; omit it to use the default worker role."); }
+                Str("agent"); Str("workspace");
+                foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions" }) { Str(key, optional: true); }
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "profile" or "model" or "effort" or "context" or "permissions")) is { } unsupported)
+                { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); break;
             case "end_agent_session": Uuid("session_id", false); Uuid("request", true); break;

@@ -156,14 +156,14 @@ public static class SendCommands
                 if (byId)
                 {
                     var pin = machine;
-                    // Match FleetList.Find's exact refusal; changed wording deliberately fails closed.
+                    // Hosts before #6328 refuse an absent, stale or offline ID with this one wording; changed wording deliberately fails closed.
                     var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
                     var found = await FindAsync();
                     var result = SessionsFindCommands.Text(found, "result");
                     if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
                     {
                         error.WriteLine($"send: refused; fleet.find {result}");
-                        return new("refused", result, "");
+                        return new("refused", result, AgentLiteSender.ValidRequest(requestId) ? requestId! : "");
                     }
                     if (result != "found") { throw new InvalidDataException("invalid fleet.find result"); }
                     var target = Target(found);
@@ -293,9 +293,8 @@ public static class SendCommands
         {
             var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
             var code = sent && Regex.Match(detail, @"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;
-            if (!sent && e is HostErrorException or McpToolException
-                && detail is "refused: lookupUnavailable" or "refused: registryIncomplete")
-            { code = detail["refused: ".Length..]; }
+            if (!sent && e is HostErrorException or McpToolException && FleetLookupOutcome.Code(detail) is { } lookup)
+            { code = lookup; }
             // Exception wording is not a structured nothingSent receipt, including terminal audit failures.
             var refused = !sent;
             error.WriteLine($"send: {(refused ? "not sent" : "unconfirmed; do not resend")}; {detail}");
