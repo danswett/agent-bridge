@@ -49,14 +49,6 @@ public sealed partial class StandaloneHooks
         var entries = Directory.Exists(homes.Codex) ? await Entries(ct) : [];
         if (entries.Length > 1) { throw new InvalidOperationException("Both MCP names exist in Codex; inspect them before setup."); }
         var current = entries.SingleOrDefault();
-        if (current != null)
-        {
-            if (before == null || !Tomlyn.TomlSerializer.TryDeserialize<TomlTable>(Registrations.Decode(before), out var full)
-                || full == null || !full.TryGetValue("mcp_servers", out var all) || all is not TomlTable servers
-                || !servers.TryGetValue((string)current["name"]!, out var saved) || saved is not TomlTable server
-                || server.Keys.Any(k => k is not ("command" or "args" or "env")))
-                throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made.");
-        }
         var manual = transport.DeepClone();
         manual["env"] = null;
         if (current != null && (current["transport"] is not JsonObject || (bool?)current["enabled"] != true
@@ -64,6 +56,21 @@ public sealed partial class StandaloneHooks
                 && !JsonNode.DeepEquals(current["transport"], owner?["transport"])
                 && !JsonNode.DeepEquals(current["transport"], manual)))
             throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made.");
+        // Inventory may come from a project override, but mcp add/remove edits the user file.
+        bool MatchesUserConfig()
+        {
+            if (before == null) { return current == null; }
+            if (!Tomlyn.TomlSerializer.TryDeserialize<TomlTable>(Registrations.Decode(before), out var full) || full == null) { return false; }
+            if (!full.TryGetValue("mcp_servers", out var all)) { return current == null; }
+            if (all is not TomlTable servers) { return false; }
+            var raw = servers.Where(p => p.Key is "slipgates" or "agent-bridge").ToArray();
+            if (current == null) { return raw.Length == 0; }
+            if (raw.Length != 1 || raw[0].Key != (string?)current["name"] || raw[0].Value is not TomlTable server
+                || server.Keys.Any(k => k is not ("command" or "args" or "env"))) { return false; }
+            var saved = JsonSerializer.SerializeToNode(server)!;
+            return new[] { "command", "args", "env" }.All(k => JsonNode.DeepEquals(saved[k], current["transport"]![k]));
+        }
+        if (!MatchesUserConfig()) { throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made."); }
         var migrating = (string?)current?["name"] == "agent-bridge";
         var changed = current == null || migrating || !JsonNode.DeepEquals(current["transport"], transport);
         return async token =>

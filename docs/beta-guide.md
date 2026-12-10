@@ -223,12 +223,14 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    **Claude Code / Codex setup:** confirm **Set up / Repair** (or **Set up MCP** on a healthy
    standalone row, also migrated Codex) to register the same packaged server. Repair leaves a matching
    registration unchanged; foreign/edited entries, including extra Codex settings, are refused.
+   Codex's raw user entry must match its CLI inventory; project overrides cannot authorize user-config edits.
    Hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers
    without a token; content reads can include folders/questions. Register only if you accept
    that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
    `claude mcp remove --scope user slipgates` or `codex mcp remove slipgates`.
-   Removing the hook connection does not remove MCP registration. A read does not prove MCP received a credential.
+   Removing the hook connection also removes owned Copilot MCP registration; Claude and Codex MCP entries remain.
+   A read does not prove MCP received a credential.
    Start fresh app-launched sessions. In Copilot use `/mcp list` then `/mcp get slipgates`;
    in Claude use `/mcp`. Confirm a connected server and an actual `list_agent_sessions` /
    `read_agent_session` result, not just a saved entry. Missing command/server: report the
