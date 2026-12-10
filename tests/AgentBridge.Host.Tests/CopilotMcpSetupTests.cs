@@ -77,14 +77,20 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.False(Result(result).TryGetProperty("mcpRegistration", out var notice) && notice.ValueKind != JsonValueKind.Null);
     }
 
-    [Fact]
-    public async Task Invalid_MCP_config_refuses_setup_before_hook_or_ownership_writes()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{}")]
+    [InlineData("{\"Profile\":\"\"}")]
+    [InlineData("{\"Profile\":\"C:\\\\bad\\u0000\"}")]
+    public async Task Invalid_MCP_config_or_ownership_refuses_setup_before_hook_or_ownership_writes(string? owner)
     {
         PersonalConfig();
-        File.WriteAllText(Config, "{broken");
+        File.WriteAllText(owner is null ? Config : Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json"), owner ?? "{broken");
+        var before = File.ReadAllBytes(Config);
+        if (owner is not null) { Assert.Throws<InvalidOperationException>(() => setup.MessagingMcp(true, ownedOnly: true)); }
         var result = await Install();
         Assert.False(result.Completed);
-        Assert.Equal("{broken", File.ReadAllText(Config));
+        Assert.Equal(before, File.ReadAllBytes(Config));
         Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-owner.json")));
         Assert.False(File.Exists(Path.Combine(Profile, "hooks", "agent-bridge-host-hook.exe")));
     }
@@ -151,6 +157,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
     public async Task A_failed_MCP_change_keeps_messaging_off_and_reports_the_partial_outcome()
     {
         await Install();
+        var before = File.ReadAllBytes(Config);
         File.WriteAllText(Config, "{broken");
         var control = Control();
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "off"));
@@ -158,6 +165,11 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal("off", control.Status().Settings.AgentMessagingScope);
         Assert.Equal("{broken", File.ReadAllText(Config));
         Assert.Null(control.Status().McpRegistration);
+        File.WriteAllBytes(Config, before);
+        var saved = File.ReadAllBytes(Path.Combine(Profile, "config.json"));
+        await Scope(control, "off");
+        Assert.False(File.Exists(Config));
+        Assert.Equal(saved, File.ReadAllBytes(Path.Combine(Profile, "config.json")));
     }
 
     [Fact]

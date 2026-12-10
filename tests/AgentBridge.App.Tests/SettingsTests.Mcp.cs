@@ -17,24 +17,27 @@ public sealed partial class SettingsTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Healthy_Copilot_rows_offer_MCP_setup_only_with_explicit_host_support(bool supported)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task Healthy_Copilot_rows_require_host_support_and_the_consent_shown_before_messaging_changed(bool supported, bool consent)
     {
         if (supported) { host.Capabilities.Add(HostOps.AgentMcpSetupCapability); }
         await ConnectedWith(FakeHost.StatusOf() with
         {
-            Settings = new(true, AgentMessagingScope: "same-person"),
+            Settings = new(true, AgentMessagingScope: consent ? "same-person" : "off"),
             Agents = new(DateTimeOffset.UtcNow, [Agent("copilot", "Copilot CLI", ReadinessState.Working, setup: HookSetupState.Completed)]),
         });
+        host.Status = host.Status with { Settings = new(true, AgentMessagingScope: "same-person") };
+        await connection.RefreshStatusAsync();
         await Wait.UntilAsync(() => settings.Agents.Count == 1, "the Copilot row");
         Assert.Equal(supported ? "Set up MCP" : null, settings.Agents.Single().SetUpVerb);
         host.On(HostOps.AgentsSetup, data =>
         {
-            Assert.True(data.GetProperty("registerMcp").GetBoolean());
+            Assert.Equal(consent, data.GetProperty("registerMcp").GetBoolean());
             return new AgentSetupResult(true, "", true, new("fixture-config", "fixture-backup", true));
         });
-        await settings.SetUpAgentAsync("copilot");
+        await settings.SetUpAgentAsync("copilot", mcpConsent: consent);
         Assert.Equal(supported ? 1 : 0, host.Sent(HostOps.AgentsSetup).Count);
         if (supported)
         {

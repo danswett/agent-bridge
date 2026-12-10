@@ -987,7 +987,7 @@ public sealed partial class SettingsViewModel : Observable
         await host.RefreshStatusAsync();
     });
 
-    public Task SetUpAgentAsync(string agent, bool remove = false) => RunAsync(async () =>
+    public Task SetUpAgentAsync(string agent, bool remove = false, bool mcpConsent = false) => RunAsync(async () =>
     {
         var verb = Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb;
         // A press refused before the host is asked still ends on its own row, not only in the page's
@@ -1004,7 +1004,7 @@ public sealed partial class SettingsViewModel : Observable
         }
         // Agency's removal takes Copilot CLI's hooks, whose card it is that must not come back.
         var offered = AgentReadinessRow.HooksOf(agent);
-        var registerMcp = !remove && offered == "copilot" && AgentMessagingSamePerson;
+        var registerMcp = mcpConsent && !remove && offered == "copilot" && AgentMessagingSamePerson;
         if (registerMcp && !host.Can(HostOps.AgentMcpSetupCapability))
             throw new InvalidOperationException("Update the app and restart the host before setting up the messaging MCP server.");
         var version = Agents.FirstOrDefault(a => a.Id == offered)?.Version;

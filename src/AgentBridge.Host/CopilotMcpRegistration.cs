@@ -61,10 +61,14 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         Owner? owner = null;
         if (ownerBefore != null)
         {
-            try { owner = JsonSerializer.Deserialize<Owner>(ownerBefore); }
-            catch (JsonException) { throw new InvalidOperationException("Invalid Bridge MCP ownership record; no changes made."); }
-            if (owner == null || !StandaloneHooks.Same(owner.Profile, profile) || owner.Entry.ValueKind != JsonValueKind.Object)
-                throw new InvalidOperationException("Foreign Bridge MCP ownership record; no changes made.");
+            try
+            {
+                owner = JsonSerializer.Deserialize<Owner>(ownerBefore);
+                if (owner == null || string.IsNullOrWhiteSpace(owner.Profile) || !StandaloneHooks.Same(owner.Profile, profile) || owner.Entry.ValueKind != JsonValueKind.Object)
+                    throw new InvalidOperationException("Foreign or invalid Bridge MCP ownership record; no changes made.");
+            }
+            catch (Exception e) when (e is JsonException or ArgumentException)
+            { throw new InvalidOperationException("Invalid Bridge MCP ownership record; no changes made.", e); }
         }
         var existing = property == null ? (JsonElement?)null : document.RootElement.GetProperty("mcpServers").GetProperty(property.Name);
         if (install && refreshOnly && (owner is null || existing is null))

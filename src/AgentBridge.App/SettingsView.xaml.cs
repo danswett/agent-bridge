@@ -193,6 +193,7 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { CanManageAgents: true } v || sender is not Button { Tag: string id }
             || v.Agents.FirstOrDefault(a => a.Id == id) is not { } row) { return; }
+        var mcpConsent = !remove && AgentReadinessRow.HooksOf(id) == "copilot" && v.AgentMessagingSamePerson;
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
@@ -200,14 +201,14 @@ public sealed partial class SettingsView : UserControl
             Content = remove
                 ? "Remove only this installation's hooks, owned MCP registration and guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
                 : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically."
-                    + (AgentReadinessRow.HooksOf(id) == "copilot" && v.AgentMessagingSamePerson ? " " + AgentWords.McpConsent : ""),
+                    + (mcpConsent ? " " + AgentWords.McpConsent : ""),
             PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) { return; }
         announcements.Begin(id);
-        var pending = v.SetUpAgentAsync(id, remove);
+        var pending = v.SetUpAgentAsync(id, remove, mcpConsent);
         Announce(id, StatusOf(v, id));
         await pending;
         Announce(id, StatusOf(v, id));

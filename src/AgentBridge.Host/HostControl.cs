@@ -366,6 +366,7 @@ public sealed class HostControl
         // The scope asked for is the one in force (a kill counts): nothing is written and nothing is logged for it.
         if (request.AgentMessagingScope is { } sameScope && Configured().AgentMessagingScope == sameScope)
         {
+            if (sameScope == "off") { options.AgentSetup?.MessagingMcp(false); }
             request = request with { AgentMessagingScope = null };
             if (request == new SettingsRequest() && devices is null)
             {
