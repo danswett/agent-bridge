@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Authentication;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Protocol;
@@ -216,7 +217,9 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 else
                 {
                     log?.Invoke($"update check: the CDN's release list kept here was not used for this check, as {problem}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
-                    askCdn = false;
+                    // Keep the GitHub fallback unless its persisted hold requires trying
+                    // a fresh CDN answer under the normal source/grace checks below.
+                    askCdn = askCdn && holding;
                 }
             }
             Answer? rechecked = null;
@@ -312,7 +315,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
             }
             state = BackedOff(state, answer, now, url);
             Write(state);
-            throw Held(state);
+            throw Held(state, answer.Error);
         }
         finally { turn.Release(); }
     }
@@ -389,7 +392,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
     };
 
     internal sealed record Quota(int Remaining, DateTimeOffset At);
-    sealed record Answer(HttpStatusCode Status, string? Body = null, string? ETag = null, TimeSpan? Wait = null, string? Problem = null, Quota? Quota = null);
+    sealed record Answer(HttpStatusCode Status, string? Body = null, string? ETag = null, TimeSpan? Wait = null, string? Problem = null, Quota? Quota = null, Exception? Error = null);
     static State ObservedQuota(State state, Answer answer) => answer.Quota is { } quota ? state with { GitHubQuota = quota } : state;
 
     // The relay's list and how old its copy is, or why it is not used: words for the log, never
@@ -590,7 +593,12 @@ public sealed partial class ReleaseDiscovery : IDisposable
         }
         catch (Exception e) when (e is HttpRequestException or IOException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            return new Answer(0, Problem: Problems.Unreachable, Quota: quota);
+            var tls = false;
+            for (Exception? cause = e; cause is not null; cause = cause.InnerException)
+            {
+                if (cause is AuthenticationException or HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }) { tls = true; break; }
+            }
+            return new Answer(0, Problem: tls ? Problems.Tls : Problems.Unreachable, Quota: quota, Error: tls ? e : null);
         }
     }
 
@@ -649,17 +657,18 @@ public sealed partial class ReleaseDiscovery : IDisposable
     static string? Header(HttpResponseMessage response, string name) =>
         response.Headers.TryGetValues(name, out var values) ? values.FirstOrDefault()?.Trim() : null;
 
-    ReleaseDiscoveryException Held(State state)
+    ReleaseDiscoveryException Held(State state, Exception? error = null)
     {
         var at = state.NotBefore ?? time.GetUtcNow();
         var what = state.Problem switch
         {
             Problems.Limited => "GitHub is limiting how often this network can check for updates.",
+            Problems.Tls => "TLS failed while checking GitHub's release list.",
             Problems.Unreachable => "GitHub could not be reached to check for updates.",
             Problems.Unexpected => "GitHub's answer to the update check could not be read.",
             _ => "GitHub turned the update check away.",
         };
-        return new ReleaseDiscoveryException(what, at, state.Problem == Problems.Limited, state.FetchedAt);
+        return new ReleaseDiscoveryException(what, at, state.Problem == Problems.Limited, state.FetchedAt, error);
     }
 
     // The processes take turns through a file none of them shares while it holds it. A folder
@@ -743,6 +752,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
     {
         public const string Limited = "limited";
         public const string Unreachable = "unreachable";
+        public const string Tls = "tls";
         public const string Refused = "refused";
         public const string Unexpected = "unexpected";
     }
@@ -783,7 +793,7 @@ internal sealed partial class ReleaseDiscoveryJson : JsonSerializerContext;
 // (RetryAt, LastSuccess), and its message says them in the local time of the process that reads
 // it, where it is shown (Settings' status), as the product shows times (docs/status.md, 11-04):
 // a status, not an alarm.
-public sealed class ReleaseDiscoveryException(string what, DateTimeOffset retryAt, bool limited, DateTimeOffset? lastSuccess = null) : Exception(what)
+public sealed class ReleaseDiscoveryException(string what, DateTimeOffset retryAt, bool limited, DateTimeOffset? lastSuccess = null, Exception? inner = null) : Exception(what, inner)
 {
     public string What { get; } = what;
     public DateTimeOffset RetryAt { get; } = retryAt;

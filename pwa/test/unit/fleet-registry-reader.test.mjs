@@ -48,6 +48,29 @@ test('only an active host add in the pinned account and generation verifies a re
   assert.deepEqual(await s.read(s.make(), new FleetRegistryReader(s.options)), []);
 });
 
+test('a signed byte-bounded record preserves more than sixty-four session rows', async () => {
+  const s = await setup();
+  const sessions = Array.from({ length: 65 }, (_, i) => ({ id: i.toString(16).padStart(16, '0'),
+    node: `agent_bridge_${i.toString(16).padStart(16, '0')}`, state: 'idle', since: oracle.record.at }));
+  const offered = s.make({ sessions, truncated: false, total: undefined });
+  assert.ok(utf8(JSON.stringify(offered.record)).length < 16384);
+  const accepted = await s.read(offered);
+  assert.equal(accepted.length, 1);
+  assert.deepEqual(accepted[0].sessions, sessions);
+  const oversized = s.make({ sessions: [...sessions, ...sessions, ...sessions], truncated: false, total: undefined, seq: 3 });
+  assert.ok(utf8(JSON.stringify(oversized.record)).length > 16384);
+  assert.ok(utf8(JSON.stringify(oversized)).length <= 24576);
+  assert.deepEqual(await s.read(oversized), []);
+});
+
+test('signed singleton page metadata preserves rows and cannot be stripped', async () => {
+  const s = await setup();
+  const offered = s.make({ page: 0, pages: 1 });
+  const stripped = { ...offered, record: { ...offered.record, page: undefined, pages: undefined } };
+  assert.deepEqual(await s.read(stripped), []);
+  assert.deepEqual((await s.read(offered))[0]?.sessions, offered.record.sessions);
+});
+
 test('signed native launch metadata preserves session rows without granting or exposing launch choices', async () => {
   const s = await setup();
   const offered = s.make({ launch: { v: 1, launchRequest: true,
@@ -79,6 +102,9 @@ test('tampering, missing signatures, wrong keys and malformed signed schemas are
     s.make({}, wrongKey),
     ...oracle.refusedSignatures.map((sig) => ({ ...s.make(), record: { ...s.make().record, sig } })),
     s.make({ extra: 'not allowed' }), s.make({ at: [oracle.record.at] }),
+    ...[{ page: 0 }, { pages: 1 }, { page: null, pages: 1 }, { page: '0', pages: 1 },
+      { page: 0, pages: '1' }, { page: 0, pages: 0 }, { page: -1, pages: 1 },
+      { page: 1, pages: 1 }, { page: 0, pages: 2 }].map((metadata) => s.make(metadata)),
     s.make({ sessions: [{ ...oracle.record.sessions[0], state: 'unknown' }] })]) {
     assert.deepEqual(await s.read(f), []);
   }
