@@ -121,6 +121,18 @@ public sealed class MachineUpdateTests : IAsyncLifetime
         await Wait.UntilAsync(() => row.StatusText == "Update ready \u00b7 waiting for a question to be answered", "the line as the host words it");
     }
 
+    // #6365: a waiting update reads "Update ready", with the reason it waits in plain words.
+    [Fact]
+    public async Task A_machine_whose_update_waits_says_update_ready_and_why()
+    {
+        var row = await ListedAsync();
+
+        await remoteHost.SendAsync(UpdateProtocol.Event, Found with { Phase = UpdatePhase.Waiting, Waiting = "it waits for the update window 02:00-05:00 Pacific Time" });
+
+        await Wait.UntilAsync(() => row.StatusText == "Update ready \u00b7 0.5.0 \u00b7 It waits for the update window 02:00-05:00 Pacific Time.", "the waiting line");
+        Assert.DoesNotContain("installs when it can", TestUi.Read(() => row.StatusText));
+    }
+
     [Fact]
     public async Task A_machine_whose_app_has_not_checked_yet_is_not_called_up_to_date()
     {

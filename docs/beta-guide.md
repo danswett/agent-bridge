@@ -216,11 +216,13 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    This is the same host-authorized, same-person send and the only agent messaging tool;
    the .NET server no longer offers `reply_to_agent_session`.
 
-   **Intended setup, not shipped here:** [automatic Copilot MCP registration](https://github.com/danswett/agent-bridge/pull/5429)
-   for [the setup slice](https://github.com/danswett/agent-bridge/issues/5880) makes **Set up / Repair**
-   register the packaged .NET server as `slipgates`, backing up existing config before changing it.
-   Claude registration remains manual. Without an approved registration route for your test build,
-   MCP checks are blocked; hooks alone are not MCP proof. Never save a token in the entry's `env`.
+   **Copilot CLI / Agency setup:** with messaging on, confirm **Set up / Repair** (or **Set up MCP**
+   on a healthy row) in Settings to register the packaged .NET server as `slipgates`.
+   Existing config is backed up before changing it; migration and backup paths appear in the result.
+   Turning messaging on also asks for registration consent; turning it off removes only the owned entry.
+   Updates refresh prior consent, never silently register a new profile. No repo or Node install is needed.
+   Claude registration remains manual; automatic Claude setup is **not shipped here**.
+   Hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers
    without a token; content reads can include folders/questions. Register only if you accept
    that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
