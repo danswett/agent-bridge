@@ -1469,12 +1469,14 @@ shards queued behind them (#5034). Pool labels are now required even without inv
 With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). Fork PRs use hosted runners for all shards.
-Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
+Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
 The master switch and same-repository/non-draft PR guard still apply; overflow, missing
-credentials and unreadable inventory stay on `ubuntu-latest`. No new switch or provisioning
-is introduced. Windows on Arm and the entire `app` job stay hosted.
+credentials and unreadable inventory stay on `ubuntu-latest`. The Linux-specific switch
+defaults off pending pool qualification after PR #6703's workspace-isolation failures;
+unset or non-`true` keeps all Ubuntu shards hosted without changing Windows routing.
+No variable or provisioning is changed here. Windows on Arm and the entire `app` job stay hosted.
 
 **Main control-plane priority** ([issue 6146](https://github.com/danswett/agent-bridge/issues/6146)):
 main push `plan` and Merge rule's `backstop` require

@@ -29,13 +29,18 @@ The `runner-pool` job mints a repository-scoped, administration-read installatio
 secret and reads the runner inventory. It is its own hosted job with no checkout, no repository code
 and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job until the post-job
 revoke, so it must never share a job with PR code. Only shard lists leave the job.
-The same isolated inventory admits Ubuntu product shards to idle
+Only with repository variable `AB_CI_LINUX_PRODUCT=true` does the same isolated inventory admit Ubuntu product shards to idle
 `[self-hosted, linux, x64, ab-ci-linux]` runners (#6147), independently of the Windows
 pool switches. It uses the existing master switch, same-repository/non-draft PR admission,
 and at most three idle runners for shards 2-4; overflow and unavailable inventory use `ubuntu-latest`.
 Shard 1 stays hosted because its relay-container checks leave a named Docker container
 and port binding behind; that state must not survive on a reused Linux host.
-No new switch, credential, provisioning or live enablement is introduced.
+The Linux switch defaults off: unset or any value other than `true` keeps every Ubuntu
+product shard hosted, without changing Windows routing. PR #6703's first routed Linux
+jobs failed during workspace isolation, so Linux routing is deferred behind this switch
+until SRE qualifies the pool. This source change does not set the variable, repair
+runners, provision credentials or enable routing. To roll Linux back, unset the variable
+or set it to `false`; already queued jobs retain their selected runner.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
 four-step hosted job and its inherited workflow environment are pinned, including

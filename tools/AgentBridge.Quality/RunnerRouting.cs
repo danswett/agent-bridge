@@ -26,7 +26,7 @@ static partial class RunnerRouting
     internal const string ProductPools = "matrix.os == 'ubuntu-latest' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]' || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
     internal const string TrustedMainControl = "${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]') || 'ubuntu-latest' }}";
     internal const string ProductCapacity = "(vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))";
-    internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && "
+    internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && vars.AB_CI_LINUX_PRODUCT == 'true' && matrix.shard != '1' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && "
         + ProductCapacity + ")) && " + Guard + " && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
     // What the native plan producer may put in ci.yml product's matrix; the source pin holds the ordered map.

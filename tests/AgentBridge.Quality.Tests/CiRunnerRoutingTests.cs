@@ -45,18 +45,23 @@ public sealed class CiRunnerRoutingTests
     [InlineData("push", 1, "true", false, "[1,2,3,4]", "ubuntu-latest")]
     [InlineData("pull_request", 1, "true", false, "[1,2,3,4]", "ubuntu-latest")]
     [InlineData("push", 2, "true", false, "[2,3]", "ab-ci-linux")]
+    [InlineData("push", 2, "true", false, "[2,3]", "ubuntu-latest", "")]
+    [InlineData("push", 3, "true", false, "[2,3]", "ubuntu-latest", "false")]
+    [InlineData("pull_request", 2, "true", false, "[2,3]", "ubuntu-latest", "1")]
+    [InlineData("pull_request", 3, "true", false, "[2,3]", "ubuntu-latest", "false")]
     [InlineData("push", 4, "true", false, "[2,3]", "ubuntu-latest")]
     [InlineData("pull_request", 2, "true", false, "[2,3]", "ab-ci-linux")]
     [InlineData("pull_request", 2, "true", true, "[2,3]", "ubuntu-latest")]
     [InlineData("push", 1, "false", false, "[2,3]", "ubuntu-latest")]
+    [InlineData("push", 2, "false", false, "[2,3]", "ubuntu-latest")]
     [InlineData("push", 1, "true", false, "[]", "ubuntu-latest")]
     [InlineData("workflow_dispatch", 1, "true", false, "[1]", "ubuntu-latest")]
     public void Ubuntu_product_uses_only_admitted_idle_linux_capacity_and_keeps_hosted_overflow(
-        string eventName, int shard, string enabled, bool fork, string admitted, string expected)
-        => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", fork, "ubuntu-latest", "", true, admitted));
+        string eventName, int shard, string enabled, bool fork, string admitted, string expected, string linuxEnabled = "true")
+        => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", fork, "ubuntu-latest", "", true, admitted, linuxEnabled));
 
     static object? ProductRoute(string eventName, int shard, string enabled, string prShards, bool fork,
-        string os, string reserved, bool idle, string linux)
+        string os, string reserved, bool idle, string linux, string linuxEnabled = "true")
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
@@ -77,6 +82,7 @@ public sealed class CiRunnerRoutingTests
             ["github.repository"] = "owner/repo",
             ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
             ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false",
+            ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled,
             ["linuxReady"] = System.Text.Json.JsonSerializer.Deserialize<int[]>(linux)!.Contains(shard) ? "true" : "false",
         });
     }
@@ -85,6 +91,7 @@ public sealed class CiRunnerRoutingTests
     [InlineData("\"ab-ci-main\"", "\"ab-ci\"")]
     [InlineData("\"ab-ci-pr\"", "\"ab-ci\"")]
     [InlineData(" && " + RunnerRouting.ProductCapacity, "")]
+    [InlineData("vars.AB_CI_LINUX_PRODUCT == 'true' && ", "")]
     public void Routing_lint_pins_the_reserved_pools_and_hosted_overflow(string pinned, string edit)
     {
         var yaml = RepositoryWorkflow();

@@ -88,6 +88,7 @@ static class RunnerPoolPolicy
             env:
               POOLS_ENABLED: ${{ vars.AB_CI_RUNNER_POOLS }}
               SELF_HOSTED: ${{ vars.AB_CI_SELF_HOSTED }}
+              LINUX_PRODUCT: ${{ vars.AB_CI_LINUX_PRODUCT }}
               CREDENTIALS: ${{ steps.pool-credentials.outcome }}
               KEY_AVAILABLE: ${{ steps.pool-credentials.outputs.available }}
               TOKEN: ${{ steps.pool-token.outcome }}
@@ -109,6 +110,7 @@ static class RunnerPoolPolicy
               "Runner pool: ab-ci-main=$main; ab-ci-pr=$pr; hosted fallback reason: $reason" >> $env:GITHUB_STEP_SUMMARY
               $linux = 'unknown'
               $linuxReason = if ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
+                elseif ($env:LINUX_PRODUCT -ne 'true') { 'Linux product routing disabled' }
                 elseif ($env:CREDENTIALS -eq 'skipped') { 'event not eligible for Linux pool' }
                 elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
                 elseif ($env:TOKEN -ne 'success') { 'token unavailable' }

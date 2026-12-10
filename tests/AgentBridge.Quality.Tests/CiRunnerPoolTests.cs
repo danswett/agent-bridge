@@ -51,6 +51,17 @@ public class CiRunnerPoolTests
         => Assert.Equal("[]", RunPool("push", pages, fail).UbuntuProduct);
 
     [Theory]
+    [InlineData("")]
+    [InlineData("false")]
+    [InlineData("1")]
+    public void Disabled_linux_routing_is_reported_even_when_idle_capacity_is_available(string enabled)
+    {
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = 1, runners = new[] { Runner("ab-ci-linux") } } });
+        var result = RunPool("push", pages, scenario: new Dictionary<string, string> { ["LINUX_PRODUCT"] = enabled });
+        Assert.Equal("Linux pool: ab-ci-linux=unknown; hosted fallback reason: Linux product routing disabled", result.LinuxSummary);
+    }
+
+    [Theory]
     [InlineData("push", "true", false, false, true)]
     [InlineData("pull_request", "true", false, false, true)]
     [InlineData("pull_request", "true", true, false, false)]
@@ -223,7 +234,7 @@ public class CiRunnerPoolTests
             start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
             start.Environment["GITHUB_STEP_SUMMARY"] = Path.Combine(folder, "summary");
             start.Environment["SUMMARY_SCRIPT"] = Text(Step("pool-summary"), "run");
-            foreach (var key in new[] { "POOLS_ENABLED", "SELF_HOSTED", "KEY_AVAILABLE" }) start.Environment[key] = "true";
+            foreach (var key in new[] { "POOLS_ENABLED", "SELF_HOSTED", "KEY_AVAILABLE", "LINUX_PRODUCT" }) start.Environment[key] = "true";
             foreach (var key in new[] { "CREDENTIALS", "TOKEN", "INVENTORY" }) start.Environment[key] = "success";
             if (scenario is not null)
                 foreach (var pair in scenario) start.Environment[pair.Key] = pair.Value;
