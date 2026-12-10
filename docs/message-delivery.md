@@ -177,10 +177,17 @@ this is not completion of those requirements or permission to enable a flag.
 renamed, flushed DPAPI CurrentUser blob per UUID in the private `delivery-queue`
 directory, binding body, authenticated sender/account and exact target process.
 The metadata journal can authenticate a recovered body only for an unambiguous
-never-handed-off enqueue/demotion. Orphans, changed bodies/targets, proven drops and
-any historical handoff cannot become new submissions. Production opens it only with
+never-handed-off enqueue/demotion, including a keys-marked handoff whose missing
+`typed` marker proves no key went (below). Changed bodies/targets, proven drops and
+any other historical handoff cannot become new submissions. Production opens it only with
 enabled lane delivery. Payload flush precedes enqueue-journal flush and the `queued`
 answer; recovery rechecks current authority and resumes journal FIFO, not file order.
+Authenticated `delivered` terminals collect typed bodies; queries/retries retain their outcome.
+Startup collects proven-delivered blobs, keeping pending, mailbox-owned and uncertain bodies.
+Unresolved raw records (even priority quarantine, overwrite or terminal suppression) hold unmatched
+blobs. Missing historical bodies can hold orphan GC indefinitely, not direct delivered cleanup.
+Delete failures are logged and retained; orphan deletes retry only at restart, so readmission
+cannot lose a new queued body.
 Unknown evidence holds; positive account/incarnation revocation drops through the journal.
 An unreadable payload is logged and its UUID held unconfirmed, without blocking unrelated queue files.
 While disabled, discovery-triggered recovery probes read settings at most every 30 seconds; ingress still reads afresh.
@@ -196,9 +203,17 @@ The burst budget is 16 KiB UTF-8 including framing and maximum sequence-stamp sp
 an existing oversized single head still goes alone. This is not an admission cap:
 the remainder stays queued for subsequent safe points. Each member retains its
 original sender, UUID, body, timestamp and sequence, all final authority fences must
-pass, and every handoff reservation flushes before any batch keys go. A partial
-reservation failure types nothing; reserved UUIDs stay conservatively unconfirmed
-and never replay, while never-reserved items remain recoverable.
+pass. Before any batch key, reservations flush as `keys-marked` (#6414), then `KeysGoing`
+durably writes each `typed` marker. Marker failure latches uncertainty and stops all keys.
+Replay returns only uninterrupted marked reservations/demotions with rising sequences;
+every chain MAC must verify before Unconfirmed clears. UUID, original FIFO/enqueue time
+survive; sequences stay spent. Possible-send history disqualifies its UUID regardless of order.
+Domain-separated `ReplayHmac` independently authenticates new handoff/typed/unconfirmed metadata.
+Legacy markers reconcile with retained bodies before marked recovery; unmatched identities
+(including changed UUID/session) hold all marked candidates Unconfirmed, possibly indefinitely
+when legacy bodies are missing. Every dispatcher calls `KeysGoing` before its first key.
+Partial reservation failures type nothing; histories with durable Unconfirmed never replay,
+while never-reserved items remain recoverable.
 One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor
@@ -778,7 +793,8 @@ Authenticated terminal outcomes keep their existing idempotent first-outcome beh
    never retries; words left after a refused ctrl+q get ctrl+q once idle, never Enter, q1 stays first.
 5. **Fault injection.** A `handoff` record (session, lane, seq, id, at) is flushed before the first key. On
    start, replay classifies before it queues: an item with a `handoff` is `delivered` on a verified
-   transcript sighting, else `unconfirmed` with no keys. Only accepted, recoverable items proven never handed
+   transcript sighting, else `unconfirmed` with no keys, except that a lane `keys-marked` handoff with no
+   later record returns to pending (#6414, above). Only accepted, recoverable items proven never handed
    off re-enter the queue, by id; never-handed-off `pending` ones drop (`dropped: restart`, rule 3); a re-offer never turns uncertainty into a new handoff. `seq` resumes above the highest reserved. Tests: kill
    before the record, between record and keys, and after the first key before `typed` (absent or delayed
    transcript: `unconfirmed`, no second keys); store outage holds. CLI busy: stays queued. Key not accepted:
