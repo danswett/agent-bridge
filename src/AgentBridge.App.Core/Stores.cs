@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
@@ -133,10 +132,6 @@ public sealed class FoldStore
 [UnknownAs(RestartToUpdate)]
 public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
-public sealed record AcceptedUpdate(string Request, UpdateNowAsk? Terms, string? By, string? Account, string? Relay,
-    string Profile, string Folder, string Machine, string AppProfile, bool WaitsForQuiet = false,
-    string? QuietCode = null, DateTimeOffset? UsageHoldSince = null, bool Departing = false);
-
 public sealed record UpdateJournal(UpdatePhase Phase, string? From, string? To, string? Request);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
@@ -196,10 +191,10 @@ public sealed record AppPreferences
     // The presses from other devices this app has taken on, the latest last: one the host still
     // lists after the app restarts (its report that it took them lost) is not carried out twice.
     public IReadOnlyList<string>? UpdateTaken { get; init; }
-    // Bound accepted installs resume; old unbound presses are reported as interrupted.
+    // The presses from other devices being carried out (AutoUpdater): one the app had not finished
+    // when it last stopped is reported as such by its next start.
     public string? UpdateInstallAsked { get; init; }
     public string? UpdateCheckAsked { get; init; }
-    public AcceptedUpdate? UpdateAccepted { get; init; }
     public string? Relay { get; init; }
     // Send feedback (#738): a staging override of the compiled-in recipient (key id and base64url
     // public key), used only when both are set; otherwise FeedbackSenderFactory's production key applies.
@@ -236,19 +231,18 @@ public sealed record AppPreferences
 
     public void Save(string path)
     {
-        path = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                JsonSerializer.Serialize(file, this, Json);
-                file.Flush(flushToDisk: true);
+                stream.Write(JsonSerializer.SerializeToUtf8Bytes(this, Json));
+                stream.Flush(flushToDisk: true);
             }
-            if (File.Exists(path)) { File.Replace(staging, path, null); }
-            else { File.Move(staging, path); }
+            if (File.Exists(path)) { File.Replace(temp, path, null); }
+            else { File.Move(temp, path); }
         }
-        finally { File.Delete(staging); }
+        finally { File.Delete(temp); }
     }
 }

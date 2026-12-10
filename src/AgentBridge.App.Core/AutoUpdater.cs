@@ -156,7 +156,9 @@ public sealed class AutoUpdater
     readonly HostConnection host;
     readonly HostManager manager;
     readonly Func<AppPreferences> prefs;
-    readonly Action<AppPreferences> save;
+    // The app's save throws when the disk refuses: only taking a press on fails closed (SaveAsks).
+    // Other bookkeeping is logged, so a full disk cannot stop the updater starting or strand an install.
+    readonly Action<AppPreferences> save, mustSave;
     readonly Action<string> log;
     readonly Func<int?, string?> othersInPackage;
     readonly TimeProvider time;
@@ -233,8 +235,13 @@ public sealed class AutoUpdater
     readonly object asks = new();
     string? checkRequest;
     string? installRequest;
+    // The original identity of an accepted press, revalidated on each retry; held only while this
+    // app runs, as a restart ends the press (Resume).
+    sealed record AcceptedUpdate(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
     AcceptedUpdate? accepted;
     string? acceptedHostFailure;
+    // Resume's cleanup until a save takes it: the next save of the presses applies it first.
+    Func<AppPreferences, AppPreferences>? resumed;
     string? installVetted;
     string? installTpmDeferred;
     bool installNeedsRevet;
@@ -287,7 +294,8 @@ public sealed class AutoUpdater
         this.manager = manager;
         this.prefs = prefs;
         knownCurrent = prefs().LastUpdate?.Outcome == UpdateOutcome.Current;
-        this.save = save;
+        mustSave = save;
+        this.save = next => { try { save(next); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"update: preferences not saved: {e.Message}"); } };
         this.log = log;
         this.othersInPackage = othersInPackage;
         this.time = time ?? TimeProvider.System;
@@ -323,62 +331,49 @@ public sealed class AutoUpdater
         var left = new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request);
         var interrupted = left is not null || journal is not null;
         // Consume the journal and record the interruption together: another process loss must not
-        // erase it, nor may saved progress revive an install or claim it succeeded.
-        save(p with
+        // erase it, nor may saved progress revive an install or claim it succeeded. A write the disk
+        // refuses stays pending for the next, never overwriting what this run has saved since.
+        var last = !interrupted ? p.LastUpdate : new UpdateResult
         {
-            UpdateInstallAsked = null,
-            UpdateCheckAsked = null,
-            UpdateAccepted = null,
-            UpdateInProgress = null,
-            LastUpdate = !interrupted ? p.LastUpdate : new UpdateResult
-            {
-                Outcome = left is not null ? UpdateOutcome.Refused : UpdateOutcome.Failed,
-                Reason = left is not null ? Restarted : "the app on this machine restarted before the update work finished",
-                From = journal?.From ?? updater.InstalledVersion,
-                To = journal?.To,
-                Request = left ?? journal?.Request,
-                Step = journal?.Phase.ToString().ToLowerInvariant(),
-                At = time.GetUtcNow(),
-            },
-        });
+            Outcome = left is not null ? UpdateOutcome.Refused : UpdateOutcome.Failed,
+            Reason = left is not null ? Restarted : "the app on this machine restarted before the update work finished",
+            From = journal?.From ?? updater.InstalledVersion,
+            To = journal?.To,
+            Request = left ?? journal?.Request,
+            Step = journal?.Phase.ToString().ToLowerInvariant(),
+            At = time.GetUtcNow(),
+        };
+        resumed = q => q with
+        {
+            UpdateInProgress = q.UpdateInProgress == journal ? null : q.UpdateInProgress,
+            LastUpdate = q.LastUpdate == p.LastUpdate ? last : q.LastUpdate,
+        };
+        Keep();
         if (interrupted) { log("update: interrupted work from before the app restarted was not carried out"); }
     }
 
     // The presses being carried out, kept in the preferences for Resume.
-    void Keep(string? take = null, bool leaving = false)
+    void Keep(string? take = null)
     {
         string? install, check;
-        AcceptedUpdate? kept;
-        lock (asks)
-        {
-            (install, check) = (installRequest, checkRequest);
-            kept = accepted is { } a && a.Request == install
-                ? a with
-                {
-                    WaitsForQuiet = nowWaitsForQuiet,
-                    QuietCode = quietCode,
-                    UsageHoldSince = usageHoldSince,
-                    Departing = leaving || departing == a.Request
-                } : null;
-        }
-        SaveAsks(install, check, kept, take);
+        lock (asks) { (install, check) = (installRequest, checkRequest); }
+        SaveAsks(install, check, take);
     }
 
-    void SaveAsks(string? install, string? check, AcceptedUpdate? kept, string? take = null)
+    // take: a press taken on, saved with the presses before ownership is reported; a refused write
+    // of it throws (UpdateReporter retries). Any other refused write is logged and tried again.
+    void SaveAsks(string? install, string? check, string? take = null)
     {
-        var p = prefs();
-        if (take is not null || p.UpdateInstallAsked != install || p.UpdateCheckAsked != check || p.UpdateAccepted != kept)
+        var cleanup = resumed;
+        var p = cleanup?.Invoke(prefs()) ?? prefs();
+        if (cleanup is null && take is null && p.UpdateInstallAsked == install && p.UpdateCheckAsked == check) { return; }
+        try
         {
-            save(p with
-            {
-                UpdateInstallAsked = install,
-                UpdateCheckAsked = check,
-                UpdateAccepted = kept,
-                UpdateTaken = take is null ? p.UpdateTaken : [.. (p.UpdateTaken ?? []).Append(take).TakeLast(TakenKept)]
-            });
+            mustSave(p with { UpdateInstallAsked = install, UpdateCheckAsked = check, UpdateTaken = take is null ? p.UpdateTaken : [.. (p.UpdateTaken ?? []).Append(take).TakeLast(TakenKept)] });
+            resumed = null;
         }
+        catch (Exception e) when (take is null && e is IOException or UnauthorizedAccessException) { log($"update: preferences not saved; tried again on the next change: {e.Message}"); }
     }
-
     // The release found and downloaded, waiting for a person to install it.
     public string? Pending { get; private set; }
 
@@ -643,9 +638,9 @@ public sealed class AutoUpdater
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
                 // Only a press taken on a connected link is bound: one taken while it reconnects
                 // (a TPM retry, #6586) is refused as before.
-                var incoming = host.State == LinkState.Connected && host.Status is { } original ? new AcceptedUpdate(request, now, by, original.Account?.AccountId, original.Relay.Url,
-                    original.Profile, original.Folder, original.Machine.Id, manager.Layout.ProfileFolder, UsageHoldSince: hold) : null;
-                SaveAsks(request, checkRequest, incoming, request);
+                var incoming = host.State == LinkState.Connected && host.Status is { } original ? new AcceptedUpdate(request, original.Account?.AccountId, original.Relay.Url,
+                    original.Profile, original.Folder, original.Machine.Id, manager.Layout.ProfileFolder) : null;
+                SaveAsks(request, checkRequest, request);
                 installRequest = request;
                 accepted = incoming;
                 acceptedHostFailure = null;
@@ -656,8 +651,7 @@ public sealed class AutoUpdater
             }
             else
             {
-                Keep();
-                SaveAsks(installRequest, request, prefs().UpdateAccepted, request);
+                SaveAsks(installRequest, request, request);
                 checkRequest = request;
             }
         }
@@ -682,13 +676,9 @@ public sealed class AutoUpdater
         // A ready release waiting between turns is restored from Ready, not interrupted work.
         var journal = state.Phase == UpdatePhase.Idle || (state.Phase == UpdatePhase.Waiting && state.Request is null && fileWait is null) ? null
             : new UpdateJournal(state.Phase, state.Current, state.Available, state.Request);
-        try
-        {
-            Keep();
-            var p = prefs();
-            if (p.UpdateInProgress != journal) { save(p with { UpdateInProgress = journal }); }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"update: preferences state or cleanup not saved; it will be retried: {e.Message}"); }
+        Keep();
+        var p = prefs();
+        if (p.UpdateInProgress != journal) { save(p with { UpdateInProgress = journal }); }
         StateChanged?.Invoke();
     }
 
@@ -848,8 +838,11 @@ public sealed class AutoUpdater
         var p = prefs();
         var capped = UpdateBackoff.Capped(p, now);
         if (!ReferenceEquals(capped, p)) { save(capped); }
-        return UpdateBackoff.RetryAt(capped, now, Pending);
+        return UpdateBackoff.RetryAt(capped, now, Pending) ?? (unsavedBackoff is { } b ? UpdateBackoff.RetryAt(b, now, Pending) : null);
     }
+
+    // A failed install's retry time the disk refused still holds off retries while the app runs.
+    AppPreferences? unsavedBackoff;
 
     // A session went idle, or the snapshot was read again: set to Install between turns with a
     // release ready, or with an Update now waiting for a quiet moment, a gap starts, and the tick
@@ -1841,7 +1834,6 @@ public sealed class AutoUpdater
         {
             if (installRequest != request || installNow != terms) { return; }
             if (DeferInstallForTpm(request)) { Refused(HostGone); return; }
-            Keep(leaving: true);
             departing = request;
         }
         UpdateDepartResult left;
@@ -2044,7 +2036,9 @@ public sealed class AutoUpdater
             save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             if (updater.Ready != to) { Pending = null; }
             checkedAt = time.GetUtcNow();
-            save(UpdateBackoff.Failed(prefs(), checkedAt.Value, to, out var retryAt));
+            var failed = UpdateBackoff.Failed(prefs(), checkedAt.Value, to, out var retryAt);
+            save(failed);
+            unsavedBackoff = prefs().UpdateRetryAt == retryAt ? null : failed;
             log($"auto-update: installing {to} failed: {e.Message}; update failed, retrying at {retryAt.ToLocalTime():t}");
             installing = false;
             Changed();

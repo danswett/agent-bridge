@@ -55,12 +55,13 @@ longer, and the caveat stays until no such app is left.
 
 ## Accepted-install recovery
 
-Accepted installs durably retain the original account, relay, profile folder, machine and Update now terms,
-expiry and waiting state atomically with de-duplication before ownership is acknowledged. Transient host/status loss retries
-while the app runs, revalidating identity, read-only and expiry without a second press or starting an absent host.
+An accepted install is saved with its de-duplication before ownership is acknowledged; a refused write is
+not acknowledged, and is retried. Its original account, relay, profile folder and machine are held while the app runs.
+Transient host/status loss retries while the app runs, revalidating identity, read-only and expiry without a second press or starting an absent host.
+A retained plain Install press does not lapse; an Update now still ends at its expiry.
 A TPM deferral waits as on main (#6586); an unrelated link failure after one, a host refusing the link,
-or an app restart ends the press as any other; a restart records it as interrupted.
-Departure-in-flight is saved before sending; a lost departure answer is terminal.
+or an app restart ends the press as any other; a restart records it as interrupted. A lost departure answer is terminal.
+Other preferences writes the disk refuses are logged rather than ending the updater; the restart record is retried.
 Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often

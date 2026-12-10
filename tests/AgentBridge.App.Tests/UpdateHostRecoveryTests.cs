@@ -110,7 +110,6 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Restart();
         Assert.Null(auto.State.Request);
         Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request));
-        Assert.Null(prefs.UpdateAccepted);
         channel.FailAt = null;
         await auto.TickAsync();
         Assert.False(package.Applied);
@@ -171,7 +170,6 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         await reporter.ReportAsync();
         Assert.Contains(Other, channel.Reports[^1].Taken ?? []);
         Assert.Contains(Other, prefs.UpdateTaken ?? []);
-        Assert.NotNull(prefs.UpdateAccepted);
     }
 
     [Fact]
@@ -179,13 +177,12 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     {
         channel.FailAt = 1;
         await Press();
-        var prior = prefs.UpdateAccepted;
         saveFails = true;
         await Assert.ThrowsAsync<IOException>(() => auto.Ask(UpdateAskKind.Install, Other, Make.T0));
         channel.StatusUnavailable = true;
         await auto.TickAsync();
         Assert.Equal(Request, auto.State.Request);
-        Assert.Equal(prior, prefs.UpdateAccepted);
+        Assert.Equal(Request, prefs.UpdateInstallAsked);
         Assert.DoesNotContain(Other, prefs.UpdateTaken ?? []);
         Assert.False(package.Applied);
         saveFails = false;
@@ -194,26 +191,33 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Contains(Other, prefs.UpdateTaken ?? []);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_failed_departure_write_does_not_suppress_expiry_or_send_authority(bool afterWaiting)
+    [Fact]
+    public async Task A_refused_cleanup_write_at_startup_neither_stops_the_updater_nor_loses_the_interruption()
     {
-        var departed = false;
-        if (afterWaiting) { channel.Departure = new(UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown); }
-        channel.OnDeparture = () => departed = true;
-        refuseSave = p => afterWaiting ? departed && p.UpdateAccepted?.Departing == false : p.UpdateAccepted?.Departing == true;
+        channel.FailAt = 1;
         await Press();
-        Assert.Equal(afterWaiting ? 1 : 0, channel.Departures);
-        Assert.Equal(afterWaiting, prefs.UpdateAccepted?.Departing);
+        Retained();
+        refuseSave = _ => true;
+        Restart();
+        Assert.Equal(Request, prefs.UpdateInstallAsked);
         refuseSave = null;
-        clock.Advance(UpdateProtocol.NowLife);
+        channel.FailAt = null;
         await auto.TickAsync();
-        Assert.Null(auto.State.Request);
-        Assert.Equal(ManageReason.Expired, prefs.LastUpdate?.Code);
+        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request));
         Assert.False(package.Applied);
     }
 
+    [Fact]
+    public async Task A_refused_preferences_write_after_a_failed_install_does_not_leave_it_installing()
+    {
+        prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns, InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
+        package.OnApply = () => { refuseSave = _ => true; throw new IOException("fake failed apply"); };
+        await Press();
+        Assert.NotEqual(UpdatePhase.Installing, auto.State.Phase);
+        Assert.Equal("update failed; trying again soon, or at Restart to update", auto.State.Waiting);
+        Assert.Contains(log, line => line.Contains("installing 0.2.0 failed"));
+    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -236,17 +240,15 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData("unbound")]
     [InlineData("handed-over")]
     [InlineData("applying")]
     [InlineData("answered")]
-    public async Task A_restart_does_not_replay_unbound_or_already_completed_work(string state)
+    public async Task A_restart_does_not_replay_already_completed_work(string state)
     {
         channel.FailAt = 1;
         await Press();
         prefs = state switch
         {
-            "unbound" => prefs with { UpdateAccepted = null },
             "handed-over" => prefs with { UpdateHandedOver = true },
             "applying" => prefs with { UpdatedFrom = "0.1.0" },
             _ => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
@@ -338,9 +340,10 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         public string? Ready => "0.2.0";
         public string? PendingNotes => null;
         public bool Applied;
+        public Action? OnApply;
         public Task<string?> CheckAsync() => Task.FromResult<string?>("0.2.0");
         public Task DownloadAsync(Action<int> progress) => throw new InvalidOperationException("already downloaded");
-        public void ApplyAndRestart(string version, Action? handedOver = null) { Applied = true; handedOver?.Invoke(); }
+        public void ApplyAndRestart(string version, Action? handedOver = null) { OnApply?.Invoke(); Applied = true; handedOver?.Invoke(); }
     }
 
     sealed class MemoryHost : IClientChannel
