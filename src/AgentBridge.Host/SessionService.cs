@@ -42,6 +42,8 @@ public sealed class SessionService
     public Func<string?>? ReadOnly { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
+    // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
+    internal Func<bool>? RestrictionsOff { get; init; }
 
     // The host's shared G5 check, held for each hello so its readOnly and every capability G5 takes
     // away come from one look (SharedAgentHaBridgeProbe.Hold); null where nothing shares it.

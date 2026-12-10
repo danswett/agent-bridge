@@ -1013,6 +1013,22 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(1, injector.Calls);
         Assert.Equal(1, pendingReads); // one git result per request, not one for prepare and another at dispatch
     }
+    // #6392: with restrictions off a nested launch-scoped agent ends a recorded fleet worker as a launch gives it one; "on" refuses it again.
+    [Theory]
+    [InlineData("off", "ended", null)]
+    [InlineData("on", "refused", "policy")]
+    [InlineData("on at dispatch", "refused", "policy")]
+    public async Task A_nested_agent_ends_a_recorded_worker_only_while_restrictions_are_off(string restrictions, string outcome, string? reason)
+    {
+        void On() => File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), File.ReadAllText(Path.Combine(Folder, HostSettings.FileName)).Replace("\"agents\":{", "\"agents\":{\"restrictions\":\"on\","));
+        var checks = 0; // the first worker check is at prepare; "on at dispatch" turns restrictions on after it
+        if (restrictions == "on") { On(); }
+        var token = credentials.Mint(Guid.NewGuid().ToString(), "agent-launch", 101, started, AgentProtocol.ScopeReadReplyLaunch, depth: 1, ["ancestor"]);
+        var nested = credentials.Check(token, new([new PeerProcess(101, started, "agent.exe")], true)).Accepted!;
+        var receipt = await Provenance((_, process) => { if (checks++ == 0 && restrictions == "on at dispatch") { On(); } return process is { Id: 700 }; }).HandleAsync(nested,
+            JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id), ProtocolJson.Options));
+        Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
     [Fact]
     public async Task A_session_a_person_started_or_with_no_launch_record_is_refused_without_typing()
     {
@@ -1415,7 +1431,8 @@ public sealed partial class FleetStopTests : IDisposable
     sealed class Control : IProcessControl
     {
         public bool Exited, GoneOnSecond, ExitOnTyping = true, ExitOnTermination = true;
-        public int Terminations, Trees, Opens, Captures;
+        public int Terminations, Trees, Opens, Captures, Disposals;
+        public TaskCompletionSource Released = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool TreeExited = true, TreeComplete = true, ProvesRootExit = true;
         public Action? Before, BeforeWait, BeforeTree;
         public string? TerminationFailure;
@@ -1445,7 +1462,7 @@ public sealed partial class FleetStopTests : IDisposable
                 if (owner.TerminationFailure is null && owner.ExitOnTermination) { owner.Exited = true; }
                 return owner.TerminationFailure;
             }
-            public void Dispose() { }
+            public void Dispose() { if (++owner.Disposals == 2) { owner.Released.TrySetResult(); } }
         }
     }
     sealed class Injector(Control control) : IConsoleInjector
@@ -1453,12 +1470,45 @@ public sealed partial class FleetStopTests : IDisposable
         public int Calls;
         public Exception? Failure;
         public Func<Task>? BeforeSlot;
+        public Action? BeforeFinal, BeforeRead;
+        public InjectionResult? Result;
+        public InjectionResult? SubmitResult;
+        public Exception? SubmitFailure;
+        public List<KeyPlan> Plans = [];
+        public IReadOnlyList<string>? Screen = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
+        // What the screen shows once keys are typed without a submit.
+        public IReadOnlyList<string>? Typed = ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"];
+        public int Reads;
+        // The read (by index) that waits for the injector's slot until the stop's deadline cancels it.
+        public int? StallRead;
+        // The stalled read gets the slot as the deadline cancels and still returns its rows, as WorkerInjector can.
+        public bool LateRows;
+        public Action? Stalled;
+        public async Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default)
+        {
+            BeforeRead?.Invoke();
+            if (Reads++ == StallRead)
+            {
+                Stalled?.Invoke();
+                try { await Task.Delay(Timeout.Infinite, cancellationToken); }
+                catch (OperationCanceledException) when (LateRows) { }
+            }
+            return new ConsoleScreen(Screen, Screen is null ? "fixture" : null);
+        }
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             if (BeforeSlot is not null) { await BeforeSlot(); }
             if (plan.Proceed?.Invoke() is { } stop) { return new(InjectionStatus.NothingTyped, stop); }
-            Calls++; control.Exited = control.ExitOnTyping;
+            BeforeFinal?.Invoke();
+            if (plan.Final?.Invoke() is { } final) { return new(InjectionStatus.NothingTyped, final); }
+            Plans.Add(plan);
+            if (Result is not null) { return Result; }
+            var submits = plan.Sends.Any(s => s.Submit != SubmitKey.None);
+            Calls++; control.Exited = control.ExitOnTyping && submits;
             if (Failure is not null) { throw Failure; }
+            if (!submits) { Screen = Typed; }
+            if (submits && SubmitFailure is not null) { throw SubmitFailure; }
+            if (submits && SubmitResult is not null) { return SubmitResult; }
             return new(InjectionStatus.Typed, "fixture");
         }
     }
