@@ -62,6 +62,31 @@ public sealed class SessionService
     public LoadService? Load { get; init; }
     internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
+    internal void ObserveAgentLaunches(AgentPipeLaunch launches, AgentLaunchGate gate)
+    {
+        if (launcher is null) { return; }
+        launcher.RequestRegistered += (id, session) =>
+        {
+            try { launches.Registered(id, session); }
+            finally { ReleaseRemoved(session); }
+        };
+        launcher.RequestFailed += launches.Failed;
+        launcher.RequestFollowingEnded += (id, observed) =>
+        {
+            try { launches.FollowingEnded(id, observed); }
+            finally { if (observed is not null) { ReleaseRemoved(observed); } }
+        };
+        source.Changed += (_, change) =>
+        {
+            if (change.Kind == SessionChangeKind.Removed) { gate.SessionEnded(change.Id); }
+        };
+        void ReleaseRemoved(string session)
+        {
+            // Removal can precede binding, before the reservation has a session to release.
+            if (source.Held is null && source.Get(session) is null) { gate.SessionEnded(session); }
+        }
+    }
+
     internal object LaunchStatus(JsonElement data, bool list)
     {
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)

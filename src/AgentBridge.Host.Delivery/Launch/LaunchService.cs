@@ -58,6 +58,8 @@ public interface ISessionLauncher
     event Action<Guid, string>? RequestRegistered { add { } remove { } }
     // Only a proven failure, including after an initial unconfirmed answer.
     event Action<Guid>? RequestFailed { add { } remove { } }
+    // Following ended; the session, if observed, may still be live without a ready window.
+    event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
 
     // The agents launches started that still run, registered or not: whatever runs inside one
     // is an agent's, and may not manage the host (§6.3 invariant 13).
@@ -218,6 +220,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 {
     public event Action<Guid, string>? RequestRegistered;
     public event Action<Guid>? RequestFailed;
+    public event Action<Guid, string?>? RequestFollowingEnded;
     // Signal-only handlers: durable provenance commits notify under its gate.
     public event Action? RegistryMetadataCommitted;
 
@@ -1822,6 +1825,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed, $"{label} in {p.Where} was not seen to start; check its window") { Launched = p.Launched });
+            RequestFollowingEnded?.Invoke(p.Key, p.RegisteredAt is not null ? p.LiveId ?? p.SessionId : null);
         }
     }
 
