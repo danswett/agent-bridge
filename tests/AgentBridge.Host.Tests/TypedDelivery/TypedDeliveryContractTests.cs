@@ -308,8 +308,8 @@ public sealed class TypedDeliveryContractTests
         Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
     }
 
-    // Parked is what a person sees (the public session errored with the lane-parked attention, as the fleet list and PWA
-    // show it); Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
+    // Parked is the public lane error the PWA badges, separate from session status (#6566).
+    // Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
         bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
     {
@@ -392,7 +392,7 @@ public sealed class TypedDeliveryContractTests
         return new(agent, fault, state,
             Recorded: console.Recorded.Count == 1 && console.Recorded[0].Contains(body) && !console.Box.Contains(body),
             NothingTyped: console.HostTyped.Length == 0 && state is DeliveryOfferState.Pending or DeliveryOfferState.Queued && scheduler.HasPending(id),
-            Parked: shown is { Status: SessionStatus.Errored, Attention: { Code: "lane-parked", Reason: not null } },
+            Parked: shown is { QueueDeferral.LaneError: not null },
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
