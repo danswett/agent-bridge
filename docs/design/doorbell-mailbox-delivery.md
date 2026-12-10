@@ -24,6 +24,10 @@ type only a small pointer and let the agent read the queued messages from the ho
 
 ## Summary
 
+**Convergence invariant:** Exactly one path types into a session; everything else goes through the mailbox.
+Quality rejects PRs that break it. `InjectorArchitectureTests` enforces the composer
+boundary with an explicit, shrinking allow-list of legacy callers tracked to their removal slices.
+
 - The host types a short fixed-format **doorbell** (about 130 ASCII characters: a ring tag, counts,
   sequence numbers and the session's own id; no sender or content).
 - Message bodies stay in a host-owned **mailbox**: the existing protected queue store, new
