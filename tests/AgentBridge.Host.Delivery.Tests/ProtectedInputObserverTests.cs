@@ -123,6 +123,21 @@ public sealed class ProtectedInputObserverTests : IDisposable
         Assert.Equal(ProtectedInputKind.Unknown, replier.ObserveProtectedInput(Id, source.Revision, process).Kind);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Permission_and_competing_prompts_from_an_old_process_are_unknown(bool competing)
+    {
+        Fixture.Append(events, Copilot.Event("permission.requested", new { requestId = "r1" }, 1));
+        if (competing) { Fixture.Append(events, Ask("q1", 1)); }
+        f.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddSeconds(2));
+        File.SetLastWriteTimeUtc(Path.Combine(Path.GetDirectoryName(events)!, "inuse.100.lock"), Fixture.T0.AddSeconds(2).UtcDateTime);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Assert.Equal(ProtectedInputKind.Unknown,
+            Replier(source).ObserveProtectedInput(Id, source.Revision, Assert.IsType<SessionProcess>(source.ProcessOf(Id))).Kind);
+    }
+
     ReplyService Replier(ISessionSource source) => new(new DeliveryGate(), source, f.Processes,
         new Probe(), new Guard(), new NoKeys(), new ReplyOptions { CopilotHome = f.CopilotHome, PreRead = false });
     sealed class Probe : IAgentHaBridgeProbe { public string? Active() => null; }

@@ -232,10 +232,15 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             && processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == process.Id && p.StartedAt == process.StartedAt)
             && source.Revision == sourceRevision;
         if (!Guid.TryParseExact(sessionId, "D", out _) || !Current()) { return new(ProtectedInputKind.Unknown); }
-        var input = inputs.GetOrAdd(CopilotTranscript(sessionId), path => new CopilotInput(path)).Read().ProtectedInput;
-        if (!Current() || input.Kind == ProtectedInputKind.Form
-            && (input.AskedAt is null || input.AskedAt < process.StartedAt)) { return new(ProtectedInputKind.Unknown); }
-        return input;
+        var path = CopilotTranscript(sessionId);
+        try
+        {
+            var input = inputs.GetOrAdd(path, p => new CopilotInput(p)).Read().ProtectedInput;
+            if (!Current() || input.Kind is (ProtectedInputKind.Form or ProtectedInputKind.Permission or ProtectedInputKind.Competing)
+                && (input.OpenedAt is null || input.OpenedAt < process.StartedAt)) { return new(ProtectedInputKind.Unknown); }
+            return input;
+        }
+        finally { if (source.Get(sessionId) is null) { inputs.TryRemove(path, out _); } }
     }
 
     public bool Available => options.PlatformSupported && probe.Recent() is null;

@@ -19,7 +19,7 @@ public sealed record ProtectedInput(ProtectedInputKind Kind)
 {
     internal string? CallId { get; init; }
     internal string? AgentId { get; init; }
-    internal DateTimeOffset? AskedAt { get; init; }
+    internal DateTimeOffset? OpenedAt { get; init; }
 }
 
 public interface IProtectedInputObserver
@@ -48,7 +48,7 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
     // requests (by request id), as of scannedTo.
     sealed record PendingAsk(string? AgentId, DateTimeOffset? AskedAt);
     readonly Dictionary<string, PendingAsk> asks = new(StringComparer.Ordinal);
-    readonly HashSet<string> permissions = new(StringComparer.Ordinal);
+    readonly Dictionary<string, DateTimeOffset?> permissions = new(StringComparer.Ordinal);
     // Open when a new CLI resumed the session (session.resume) with no end written for them: the
     // killed CLI's. Whether the new one shows them again is not known, and a reply's Enter on a
     // menu still shown would accept it, so they keep a reply out until something settles them: their
@@ -102,10 +102,16 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
         var fresh = asks.Count + permissions.Count;
         if (stale.Count > 0) { return new(fresh == 0 ? ProtectedInputKind.Resumed : ProtectedInputKind.Competing); }
         if (fresh == 0) { return new(ProtectedInputKind.None); }
-        if (fresh > 1) { return new(ProtectedInputKind.Competing); }
-        if (permissions.Count > 0) { return new(ProtectedInputKind.Permission); }
+        if (fresh > 1 || permissions.Count > 0)
+        {
+            var times = asks.Values.Select(a => a.AskedAt).Concat(permissions.Values);
+            return new(fresh > 1 ? ProtectedInputKind.Competing : ProtectedInputKind.Permission)
+            {
+                OpenedAt = times.Any(at => at is null) ? null : times.Min(),
+            };
+        }
         var (id, ask) = asks.Single();
-        return new(ProtectedInputKind.Form) { CallId = id, AgentId = ask.AgentId, AskedAt = ask.AskedAt };
+        return new(ProtectedInputKind.Form) { CallId = id, AgentId = ask.AgentId, OpenedAt = ask.AskedAt };
     }
 
     // Every byte read so far, for tests: a reply to a session read ahead reads only what came after.
@@ -150,7 +156,7 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
                     break;
                 case "permission.requested" when CopilotPrompts.Str(data, "requestId") is { } id:
                     if (e.AgentId is null) { stale.Clear(); }
-                    permissions.Add(id);
+                    permissions[id] = Jsonl.Timestamp(e.Doc.RootElement);
                     break;
                 case "permission.completed" when CopilotPrompts.Str(data, "requestId") is { } id:
                     permissions.Remove(id);
@@ -162,7 +168,7 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
                 case "session.resume" when e.AgentId is null:
                     // A new CLI: what the killed one asked may still be on its screen (stale).
                     foreach (var (id, pending) in asks) { stale[id] = pending.AgentId; }
-                    foreach (var id in permissions) { stale[id] = null; }
+                    foreach (var id in permissions.Keys) { stale[id] = null; }
                     asks.Clear();
                     permissions.Clear();
                     break;
