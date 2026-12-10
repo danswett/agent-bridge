@@ -713,19 +713,27 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(ids.Select(id => id.ToString()), f.Sent.Select(h => h.Id));
     }
 
-    [Fact]
-    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_returns_keys_marked_UUIDs_to_pending()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_recovers_only_without_cleanup_evidence(bool transient)
     {
         using var f = new Fake(dispatch: true, batch: true);
         var first = Guid.NewGuid(); var second = Guid.NewGuid();
         f.Scheduler.Offer(first, "target", new("a"), "first", () => true);
         f.Scheduler.Offer(second, "target", new("b"), "second", () => true);
         f.FailAtWrite = f.Disk.Count + 1;
+        if (transient) f.Writing = () =>
+        {
+            if (f.Disk.Count != f.FailAtWrite) { return; }
+            f.FailAtWrite = null; f.Writing = null;
+            throw new IOException("transient reservation failure");
+        };
         await Assert.ThrowsAsync<IOException>(() => f.Next());
         Assert.Equal(0, f.Dispatches); Assert.Empty(f.Sent);
-        // #6414: the first reservation is keys-marked with no Typed after it, so no key went and it returns to pending.
         using var restarted = new Fake(f.Records, dispatch: true, batch: true);
-        Assert.True(restarted.Journal.RecoverPending("target", first, "first", out _));
+        Assert.Equal(!transient, restarted.Journal.RecoverPending("target", first, "first", out _));
+        if (transient) { Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(first, "target", new("a")).State); }
         Assert.True(restarted.Journal.RecoverPending("target", second, "second", out _));
     }
 
@@ -1226,14 +1234,16 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Mixed_priority_restart_recovers_normal_work_and_demotes_agent_urgent_without_restoring_its_grant(bool demoted)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task Mixed_priority_restart_recovers_normal_work_and_demotes_agent_urgent_without_restoring_its_grant(bool demoted, bool preKey)
     {
         using var original = new Fake(dispatch: true); original.Grant();
         var normal = Guid.NewGuid(); var urgent = Guid.NewGuid(); var sender = new DeliverySender("agent");
         original.Urgent(urgent);
         original.Scheduler.Offer(normal, "target", sender, "body", () => true);
+        if (preKey) { original.Journal.ReserveHandoff("target", original.Journal.Find(urgent)!.Header, "body", 'u', marked: true); }
         if (demoted)
         {
             original.Journal.RevokePriority(original.Records[0].Capability!.Id, Person, Receiver, () => true, original.Clock.GetUtcNow());

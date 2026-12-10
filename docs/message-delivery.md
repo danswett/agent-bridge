@@ -188,11 +188,14 @@ pass, and every handoff reservation flushes before any batch keys go. Lane
 reservations are recorded `keys-marked` (#6414): just before the first key the
 replier's `KeysGoing` call flushes a `typed` marker for each member, and a marker
 that is not durable sets journal uncertainty and stops every key. A keys-marked
-handoff with no later record therefore proves no key went: replay returns it to
-pending under its original UUID (its `seq` stays spent). A `typed` or any later
-record keeps it unconfirmed and never resent. Every dispatcher must call
-`KeysGoing` before its first key. A partial reservation failure types nothing and
-returns its keys-marked UUIDs to pending, while never-reserved items remain recoverable.
+handoff with no later possible-send record can return to pending under its original
+UUID after its complete ordered reservation/demotion chain authenticates against
+the protected body (its `seq` stays spent). Until then it stays unconfirmed.
+Legal recovered-agent demotion preserves that proof, never the old capability.
+A `typed`, `unconfirmed` or other disqualifying record permanently prevents resend.
+Every dispatcher must call `KeysGoing` before its first key. A partial reservation
+failure types nothing: reserved UUIDs recover only if no cleanup record persisted;
+a durable `unconfirmed` cleanup keeps them uncertain. Never-reserved items remain recoverable.
 One recorded batch prompt confirms its individual members; an uncertain result
 never retries the batch or invents per-item delivery. Inline frames use spaces, not
 terminal control characters: attribution requires a verified exact-length predecessor

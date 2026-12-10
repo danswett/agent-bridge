@@ -67,6 +67,11 @@ public sealed partial class DeliveryJournal
             var key = (session, request.ToString("D"));
             if (Recoverable(key, request, body) is not { } record) { return false; }
             // A protected body authenticates pending delivery, never quarantined priority authority.
+            if (keysMarked.Remove(key))
+            {
+                handoffs.Remove(key);
+                handoffHistory.Remove(key);
+            }
             unverified.Remove(key);
             replayed.Remove(key);
             header = record.Header;
@@ -78,13 +83,15 @@ public sealed partial class DeliveryJournal
     DeliveryJournalRecord? Recoverable((string, string) key, Guid request, string body)
     {
         var words = DeliveryEnvelope.NormalizeBody(body);
-        if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) || handoffs.ContainsKey(key) || handoffHistory.Contains(key) || droppedHistory.Contains(key) ||
+        var marked = keysMarked.TryGetValue(key, out var chain);
+        if (Uncertain || terminals.ContainsKey(key.Item2) || unavailablePayloads.Contains(request) ||
+            !marked && (handoffs.ContainsKey(key) || handoffHistory.Contains(key)) || droppedHistory.Contains(key) ||
             Migrated(key.Item2) || !latest.TryGetValue(key, out var record) || record.State is not ("enqueued" or "demoted") ||
             unverified.Contains(key) && record.Header.N == 0 ||
             record.Capability is not null || record.PriorityReason is not null ||
             record.PriorityPrevious is not null || record.PriorityBinding is not null ||
             record.Header.Seq is not null || !Matches(record, words) ||
-            keysMarked.TryGetValue(key, out var chain) && !chain.All(handoff => Matches(handoff, words)))
+            marked && !chain!.All(evidence => Matches(evidence, words)))
         { return null; }
         return record;
     }

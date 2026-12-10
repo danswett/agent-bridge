@@ -62,8 +62,9 @@ public sealed partial class DeliveryJournal : IDisposable
         var stateCounts = new Dictionary<DeliveryState, int>();
         var invalidStates = 0;
         var unavailableBodies = 0;
-        var beforeHandoff = new Dictionary<(string, string), (DeliveryJournalRecord Prior, bool Unverified, long Order,
-            DeliveryJournalRecord? First, List<DeliveryJournalRecord> Handoffs)>();
+        var beforeHandoff = new Dictionary<(string, string), (DeliveryJournalRecord Prior, long Order,
+            DeliveryJournalRecord? First, List<DeliveryJournalRecord> Evidence)>();
+        var possibleSend = new HashSet<(string, string)>();
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
@@ -73,23 +74,50 @@ public sealed partial class DeliveryJournal : IDisposable
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
             else { invalidStates++; }
             var id = (r.Session, r.Header.Id);
-            // #6414: remember the pending record a keys-marked handoff replaced, so a crash before its Typed marker can
-            // return the item to pending (below). Any other prior state stays inert. A handoff can follow a handoff only
-            // after an earlier restart restored the item, so a keys-marked re-reservation extends the same chain.
-            if (validState && state == DeliveryState.Handoff && r.Reason == KeysMarked && latest.TryGetValue(id, out var prior))
+            void Disqualify()
             {
-                if (prior.State is "enqueued" or "demoted")
-                { beforeHandoff[id] = (prior, unverified.Contains(id), laneOrder.GetValueOrDefault(id), firstEnqueue.GetValueOrDefault(id), [r]); }
-                else if (prior.Reason == KeysMarked && beforeHandoff.TryGetValue(id, out var chain) && chain.Handoffs[^1] == prior)
-                { chain.Handoffs.Add(r); }
+                possibleSend.Add(id);
+                beforeHandoff.Remove(id);
+            }
+            if (validState && state == DeliveryState.Priority)
+            {
+                var accepted = priorityRecords.Count;
+                ReplayPriority(r, facts);
+                if (priorityRecords.Count == accepted) { Disqualify(); }
+                continue;
+            }
+            var refused = RefusePriorityChain(r, facts);
+            // Track occurrences, not record equality: later repeated metadata never erases a possible send.
+            if (!validState || state is not (DeliveryState.Enqueued or DeliveryState.Demoted or DeliveryState.Handoff))
+            { Disqualify(); }
+            if (!possibleSend.Contains(id))
+            {
+                var continuing = beforeHandoff.TryGetValue(id, out var chain);
+                if (state == DeliveryState.Handoff && r.Reason == KeysMarked &&
+                    r.Header.Seq is { Length: > 1 } stamp && stamp[0] == (r.Header.Priority == "urgent" ? 'u' : 'q') &&
+                    long.TryParse(stamp[1..], out var number) && number > reserved.GetValueOrDefault((r.Session, stamp[0])))
+                {
+                    if (!continuing && !handoffHistory.Contains(id) && latest.TryGetValue(id, out var prior) &&
+                        prior.State is "enqueued" or "demoted")
+                    { chain = (prior, laneOrder[id], firstEnqueue.GetValueOrDefault(id), []); continuing = true; }
+                    if (continuing && chain.Prior.Header == r.Header with { Seq = null })
+                    { chain.Evidence.Add(r); beforeHandoff[id] = chain; }
+                    else { Disqualify(); }
+                }
+                else if (continuing && state == DeliveryState.Demoted && chain.Prior.State == "enqueued" &&
+                    r.Reason is not null && r.Header == chain.Prior.Header with { Priority = r.Header.Priority })
+                {
+                    chain.Evidence.Add(r);
+                    beforeHandoff[id] = (r, position + 1, chain.First, chain.Evidence);
+                }
+                else if (continuing || state == DeliveryState.Handoff || handoffHistory.Contains(id)) { Disqualify(); }
             }
             // Quarantine must not erase a possible submission when a later authentic enqueue reappears.
             if (validState && state == DeliveryState.Handoff) { handoffHistory.Add(id); }
-            if (validState && state == DeliveryState.Priority) { ReplayPriority(r, facts); continue; }
-            var refused = RefusePriorityChain(r, facts);
             if (!validState || r.Capability is not null || r.PriorityReason is not null || r.PriorityPrevious is not null ||
                 r.PriorityBinding is not null || r.Header.N == 0 && !Matches(r, ""))
             {
+                Disqualify();
                 if (refused) { UnconfirmedReplay(r); continue; }
                 throw new InvalidDataException("Delivery journal evidence cannot enter legacy replay.");
             }
@@ -103,24 +131,18 @@ public sealed partial class DeliveryJournal : IDisposable
             replayed.Add(id);
             if (state != DeliveryState.Handoff || refused && r.Header.Seq is null) { continue; }
             _ = DeliveryEnvelope.Format(r.Header, "");
-            handoffs.TryAdd(id, r);
+            handoffs[id] = r;
             var seq = r.Header.Seq!;
             var lane = (r.Session, seq[0]);
             reserved[lane] = Math.Max(reserved.GetValueOrDefault(lane), long.Parse(seq[1..], System.Globalization.CultureInfo.InvariantCulture));
         }
         // #6414 (Engineering ruling Dec 9 08:42 PT): the lane writes Typed before any key goes, so a keys-marked handoff
-        // that is still the last record typed nothing and is pending again under its original UUID. Its sequence number
-        // stays reserved. A Typed marker or any later record keeps it unconfirmed and never resent. Recovery must still
-        // authenticate each handoff's MAC (which covers the keys-marked reason) against the body, and the item keeps its
-        // original lane position and first enqueue.
+        // chain may return to pending under its original UUID after body authentication. Keep the uncertainty fence
+        // until then. Legal demotions retain the whole proof; sequence numbers remain spent.
         var restored = 0;
-        foreach (var (id, (prior, wasUnverified, order, first, chain)) in beforeHandoff)
+        foreach (var (id, (prior, order, first, chain)) in beforeHandoff)
         {
-            if (!handoffs.TryGetValue(id, out var handoff) || handoff != chain[0] || !latest.TryGetValue(id, out var last) ||
-                last != chain[^1] || terminals.ContainsKey(id.Item2)) { continue; }
-            handoffs.Remove(id);
-            handoffHistory.Remove(id);
-            if (wasUnverified) { unverified.Add(id); } else { unverified.Remove(id); }
+            if (terminals.ContainsKey(id.Item2)) { continue; }
             SetLatest(prior);
             if (order != 0 && pendingBySession.TryGetValue(id.Item1, out var pending) && pending.Remove(laneOrder[id]))
             { pending.Add(laneOrder[id] = order, prior); }
