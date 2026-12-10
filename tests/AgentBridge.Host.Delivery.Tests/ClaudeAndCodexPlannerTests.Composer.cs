@@ -47,6 +47,10 @@ public partial class ClaudeAndCodexPlannerTests
     [InlineData("abcdefghij", "abcdefg\nhij", true)]
     [InlineData("abc", "abc", true)]
     [InlineData("a\u00E9", "a\u00E9", true)]
+    [InlineData("\u754C\u754C\u754C\u754C", "\u754C\u754C\u754C\n\u754C", true)]
+    [InlineData("abcde\U0001F680x", "abcde\U0001F680\nx", true)]
+    [InlineData("\u754C\u754C \u754C", "\u754C\u754C\n\u754C", false)]
+    [InlineData("aaaa\u3248bx", "aaaa\u3248b\nx", false)][InlineData("aaaaa\U0001F44D\U0001F3FDx", "aaaaa\U0001F44D\n\U0001F3FDx", false)]
     [InlineData("abc", "abc", false, ">\t")]
     public void Handoff_readback_preserves_whitespace_and_accepts_only_geometry_proven_wraps(string words, string input, bool exact, string prompt = ">\u00A0")
     {

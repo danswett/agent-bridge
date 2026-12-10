@@ -2045,8 +2045,7 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }; f.Launch(LaunchProtocol.Ask);
         Assert.True((await Send(f)).Typed);
         var reply = Assert.Single(f.Typed);
-        Assert.True(reply.RequireEmptyBox);
-        Assert.True(reply.RequireIdle);
+        Assert.True(reply.RequireEmptyBox && reply.RequireIdle);
     }
     [Fact]
     public async Task With_the_flag_off_an_ask_claude_that_is_working_is_still_refused_busy()

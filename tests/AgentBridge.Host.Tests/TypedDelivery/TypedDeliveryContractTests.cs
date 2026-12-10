@@ -230,6 +230,8 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Copilot, ComposerFault.None, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.ForeignParagraph, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.None, true)]
     // #6176 review P1: with claudeBusyQueue on, an Ask Claude keeps the per-chunk checks and the pinned final Enter.
@@ -268,21 +270,15 @@ public sealed class TypedDeliveryContractTests
         if (oversized)
         {
             Assert.Equal(new LiteDelivery(false, "tooLargeToVerify"), sent);
-            Assert.Empty(console.HostTyped);
-            Assert.Empty(console.Submits);
-            Assert.Empty(console.Recorded);
-            Assert.Empty(console.Box);
+            Assert.True(console.HostTyped.Length == 0 && !console.Submits.Any() && console.Recorded.Count == 0 && console.Box.Length == 0, console.Box);
             return;
         }
         Assert.NotEmpty(console.HostTyped);
         if (fault is ComposerFault.ForeignParagraph or ComposerFault.SameRowEdit or ComposerFault.SpaceEdit or ComposerFault.BlankRow or ComposerFault.IndentedContinuation)
         {
-            Assert.Empty(console.Recorded);
-            Assert.Empty(console.Submits);
-            Assert.NotEqual(console.HostTyped, console.Box);
+            Assert.True(console.Recorded.Count == 0 && !console.Submits.Any() && console.HostTyped != console.Box, console.Box);
             if (fault == ComposerFault.ForeignParagraph) { Assert.EndsWith(ComposerConsole.Foreign, console.Box, StringComparison.Ordinal); }
-            Assert.False(sent.Typed);
-            Assert.Equal(LiteKind.Unconfirmed, sent.Outcome);
+            Assert.Equal((false, LiteKind.Unconfirmed), (sent.Typed, sent.Outcome));
             return;
         }
         Assert.True(sent.Typed, $"{sent}; box={console.Box}; recorded={string.Join(" | ", console.Recorded)}");
@@ -305,12 +301,8 @@ public sealed class TypedDeliveryContractTests
         var console = new ComposerConsole(agent, transcript, mode == "multiline" ? ComposerFault.None : ComposerFault.EnterSwallowed, width: 300);
         if (mode == "late-record") { console.LateRecord = record => clock.OnNextWait(record); }
         var gate = new DeliveryGate();
-        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
-        {
-            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = true,
-            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25),
-            SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock,
-        });
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
         var deliver = new LiteDeliver([], source, replier, console, _ => { });
         var request = Guid.NewGuid().ToString("D");
         var body = mode == "multiline" ? string.Join("\n", Enumerable.Repeat("short line", 14)) : Body;
@@ -319,26 +311,13 @@ public sealed class TypedDeliveryContractTests
             new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
             EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(body)), 0, 0), []);
         Task<IDisposable?>? stopping = null;
-        if (mode == "stop")
-        {
-            gate.AdmissionReleased = () =>
-            {
-                gate.AdmissionReleased = null;
-                stopping = gate.PrepareStopAsync(TimeSpan.FromSeconds(30));
-            };
-        }
+        if (mode == "stop") { gate.AdmissionReleased = () => { gate.AdmissionReleased = null; stopping = gate.PrepareStopAsync(TimeSpan.FromSeconds(30)); }; }
         var tooLarge = false;
-        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest
-        {
-            Id = id, Request = request, Text = body, HandoffText = () => body, StillCurrent = () => true, RequireIdle = true,
-        }, envelope, default, resume: mode != "multiline", tooLarge: mode == "multiline" ? () => tooLarge = true : null);
+        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest { Id = id, Request = request, Text = body, HandoffText = () => body, StillCurrent = () => true, RequireIdle = true },
+            envelope, default, resume: mode != "multiline", tooLarge: mode == "multiline" ? () => tooLarge = true : null);
         Assert.False(tooLarge);
-        if (mode == "stop")
-        {
-            Assert.NotNull(stopping);
-            using var stop = await stopping.WaitAsync(TimeSpan.FromSeconds(30));
-            Assert.NotNull(stop);
-        }
+        using var stop = mode == "stop" ? await Assert.IsAssignableFrom<Task<IDisposable?>>(stopping).WaitAsync(TimeSpan.FromSeconds(30)) : null;
+        Assert.Equal(mode == "stop", stop is not null);
         Assert.Equal(mode == "stop" ? AnswerOutcome.Unconfirmed : AnswerOutcome.Delivered, result.Outcome);
         Assert.Equal(mode == "stop" ? Array.Empty<string>() : [InjectableText.Collapse(LiteDeliver.Frame(sender, request, body))], console.Recorded);
         Assert.Equal(Enumerable.Repeat(SubmitKey.Enter, mode == "late-record" ? 2 : 1), console.Submits);

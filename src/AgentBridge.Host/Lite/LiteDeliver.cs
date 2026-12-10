@@ -235,7 +235,7 @@ public sealed class LiteDeliver(
         // is verified after pasting and pinned to Enter, so a person's edit is never submitted. A handoff needs StillCurrent.
         // An empty-box-only Claude keeps the handoff under the busy queue too (#6176 review P1); RequireIdle stays off there.
         var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
-        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox,
+        var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox, RequireSoftWrap = handoff,
             AllowBackgroundWait = session.Agent == AgentKind.Copilot,
             HandoffText = handoff ? () => safe : null,
             StillCurrent = handoff || byNode || stillAllowed is not null || account is not null
@@ -309,12 +309,8 @@ public sealed class LiteDeliver(
         var attributed = request with
         {
             Text = framed,
-            LimitHandoff = request.LimitHandoff ?? (tooLarge is null ? null : fits =>
-            {
-                var fit = fits?.Invoke(InjectableText.Collapse(framed)) != false;
-                if (!fit) { tooLarge(); }
-                return fit;
-            }),
+            LimitHandoff = request.LimitHandoff ?? (tooLarge is null ? null
+                : fits => { var fit = fits?.Invoke(InjectableText.Collapse(framed)) != false; if (!fit) { tooLarge(); } return fit; }),
             HandoffText = handoff is null ? null : () =>
             {
                 framed = Frame(from, envelope.Body.Request, handoff(), staleSent, envelope.SentAtIgnored, request.HandoffSummary?.Invoke());
@@ -469,11 +465,7 @@ public sealed class LiteDeliver(
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
-    bool EmptyOnly(string id)
-    {
-        try { return EmptyComposerOnly?.Invoke(id) == true; }
-        catch (Exception e) when (e is not OutOfMemoryException) { return true; }
-    }
+    bool EmptyOnly(string id) { try { return EmptyComposerOnly?.Invoke(id) == true; } catch (Exception e) when (e is not OutOfMemoryException) { return true; } }
 
     bool WithinRate(string target) => (Lane?.TypingRate ?? Composition?.TypingRate ?? typingRate).Allows(target, spend: true);
 

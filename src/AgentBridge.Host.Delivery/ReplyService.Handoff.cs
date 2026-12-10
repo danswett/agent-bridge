@@ -9,7 +9,7 @@ public sealed partial class ReplyService
 {
     // `choose` (#6154), given the post-paste box, picks the submit key at this final fence; Idle adds the idle checks to its Enter.
     async Task<InjectionResult> InjectHandoffAsync(string session, int pid, KeyPlan keys, string words, bool requireIdle, bool allowBackgroundWait,
-        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null)
+        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null, bool softWrap = false)
     {
         var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
         if (pasted.Status != InjectionStatus.Typed) { return pasted; }
@@ -28,7 +28,7 @@ public sealed partial class ReplyService
             if (left <= 0 || options.Time.GetElapsedTime(started) >= TimeSpan.FromSeconds(2)) { break; }
             await Task.Delay(TimeSpan.FromMilliseconds(50), options.Time);
         }
-        if (left != 0 || box is null)
+        if (left != 0 || box is null || softWrap && box.Lines > 1 && !SoftWrapped(box, words))
         { return pasted with { Status = InjectionStatus.Interrupted, Detail = WorkerInjector.ScreenChangedPartway }; }
 
         var footerShift = box.Rows[^1].Row - keys.Sends[0].Expect![^1].Row;
@@ -91,13 +91,13 @@ public sealed partial class ReplyService
     // #6199 review: the whole words a full paste left, soft-wrapped over rows, each row read back exactly in order. A break
     // drops one space only where the next word could not fit, or cuts a word only on a full row with no space. A person's
     // hard newline exactly at a wrap point draws the same; Ctrl+U then leaves the rows above it, and the next look parks them.
-    static bool SoftWrapped(CopilotInputBoxState box, string words)
+    internal static bool SoftWrapped(CopilotInputBoxState box, string words)
     {
         var (rows, columns) = (box.Content.Split('\n'), box.Rows[^1].Text.TrimEnd().Length - 4);
         if (rows.Length < 2 || rows.Length != box.Lines || columns <= 0
-            || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0)
+            || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0 || Composer.Cells(words) < 0)
         { return false; }
-        static int Cells(ReadOnlySpan<char> text) { var cells = 0; foreach (var c in text) { cells += c < 0x80 ? 1 : 2; } return cells; }
+        static int Cells(ReadOnlySpan<char> text) => Composer.Cells(text.ToString());
         var rest = words.AsSpan();
         for (var i = 0; i < rows.Length; i++)
         {
@@ -109,7 +109,7 @@ public sealed partial class ReplyService
             rest = rest[1..];
             var word = rest.IndexOf(' ') is var end && end < 0 ? rest : rest[..end];
             // The cursor keeps a cell, so a word one cell short of the row still wraps.
-            if (word.IsEmpty || Cells(rows[i]) + 1 + Cells(word) < columns) { return false; }
+            if (word.IsEmpty || Cells(rows[i]) is var used && (used < 0 || used + 1 + Cells(word) < columns)) { return false; }
         }
         return false;
     }
@@ -180,6 +180,7 @@ public sealed partial class ReplyService
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
+                    if (request.RequireSoftWrap && box.Lines > 1 && !SoftWrapped(box, text)) { return Refuse("inexact"); }
                     var footer = box.Rows[^1].Row + 1;
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
                     if (clearOnly || text.Length < words.Length || box.Working || !Current(true))
@@ -231,13 +232,9 @@ public sealed partial class ReplyService
             finally { gate.Release(session.Id, key); }
             // #6176 review: as AgentResumeHandoff confirms, the Enter's record is awaited keyless, typing and the claim released,
             // so one taken a moment late is delivered rather than read once too early and left Unconfirmed.
-            var entered = options.Time.GetTimestamp();
             var taken = recorded();
-            while (taken is null && options.Time.GetElapsedTime(entered) < options.ConfirmTimeout)
-            {
-                await Task.Delay(options.PollInterval, options.Time);
-                taken = recorded();
-            }
+            for (var entered = options.Time.GetTimestamp(); taken is null && options.Time.GetElapsedTime(entered) < options.ConfirmTimeout; taken = recorded())
+            { await Task.Delay(options.PollInterval, options.Time); }
             return taken == true ? ReplyResult.ResumeDelivered : reason;
         }
     }
