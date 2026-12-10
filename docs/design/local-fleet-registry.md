@@ -5,13 +5,13 @@ authoritative exact-ID lookup changes below are staged from
 [PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
 
 Each authenticated host connection publishes immutable registry/presence views from the revisioned relay stream; queries do no I/O, reuse-timer waits or writer-cache locking.
-Presence reconciles known-only/offline names without inventing sessions or reviving expired records. Disconnect/gap refuses; account replacement clears history.
+Presence reconciles known-only/offline names without inventing sessions or reviving expired records. Disconnect/gap refuses action/fresh reads; ordinary listing may retain same-account display history, while account replacement clears it.
 An observed gap or publication failure permanently fences earlier captures from completion, even after the same connection and stream generation recover. Healthy ordinary delta/presence updates preserve usable immutable nonfresh captures; new captures after successful recovery work normally.
 Duplicate host IDs in either online or known presence refuse publication without escaping the receive callback. The refusal exposes no duplicate ID; repairing presence permits new captures, never completion of a pre-failure capture.
 `fresh: true` requires the captured view to match the connection's latest registry and presence snapshots; `fleet.list`/`fleet.find` check again at reply completion and refuse publication lag. It triggers no network read, waits for no update and proves no relay observation after the request arrived. A send-time name check has only this local-publication guarantee, not an atomic rename/send fence.
 Paging retains that same view. A cursor's own `fresh: true` can therefore refuse after an ordinary delta even if a nonfresh continuation would work; that completion refusal discards the held pages, and the caller must request a new first page. The 15-second monotonic cursor lifetime is checked again inside the snapshot completion fence, after entering the account gate.
 Membership, 60-second liveness, monotonic 24-hour history and completion fences apply; caching never grants verification.
-Projection, including paging, precedes the narrow completion gate. State is per-process, rebuilt on reconnect/node loss. Relay deployment and disposable-Azure latency/concurrency proof remain separate.
+Projection, including paging, precedes the narrow completion gate. Live authority is rebuilt on reconnect/node loss. The bounded, profile-local [reader checkpoint](fleet-session-registry.md#offline-machines-and-the-cache) restores only stale display rows and replay order, never routing authority; new baselines still validate/replay completely before replacement. Relay deployment and disposable-Azure latency/concurrency proof remain separate.
 
 Exact-id lookups use a fleet-wide node/UUID index built with each immutable publication.
 Hits project candidate machines and truncated-machine fallback rows; misses retain all

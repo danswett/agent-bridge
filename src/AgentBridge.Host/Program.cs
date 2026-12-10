@@ -1119,9 +1119,10 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     var fleetRoster = new AgentBridge.Host.Fleet.RelayFleetRoster(fleetTrust.Membership, accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId);
     var liteRegistry = new AgentBridge.Host.Fleet.RelayFleetRoster(accountGate: samePcPin.AccountGate, currentAccount: () => identity.Account?.AccountId,
-        verifiedHealth: fleetTrust.VerifiedRoster);
+        verifiedHealth: fleetTrust.VerifiedRoster, checkpointPath: Path.Combine(identity.Folder, "fleet-reader-checkpoint.json"));
     hostRoster.Changed += fleetRoster.Refresh;
-    var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteKill, () => identity.Account?.AccountId, samePcPin.AccountGate);
+    var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteKill, () => identity.Account?.AccountId, samePcPin.AccountGate,
+        displayRoster: liteRegistry);
     launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
     AgentPipeLaunch? grantPipe = null;
     FleetStopCommands? fleetStop = null;
@@ -1381,7 +1382,7 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     }
     catch (Exception e) { stoppedBy = e; throw; }
-    finally { diagnosticsJournal.Record(JournalEvents.HostStopped(stoppedBy, hostVersion)); }
+    finally { await liteRegistry.FlushCheckpointAsync(); diagnosticsJournal.Record(JournalEvents.HostStopped(stoppedBy, hostVersion)); }
     Log("stopped");
     return 0;
 

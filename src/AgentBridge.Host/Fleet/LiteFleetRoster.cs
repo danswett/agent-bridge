@@ -8,7 +8,8 @@ internal sealed record LiteFleetConnection(string Account, IReadOnlyList<Presenc
     Func<CancellationToken, Task<FleetRosterSnapshot>> ReadAsync, Func<bool> Current,
     Func<string, string?, CancellationToken, Task<FleetRosterSnapshot>>? ReadForIdAsync = null);
 
-internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILiteMode mode, Func<string?> identityAccount, object accountGate) : IScopedFleetRoster
+internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILiteMode mode, Func<string?> identityAccount, object accountGate,
+    RelayFleetRoster? displayRoster = null) : IScopedFleetRoster
 {
     public const string Trust = "own-account";
     // No usable relay connection (a reconnect, a host update or no sign-in): never evidence of another account (#5897).
@@ -18,6 +19,15 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
 
     public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => ReadScopedAsync(null, null, ct);
     public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(id, machine, ct);
+
+    public async Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct)
+    {
+        CheckOn();
+        if (displayRoster?.HasRetainedDisplay != true) { return await ReadScopedAsync(ct); }
+        var snapshot = await displayRoster.ReadDisplayAsync(ct);
+        CheckOn();
+        return snapshot with { Completion = build => { lock (accountGate) { CheckOn(); return snapshot.CompleteRead(() => { var result = build(); CheckOn(); return result; }); } } };
+    }
 
     // #5897: host updates and relay redeploys reconnect hosts, and a lookup caught across the reconnect was refused as notSameAccount,
     // blocking same-person launches. A replacement connection of the same account is read once more, wholly from that connection;

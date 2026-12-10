@@ -65,6 +65,7 @@ public sealed partial class RelayFleetRoster
                 var seen = cache.ToImmutableDictionary(p => p.Key, p => p.Value.Seen, StringComparer.Ordinal);
                 publicationError = null;
                 Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines), seen, Volatile.Read(ref invalidationEpoch)));
+                Retain(connection.AccountId, registry, machines, seen);
             }
             catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException or ArgumentException)
             {
