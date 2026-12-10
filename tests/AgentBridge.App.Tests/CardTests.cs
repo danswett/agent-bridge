@@ -1578,6 +1578,35 @@ public sealed class CardTests : IAsyncLifetime
         r.Detach();
     }
 
+    [Theory, InlineData("carry on", ""), InlineData("carry on next", "next"), InlineData("new draft", "new draft")]
+    public async Task A_queued_reply_is_accepted_without_a_delivered_check_and_only_the_sent_draft_is_removed(string draft, string remaining)
+    {
+        host.On(Ops.AttachmentStart, _ => new AttachmentState(1, true));
+        var result = new TaskCompletionSource<ReplyResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(Ops.SessionReply, async _ => await result.Task);
+        var r = new ReplyViewModel(Make.Session() with { Status = SessionStatus.Working }, attach: true, deliveries, connection);
+        try
+        {
+            await r.AddAsync("notes.txt", "text/plain", [1]);
+            r.Text = "carry on";
+            r.Send();
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
+            r.Text = draft;
+            result.SetResult(new ReplyResult(AnswerOutcome.Queued, "unreadable composer"));
+            await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
+
+            Assert.Equal("queued, will type when the session is ready", r.StatusText);
+            Assert.Equal((true, false, ReceiptMark.None, Tone.Progress), (r.SendRest, r.SendCheck, r.StatusMark, r.StatusTone));
+            Assert.Equal(remaining, r.Text);
+            Assert.Empty(r.Attachments);
+            Assert.False(r.ShowResend);
+            r.Refresh();
+            Assert.Equal(remaining, r.Text);
+            Assert.Single(host.Sent(Ops.SessionReply));
+        }
+        finally { r.Detach(); }
+    }
+
     [Fact]
     public void A_reply_the_host_would_refuse_is_refused_here_first()
     {
