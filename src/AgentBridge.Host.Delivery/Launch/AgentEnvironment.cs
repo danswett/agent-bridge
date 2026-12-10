@@ -12,7 +12,12 @@ public static class AgentEnvironment
     public static Dictionary<string, string?> For(string copilotHome, string claudeHome,
         string codexHome, bool? claudeConfigDirExplicit, string? path = null, Uri? homeAssistantBaseUrl = null)
     {
-        var environment = new Dictionary<string, string?> { [ClaudePromptSuggestion] = "false" };
+        var environment = new Dictionary<string, string?>
+        {
+            [ClaudePromptSuggestion] = "false",
+            // First-run .NET otherwise persists each isolated home's tools directory into the user's PATH.
+            ["DOTNET_ADD_GLOBAL_TOOLS_TO_PATH"] = "0",
+        };
         var inherited = SessionSourceOptions.ForCurrentUser();
         if (!Folders.Same(copilotHome, inherited.CopilotHome)) { environment["COPILOT_HOME"] = copilotHome; }
         // Even the default path changes Claude's account file when explicitly configured.

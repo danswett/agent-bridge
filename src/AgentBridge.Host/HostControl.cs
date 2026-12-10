@@ -68,6 +68,7 @@ public sealed class HostControlOptions
     public Func<string?>? ReadOnlyNow { get; init; }
     // HostStatus.Disk: what ProfileDisk says of the profile's disk; null when fine.
     public Func<string?> Disk { get; init; } = () => null;
+    public Func<string?> PathWarning { get; init; } = () => null;
     public AgentReadinessService? Agents { get; init; }
     public AgentSetupService? AgentSetup { get; init; }
     public AgentInstallService? AgentInstall { get; init; }
@@ -213,6 +214,7 @@ public sealed class HostControl
             UpdateAsks = options.Updates?.Asks is { Count: > 0 } asks ? asks : null,
             ReadOnly = fresh && options.ReadOnlyNow is { } afresh ? afresh() : options.ReadOnly(),
             Disk = options.Disk(),
+            PathWarning = options.PathWarning(),
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,

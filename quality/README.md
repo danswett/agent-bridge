@@ -1049,7 +1049,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      generation or retry a cached verdict. The next admitted recovery reads fresh facts and
      attempts one fresh POST for a still-current head whose status needs publication.
      This is not a cancellation fence: an already submitted request can still land on its
-     original SHA. Cross-job SHA serialization, manifests, complete joins and safe cutover
+     original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
+     manifest identity over complete membership and checkpoint/run/evaluator provenance;
+     it has no production caller and does not authorize publication or completion.
+     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
      remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
@@ -1192,10 +1195,11 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      supersession and writer completion when validating the rollout.
      SHA-only events retain head keys, not guessed PR numbers: the evaluator must still judge
      every PR sharing that head. The off switch retains uncancellable all-head admission.
-     Additive native parity: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
+     Native cron caller: `agent-bridge-quality merge-rule-backstop --repository OWNER/REPO
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
-     warnings on uncertainty, and prints `proceed=true|false`. It posts nothing; the existing
-     PowerShell workflow caller and its offline tests remain until a separate cutover.
+     warnings on uncertainty, and prints `proceed=true|false`. The workflow builds main's
+     command before exposing its read-only token, logs warnings and exports only the verdict.
+     It posts nothing; the retained PowerShell helper and offline tests remain as parity fixtures.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
