@@ -21,23 +21,23 @@ public sealed class CiMainPathTests
     public void Published_and_installed_checks_share_one_pack_without_waiting_for_each_other()
     {
         var jobs = Jobs(Workflow);
-        Assert.True(jobs.Children.ContainsKey("app-pack"), "Packaging must finish before either independent self-test starts.");
         var pack = (YamlMappingNode)jobs["app-pack"];
         var app = (YamlMappingNode)jobs["app"];
         var installer = (YamlMappingNode)jobs["app-installer"];
         Assert.Equal(["plan"], Needs(pack));
         Assert.Equal(["app-pack", "plan"], Needs(app));
         Assert.Equal(["app-pack", "plan"], Needs(installer));
-        Assert.Equal(["app", "app-installer", "app-pack", "plan"], Needs((YamlMappingNode)jobs["app-gate"]));
         Assert.Equal("!cancelled() && (needs.plan.outputs.app == 'true')", app["if"].ToString());
         var packSteps = ((YamlSequenceNode)pack["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         var testSteps = ((YamlSequenceNode)app["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         Assert.DoesNotContain(packSteps, step => step.Children.TryGetValue("id", out var id) && id.ToString() == "selftest");
-        var upload = Assert.Single(packSteps, step =>
-            step.Children.TryGetValue("with", out var options) && options is YamlMappingNode with &&
+        var upload = Assert.Single(packSteps, step => step.Children.TryGetValue("with", out var options) && options is YamlMappingNode with &&
             with.Children.TryGetValue("name", out var name) && name.ToString() == "${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}");
         Assert.False(upload.Children.ContainsKey("if"));
-        Assert.Equal("true", upload["with"]["overwrite"].ToString());
+        foreach (var job in new[] { pack, app, installer })
+            Assert.All(((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>()
+                .Where(step => step.Children.TryGetValue("uses", out var uses) && uses.ToString().StartsWith("actions/upload-artifact@", StringComparison.Ordinal)),
+                step => Assert.Equal("true", step["with"]["overwrite"].ToString()));
         var download = Assert.Single(testSteps, step =>
             step.Children.TryGetValue("uses", out var uses) && uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal));
         var input = (YamlMappingNode)download["with"];

@@ -592,11 +592,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      on only for a draft pull request, whatever the plan says).
 
    The jobs, and what each one's for (#459):
-   - `app-pack` builds each unsigned package, immutable publish-folder artifact, installer input and SBOM
-     once. `app` and `app-installer` both depend on that producer, not on each other's self-test.
-     `app-gate` directly needs all three: publishing/signing still waits for packaging and both checks.
-     This removes the published-self-test/installer serialization (#6369); it does not establish
-     a measured merge-to-publication time or complete the under-15-minute target.
+   - `app-pack` builds unsigned packages, publish folders, installer inputs and SBOMs once per attempt; uploads overwrite retained same-run artifacts.
+     `app` and `app-installer` consume them independently; `app-gate` waits for all three before signing/publishing.
+     This removes self-test/installer serialization (#6369), not proof of under-15-minute publication.
    - `app`'s published-app self-test is sharded (#1755, Part of #2454): `AgentBridge.exe --self-test <result.json>
      --self-test-shard i/n` runs the common start (display, the demo's rows) and then only shard `i` of `n`'s stages. The
      stages are named and run in a fixed order (`SelfTestStages.All`: layout, launch, approve, themes, signin, progress,

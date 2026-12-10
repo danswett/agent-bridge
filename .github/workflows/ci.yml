@@ -873,8 +873,7 @@ jobs:
         if: failure()
         run: docker logs homeassistant 2>&1 | tail -n 300
   app-pack:
-    # Build one unsigned pack per architecture. Published and installed self-tests consume it
-    # independently; app-gate waits for all three jobs. Only sign holds the signing identity.
+    # One unsigned pack per architecture feeds both checks; app-gate joins all three. Only sign can sign.
     # Once per architecture, each on its own (#222): x64 in Velopack's `win` channel, which every
     # copy installed before Arm64 builds reads, under the artifact name the publish job always
     # took; Arm64 in `win-arm64` (build/app-channels.ps1), built and self-tested on Arm64.
@@ -987,6 +986,7 @@ jobs:
           path: ${{ matrix.out }}/releases
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
       - name: Record the installer input from this pack
         shell: pwsh
         run: |
@@ -1000,6 +1000,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+          overwrite: true
       # The package's SBOM (quality/README.md §3.3, supply-chain): every NuGet package and project
       # in the published folder, read from its .deps.json files, as CycloneDX. On every build, so a
       # pull request shows it still works; publish attests it against the packages it uploads.
@@ -1014,13 +1015,13 @@ jobs:
           path: ${{ runner.temp }}/sbom
           if-no-files-found: error
           retention-days: 30
+          overwrite: true
       - &app-stop-build-servers
         name: Stop this job's build servers
         if: always()
         run: dotnet build-server shutdown
 
   app:
-    # Published and installed checks run in parallel on the same pack. Their gate still waits for both.
     name: app (${{ matrix.runtime }})
     needs: [plan, app-pack]
     if: "!cancelled() && (needs.plan.outputs.app == 'true')"
@@ -1050,7 +1051,6 @@ jobs:
       - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
         id: selftest-retry
         if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'
-        # app-pack already uploaded the package, installer input and SBOM, even if both attempts fail.
         continue-on-error: true
         shell: pwsh
         run: ./build/app-ci-self-test.ps1 -Publish ${{ matrix.out }}/publish -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -Arm64Retry
@@ -1076,6 +1076,7 @@ jobs:
           name: app-self-test-${{ matrix.runtime }}
           path: ${{ runner.temp }}/public-selftest/
           retention-days: 7
+          overwrite: true
       - *app-stop-build-servers
 
   app-installer:
@@ -1185,6 +1186,7 @@ jobs:
           name: app-installer-self-test-${{ matrix.runtime }}
           path: ${{ runner.temp }}/public-installed-selftest/
           retention-days: 7
+          overwrite: true
 
   publish-gate:
     # A main run publishes when it built and checked the app (app-gate's app output): a run
