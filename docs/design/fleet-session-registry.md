@@ -378,6 +378,13 @@ rebuild the machine index. The ENG290 baseline recorded in
 (1,249 ms maximum) at 5,000 rows × 100 columns, not a p99 measurement.
 The staged publication design touches only the rows that changed:
 
+The implementation is split: [PR 6451](https://github.com/danswett/agent-bridge/pull/6451)
+prepares the row reader and incremental indexes; it does not change `Refresh` to
+use a memo or the previous index. [PR 6467](https://github.com/danswett/agent-bridge/pull/6467)
+owns that integration, attachment resets, deterministic reuse/presence/freshness
+tests and the opt-in benchmark below. Until that integration lands, publication
+still reparses the roster; this preparatory slice claims no performance improvement.
+
 - **Per-row memo.** Refresh keeps the last `FleetMachine` per registry row with its
   frame. A row whose frame bytes and presence fields (name, live, lastSeen) are
   unchanged reuses that machine. Within a changed row, a session whose bytes match
@@ -398,8 +405,9 @@ The staged publication design touches only the rows that changed:
 - **Cached live ids.** `FleetSessionIndex.LiveIds` is computed once per immutable
   session list.
 
-Tests: `RosterReducerTests` (red-first p99 target, row/session reuse, presence and
-freshness) and an index-equivalence test in `FleetFindTests.Indexed`. The timing
+Tests: this preparatory slice includes index equivalence in `FleetFindTests.Indexed`.
+`RosterReducerTests` (red-first p99 target, row/session reuse, presence and
+freshness) and its selector below belong to PR 6467, not PR 6451. The timing
 benchmark is skipped in ordinary local and CI runs. Only on an approved Azure
 performance worker dedicated to this measurement, set the process-only opt-in
 `AGENT_BRIDGE_AZURE_ROSTER_BENCHMARK=1` and select
