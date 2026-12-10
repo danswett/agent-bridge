@@ -293,8 +293,7 @@ public class DeviceRosterTests
         }
         else
         {
-            Assert.Equal("accepted", results[0].Verdict);
-            Assert.Equal("accepted", results[1].Verdict);
+            Assert.Equal(["accepted", "accepted"], results.Select(r => r.Verdict));
             Assert.Equal("evidence", results[0].Reason);
             if (enforce) { Assert.True(await again.EnforceAsync(w.AccountId, w.Id("G"))); }
             var snapshot = (await again.GetAsync(w.AccountId))!;

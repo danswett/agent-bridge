@@ -26,7 +26,7 @@
     <Compile Include="..\AgentBridge.Roster.Tests\World.cs" Link="Roster\World.cs" />
     <Compile Include="..\AgentBridge.Roster.Tests\RosterFixture.cs" Link="Roster\RosterFixture.cs" />
     <Compile Include="..\AgentBridge.Roster.Tests\TestKey.cs" Link="Roster\TestKey.cs" />
-    <Compile Include="..\..\src\AgentBridge.Host\HostRoster.cs" Link="Roster\HostRoster.cs" />
+    <ProjectReference Include="..\..\src\AgentBridge.Host\AgentBridge.Host.csproj" PrivateAssets="all" />
     <ProjectReference Include="..\..\src\AgentBridge.Relay\AgentBridge.Relay.csproj" />
     <ProjectReference Include="..\..\tools\AgentBridge.RelaySmoke\AgentBridge.RelaySmoke.csproj" />
     <None Include="testdata\**" CopyToOutputDirectory="PreserveNewest" />
