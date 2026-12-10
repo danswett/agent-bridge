@@ -5,6 +5,50 @@ namespace AgentBridge.Quality.Tests;
 public sealed class HaltsUploadWorkflowTests
 {
     [Fact]
+    [Trait("Category", "Process")]
+    public async Task The_offline_upload_suite_uses_one_executable_when_dotnet_discovery_returns_multiple_paths()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var suite = Path.Combine(Directory.CreateDirectory(Path.Combine(folder, "quality")).FullName, "test-halts-upload.ps1");
+            File.Copy(Path.Combine(root, "quality", "test-halts-upload.ps1"), suite);
+            var workflows = Directory.CreateDirectory(Path.Combine(folder, ".github", "workflows")).FullName;
+            File.Copy(Path.Combine(root, ".github", "workflows", "halts-upload.yml"), Path.Combine(workflows, "halts-upload.yml"));
+            var tool = Directory.CreateDirectory(Path.Combine(folder, "tools", "AgentBridge.Quality", "bin", "Release", "net10.0")).FullName;
+            foreach (var file in Directory.EnumerateFiles(AppContext.BaseDirectory))
+            {
+                if (Path.GetExtension(file) is ".dll" or ".json")
+                    File.Copy(file, Path.Combine(tool, Path.GetFileName(file)));
+            }
+            const string command = """
+                $ErrorActionPreference = 'Stop'
+                function Get-Command([string]$Name, [string]$CommandType) {
+                    $first = Microsoft.PowerShell.Core\Get-Command $Name -CommandType $CommandType | Select-Object -First 1
+                    $first
+                    [pscustomobject]@{ Source = 'not-the-selected-dotnet' }
+                    [pscustomobject]@{ Source = 'another-dotnet-path' }
+                }
+                & $env:UPLOAD_SUITE
+                """;
+            var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-Command", command])
+            {
+                WorkingDirectory = folder,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                Environment = { ["UPLOAD_SUITE"] = suite }
+            };
+            using var process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            Assert.True(process.ExitCode == 0, await output + await error);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
     public void The_validator_and_policy_come_from_one_fresh_main_checkout_without_persisted_credentials()
     {
         var steps = Steps("halts-upload.yml", "upload");

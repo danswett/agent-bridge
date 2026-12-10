@@ -18,7 +18,7 @@ Require $match.Success 'The workflow must expose its upload step for offline exe
 $upload = [scriptblock]::Create(($match.Groups[1].Value -replace '(?m)^          ', ''))
 $quality = Join-Path $root 'tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll'
 Require (Test-Path $quality) 'Build tools/AgentBridge.Quality -c Release before running this suite.'
-$dotnet = (Get-Command dotnet -CommandType Application).Source
+$dotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
 
 # Execute the real workflow body; only GitHub is replaced, and no credentials or network are used.
 function Test-Upload(
