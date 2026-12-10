@@ -16,7 +16,8 @@ public interface IMcpConnection : IMcpCalls
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
 // speaks it. It lists only the tools the connection's effective capabilities name, and the acting ones only for an accepted agent principal; it sends the
 // host only the agent ops of those tools, and the host decides everything else (it classes this process by ancestry as the agent).
-public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
+// ingest: the profile folder of read_inbox's ingest log (#6400); empty when there is none, so read_inbox is unavailable; null only in tests.
+public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
 
@@ -33,9 +34,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send.",
             """{"type":"object","required":["session_id","text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false}}}"""),
-        ("launch_agent_session", "sessions.launch", false, "Start (or resume) an agent session on this machine.",
-            """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label."},"profile":{"type":"string","description":"Agency profile."},"resume":{"type":"string","description":"Id of a resumable session."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"permissions":{"type":"string","enum":["Ask permission","Allow all"]},"role":{"type":"string","description":"Worker role (letters, digits, hyphens). Omitted: default. Cost/context control, not a security boundary. Null or blank roles are rejected."}}}"""),
-        ("read_launch_result", "sessions.launch", false, "What a launch made through this server came to.",
+        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine through the grantless native Phase 1 launch path. Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. Unconfirmed may have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. Resume and worker-role overrides are not supported by this path.",
+            """{"type":"object","required":["agent","workspace"],"properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
+        ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to.",
             """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Ignored."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
         ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
             """{"type":"object","properties":{"machine":{"type":"string","description":"Ignored."}}}"""),
@@ -56,8 +57,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
     ];
 
     readonly McpTools.LaunchLedger ledger = new();
-    // The page of the result being written, committed only once that write has flushed (read = ack).
-    (IMcpConnection Conn, string Session, string Page)? commit;
+    // The page of the result being written, committed only once that write has flushed (read = ack), and the frames it emits.
+    (IMcpConnection Conn, string Session, string Page, InboxIngestLog? Log, string[] Keys)? commit;
 
     // The `agent-bridge-host mcp` command: the server on stdio, finding its host lazily and again after the host goes. Nothing but
     // protocol lines goes to stdout.
@@ -72,13 +73,14 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             try { current = await McpHost.OpenAsync(where, McpHost.TokenFrom(env), ct: ct); } catch (McpToolException) { current = null; }
             return current;
         }
-        await new McpServer(Ensure).RunAsync(input, output, ct);
+        await new McpServer(Ensure, McpEndpoint.ProfileFolder(env) ?? "").RunAsync(input, output, ct);
         if (current is not null) { await current.DisposeAsync(); }
         return 0;
     }
 
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
-        (tool.Needs is null || conn.Has(tool.Needs)) && (conn.Principal is not null || tool.Unattributed)
+        (tool.Needs is null || conn.Has(tool.Needs) || tool.Needs == LaunchProtocol.Launch && conn.Has("sessions.launch"))
+        && (conn.Principal is not null || tool.Unattributed)
         && (tool.Name is not ("read_inbox" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch") || McpInbox.SessionOf(conn.Principal) is not null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
@@ -90,8 +92,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             if (string.IsNullOrWhiteSpace(line)) { continue; }
             commit = null;
             var reply = await HandleAsync(line, ct);
+            using var log = commit?.Log; // released however this line ends, a failed write included (the session's log stays readable)
             if (reply is not null) { await writer.WriteLineAsync(reply.ToJsonString()); await writer.FlushAsync(ct); }
-            if (commit is { } c) { commit = null; await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct); }
+            if (commit is { } c)
+            {
+                commit = null;
+                // A crash before the mark replays these frames flagged with the same ids; an unrecorded showing is not committed.
+                try { c.Log?.MarkEmitted(c.Keys); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                if (await McpInbox.CommitAsync(c.Conn, c.Session, c.Page, ct)) { c.Log?.Compact(); }
+            }
         }
     }
 
@@ -139,6 +148,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
 
     static JsonObject Failure(string text) => new() { ["isError"] = true, ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }) };
 
+    static McpToolException Unrecorded() => new("read_inbox could not record the page before showing it; it was not shown or committed.", McpFailure.Unavailable);
+
+    // An empty folder: the profile names none, so there is no ingest log and nothing may be shown.
+    static InboxIngestLog OpenLog(string folder, string session)
+    {
+        try { return folder.Length == 0 ? throw new IOException("no profile folder") : new InboxIngestLog(folder, session); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
+    }
+
     async Task<JsonObject> CallAsync(JsonObject? parameters, CancellationToken ct)
     {
         try
@@ -153,9 +171,22 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
             if (name == "read_inbox")
             {
                 var session = McpInbox.SessionOf(conn.Principal)!;
-                var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
-                if (page is not null) { commit = (conn, session, page); }
-                return result;
+                // Held from before the page is requested until its commit, so reads of one session fetch, show and commit in turn.
+                var log = ingest is null || a["page"] is JsonValue ? null : OpenLog(ingest, session);
+                try
+                {
+                    var (result, page) = await McpInbox.ReadAsync(conn, session, a, ct);
+                    if (page is null) { return result; }
+                    string[] keys = [];
+                    if (log is not null && result["content"]![0]!["text"] is JsonValue shown)
+                    {
+                        try { (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
+                    }
+                    (commit, log) = ((conn, session, page, log, keys), null);
+                    return result;
+                }
+                finally { log?.Dispose(); }
             }
             JsonObject value = name switch
             {
@@ -225,9 +256,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure)
                 break;
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);
-                foreach (var key in new[] { "agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role" }) { Str(key, optional: true); }
-                // Blank as JavaScript's trim() sees it, as in server.mjs: U+FEFF is white space there and U+0085 is not.
-                if (a.ContainsKey("role") && ((string)a["role"]!).All(c => c == '\uFEFF' || (c != '\u0085' && char.IsWhiteSpace(c)))) { throw new McpToolException("role must not be blank; omit it to use the default worker role."); }
+                Str("agent"); Str("workspace");
+                foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions" }) { Str(key, optional: true); }
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "profile" or "model" or "effort" or "context" or "permissions")) is { } unsupported)
+                { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); break;
             case "end_agent_session": Uuid("session_id", false); Uuid("request", true); break;
