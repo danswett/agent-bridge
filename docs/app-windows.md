@@ -183,6 +183,14 @@ if rows were already prepended, the owed correction retries once at low priority
 A second cycle drops the retry. `app.log` records each dropped correction.
 If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
+An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
+`CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
+anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
+posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and the
+posted callbacks that force layout (Settings announcements and focus, a session row's focus, Tab into the conversation,
+sign-in banner focus) run inside `UiCallbackGuard`. It writes each exception to `crash.log` and survives at most three
+in ten seconds, counted apart from `App.UnhandledException`'s allowance; past that, or in the self-test, the exception
+leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only.
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again

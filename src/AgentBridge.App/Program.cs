@@ -49,6 +49,7 @@ public static class Program
         if (options.LiveListReplay) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "live-list-logs"); }
         if (options.WheelNotch) { Paths.DiagnosticRoot = Path.Combine(Path.GetDirectoryName(options.SelfTest!)!, "wheel-notch-logs"); }
         if (options.SelfTest is not null) { SelfTestTrace.Start(); }
+        UiCallbacks.Start(survive: options.SelfTest is null);
 
         // One window per profile: a second start shows the first one's window and leaves.
         using var single = SingleInstance.TryClaim(options);
@@ -78,7 +79,7 @@ public static class Program
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Application.Start(_ =>
         {
-            SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
+            SynchronizationContext.SetSynchronizationContext(new GuardedSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
             new App(options, single, installed);
         });
         ToastActivator.Stop();
