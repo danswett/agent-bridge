@@ -27,6 +27,25 @@ do not copy a coordinator's timer, delegate count or machine access.
 
 ## Make and verify a focused change
 
+### .NET SDK setup
+
+Install the stable .NET SDK 10.0.404 or newer. [global.json](global.json) keeps
+10.0.404 as the minimum and uses `rollForward: latestMajor`, so local builds
+select the newest installed stable SDK, including 11.0.x. Prerelease SDKs are
+not selected. Run `dotnet --version` from the worktree to check the selected SDK.
+CI's `setup-dotnet` steps in `ci.yml` install exactly 10.0.404 through explicit
+`dotnet-version: '10.0.404'` inputs, independent of `global.json`'s roll-forward
+policy. SDK resolution can still select a newer installed stable SDK; the
+installer request does not float. The projects continue to target .NET 10.
+
+SDK roll-forward does not enable runtime major-version roll-forward. To run the
+framework-dependent .NET 10 Quality CLI and tests with a newer-major SDK, also
+retain or install the .NET 10 SDK, or install both the .NET 10 Runtime
+(`Microsoft.NETCore.App`) and ASP.NET Core Runtime (`Microsoft.AspNetCore.App`).
+Check `dotnet --list-runtimes` for both shared frameworks' 10.x entries.
+
+### Validation
+
 Use the existing patterns and add focused tests for changed behavior. Update related
 documentation in the same PR. [quality/README.md](quality/README.md) explains the
 test harness and [quality/catalog.yml](quality/catalog.yml) lists suites.
