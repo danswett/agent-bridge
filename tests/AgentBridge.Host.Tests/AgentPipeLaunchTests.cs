@@ -228,7 +228,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task Production_grant_watches_recheck_liveness_and_cancel_when_the_channel_closes(bool close, bool ungranted)
+    [InlineData(false, true, true)]
+    public async Task Production_grant_watches_recheck_liveness_and_cancel_when_the_channel_closes(bool close, bool ungranted, bool changeAccount = false)
     {
         using var signingKey = P256KeyPair.Generate();
         var pipe = Open(grantOnly: true, grantKey: signingKey);
@@ -248,7 +249,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         }
         else
         {
-            pipe.Credentials.Revoke("parent", "test");
+            if (changeAccount) { account = "456"; } else { pipe.Credentials.Revoke("parent", "test"); }
             pipe.Launch.Requests.Refuse(key, "fixture");
             if (ungranted) { Assert.Equal("policy", Assert.IsType<FleetLaunchReceipt>(await watch.WaitAsync(TimeSpan.FromSeconds(5))).Reason); }
             else { Assert.Contains("no longer live", (await Assert.ThrowsAsync<InvalidOperationException>(() => watch.WaitAsync(TimeSpan.FromSeconds(5)))).Message); }
@@ -534,7 +535,11 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("allowAll", true, true)]
     [InlineData("ask", false, false)]
     [InlineData("ask", true, false)]
-    public async Task Phase1_fleet_callers_confirm_registration_with_their_own_principal_and_effective_permissions(string permissions, bool remote, bool late)
+    [InlineData("ask", false, true, false)]
+    [InlineData("ask", true, true, false)]
+    [InlineData("ask", false, true, true)]
+    [InlineData("ask", true, true, true)]
+    public async Task Phase1_fleet_callers_confirm_registration_with_their_own_principal_and_effective_permissions(string permissions, bool remote, bool late, bool? disableDuringWatch = null)
     {
         using var key = P256KeyPair.Generate();
         launcher.Ledger = new LaunchStatusLedger(null, _ => { });
@@ -553,16 +558,18 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var result = await FleetLaunchCommandsTests.Run(["fleet", "launch", "--json", "-", "--wait"], async (op, data) =>
             {
                 if (op is Ops.Hello or AgentProtocol.Hello) { return JsonSerializer.SerializeToElement(new { }); }
+                void Disable() => File.WriteAllText(path, File.ReadAllText(path).Replace("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}"));
+                if (op == FleetLaunchCommands.WatchOp && disableDuringWatch == false) { Disable(); }
                 var response = pipe.Handle(pipe.Channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options));
                 if (op is LaunchWatch.Op or FleetLaunchCommands.WatchOp)
-                { Assert.False(response.IsCompleted); launcher.RegisterPending!(); }
+                { Assert.False(response.IsCompleted); if (disableDuringWatch == true) { Disable(); } launcher.RegisterPending!(); }
                 return JsonSerializer.SerializeToElement(await response, ProtocolJson.Options);
             }, input: JsonSerializer.Serialize(input, ProtocolJson.Options));
         string? Text(string name) => result.Json.GetProperty(name).GetString();
         Assert.Equal((0, "started", true, false, permissions, launcher.RegisteredSession, 1), (result.Exit, Text("outcome"), result.Json.GetProperty("registered").GetBoolean(),
             result.Json.GetProperty("uncertain").GetBoolean(), Text("permissions"), Text("sessionId"), launcher.Launches));
         Assert.Equal(remote ? AgentProtocol.Principal(sender!.Value.Link.Self, caller.Session) : pipe.Credentials.PrincipalOf(caller), Assert.Single(launcher.Peers));
-        if (remote)
+        if (remote && disableDuringWatch is null)
         {
             var unknown = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input with
                 { Request = Guid.NewGuid(), WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options));
@@ -606,7 +613,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var result = await FleetLaunchCommandsTests.Run(["fleet", "launch", "--json", "-", "--wait"], async (op, data) =>
             {
                 if (op is Ops.Hello or AgentProtocol.Hello) { return JsonSerializer.SerializeToElement(new { }); }
-                if (op == FleetLaunchCommands.WatchOp) { Assert.True(pipe.Launch.Requests!.Refuse(id, "refused")); }
+                if (op == FleetLaunchCommands.WatchOp)
+                {
+                    Assert.True(pipe.Launch.Requests!.Refuse(id, "refused"));
+                    var path = Path.Combine(folder, HostSettings.FileName);
+                    File.WriteAllText(path, File.ReadAllText(path).Replace("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}"));
+                }
                 return JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
             }, input: Ungranted().GetRawText());
         Assert.Equal((5, "refused", false, "policy"), (result.Exit, result.Json.GetProperty("outcome").GetString(),
@@ -630,6 +642,11 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Agent = "agency", LaunchProfile = profile };
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
         Assert.Equal((allowed ? LaunchOutcome.Started : LaunchOutcome.Refused, allowed ? null : "scope", allowed ? 1 : 0), (receipt.Result.Outcome, receipt.Reason, launcher.Launches));
+        if (allowed)
+        {
+            File.WriteAllText(path, File.ReadAllText(path).Replace("\"profiles\":[\"allowed\"]", "\"profiles\":[]"));
+            Assert.True((await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input with { WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options))).Registered);
+        }
     }
 
     [Theory]
@@ -1361,6 +1378,23 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
+    public async Task Authenticated_grantless_remote_launches_and_watches_do_not_spend_the_peer_rate_cap()
+    {
+        using var key = P256KeyPair.Generate();
+        var r = OpenRemote(key);
+        for (var i = 0; i < 6; i++)
+        { Assert.Equal("bad-argument", (await r.Receiver.ReceiveAsync(r.Channel, JsonSerializer.SerializeToElement(new { }))).Reason); }
+        for (var i = 0; i < 7; i++)
+        {
+            var input = RemoteInput(r.Grant) with { Grant = Guid.Empty, Request = Guid.NewGuid() };
+            Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject))).Result.Outcome);
+            Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel,
+                r.Data(input with { WatchUntil = DateTimeOffset.UtcNow }, stated: r.Subject))).Result.Outcome);
+        }
+        Assert.Equal(7, launcher.Launches);
+    }
+
+    [Fact]
     public async Task Revoking_the_grant_between_prepare_and_dispatch_refuses_a_remote_launch_as_grant_revoked()
     {
         using var key = P256KeyPair.Generate();
@@ -1517,9 +1551,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var sender = OpenSender(key, serveCt: async (_, ct) =>
         {
-            using var registration = ct.Register(() => cancelled.TrySetResult());
             entered.SetResult();
-            await Task.Delay(Timeout.Infinite, ct);
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { cancelled.TrySetResult(); throw; }
             return default;
         });
         var pipe = Open(grantKey: key, grantOnly: true, credentials: sender.Pipe.Credentials, remoteLaunch: sender.Sender,

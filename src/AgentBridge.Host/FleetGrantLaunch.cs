@@ -88,7 +88,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         return input;
     }
     internal Task<FleetLaunchContext> PrepareAsync(AgentCredential caller, FleetLaunchInput input) =>
-        PrepareAsync(Subject(credentials, account() ?? "", device, caller, input.Grant == Guid.Empty && HostSettings.RestrictionsOff(folder)), caller.Session, input);
+        PrepareAsync(Subject(credentials, account() ?? "", device, caller, input.Grant == Guid.Empty
+            && (input.WatchUntil is not null || HostSettings.RestrictionsOff(folder))), caller.Session, input);
 
     // G9: a subject another host of this account attested after the receiver verified the signed envelope and own-peer
     // trust. It never reaches a local credential path; a local source host, another account or a malformed tuple refuses.
@@ -99,14 +100,25 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal static string Bind(FleetLaunchInput input) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input with { WatchUntil = null }, ProtocolJson.Options)));
 
+    internal void CheckWatch(FleetLaunchContext context, AgentCredential? caller)
+    {
+        var mine = account();
+        if (string.IsNullOrEmpty(mine) || mine != context.Subject.Account || caller is not null && !credentials.IsLive(caller))
+        { throw new FleetLaunchDenied("policy"); }
+    }
+
     async Task<FleetLaunchContext> PrepareAsync(GrantSubject subject, string session, FleetLaunchInput input)
     {
         var context = new FleetLaunchContext(input, subject, Bind(input));
-        ReleaseEndedWorkers();
+        if (input.WatchUntil is null) { ReleaseEndedWorkers(); }
         if (context.Ungranted)
         {
-            context = context with { Offered = await launcher.OptionsAsync() };
-            Admission(context, session);
+            if (input.WatchUntil is not null) { CheckWatch(context, null); }
+            else
+            {
+                context = context with { Offered = await launcher.OptionsAsync() };
+                Admission(context, session);
+            }
             return context with { Request = new LaunchRequest { Request = input.Request.ToString("D"), Agent = input.Agent,
                 Workspace = input.Workspace, FleetName = input.Name, Model = input.Model, Effort = input.Effort, Context = input.Context,
                 Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,

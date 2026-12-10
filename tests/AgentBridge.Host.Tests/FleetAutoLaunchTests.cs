@@ -41,6 +41,7 @@ public sealed class FleetAutoLaunchTests
             LaunchProfile: "default", Permissions: "ask");
         var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
             (query, _) => { Assert.Equal(input.LaunchProfile, query.LaunchProfile); Assert.Equal(input.Permissions, query.Permissions);
+                Assert.Equal(ungranted, query.Ungranted);
                 return Task.FromResult(Candidate(Self, chooseLocal ? 0 : 2)); }, (_, sent) =>
             {
                 sends++;
@@ -53,6 +54,7 @@ public sealed class FleetAutoLaunchTests
         var receipt = await adapter.RunAsync(caller, input);
         Assert.Equal(input.LaunchProfile, link.Query?.LaunchProfile);
         Assert.Equal(input.Permissions, link.Query?.Permissions);
+        Assert.Equal(ungranted, link.Query?.Ungranted);
         Assert.Equal(chooseLocal ? Self : Peer, receipt.Target);
         Assert.Equal(refusal switch { "lost" => "audit-unavailable", "disk" => "audit-unavailable", _ => refusal }, receipt.Reason);
         if (refusal == "disk") { Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome);
@@ -103,12 +105,13 @@ public sealed class FleetAutoLaunchTests
             Workspaces = [new() { Label = "repo", Path = "unused", Isolate = true }, new() { Label = "secret", Path = "unused", Isolate = true }],
             Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }] };
         var off = new AgentPolicy { ExcludedWorkspaces = ["secret"] };
-        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off));
-        Assert.Equal((true, false), FleetAutoLaunch.Admits(new("secret", "claude", null, null, null), offered, true, off));
-        Assert.Equal((false, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, off));
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, Ungranted: true), offered, true, off));
+        Assert.Equal((true, false), FleetAutoLaunch.Admits(new("secret", "claude", null, null, null, Ungranted: true), offered, true, off));
+        Assert.Equal((false, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll", Ungranted: true), offered, true, off));
         Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off with { Restrictions = true }));
         var listed = off with { Restrictions = true, InboundLocal = new() { Launch = new(["repo"], ["claude"], [], true) } };
         Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, listed));
+        Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off));
     }
 
     [Theory]

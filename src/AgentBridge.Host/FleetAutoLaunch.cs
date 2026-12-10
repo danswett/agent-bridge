@@ -10,7 +10,7 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host;
 
 public sealed record FleetPlacementQuery(string Workspace, string Agent, string? Model, string? Effort, string? Context,
-    string? LaunchProfile = null, string? Permissions = null);
+    string? LaunchProfile = null, string? Permissions = null, bool Ungranted = false);
 
 public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
     AgentAuditLog audit, LaunchRequestStore? requests, Func<FleetPlacementQuery, CancellationToken, Task<FleetPlacementCandidate>> local,
@@ -46,7 +46,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     internal static (bool Agent, bool Workspace) Admits(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentPolicy agents)
     {
         var inbound = agents.InboundLocal.Launch;
-        var open = !agents.Restrictions;
+        var open = query.Ungranted && !agents.Restrictions;
         return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound),
             offered.Workspaces.Any(w => w.Label == query.Workspace && w.Isolate == true) && !agents.ExcludedWorkspaces.Contains(query.Workspace)
             && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
@@ -149,7 +149,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (string.IsNullOrWhiteSpace(account) || !Wire.IsDeviceId(self) || roster is null)
             { return Refuse("target-offline"); }
             var query = new FleetPlacementQuery(input.Workspace, input.Agent, input.Model, input.Effort, input.Context,
-                input.LaunchProfile, input.Permissions);
+                input.LaunchProfile, input.Permissions, FleetGrantLaunch.Ungranted(input));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30), time);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, shutdown.Token);
             async Task<Dictionary<string, FleetHostBuild>?> ReadBuilds()

@@ -112,8 +112,7 @@ public sealed class AgentPipeLaunch(string folder, AgentCredentials credentials,
         await Task.WhenAny(watching, closed ?? watching);
         if (closed?.IsCompleted == true) { stop.Cancel(); }
         await watching;
-        var denied = caller.Credential is { } local ? fleetGrants!.Check(context, local) : fleetGrants!.CheckRemote(context);
-        if (denied is not null) { throw new FleetLaunchDenied(denied); }
+        fleetGrants!.CheckWatch(context, caller.Credential);
         var record = store.Get(key) ?? throw new FleetLaunchDenied("scope");
         var receipt = fleetGrants!.Finish(context, Told(record));
         // The launch's own recorded refusal is terminal: no reason code, so the CLI reports it refused instead of pending.
