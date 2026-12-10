@@ -312,8 +312,8 @@ public sealed class MailboxDeliveryTests : IDisposable
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
     // look for each; the backoff itself is not pending work, so offers and wakes inside it never refresh the console.
     // #5984: a pump replaced inside either window recovers that look.
-    [Theory, InlineData(false), InlineData(true)]
-    public async Task The_pump_looks_again_when_the_proof_window_closes_and_the_re_ring_falls_due_without_refreshing_in_the_backoff(bool replace)
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
+    public async Task The_pump_looks_again_when_the_proof_window_closes_and_the_re_ring_falls_due_without_refreshing_in_the_backoff(bool replace, bool abort)
     {
         var (reads, gate, blobs) = (0, new DeliveryGate(time), new Dictionary<Guid, DeliveryQueueItem>());
         DoorbellRinger? ringer = null;
@@ -333,7 +333,16 @@ public sealed class MailboxDeliveryTests : IDisposable
         };
         var sessions = new NoSessions();
         var pump = new DeliveryDispatchPump(lane, sessions, _ => { });
-        async Task Replace() { if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); } }
+        async Task Replace()
+        {
+            if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); }
+            if (abort)
+            {
+                Assert.False(lane.HasPending(S));
+                Assert.NotNull(lane.WakeAt(S));
+                pump.BeginStop(); pump.AbortStop();
+            }
+        }
         DeliveryOfferState Mail()
         {
             var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));

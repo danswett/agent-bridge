@@ -63,6 +63,17 @@ exclusion but never a committing or committed one, which answers Busy. It fails
 closed on the same proof: while any failed worker is unproven it never terminates
 or reports ended, and keeps the PID handle (and its own typing fence) until proof.
 
+The Velopack host-update and settled-restart paths quiesce the delivery pump only
+after acquiring the delivery fence. A failed apply releases its stop lease; a
+throwing restart handover aborts its pump stop and releases the restart fence.
+Both return the existing pump from Quiescing to Running and re-arm accepted
+pending work, including due mailbox looks, without requiring another session
+change. A start requested during quiescence waits until the abort. Quiescence
+keeps event subscriptions; disposal and pump faults enter Stopped permanently.
+Aborting never clears journal, worker or host-run pump uncertainty. Abort-hook
+failures are logged without blocking stop release or hiding a handover failure.
+This is separate from the committed lifecycle guard below.
+
 Quiet means **no delivery/mutation in flight and no typing now**. Running turns,
 questions and session `Working`/`Idle` state are not consulted. #819 and #801
 must not add an `AutoUpdater.IdleFor`/whole-session idle test or another fence.
