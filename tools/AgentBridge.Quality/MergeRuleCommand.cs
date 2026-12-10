@@ -608,15 +608,9 @@ static partial class MergeRuleCommand
         }
         output.WriteLine($"Timing open-list elapsed_ms={clock.ElapsedMilliseconds} complete={listCut is null} prs={prs.Count}");
 
-        // With the open list cut short, a held pull request on any head may be among the unread,
-        // so no pull request gets success from this run, in what's posted or what's shown.
-        List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged(IEnumerable<(PullRequestFacts Pr, MergeVerdict? Verdict)> assessed, string sha) =>
-            assessed.Where(j => j.Verdict is not null && SameSha(j.Pr.HeadSha, sha))
-                .Select(j => (j.Pr, Verdict: listCut is not null && j.Verdict!.State == "success" ? MergeRule.ListCut(sha, listCut) : j.Verdict!))
-                .ToList();
-
         var rows = new List<string>();
         var drained = listCut is null;
+        var publicationCancelled = false;
         var heads = prs.GroupBy(p => p.HeadSha.ToLowerInvariant()).ToList();
         var scoped = sweep ? heads.FindIndex(h => options.TryGetValue("sha", out var sha) && SameSha(h.Key, sha)
             || options.TryGetValue("pr", out var pr) && h.Any(p => p.Number.ToString(CultureInfo.InvariantCulture) == pr)) : -1;
@@ -645,65 +639,25 @@ static partial class MergeRuleCommand
                 output.WriteLine($"Timing head={sha} assessment_ready_ms={answer.ReadyMs} consume_ms={consumedAt} action_done_ms={doneAt} ready_to_action_ms={doneAt - answer.ReadyMs} state={state} action={action}");
             }
             drained &= answer.Facts.All(f => f.Verdict is not null && SameSha(f.Pr.HeadSha, sha));
-            var judged = Judged(answer.Facts, sha);
+            var judged = Judged(answer.Facts, sha, listCut);
             if (judged.Count == 0)
             {
                 Timing("not judged");
                 continue;
             }
-            var combined = MergeRule.Combine(judged);
-            if (post && !Unchanged(config, judged[0].Pr, combined))
+            var publication = PublishHead(session, sha, judged, post, invalidated, listCut, EvidenceChanged, options.GetValueOrDefault("target-url"));
+            dirty = publication.MainChanged;
+            if (dirty) break;
+            drained &= publication.Drained;
+            judged = publication.Judged;
+            if (judged.Count == 0)
             {
-                // Probe main before final PR revalidation, so late holds/receipts aren't overwritten.
-                // If revalidation first enables success, probe and revalidate once more.
-                var probed = false;
-                do
-                {
-                    if (combined.State == "success" && invalidated && !probed)
-                    {
-                        if (EvidenceChanged()) { dirty = true; break; }
-                        probed = true;
-                    }
-                    var reread = judged.Select(j => Reread(session, j.Pr)).ToList();
-                    drained &= reread.All(f => f.Verdict is not null && SameSha(f.Pr.HeadSha, sha));
-                    judged = Judged(reread, sha);
-                    if (judged.Count > 0) combined = MergeRule.Combine(judged);
-                } while (judged.Count > 0 && combined.State == "success" && invalidated && !probed);
-                if (dirty) break;
-                if (judged.Count == 0)
-                {
-                    Timing("head moved or no longer judged");
-                    continue;
-                }
+                Timing("head moved or no longer judged");
+                continue;
             }
-            if (judged.Any(j => j.Verdict.State == "error"))
-                problems++;
-            // Main's CI unreadable for now (a rate limit, a 5xx) mustn't error every open pull request: a head keeps its
-            // earlier verdict, an earlier success is held as pending (still not mergeable), and only a head with none gets the error.
-            var kept = false;
-            if (combined.State == "error" && session.Main is { State: "error", Transient: true } && Previous(config, judged[0].Pr) is { } earlier)
-            {
-                if (earlier.State == "success") combined = combined with { State = "pending" };
-                else kept = true;
-            }
-            var unchanged = kept || Unchanged(config, judged[0].Pr, combined);
-            var action = !post ? "dry run, not posted" : kept ? "kept the earlier verdict: main's CI is unreadable for now"
-                : unchanged ? "unchanged, not posted again" : "posted";
-            if (post && !unchanged)
-            {
-                if (combined.State == "success" && !invalidated)
-                    action = "NOT posted: generation checkpoint not invalidated";
-                else try
-                {
-                    github.PostStatus(slug, judged[0].Pr.HeadSha, combined.State, MergeRule.StatusContext, combined.Description, options.GetValueOrDefault("target-url"));
-                }
-                catch (InvalidOperationException e)
-                {
-                    // One head's failed post mustn't stop the others being judged.
-                    problems++;
-                    action = "NOT posted: " + e.Message;
-                }
-            }
+            problems += publication.Problems;
+            var combined = publication.Combined;
+            var action = publication.Action;
             Timing(action, combined.State);
             foreach (var (pr, verdict) in judged)
             {
@@ -716,8 +670,9 @@ static partial class MergeRuleCommand
             }
             if (judged.Count > 1)
                 output.WriteLine($"    {judged.Count} pull requests share {MergeRule.Short(sha)}; its status is the worst verdict, {combined.State}: {combined.Description}");
+            if (publication.Cancelled) { publicationCancelled = true; break; }
         }
-        if (post && (options.ContainsKey("all") || widened))
+        if (post && !publicationCancelled && (options.ContainsKey("all") || widened))
         {
             dirty = dirty || EvidenceChanged();
             dirty |= sweep && !drained && listCut is null && problems == 0;
