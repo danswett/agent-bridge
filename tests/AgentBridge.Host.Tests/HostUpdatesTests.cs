@@ -24,8 +24,7 @@ public sealed class HostUpdatesTests : IDisposable
     {
         NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),
             "\"agent-bridge-host.exe\" mcp", DateTimeOffset.UnixEpoch);
-        Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]),
-            (_, _) => Task.FromResult(true), CancellationToken.None));
+        Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]), CancellationToken.None));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = null }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
@@ -36,38 +35,35 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task Installing_from_Home_Assistant_waits_for_this_hosts_usage_probe_and_refuses_what_it_cannot_confirm()
+    public async Task Installing_from_Home_Assistant_checks_other_profiles_without_waiting_for_usage_probes()
     {
-        TimeSpan? waited = null;
         var stops = 0;
         var updates = new VelopackHostUpdates(root, "default", () => stops++, _ => { },
-            ready: ct => HostUpdateGate.ReadyAsync(() => null, (wait, _) => { waited = wait; return Task.FromResult(true); }, ct));
-        await updates.ReadyAsync(CancellationToken.None);
-        Assert.Equal(TimeSpan.FromMinutes(11), waited);
+            ready: ct => HostUpdateGate.ReadyAsync(() => null, ct));
+        await updates.ReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
 
-        // Still finishing when the wait is up.
-        var busy = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new VelopackHostUpdates(root, "default", () => stops++, _ => { }, ready: ct => HostUpdateGate.ReadyAsync(() => null, (_, _) => Task.FromResult(false), ct)).ReadyAsync(CancellationToken.None));
-        Assert.Contains("still finishing after 11 minutes", busy.Message, StringComparison.Ordinal);
-
-        // Another profile's host, whose probes cannot be held from here: refused before this one's are waited for.
-        var settled = false;
-        var why = await HostUpdateGate.ReadyAsync(() => "another profile's host (pid 4242) runs from this installation", (_, _) => { settled = true; return Task.FromResult(true); }, CancellationToken.None);
-        Assert.StartsWith("another profile's host (pid 4242) runs from this installation, whose usage probes cannot be held from here", why, StringComparison.Ordinal);
-        Assert.False(settled);
+        var why = await HostUpdateGate.ReadyAsync(() => "another profile's host (pid 4242) runs from this installation", CancellationToken.None);
+        Assert.StartsWith("another profile's host (pid 4242) runs from this installation, which cannot be stopped from here", why, StringComparison.Ordinal);
         Assert.Equal(0, stops);
     }
 
     [Fact]
-    public async Task Installing_from_Home_Assistant_is_refused_when_another_profiles_host_starts_while_this_ones_probe_finishes()
+    public async Task Installing_from_Home_Assistant_is_refused_when_the_host_is_stopping()
     {
-        var started = false;
-        var why = await HostUpdateGate.ReadyAsync(
-            () => started ? "another profile's host (pid 6161) runs from this installation" : null,
-            (_, _) => { started = true; return Task.FromResult(true); },
-            CancellationToken.None);
+        using var stopping = new CancellationTokenSource();
+        stopping.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HostUpdateGate.ReadyAsync(() => null, stopping.Token));
+    }
 
-        Assert.StartsWith("another profile's host (pid 6161) runs from this installation", why, StringComparison.Ordinal);
+    [Fact]
+    public void The_update_stop_detaches_probe_waits_before_stopping()
+    {
+        var abandoned = false;
+        var stopped = false;
+        var stop = VelopackHostUpdates.StopForUpdate(() => abandoned = true, () => { Assert.True(abandoned); stopped = true; });
+        Assert.False(abandoned);
+        stop();
+        Assert.True(stopped);
     }
 
     [Fact]

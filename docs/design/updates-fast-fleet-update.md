@@ -16,6 +16,13 @@ Citations are to `main` at 5226150 (no cited source changed since 0e17432). "App
 
 ## 1. Where things stand
 
+**Allowance probes (#6482).** App installs (automatic, device and manual) and host-owned
+Home Assistant installs never await an allowance probe. At handoff they detach only the
+probe shutdown wait, preserving the last usage snapshot without killing the probe or changing
+credentials. Ordinary Stop still drains probes. Session/confirmation, authority, other-profile,
+delivery-fence, package-source, integrity and file checks remain unchanged. This supersedes
+the historical 11-minute Update now usage-check hold, not the press's 15-minute expiry.
+
 **Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:72),
 every 5 after a host failed an update (:75). Every check on a machine, app's and host's
 (src/AgentBridge.Host/HostUpdates.cs:27), goes through one cache, `ReleaseDiscovery`

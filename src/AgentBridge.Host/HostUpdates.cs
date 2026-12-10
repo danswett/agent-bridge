@@ -156,6 +156,8 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // (the app starts the host of the profile it opens, and defaults to "default").
     internal static string[] RestartArguments(string profile) => ["--background", "--profile", profile];
 
+    internal static Action StopForUpdate(Action abandon, Action stop) => () => { abandon(); stop(); };
+
     // Whatever the update would end is safe to end, or why not (HostUpdateGate).
     public async Task ReadyAsync(CancellationToken cancellationToken)
     {
@@ -193,29 +195,19 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 }
 
 // Before the host hands an update to Velopack from Home Assistant's Install (#238). Velopack ends
-// every process in the package, and a standalone Codex app-server whose input goes with a host must
-// not be cut mid-refresh. This host's own probes are held and waited for. Another profile's host
-// cannot be asked from here: its pipe takes management only from the app, never from this
-// program, so one running from the package is a refusal, not a guess: update from the app there,
-// which holds them all.
+// every process in the package. Another profile's host cannot be asked from here: its pipe takes
+// management only from the app, so one running from the package remains a refusal. This host's
+// allowance probes never gate readiness; its stop callback detaches their shutdown wait.
 static class HostUpdateGate
 {
-    public static readonly TimeSpan Wait = TimeSpan.FromMinutes(11);
-
-    // Cancelling (the host stopping) gives up the wait, never the probe.
-    public static async Task<string?> ReadyAsync(Func<string?> otherHosts, Func<TimeSpan, CancellationToken, Task<bool>>? settle, CancellationToken cancellationToken)
+    public static Task<string?> ReadyAsync(Func<string?> otherHosts, CancellationToken cancellationToken)
     {
-        if (Others(otherHosts) is { } before) { return before; }
-        if (settle is not null && !await settle(Wait, cancellationToken))
-        {
-            return $"Codex's app-server, started to read its allowance, was still finishing after {Wait.TotalMinutes:0} minutes; try again later";
-        }
-        // Again just before the hand-over: one may have started while this host's probe finished.
-        return Others(otherHosts);
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(Others(otherHosts));
     }
 
     static string? Others(Func<string?> otherHosts) => otherHosts() is { } others
-        ? $"{others}, whose usage probes cannot be held from here; install from the {Product.App} on this machine, which waits for them"
+        ? $"{others}, which cannot be stopped from here; install from the {Product.App} on this machine"
         : null;
 
     // Another profile's host running from this installation, or one that cannot be looked at
