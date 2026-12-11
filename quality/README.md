@@ -614,9 +614,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      distribution-notice and installed-app self-test checks. Immediately before launching
      the installed app on hosted Arm64, `app-self-test-foreground` logs the foreground
      owner and minimizes it only if both its window class and process identify Windows
-     Terminal. It waits up to five seconds for actual minimization and foreground release,
-     without repeating the request or terminating any process. Refusal, changed ownership
-     or exhaustion fails the step; unrelated windows are logged and left alone. This
+     Terminal. It waits up to five seconds for minimization or exit and foreground release,
+     resampling a changing desktop within that same budget; title changes are not identity changes.
+     without repeating the request or terminating any process. Refusal, a changed target
+     before the request or exhaustion fails the step; unrelated windows stay untouched. This
      preflight does not replace the app's foreground and focused-child input checks.
      It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,

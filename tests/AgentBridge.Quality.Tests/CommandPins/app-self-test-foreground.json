@@ -6,6 +6,6 @@
   "Usage": [
     "  app-self-test-foreground",
     "      On hosted Windows Arm64 only, minimize a foreground Windows Terminal and",
-    "      wait for minimization and foreground release before the installed self-test."
+    "      wait for minimization or exit and foreground release before the self-test."
   ]
 }
