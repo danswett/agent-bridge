@@ -66,6 +66,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         public string? Ready { get; set; }
         public Exception? ApplyFails;
         public Exception? DownloadFails;
+        public PackageDigest? PendingDigest { get; set; }
         public Exception? CheckFails;
         // Held until released, as a check that takes its time.
         public TaskCompletionSource? CheckGate;

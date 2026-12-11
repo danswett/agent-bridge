@@ -105,6 +105,12 @@ public partial class App : Application
         AppPreferences Prefs() => prefs;
         void SavePrefs(AppPreferences next)
         {
+            if (next.UpdateDownloadTarget != prefs.UpdateDownloadTarget)
+            {
+                next.Save(prefsFile);
+                prefs = next;
+                return;
+            }
             prefs = next;
             try { next.Save(prefsFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"settings not saved: {e.Message}"); }
         }

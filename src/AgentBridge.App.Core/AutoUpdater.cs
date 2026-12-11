@@ -290,6 +290,7 @@ public sealed class AutoUpdater
         this.othersInPackage = othersInPackage;
         this.time = time ?? TimeProvider.System;
         this.ui = ui ?? InlineDispatcher.Instance;
+        this.updater.PersistDownloads(prefs().UpdateDownloadTarget, target => save(prefs() with { UpdateDownloadTarget = target }), log);
         // A turn starting or a question arriving between ticks starts the idle wait again; so does a
         // snapshot read in full again (a reconnect, a gap), so idle seen before it does not count.
         // Nothing installs while one is being read (Due), and every reconnect ends in one.
