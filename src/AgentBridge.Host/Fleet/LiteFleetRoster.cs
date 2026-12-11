@@ -97,7 +97,7 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
     static bool HasNewerEnd(FleetMachine current, FleetMachine recent, string id) =>
         current.Id == recent.Id && FleetLookupOutcome.Covers(current) && current.Sessions.Any(s =>
             s.State is "ended" or "dead" && !FleetSessionMatch.IsStale(s) && FleetSessionMatch.MatchesId(s.Node, s.SessionId, id)
-            && recent.Sessions.All(a => s.Since > a.Since));
+            && recent.Sessions.All(a => s.Since.ToUnixTimeSeconds() > a.Since.ToUnixTimeSeconds()));
 
     // Current() is sampled before the identity read and, on the final check, again after it, so a switch between them cannot pass.
     // A missing or differing account claim always fails closed; only a same-account replacement may be read again, once.

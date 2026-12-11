@@ -71,13 +71,13 @@ public sealed class RecentFleetActivityTests : IDisposable
 
     public void Dispose() { key.Dispose(); Directory.Delete(root, true); }
 
-    Task<LiteAck> Incoming(bool trusted = true, bool valid = true, bool script = false)
+    Task<LiteAck> Incoming(bool trusted = true, bool valid = true, bool script = false, int senderClockOffset = 0)
     {
         var sender = new LiteSender(Account, Peer, Codec.Base64Url(SHA256.HashData(PeerStatic)), script ? "" : Uuid,
             script ? "" : Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), script ? "" : "copilot", script ? "" : "agent-bridge",
             script ? "script" : "agent", script ? $"script:{Peer}/fixture" : null);
         var bytes = LiteProfile.Seal(sender, new(Self, "target", Codec.Base64Url(new byte[12])), Guid.NewGuid().ToString("D"),
-            Encoding.UTF8.GetBytes("message"), clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key));
+            Encoding.UTF8.GetBytes("message"), clock.GetUtcNow().ToUnixTimeSeconds() + senderClockOffset, new EcdsaEnvelopeSigner(key));
         var point = key.ExportParameters(false).Q;
         var data = lastIncoming = JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(bytes), text = valid ? "message" : "tampered",
             signPoint = Codec.Base64Url([0x04, .. point.X!, .. point.Y!]) });
@@ -109,12 +109,12 @@ public sealed class RecentFleetActivityTests : IDisposable
         Assert.Equal("notFound", (await Find()).GetProperty("result").GetString());
     }
 
-    [Theory, InlineData(-1, "found"), InlineData(1, "notFound")]
-    public async Task A_newer_trusted_terminal_row_wins_but_an_older_one_cannot_hide_recent_activity(int endedAfter, string expected)
+    [Theory, InlineData(0, -1, "found"), InlineData(0, 1, "notFound"), InlineData(-4, 1, "notFound"), InlineData(4, -1, "found"), InlineData(0, 0.5, "found")]
+    public async Task Terminal_precedence_uses_the_senders_clock_not_the_receivers(int senderClockOffset, double endedAfter, string expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        await Incoming();
-        machines = [new(Peer, true, [new(Node, null, "ended", clock.GetUtcNow().AddSeconds(endedAfter), SessionId: Uuid)], HasRegistryRecord: true)];
+        await Incoming(senderClockOffset: senderClockOffset);
+        machines = [new(Peer, true, [new(Node, null, "ended", clock.GetUtcNow().AddSeconds(senderClockOffset + endedAfter), SessionId: Uuid)], HasRegistryRecord: true)];
         clock.Advance(TimeSpan.FromSeconds(2));
         var result = await Find();
         Assert.Equal(expected, result.GetProperty("result").GetString());
