@@ -1154,6 +1154,8 @@ public sealed class HostManager
         {
             var started = processes.StartedAt(pid);
             if (InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, started, Log) is not { } profile) { continue; }
+            // This profile still needs its delivery-fenced stop, even if its status was unreadable.
+            if (InstallationProbeOwnership.MatchesProfile(profile, layout.ProfileFolder)) { continue; }
             seen[pid] = started;
             durableProfiles.Add(profile);
         }

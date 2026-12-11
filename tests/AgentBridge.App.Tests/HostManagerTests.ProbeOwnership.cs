@@ -71,4 +71,35 @@ public sealed partial class HostManagerTests
         }
         Assert.Empty(processes.Killed);
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unreachable_own_profile_host_is_not_stopped_by_a_durable_ownership_record(bool abandon)
+    {
+        const int pid = 7352;
+        var root = Path.Combine(app, "profiles");
+        var m = new HostManager(new InstallLayout(app, root, "test"), tasks, processes,
+            _ => throw new IOException("own host status is unreadable"), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            PackageHosts = () => [pid],
+            OtherProfiles = () => [],
+            Elevated = () => false,
+            LaptopReason = () => null,
+            StartTimeout = TimeSpan.FromMilliseconds(20),
+            Poll = TimeSpan.FromMilliseconds(1),
+        };
+        InstallationProbeOwnership.Register(root, app, m.Layout.ProfileFolder, pid, Make.T0);
+        processes.Alive.Add(pid);
+        processes.StartTimes[pid] = Make.T0;
+        var applied = false;
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: abandon));
+
+        Assert.IsType<HostBusyException>(error.InnerException);
+        Assert.False(applied);
+        Assert.Empty(processes.Killed);
+        Assert.Contains(pid, processes.Alive);
+    }
 }
