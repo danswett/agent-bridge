@@ -140,6 +140,10 @@ public class PlanScriptTests
     public Task A_push_without_a_proven_base_packages_an_earlier_untested_app_change(
         string changed, bool runsUnreadable) => CheckPlan("push", changed, true, true, runsUnreadable);
 
+    // The daily run (#2567) has no base to prove: the whole ring, the app jobs and product's windows-11-arm leg included.
+    [Fact]
+    public Task A_scheduled_run_on_main_is_the_whole_ring_with_the_Arm64_legs() => CheckPlan("schedule", "docs/guide.md", true, true, runsUnreadable: false);
+
     static async Task CheckPlan(
         string eventName, string changed, bool packages, bool wholeRing, bool? runsUnreadable = null, string? anotherFile = null, bool unpaidApp = false, bool docsOnly = false)
     {

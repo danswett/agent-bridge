@@ -22,6 +22,11 @@ on:
         description: Why this critical fix may not wait; required with critical-release, checked before the build and logged in the run and the release notes
         type: string
         default: ''
+  # Daily, off peak (04:17 PST / 05:17 PDT), on main only: the whole ring with both Arm64 legs, to catch runner image and
+  # SDK drift a main push that touches no app path would miss (#2567). Never a release, never a cache write, never main_green
+  # (which reads push runs); a red run is one comment on the standing ring-drift issue (ring-drift job, #6020).
+  schedule:
+    - cron: '17 12 * * *'
 
 permissions:
   contents: read
@@ -49,12 +54,12 @@ env:
   # which also needs the app built here): only then is the host a release build, whose Home
   # Assistant connector may write to a real Home Assistant (design G6). Every pull request and
   # fork builds a dev host.
-  APP_RELEASE: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
+  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
   # 'true' when this run's package is to be signed with Azure Artifact Signing (#734): the publish
   # path, once the owner has set the repository variable APP_SIGNING to 'true' (docs/app-windows.md,
   # Signing). Then a package that is not signed by the pinned publisher fails the run rather than
   # going out unsigned. Until then, and on every pull request and fork, packages are unsigned.
-  APP_SIGNING: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
+  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
 
 jobs:
   plan:
@@ -1103,6 +1108,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}
           path: ${{ matrix.out }}/publish
+      - *app-sdk-diagnostics
       - name: Only prepared inputs may produce shadow evidence
         id: prepared
         if: "!cancelled() && !contains(steps.*.outcome, 'failure')"
@@ -1412,7 +1418,7 @@ jobs:
     # The catalog check pins both links; !cancelled() replaces the implicit success().
     needs: [quality-gate, app-gate]
     if: >-
-      !cancelled() && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
+      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
       && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -1450,8 +1456,8 @@ jobs:
     # Only a signing run enters the `signing` environment, the one subject the signing identity's
     # federated credential trusts (repo:danswett/agent-bridge:environment:signing), deployable from
     # main only. Without it this job's OIDC token signs in nowhere.
-    environment: ${{ (github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
-    runs-on: ${{ (github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
+    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
+    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write # azure/login's OIDC sign-in, used only when APP_SIGNING is 'true'
@@ -2108,3 +2114,35 @@ jobs:
     outputs:
       app: ${{ steps.app.outputs.result }}
     steps: *check-gate-steps
+
+  # A red scheduled run (the daily whole ring, #2567) is one comment on the standing ring-drift issue #6020: the run, each failed
+  # job (the Arm64 legs the gates waive included) and its runner image. A green run writes nothing; no other event runs this.
+  ring-drift:
+    needs: [quality-gate, app-gate]
+    if: github.event_name == 'schedule' && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            quality
+            tools/AgentBridge.Quality
+            src/AgentBridge.Transport
+            src/AgentBridge.App.Core
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - run: dotnet build tools/AgentBridge.Quality -c Release
+      - name: Comment on the ring-drift issue when a job failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll ring-drift --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" --repository "$REPOSITORY" --issue 6020
