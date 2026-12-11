@@ -503,8 +503,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   restarted is still starting: Stop writes a marker (`host.stopped` in the profile's folder)
   that the launcher checks after every host exit and every wait before starting the host again.
   It is written just before the host is asked to stop (or when no host answers). Ordinary
-  Stop and Restart first wait for the host's usage probes; local Restart to update skips that
-  app-side wait. A host that crashes during a probe wait, or while the app quits during it,
+  Stop and Restart first wait for the host's usage probes; installs, including local Restart to
+  update, skip that app-side wait only with verified installation ownership (#6482).
+  A host that crashes during a probe wait, or while the app quits during it,
   is still started again; the Stop then says the host ended unexpectedly
   rather than that nothing was stopped, but only when its process has gone and nothing answers
   on its pipe (a host whose process is still there but no longer answers is reported as not
@@ -1116,15 +1117,17 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
+  * **Usage probes hold ordinary Stop, Restart and unverified-owner installs** (#238, #6482): before those,
     the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
     Codex's allowance is still answering or in its grace: cutting an app-server's input mid-refresh
     can sign Codex out, which its custodian guards against when the host goes first (#6729). A host
     that cannot say, or is still busy
     after 11 minutes, is neither stopped nor ended; the stop fails and says why.
-    Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
-    skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
+    Installs, including local Restart to update, skip these app-side waits and other profiles'
+    holds only with verified installation ownership; no owner, missing/stale records or mixed
+    verified/unverified hosts retain the live hold and refuse an unreadable one.
+    New hosts can skip their shutdown probe drain for a verified install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
