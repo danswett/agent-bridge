@@ -36,6 +36,9 @@ on the bounded executor. `/exit` typing stays exclusive; its queue wait has a
 separate grace-sized bound that refuses before dispatch without stop intents,
 recovery holds or termination. Graceful injection
 and exit get a fresh grace period after the slot is acquired.
+The single-end CLI allows 45 seconds for the receipt, covering the typing queue,
+graceful exit and termination waits. A failed batch result write cancels pending
+dispatch before diagnostic logging can block; already-dispatched stops still settle.
 Batch replays return committed rows and `unproved` for missing results without
 waiting for other stops or redispatching. This is not v2 admission, account-scoped
 Q/watch, launch parallelism, filter end, technical-store migration or Phase 1

@@ -108,9 +108,9 @@ public sealed partial class AgentAuditLog
     // text is only measured and hashed, never kept. Returns whether the line was written. A successful write also flushes any pending
     // unaudited-HA count, once. Keep it visible to evidence readers until the failure marker is durable.
     public bool Append(AgentAuditEntry entry, string? text = null) => Append(entry, retryableLock: false, text);
-    internal bool Append(AgentAuditEntry entry, bool retryableLock, string? text = null)
+    internal bool Append(AgentAuditEntry entry, bool retryableLock, string? text = null, Action? onFailure = null)
     {
-        var written = AppendCore(entry, text, retryableLock);
+        var written = AppendCore(entry, text, retryableLock, onFailure);
         lock (gate)
         {
             var count = Volatile.Read(ref unauditedHa);
@@ -121,7 +121,7 @@ public sealed partial class AgentAuditLog
         return written;
     }
 
-    bool AppendCore(AgentAuditEntry entry, string? text = null, bool retryableLock = false)
+    bool AppendCore(AgentAuditEntry entry, string? text = null, bool retryableLock = false, Action? onFailure = null)
     {
         var now = time.GetUtcNow();
         var acquiringLock = false;
@@ -192,7 +192,7 @@ public sealed partial class AgentAuditLog
                 if (used > limit - data.Length - (torn ? 1 : 0)) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
-                using (var stream = OpenForAppend(file, options))
+                using (var stream = OpenForAppend(file, options, onFailure))
                 {
                     // A crash mid-write can leave a partial line: start on a fresh one so it can't swallow this event.
                     if (torn) { stream.Write("\n"u8); }
@@ -215,10 +215,11 @@ public sealed partial class AgentAuditLog
         }
         catch (IOException e) when (retryableLock && acquiringLock
             && (OperatingSystem.IsWindows() ? (e.HResult & 0xffff) is 32 or 33 : e.HResult is 11 or 35))
-        { log("agent audit append deferred: lock contention before writing"); throw; }
+        { onFailure?.Invoke(); log("agent audit append deferred: lock contention before writing"); throw; }
         // Other failures may follow a write: callers must refuse, never assume a safe retry.
         catch (Exception e)
         {
+            onFailure?.Invoke();
             lock (gate)
             {
                 if (!failing || e is IOException)
@@ -232,16 +233,18 @@ public sealed partial class AgentAuditLog
         }
     }
 
-    FileStream OpenForAppend(string file, FileStreamOptions options)
+    FileStream OpenForAppend(string file, FileStreamOptions options, Action? onFailure)
     {
         for (var attempt = 1; ; attempt++)
         {
             try { return OpenAppendStream(file, options); }
             catch (IOException e)
             {
+                var retry = attempt < 3 && (e.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021)
+                    || !OperatingSystem.IsWindows() && e.HResult is 11 or 35);
+                if (!retry) { onFailure?.Invoke(); }
                 log($"agent audit append open attempt {attempt}/3 failed: IOException HResult=0x{e.HResult:X8}: {e.Message}");
-                if (attempt >= 3 || !(e.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021)
-                    || !OperatingSystem.IsWindows() && e.HResult is 11 or 35)) { throw; }
+                if (!retry) { throw; }
                 // Retry only before any bytes can be written; replaying Write/Flush could duplicate an audit row.
                 Thread.Sleep(25);
             }

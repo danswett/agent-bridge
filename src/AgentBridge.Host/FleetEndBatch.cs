@@ -101,7 +101,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                     try
                     {
                         using var bindingLock = AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch"));
-                        if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? "")))
+                        if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? ""), retryableLock: false, onFailure: recording.Cancel))
                         { recording.Cancel(); return Missing(session); }
                         return result;
                     }

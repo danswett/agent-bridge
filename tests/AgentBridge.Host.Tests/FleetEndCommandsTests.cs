@@ -164,9 +164,11 @@ public sealed class FleetEndCommandsTests
     }
 
     [Theory]
-    [InlineData(true, 0)]
-    [InlineData(false, 7)]
-    public async Task A_slow_batch_waits_for_all_results_without_changing_the_legacy_timeout(bool batch, int exit)
+    [InlineData(true, 20, 0)]
+    [InlineData(false, 20, 0)]
+    [InlineData(true, 46, 0)]
+    [InlineData(false, 46, 7)]
+    public async Task End_waits_for_queued_graceful_stops_but_single_end_still_has_a_receipt_deadline(bool batch, int seconds, int exit)
     {
         var time = new FakeTimeProvider();
         await using var channel = new SlowEndChannel(time);
@@ -175,12 +177,12 @@ public sealed class FleetEndCommandsTests
         var running = FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", grant.ToString(),
             batch ? "--session-id" : "--session", Ids[0], "--json"], "unused", output, error, "fixture", null,
             connect: _ => Task.FromResult<IClientChannel>(channel));
-        time.Advance(TimeSpan.FromSeconds(20));
+        time.Advance(TimeSpan.FromSeconds(seconds));
         object receipt = batch ? new BatchReceipt(request, [new(Ids[0], "ended")])
             : new FleetStopReceipt(request, grant, 1, "ended", null, SessionId: Ids[0]);
         channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = receipt }, ProtocolJson.Options));
         Assert.Equal(exit, await running.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.Equal(batch ? "completed" : "unconfirmed",
+        Assert.Equal(batch ? "completed" : exit == 0 ? "ended" : "unconfirmed",
             JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("outcome").GetString());
     }
 

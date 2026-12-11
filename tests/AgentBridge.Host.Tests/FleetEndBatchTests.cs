@@ -209,8 +209,10 @@ public sealed class FleetEndBatchTests : IDisposable
         Assert.Single(calls);
     }
 
-    [Fact]
-    public async Task A_result_lock_exception_cancels_pending_dispatch_before_logging_releases_a_waiter()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_result_commit_failure_cancels_pending_dispatch_before_logging_releases_a_waiter(bool appendFailure)
     {
         var request = Request() with { Sessions = ids[..2] };
         var pending = await FleetEndGates.SessionAsync(Folder, ids[1]);
@@ -221,16 +223,17 @@ public sealed class FleetEndBatchTests : IDisposable
         FileStream? held = null;
         var audit = new AgentAuditLog(Folder, log: line =>
         {
-            if (!line.Contains("result commit unavailable", StringComparison.Ordinal)) { return; }
+            if (!line.Contains(appendFailure ? "append open attempt" : "result commit unavailable", StringComparison.Ordinal)) { return; }
             logged.TrySetResult();
             releaseLog.Task.GetAwaiter().GetResult();
-        });
+        }) { OpenAppendStream = (path, options) => appendFailure && calls.Count > 0
+            ? throw new IOException("fixture result write") : new(path, options) };
         var batch = Open(async input =>
         {
             if (input.Session == ids[0])
             {
                 await waiterQueued.Task;
-                held = AgentAuditLog.Lock(Path.Combine(Folder, "fleet-end-batch"));
+                if (!appendFailure) { held = AgentAuditLog.Lock(Path.Combine(Folder, "fleet-end-batch")); }
             }
             else { await releaseStop.Task; }
             return new(input.Request, input.Grant, 1, "ended", null);
