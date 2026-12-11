@@ -551,6 +551,22 @@ public sealed class TypedDeliveryContractTests
             offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code);
     }
 
+    [Fact]
+    public void A_scratch_protection_failure_refuses_typed_delivery_before_any_offer_is_recorded()
+    {
+        using var fixture = new Fixture();
+        var queue = new DeliveryQueueStore(fixture.Root);
+        var folder = Directory.CreateDirectory(Path.Combine(fixture.Root, "delivery-queue", ".transactions")).FullName;
+        using var busy = File.Open(Path.Combine(folder, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var records = new List<byte[]>();
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true,
+            new DeliveryGate(), new ReplyFlowTests.IntentRecorder(), new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), fixture.Time), fixture.Root, _ => { },
+            open: () => new(new byte[32], records.Add, _ => { }), openPriority: () => new(new byte[32], records.Add, _ => { }),
+            recovery: _ => (() => true, () => false), openQueue: () => queue);
+        Assert.Equal(DeliveryOfferState.Refused, lane.Offer(Guid.NewGuid(), "target", new("sender"), Body, () => true).State);
+        Assert.Empty(records);
+    }
+
     static (string Id, string Transcript) Session(Fixture fixture, AgentKind agent)
     {
         switch (agent)

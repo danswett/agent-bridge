@@ -173,6 +173,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 priorityJournal = openPriority();
                 priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null && OwnerRecovery is null ? null : openQueue();
+                queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
                 { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
