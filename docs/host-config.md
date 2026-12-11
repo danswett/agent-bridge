@@ -988,6 +988,13 @@ instead of as a task of its own:
   asks `az account get-access-token --tenant <owning tenant> --resource https://devcenter.azure.com`
   and accepts it only when its `tid` and `oid` match that identity (one CLI call); the default
   account may belong to another directory, so it is not asked.
+  An encrypted token (five parts, as az 2.94 can print) has no readable `tid` or `oid`; the same
+  selection's `--resource https://management.azure.com/` token is checked instead, before and after
+  a fresh Dev Center token, so a single switch of az's account between calls fails the pass; logged
+  as `owner check` (#6836). Dev Center itself binds the token: every call is under `users/me`, so a
+  token that is not the owner's cannot act on this Dev Box.
+  A `parse-error` (output that is no readable token) stops the pass at once without trying other
+  subscriptions, and says it is not a login problem, so `az login` will not fix it.
   Otherwise it reads `az account list --all` and tries at most five distinct non-default cached
   subscriptions in the owning tenant with explicit `--subscription`, checking each token again.
   Failures name the step, the CLI's exit code and a class (`az-error`, `no-token`, `parse-error`,
