@@ -6,10 +6,6 @@ fields and offline recovery behind replicated relays. It supersedes the
 memory-only/republication recovery target below, not current runtime behavior,
 signature requirements or action authority. The relay remains single-replica.
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 Status: design note (slice 3a of the Home Assistant retirement epic, #1396);
 partially implemented, as recorded below.
 Revised after Engineering and Trust review (PR #1422). Feeds #1400 (roster fields), #1412 (agent
@@ -47,8 +43,13 @@ The draft starts blank, never from session content. The existing `session.rename
 result supplies the visible duplicate warning only after success; missing or
 unrecognized status from an older host is explicitly unknown. Remote, read-only,
 unknown-agent and stale cards cannot save. No routing or caller authority changes.
-Host CLI completion is separate; the PWA half remains follow-up and requires its
-own approved enrollment authority, not a new remote rename path here.
+The host CLI's existing person-only `rename` command also shows the disclosure
+on stderr before submitting the label, then a saved/cleared result and duplicate
+notice only after the host confirms the requested session and label. Missing,
+unrecognized or non-string duplicate status means unknown. Stdout remains the
+host's JSON result for existing callers; a failed or mismatched save emits no
+saved result. The PWA half remains follow-up and requires its own approved
+enrollment authority, not a new remote rename path here.
 
 Source baseline for #2360: `d51108263f399fa1dc4bf81d38b30cf31ff2232e`.
 Runtime evidence follows; the PR #1422 plan is historical, not shipped reader/client behavior.
@@ -563,8 +564,8 @@ from, who can set one, and how it is marked.
 The stable key is `node` (`agent_bridge_<16 hex>`, [local-pipe](../protocol/local-pipe.md#agentsend-ap5-lite)),
 the id used by `agent.send`.
 `id` (16 hex) is the session id. Lookup is a filter over the same list, not a second source of
-truth. The host-owned fleet name is the canonical lookup key; routing still uses the
-resolved machine/node, never a node ID typed by a person.
+truth. Exact-ID lookup uses the published execution binding; fleet names are display only.
+Routing uses the resolved machine/node.
 
 ```
 { "op": "fleet.find", "data": { "sessionId": "<live node, bare 16-hex or published full UUID>", "machine": "<optional device id>" } }
@@ -577,7 +578,32 @@ resolved machine/node, never a node ID typed by a person.
 -> { "result": "notFound",   "fleetScope": "<account id>", "basis": "coverage|terminal" }
 ```
 
-**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. In the staged exact-ID contract, a fresh, complete trusted registry with no live match reports `notFound` (`basis` `coverage` or `terminal`), including an ended ID; unknown coverage refuses with `coverageUnknown`, a matching row that is stale, not ended or cached offline with `targetUnreachable`, a registry outage with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the protocol](../protocol/agent-operations.md#fleetfind) and its pending-implementation notice. Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves from live roster rows or the authenticated recent activity below; full UUIDs require a matching node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. A fresh, complete trusted registry with no live match reports `notFound` (`basis` `coverage` or `terminal`), including an ended ID; unknown coverage refuses with `coverageUnknown`, a matching row that is stale, not ended or cached offline with `targetUnreachable`, a registry outage with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. The legacy `offline` response above is historical. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the current protocol](../protocol/agent-operations.md#fleetfind). Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+
+### Authenticated recent activity (6764, slice 1)
+
+An accepted, authenticated incoming agent message is also local routing evidence
+for its sender for **15 minutes**, measured by `RecentFleetActivity.Window` on the
+monotonic clock. Scripts, receipt probes, rejected authentication and duplicate
+envelopes do not create or renew this evidence. It is held in the receiving host's
+memory, cleared on an observed account change, and lost on host restart; it adds
+no transport, background worker, shared state or identity-bearing log lines.
+
+An exact-ID lookup with no live registry match may use this evidence while the
+sender's host remains present on the same account, even during a registry-stream
+gap. Such a `found` row says `state: "recentlyActive"` and `trust: "own-account"`;
+it does not assert an idle input box or roster verification. Exact machine pins,
+account and kill checks, fresh send rechecks and receiver delivery fences remain.
+A live registry match keeps its existing fields, including execution start time.
+On the same machine, a current trusted `ended`/`dead` row wins if its state
+timestamp is newer than the signed message's issuance time. Both are from the
+sender's clock, compared at whole-second precision; equal timestamps do not prove
+order. This ordering does not use the receiver's wall clock or change the expiry.
+Reordered arrivals cannot move the retained signed activity time backwards.
+Once the activity expires, normal typed `notFound`, `coverageUnknown`,
+`targetUnreachable` and `lookupUnavailable` rules apply; registry failure is never
+converted into proof of absence. Durable lookup-pending queue admission and its
+CLI/MCP integration are later slices, not implemented here.
 
 Every `session` and candidate holds typed fields only; **the session name is never echoed back**.
 Where a reply includes a machine object, session or candidate, it may also carry `machineName`
@@ -605,7 +631,7 @@ not today's roster-verified behavior. Own-account messaging uses the distinct tr
    the target machine/channel ([roster scale](roster-scale.md)).
 4. `incomplete`: no live ID match was observed and a live machine in scope has `truncated: true`;
    absence is unknown. A machine pin restricts this check too.
-5. In the staged contract, otherwise return `notFound` only for authoritative absence
+5. Otherwise return `notFound` only for authoritative absence
    from a fresh, complete trusted registry; uncertain evidence refuses as above.
    The legacy `offline` branch below remains a historical name-selector response.
 

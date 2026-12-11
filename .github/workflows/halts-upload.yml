@@ -20,23 +20,45 @@ jobs:
     permissions:
       contents: write
     steps:
-      # No checkout, build, install scripts, or persisted git credentials.
+      - name: Resolve current main for both the validator and policy
+        id: main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo 'Could not resolve current main.' >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.main.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - name: Restore native Quality dependencies from main's product cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/nuget-packages
+          key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
+          restore-keys: nuget-product-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build the native validator from the resolved main commit
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
+        run: dotnet build tools/AgentBridge.Quality -c Release
       - name: Validate main's policy and replace the newest release asset
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          POLICY_COMMIT: ${{ steps.main.outputs.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           # A delayed/retried run must not restore an older policy over a newer main change.
-          $sha = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha
+          $sha = $env:POLICY_COMMIT
           if ($sha -cnotmatch '^[0-9a-f]{40}$') { throw 'Could not resolve current main.' }
-          foreach ($path in @('build/validate-halt-list.ps1', 'ops/halts.json')) {
-            New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
-            gh api "repos/$env:GITHUB_REPOSITORY/contents/${path}?ref=$sha" -H 'Accept: application/vnd.github.raw+json' > $path
-          }
-          . ./build/validate-halt-list.ps1
-          Assert-ReleaseHaltList (Join-Path $PWD 'ops/halts.json')
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll validate-halt-list --path ops/halts.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item 'ops/halts.json' 'halts.json'
 
           function Get-HaltPolicyTag {

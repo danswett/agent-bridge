@@ -25,7 +25,10 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
-`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
+`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2).
+`halts-upload.yml` builds and runs this command from the same current-main checkout as the policy.
+The offline upload suite needs a Release Quality build and exercises that native validator with fake GitHub calls.
+`build/validate-halt-list.ps1` remains for the publisher and its regression caller; this cut does not retire them.
 
 ### PowerShell retirement ratchet
 
@@ -610,6 +613,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
+     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
+     `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
+     and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
+     Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
+     either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
+     do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
+     Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
+     Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
+     this first-stage join validates both complete stage sets independently, not check-count equality.
+     No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,
@@ -1055,7 +1071,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
      manifest identity over complete membership and checkpoint/run/evaluator provenance;
      it has no production caller and does not authorize publication or completion.
-     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
+     `MergeRuleJoin.cs` then joins one acknowledged result per planned head; it also has no
+     caller. A cancelled POST counts as unpublished, keeps the drain open and owes one fresh
+     POST only to a still-current planned head; it is never redirected to a moved PR's head.
+     Cross-job SHA serialization, trusted manifest transport, join wiring and safe cutover
      remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
@@ -1202,7 +1221,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
      warnings on uncertainty, and prints `proceed=true|false`. The workflow builds main's
      command before exposing its read-only token, logs warnings and exports only the verdict.
-     It posts nothing; the retained PowerShell helper and offline tests remain as parity fixtures.
+     It posts nothing. The legacy PowerShell helper and fixture script are retired; native
+     fake-GitHub parity tests retain queue, pagination, uncertainty and bounded-history coverage.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
@@ -1437,7 +1457,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
   elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` passes the lookup (`-GetFull`) and watches `Full` as well as `CI`.
   Pages builds `tools/AgentBridge.Quality` in Release with a NuGet cache before calling its DLL.
-  The additive offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command preserves the script's ordered two-line verdicts; `PagesGateCommandTests` ports its gate cases, while candidate/rollback/workflow coverage, callers and all existing Pages scripts remain unchanged pending cutover.
+  The offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command is the workflow's deploy/skip evaluator, preserving its ordered two-line verdicts. `PagesGateCommandTests` retains the gate cases; `quality/test-pages-workflow.ps1` retains candidate, FULL-lane, rollback and workflow fixtures and propagates failures through CI. The legacy gate and duplicate test scripts are removed; `pages-candidate.ps1` remains.
   `release-full-run --repository OWNER/REPO --sha SHA` prints the bounded, head-scoped API path;
   adding `--rows JSON` selects from a JSON array of TSV rows (id, conclusion, head_sha, event,
   head_branch, optional repository) and prints `{ "Id": "...", "Conclusion": "..." }` or `null`.

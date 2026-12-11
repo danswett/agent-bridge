@@ -172,6 +172,22 @@ also exits 2.
   receiver's own launch records, G3). Either form matches; an id outside that set,
   including a live session of another grant or none, refuses `scope`.
 
+For a new single or batch end, the authenticated pipe adapter resolves each target
+through `fleet.find` with `fresh:true`, pinned to the command host. A unique live
+own-account row must match the requested ID and publish its full session identity.
+Ambiguous, missing (including retained ended targets), offline, incomplete or
+unverified answers refuse that target with `scope` before any stop effect. An
+unavailable or malformed roster reply refuses it with `unavailable`, with no
+consumer fallback. The roster adapter's existing bounded read retries remain.
+Absence is never end proof. Durable replay is checked before target resolution:
+same-ID retries return the recorded outcome even after the session leaves the
+roster, and one unresolved batch target does not prevent the others from ending.
+The original command IDs, target pin and request identity are preserved for
+command-side authorization and durable replay; roster presence grants no authority.
+This target-resolution cut does not migrate the command service's safety guards,
+add remote batch routing, or complete the remaining End input gaps in
+[the consumer boundary](roster-consumer-boundary.md).
+
 ## Batch end payload contract and CLI
 
 [Batch contract slice](https://github.com/danswett/agent-bridge/issues/5582),

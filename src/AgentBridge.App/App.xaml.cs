@@ -105,6 +105,12 @@ public partial class App : Application
         AppPreferences Prefs() => prefs;
         void SavePrefs(AppPreferences next)
         {
+            if (next.UpdateDownloadTarget != prefs.UpdateDownloadTarget)
+            {
+                next.Save(prefsFile);
+                prefs = next;
+                return;
+            }
             prefs = next;
             try { next.Save(prefsFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"settings not saved: {e.Message}"); }
         }
@@ -205,7 +211,12 @@ public partial class App : Application
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
-            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery); }
+            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery, availability: feedbackFactory.Availability); }
+            if (recovery is not null)
+            {
+                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery)
+                    : new FeedbackDialog(recovery: recovery);
+            }
             var selected = feedbackMain.Selected;
             var sessionHost = selected is null ? null : feedbackMain.MachineOf(feedbackMain.KeyOf(selected).Split('\n', 2)[0])?.Host;
             var sources = new AppFeedbackSources(
@@ -217,7 +228,13 @@ public partial class App : Application
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
-        if (options.SelfTest is null && !options.Demo) { window.OfferRecovery(Program.Marker?.Previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability); }
+        if (options.SelfTest is null && !options.Demo)
+        {
+            var previous = Program.Marker?.Previous;
+            if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
+                && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
+            window.OfferRecovery(previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
+        }
         // The panes' widths as their dividers were left, beside them too (#297); the self-test's are its own.
         window.Sessions.Widths = new PaneWidths(options.SelfTest is null ? Path.Combine(appData, $"{options.Profile}-panes.json") : null);
         window.CloseRequested += OnWindowClosing;
