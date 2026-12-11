@@ -310,6 +310,23 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public SessionQueue ReadQueue(string session, string? cursor = null, string? request = null) =>
         Enabled() ? Built?.ReadQueue(session, cursor, request) ?? SessionQueue.Unavailable : SessionQueue.Unavailable;
 
+    internal async Task<QueueResumeResult> ResumeAsync(string session, Func<bool> person)
+    {
+        bool Allowed() => person() && Enabled() && Accepting && !Uncertain;
+        if (!Allowed() || Built is not { } lane) { return new(Refused: "delivery-unavailable"); }
+        await Screens.RefreshAsync(session);
+        if (!Allowed()) { return new(Refused: "delivery-unavailable"); }
+        if (Screens.TargetFailure(session) is not null) { return new(Refused: "target-ended"); }
+        var empty = Screens.Get(session).Empty;
+        if (empty != true) { return new(Refused: empty == false ? lane.ReadDeferral(session)?.LaneError ?? "composer-not-empty" : "composer-unverified"); }
+        var result = await lane.DeliverNextAsync(session);
+        if (!Allowed()) { return new(Refused: "delivery-unavailable"); }
+        Raise(Offered, session);
+        return result == LaneResult.Waiting && lane.HasPending(session)
+            ? new(Refused: lane.ReadDeferral(session)?.LaneError ?? "waiting-for-safe-point")
+            : new(Text: "Delivery resumed; queued messages keep their normal safety checks.\n");
+    }
+
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
     public bool Uncertain => gate.HasUncertainWorker || JournalUncertain || Built?.Uncertain == true;

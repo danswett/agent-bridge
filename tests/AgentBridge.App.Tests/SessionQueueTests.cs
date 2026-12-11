@@ -12,6 +12,65 @@ public sealed class SessionQueueTests
     static SessionQueue Snapshot(int count = 1, bool truncated = false) => new(true, count, [Message], truncated);
 
     [Fact]
+    public async Task Resume_shows_the_reason_serializes_presses_and_discards_an_old_connections_answer()
+    {
+        var completion = new TaskCompletionSource<string>();
+        var calls = 0; long connection = 1; string? parked = "foreign-draft";
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(Snapshot()),
+            connection: () => connection, resume: () => { calls++; return completion.Task; }, parked: () => parked);
+        Assert.Equal("foreign-draft", queue.ParkReason);
+        var first = queue.ResumeAsync();
+        Assert.False(queue.CanResume);
+        await queue.ResumeAsync(); Assert.Equal(1, calls);
+        connection++; completion.SetResult("resumed");
+        await first;
+        Assert.Contains("connection changed", queue.ResumeNote);
+        parked = null; queue.RefreshAvailability();
+        Assert.False(queue.CanResume);
+        Assert.Equal("", queue.ParkReason);
+        Assert.Equal("", queue.ResumeNote);
+    }
+
+    [Theory, InlineData(null, false), InlineData("composer-unverified", false), InlineData("foreign-draft", true)]
+    public async Task Recovery_feedback_is_cleared_when_the_park_or_connection_changes(string? nextReason, bool reconnect)
+    {
+        string? parked = "foreign-draft"; long connection = 1;
+        var queue = new SessionQueueViewModel(() => Task.FromResult<SessionQueue?>(Snapshot()),
+            connection: () => connection, resume: () => Task.FromResult("Still parked: foreign-draft"), parked: () => parked);
+        await queue.ResumeAsync();
+        Assert.NotEmpty(queue.ResumeNote);
+        parked = nextReason; if (reconnect) { connection++; }
+        queue.RefreshAvailability();
+        Assert.Equal("", queue.ResumeNote);
+    }
+
+    [Theory, InlineData("foreign-draft", true), InlineData("composer-unverified", false), InlineData("delivery-unavailable", false)]
+    [Trait("Category", "Network")]
+    public async Task Recovery_refusals_preserve_the_reason_and_only_advise_clearing_an_actual_draft(string reason, bool clearDraft)
+    {
+        await using var host = new FakeHost();
+        host.Capabilities.Add(QueueRecovery.Op);
+        host.On(QueueRecovery.Op, _ => new QueueResumeResult(Refused: reason));
+        host.On(Ops.SessionGet, _ => Make.Session() with { Queue = Snapshot() });
+        host.Start();
+        await using var connection = host.Connect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "connected");
+        var card = new SessionCardViewModel(Make.Session() with
+        { QueueDeferral = new("foreign-draft", Make.T0, Make.T0, 0, true) { LaneError = "foreign-draft" } }, new CardContext
+        {
+            Host = connection, Deliveries = new Deliveries(connection, new LockedDispatcher()),
+            Folds = new FoldStore(Path.Combine(host.Folder, "folds.json")), Capabilities = () => connection.Capabilities,
+        });
+        try
+        {
+            await card.Queue.ResumeAsync();
+            Assert.Contains(reason, card.Queue.ResumeNote);
+            Assert.Equal(clearDraft, card.Queue.ResumeNote.Contains("Clear the input box", StringComparison.Ordinal));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
     public async Task Rows_are_fetched_once_for_the_rail_and_again_only_when_requested()
     {
         var calls = 0;

@@ -87,7 +87,8 @@ public sealed partial class SessionCardViewModel : Observable
         this.session = session;
         this.ctx = ctx;
         Queue = new SessionQueueViewModel(FetchQueueAsync, () => ctx.Current() && ctx.Host?.State == LinkState.Connected,
-            () => ctx.Host?.ConnectionNumber ?? 0, ctx.Ui ?? ctx.Deliveries.Ui);
+            () => ctx.Host?.ConnectionNumber ?? 0, ctx.Ui ?? ctx.Deliveries.Ui, ResumeQueueAsync,
+            () => this.session.QueueDeferral?.LaneError is not null ? this.session.QueueDeferral.Reason : null);
         Queue.PropertyChanged += OnQueueChanged;
         folded = ctx.Folds.IsFolded(session.Id);
         Delegates = new DelegatesViewModel(session, ctx, () => reply);
@@ -97,6 +98,16 @@ public sealed partial class SessionCardViewModel : Observable
 
     public Session Session => session;
     public SessionQueueViewModel Queue { get; }
+    async Task<string> ResumeQueueAsync()
+    {
+        if (!ctx.Current() || ctx.Host is not { State: LinkState.Connected } host || ctx.ReadOnlyWhy() is not null)
+        { return "Delivery not resumed: the machine is unavailable or read-only."; }
+        if (!ctx.Capabilities().Contains(QueueRecovery.Op)) { return "Queue recovery is not supported by this host."; }
+        var result = Received.Read<QueueResumeResult>(await host.CallAsync(QueueRecovery.Op, new { id = session.Id }, TimeSpan.FromSeconds(15)));
+        return result.Text ?? (result.Refused is { } why ? $"Delivery not resumed: {why}."
+            + (why is "foreign-draft" or "composer-not-empty" ? " Clear the input box at the machine, then retry." : "")
+            : throw new System.Text.Json.JsonException("the machine returned no recovery outcome"));
+    }
     async Task<SessionQueue?> FetchQueueAsync()
     {
         if (ctx.Host is not { } host) { throw new IOException("the machine is not connected"); }

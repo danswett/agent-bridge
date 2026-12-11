@@ -182,7 +182,22 @@ normalized `text`, never with a cursor and never in ordinary reads or subscripti
 nonpending requests and text exceeding the 8 KiB queue JSON budget fail explicitly.
 All existing person-only gates apply to pages and full text; reads never open a
 journal or initiate recovery. Fleet-wide registry propagation remains deferred.
-No UI or queue actions are added.
+The app's Queue pane shows the park reason and **Resume delivery** for a parked
+lane, including a park with no queued followers. The native CLI equivalent is
+`agent-bridge-host inbox resume --session-id <UUID> [--profile <name>]`.
+Both request `session.queue.resume { id }`, a fresh safe-point check through the
+existing scheduler, then wake its normal pump. A nonempty or unknown input box
+remains parked; this action never grants permission to discard a person's draft,
+replays an unconfirmed UUID, clears journal/worker uncertainty or overrides FIFO.
+Positive-empty automatic recovery remains on the pump's existing timer path.
+The reply contains `text` on a successful safe point or `refused` with the current
+blocking reason. Local access requires the uncredentialed canonical app or host
+CLI with complete non-agent ancestry; a person's PowerShell terminal is allowed,
+while bridge-launched agents remain refused. Remote recovery uses the same
+current-person-device rule as display-title changes, rechecked after the screen
+read. Ordinary inbox show/ring also accept the person's terminal; priority grants
+retain their stricter desktop-parent check. Real parked-lane acceptance remains
+an owner-operated check; fake console tests never touch live drafts.
 
 ## Never-full lanes (https://github.com/danswett/agent-bridge/issues/4877)
 The lane no longer has a per-target item-count ceiling: normal, fyi, owner and system

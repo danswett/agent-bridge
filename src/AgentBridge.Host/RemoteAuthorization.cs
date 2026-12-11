@@ -110,6 +110,11 @@ public sealed class RemoteAuthorization : IDisposable
         }
         if (op == SessionWindows.Show && !IsPinnedPerson(channel))
         { throw new InvalidOperationException("showing a session window requires a current person pin"); }
+        if (op == QueueRecovery.Op)
+        {
+            if (!MayRename(channel)) { throw new InvalidOperationException("queue recovery is for a current person device"); }
+            return await sessions.ResumeQueueAsync(data, () => MayRename(channel));
+        }
         // The person's inbox verbs (#5970): a current person pin only, whatever the role sets say or whether pins are enforced.
         if (op == MailboxPersonCommands.Op) { return sessions.InboxFromDevice(channel, data, IsPinnedPerson(channel)); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;

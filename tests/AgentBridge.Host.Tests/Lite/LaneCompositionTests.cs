@@ -22,24 +22,58 @@ public sealed class LaneCompositionTests : IDisposable
     sealed class Replier : ISessionReplier
     {
         public bool Available => true;
+        public ReplyResult Result = new(AnswerOutcome.Delivered);
+        public int Calls;
         public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
         {
             if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
             _ = request.HandoffText!();
-            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+            Calls++;
+            return Task.FromResult(Result);
         }
     }
 
     public LaneCompositionTests() => Directory.CreateDirectory(root);
     public void Dispose() => Directory.Delete(root, true);
 
-    LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false, DeliveryGate? gate = null) => new(
+    LaneComposition Create(Func<DeliveryJournal>? openPriority = null, bool recover = false, DeliveryGate? gate = null, Replier? replier = null) => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flag },
-        () => kill, gate ?? new DeliveryGate(clock), new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
+        () => kill, gate ?? new DeliveryGate(clock), replier ?? new Replier(), new LaneScreens((_, _) => Task.FromResult(screen), clock), root, log.Add, clock, open, openPriority ?? open,
         recovery: recover ? _ => (() => true, () => false) : null);
 
     static DeliveryJournal Memory() => new(new byte[32], _ => { }, _ => { });
     static DeliveryHeader Header(string id) => new("owner:user", id, null, DateTimeOffset.UnixEpoch, "normal", 0);
+
+    [Fact]
+    public async Task Person_resume_rechecks_empty_and_authority_then_releases_the_park_and_wakes_followers()
+    {
+        open = Memory;
+        var replier = new Replier { Result = new(AnswerOutcome.Unconfirmed)
+            { ResumeHandoff = () => Task.FromResult<string?>(screen.Empty == true ? null : "foreign-draft") } };
+        using var lane = Create(replier: replier);
+        var sender = new DeliverySender("person", Owner: true);
+        var original = Guid.NewGuid(); var follower = Guid.NewGuid();
+        lane.Offer(original, "t", sender, "original", () => true);
+        var scheduler = lane.Resolve().Scheduler!;
+        await lane.Screens.RefreshAsync("t");
+        Assert.Equal(LaneResult.Unconfirmed, await scheduler.DeliverNextAsync("t"));
+        lane.Offer(follower, "t", sender, "follower", () => true);
+        screen = (true, false); await scheduler.DeliverNextAsync("t");
+        clock.Advance(TimeSpan.FromMinutes(6));
+        Assert.Equal("foreign-draft", (await lane.ResumeAsync("t", () => true)).Refused);
+        screen = (true, null);
+        Assert.Equal("composer-unverified", (await lane.ResumeAsync("t", () => true)).Refused);
+        screen = (true, true);
+        Assert.NotNull((await lane.ResumeAsync("t", () => false)).Refused);
+        Assert.True(scheduler.CanResume("t")); Assert.Equal(1, replier.Calls);
+        var wakes = 0; lane.Offered += _ => wakes++;
+        Assert.NotNull((await lane.ResumeAsync("t", () => true)).Text);
+        Assert.False(scheduler.CanResume("t")); Assert.Equal(1, wakes);
+        replier.Result = new(AnswerOutcome.Delivered);
+        await scheduler.DeliverNextAsync("t");
+        Assert.Equal(DeliveryOfferState.Unconfirmed, scheduler.Query(original, "t", sender).State);
+        Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(follower, "t", sender).State);
+    }
 
     [Theory, InlineData(false, 1, 60), InlineData(true, 4, 60), InlineData(true, 1, 1441)]
     public void Priority_issuance_refuses_nonperson_or_excessive_caps_without_an_issue_record(bool person, int hourly, int minutes)

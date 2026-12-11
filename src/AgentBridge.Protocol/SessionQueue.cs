@@ -1,5 +1,12 @@
 namespace AgentBridge.Protocol;
 
+public static class QueueRecovery
+{
+    public const string Op = "session.queue.resume";
+}
+
+public sealed record QueueResumeResult(string? Text = null, string? Refused = null);
+
 public sealed record PendingMessage(
     [property: Strict(Strictness.Identity)] string Request,
     [property: Strict(Strictness.Security)] string Sender,

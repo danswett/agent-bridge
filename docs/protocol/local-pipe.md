@@ -20,6 +20,14 @@ Reply returns 0 only for `delivered`, 4 for refused/stale/busy, and 3 for unconf
 retain the request UUID when checking an uncertain reply, never retry with a new UUID.
 The host still enforces caller permissions; agent sessions cannot reply or read history.
 
+`agent-bridge-host inbox show|spill|purge|ring --session-id <UUID>` accepts the
+person's normal terminal, not only a direct desktop launch. `inbox resume` uses
+`session.queue.resume { id: "<UUID>" }`, also available in the app's Queue pane.
+It requires a fresh positively empty composer and the normal delivery fences;
+it never discards a draft or retries an unconfirmed message. Responses contain
+`text` or `refused`. These person doors refuse agent ancestry and credentialed
+callers, including a credential revoked on that connection.
+
 Only when no host is listening do sessions/get/watch/usage retain their offline readers.
 Agent-home overrides apply only there; a running host owns its roots and usage refresh.
 Explicit `--read-root` remains an isolated offline sessions/get read; other verbs refuse

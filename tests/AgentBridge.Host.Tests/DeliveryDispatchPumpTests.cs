@@ -12,26 +12,28 @@ namespace AgentBridge.Host.Tests;
 
 public sealed class DeliveryDispatchPumpTests
 {
-    [Fact]
-    public async Task Parked_handoff_retries_with_reason_on_timer_and_session_change_then_drains_fresh_work()
+    [Theory, InlineData("composer-unverified"), InlineData("foreign-draft")]
+    public async Task Parked_handoff_retries_with_reason_on_timer_and_session_change_then_drains_fresh_work(string reason)
     {
         await using var f = new Fake();
         var tries = 0; var empty = false;
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Unconfirmed)
-        { ResumeHandoff = () => { tries++; return Task.FromResult<string?>(empty ? null : "composer-unverified"); } });
+        { ResumeHandoff = () => { tries++; return Task.FromResult<string?>(empty ? null : reason); } });
         var original = f.Offer();
         await f.Pump.WhenIdleAsync();
         f.Clock.Advance(TimeSpan.FromSeconds(1)); await f.Pump.WhenIdleAsync();
         Assert.True(tries > 0);
-        Assert.Contains(f.Logs, line => line.Contains("lane parked t reason=composer-unverified"));
+        Assert.Contains(f.Logs, line => line.Contains("lane parked t reason=" + reason));
         var prior = tries;
         f.Sessions.Change(); await f.Pump.WhenIdleAsync();
         Assert.True(tries > prior);
-        Assert.Single(f.Logs, line => line.Contains("lane parked", StringComparison.Ordinal));
+        Assert.Single(f.Logs, line => line.Contains("lane parked t reason=" + reason, StringComparison.Ordinal));
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
         var fresh = f.Offer(); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
-        empty = true; f.Sessions.Change(); await f.Pump.WhenIdleAsync();
+        f.Clock.Advance(TimeSpan.FromMinutes(6)); await f.Pump.WhenIdleAsync();
+        Assert.Single(f.Sent);
+        empty = true; f.Clock.Advance(TimeSpan.FromSeconds(2)); await f.Pump.WhenIdleAsync();
         Assert.Equal(2, f.Sent.Count);
         Assert.Equal((DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered),
             (f.Lane.Status(original, "t", new("agent"))!.State, f.Lane.Status(fresh, "t", new("agent"))!.State));

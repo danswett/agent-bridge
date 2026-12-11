@@ -23,6 +23,10 @@ public sealed partial class SessionQueueView : UserControl
     }
     public static string CopyNotice(string label) => label == DetailCopy.Ready ? "" : label;
     void Changed() { if (IsLoaded) { Bindings.Update(); } }
+    async void OnResume(object sender, RoutedEventArgs e)
+    {
+        if (Card is { } card) { await card.Queue.ResumeAsync(); }
+    }
     void OnCopy(object sender, RoutedEventArgs e)
     {
         if (sender is Button { DataContext: QueueMessageRow row }) { Copier.Copy(row.Preview); }

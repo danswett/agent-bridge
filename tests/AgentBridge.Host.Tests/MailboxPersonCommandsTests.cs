@@ -169,6 +169,10 @@ public sealed class MailboxPersonCommandsTests : IDisposable
         Assert.Equal(2, await Cli(false, "inbox", "show", "--session-id", S, "--session-id", S)); Assert.Empty(calls);
         Assert.Equal(0, await Cli(false, "inbox", "purge", "--session-id", S, "--through", "m3")); Assert.Equal("purged=1\n", output.ToString());
         Assert.Equal(new InboxPersonRequest("purge", S, null, "m3"), Assert.Single(calls));
+        Assert.Equal(0, await Cli(false, "inbox", "resume", "--session-id", S));
+        Assert.Equal(new InboxPersonRequest("resume", S), calls[^1]);
+        Assert.Equal(4, await Cli(true, "inbox", "resume", "--session-id", S));
+        Assert.Equal(2, await Cli(false, "inbox", "resume", "--session-id", S, "--through", "m3"));
         reply = new { refused = "doorbell-parked" }; Assert.Equal(4, await Cli(false, "inbox", "ring", "--session-id", S));
         Assert.Contains("refused: doorbell-parked", error.ToString());
     }

@@ -15,7 +15,7 @@ public sealed record QueueMessageRow(string Sender, string QueuedTime, string Me
 
 public sealed class SessionQueueViewModel(
     Func<Task<SessionQueue?>> fetch, Func<bool>? current = null, Func<long>? connection = null,
-    IUiDispatcher? dispatcher = null) : Observable, IDisposable
+    IUiDispatcher? dispatcher = null, Func<Task<string>>? resume = null, Func<string?>? parked = null) : Observable, IDisposable
 {
     readonly IUiDispatcher ui = dispatcher ?? InlineDispatcher.Instance;
     bool attempted, disposed;
@@ -28,6 +28,29 @@ public sealed class SessionQueueViewModel(
     public string Badge => ShowBadge ? snapshot!.Count.ToString(CultureInfo.CurrentCulture) : "";
     public string BadgeLabel => ShowBadge ? Words.Plural(snapshot!.Count, "queued message", "queued messages") : "";
     public string Note { get; private set; } = "Queue not loaded.";
+    bool resuming;
+    long resumeConnection;
+    string? resumeReason;
+    public string ParkReason => Current ? parked?.Invoke() ?? "" : "";
+    public bool CanResume => Current && !resuming && resume is not null && ParkReason.Length > 0;
+    public string ResumeNote { get; private set; } = "";
+    public async Task ResumeAsync()
+    {
+        if (!CanResume) { return; }
+        var version = resumeConnection = Version;
+        resumeReason = ParkReason;
+        ResumeNote = "";
+        resuming = true; Raise(nameof(CanResume)); Raise(nameof(ResumeNote));
+        try
+        {
+            var note = await resume!();
+            ResumeNote = Current && Version == version ? note : "The connection changed. Refresh before retrying.";
+            if (Current && Version == version) { await RefreshAsync(); }
+        }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or OperationCanceledException or ObjectDisposedException or JsonException)
+        { ResumeNote = $"Delivery not resumed: {e.Message}"; }
+        finally { resuming = false; Raise(nameof(CanResume)); Raise(nameof(ResumeNote)); }
+    }
     long Version => connection?.Invoke() ?? 0;
     bool Current => !disposed && (current?.Invoke() ?? true);
     public bool RailVisible
@@ -90,6 +113,9 @@ public sealed class SessionQueueViewModel(
 
     public void RefreshAvailability()
     {
+        if (ResumeNote.Length > 0 && (!Current || resumeConnection != Version || resumeReason != ParkReason))
+        { ResumeNote = ""; Raise(nameof(ResumeNote)); }
+        Raise(nameof(ParkReason)); Raise(nameof(CanResume));
         if (!Current || snapshotConnection != Version)
         {
             snapshot = null;

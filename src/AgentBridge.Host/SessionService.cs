@@ -57,6 +57,18 @@ public sealed class SessionService
     public Fleet.FleetNames? FleetNames { get; init; }
     public Fleet.SessionTitles? SessionTitles { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    internal Func<string, Func<bool>, Task<QueueResumeResult>>? ResumeQueue { get; init; }
+    internal Task<QueueResumeResult> ResumeQueueAsync(JsonElement data, Func<bool> person)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 1
+            || !data.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String
+            || !Guid.TryParseExact(id.GetString(), "D", out _))
+        { throw new ArgumentException("session.queue.resume needs one session UUID"); }
+        var session = id.GetString()!;
+        bool Allowed() => person() && ReadOnly?.Invoke() is null && source.GetForDelivery(session) is not null;
+        return ResumeQueue is { } resume && Allowed() ? resume(session, Allowed)
+            : Task.FromResult(new QueueResumeResult(Refused: "delivery-unavailable"));
+    }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
     internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
@@ -836,6 +848,7 @@ public sealed class SessionService
         if (attachments is not null && replies?.TakesAttachments == true && Direct(channel)) { offered.Add(Capabilities.SessionsAttachDirect); }
         if (stops?.Available == true) { offered.Add(Capabilities.SessionsStop); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
+        if (ResumeQueue is not null) { offered.Add(QueueRecovery.Op); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }

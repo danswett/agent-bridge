@@ -154,6 +154,50 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("person")]
+    [InlineData("agent")]
+    [InlineData("incomplete")]
+    public async Task Inbox_admits_a_persons_terminal_but_not_agent_or_unknown_ancestry(string kind)
+    {
+        var ancestry = new ProcessAncestry([
+            new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!),
+            new PeerProcess(42, Fixture.T0, @"C:\Program Files\PowerShell\7\pwsh.exe"),
+            new PeerProcess(43, Fixture.T0, @"C:\Windows\explorer.exe")], kind != "incomplete");
+        var guard = new CallerGuard(() => kind == "agent"
+            ? [new KnownProcess(42, Fixture.T0, "bridge-launched session")] : [], null, hostImage: Environment.ProcessPath);
+        var calls = 0;
+        var handler = LocalApi.Handler(service, control, guard, inbox: _ => { calls++; return new { text = "ok" }; });
+        await using var channel = PriorityChannel(ancestry);
+        if (kind == "person") { await handler(channel, MailboxPersonCommands.Op, JsonSerializer.SerializeToElement(new { })); }
+        else { await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, MailboxPersonCommands.Op, JsonSerializer.SerializeToElement(new { }))); }
+        Assert.Equal(kind == "person" ? 1 : 0, calls);
+    }
+
+    [Theory]
+    [InlineData("person"), InlineData("app"), InlineData("agent"), InlineData("incomplete"), InlineData("credential")]
+    public async Task Queue_resume_requires_an_uncredentialed_person_and_fresh_complete_ancestry(string kind)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!),
+            new PeerProcess(42, Fixture.T0, @"C:\Program Files\PowerShell\7\pwsh.exe")], kind != "incomplete");
+        var guard = new CallerGuard(() => kind == "agent" ? [new KnownProcess(42, Fixture.T0, "agent")] : [],
+            kind == "app" ? Environment.ProcessPath : null, hostImage: Environment.ProcessPath);
+        var calls = 0;
+        var queueService = new SessionService(source, new MachineInfo("host", "Fixture", "windows", "test"))
+        {
+            ResumeQueue = (id, person) => { Assert.Equal(Id, id); Assert.True(person()); calls++;
+                return Task.FromResult(new QueueResumeResult(Text: "resumed")); },
+        };
+        var credentials = new AgentCredentials(profile, "machine");
+        await using var channel = PriorityChannel(ancestry);
+        if (kind == "credential") { credentials.Accept(channel, credentials.MintScript("queue-fixture").Credential); }
+        var handler = LocalApi.Handler(queueService, control, guard, credentials: credentials);
+        var data = JsonSerializer.SerializeToElement(new { id = Id });
+        if (kind is "person" or "app") { await handler(channel, QueueRecovery.Op, data); }
+        else { await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, QueueRecovery.Op, data)); }
+        Assert.Equal(kind is "person" or "app" ? 1 : 0, calls);
+    }
+
+    [Theory]
     [InlineData("agent")]
     [InlineData("app")]
     [InlineData("credential")]
@@ -173,7 +217,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")),
             credentials: credentials, priority: (op, _, _) => { changed.Add(op); return new object(); },
             inbox: _ => { changed.Add("inbox"); return new object(); });
-        foreach (var op in new[] { "priority.issue", "priority.revoke", MailboxPersonCommands.Op })
+        foreach (var op in new[] { "priority.issue", "priority.revoke", MailboxPersonCommands.Op }.Where(op => reason != "nonDesktop" || op != MailboxPersonCommands.Op))
         {
             await using var local = PriorityChannel(ancestry);
             if (reason is "credential" or "revoked")

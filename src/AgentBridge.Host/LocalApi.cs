@@ -125,12 +125,21 @@ public static class LocalApi
         }
         if (op is "scripts.add" or "scripts.revoke" or "scripts.grant-fleet" or "scripts.revoke-fleet" or "scripts.list" or "scripts.confirm")
         { return Cli.ScriptCredentialCommands.Handle(channel, op, data, callers, credentials, audit); }
-        // The person's inbox commands (#5868) take the same gate; `inbox` stays null until the mailbox is activated (#5865).
+        if (op == QueueRecovery.Op)
+        {
+            bool Person() => channel is LocalChannel local && local.Peer?.Ancestry.Complete == true
+                && callers.Classify(channel, fresh: true).Kind is CallerKind.App or CallerKind.HostCli
+                && credentials?.IsCredentialed(channel) != true;
+            if (!Person()) { throw Refuse(op, callers.Classify(channel), "queue recovery is for the person in the app or host CLI", log); }
+            return await sessions.ResumeQueueAsync(data, Person);
+        }
+        // Inbox access accepts a person's terminal; priority grants retain their desktop-only gate.
         if (op is "priority.issue" or "priority.revoke" or MailboxPersonCommands.Op)
         {
             bool Person() => channel is LocalChannel local && callers.Classify(channel, fresh: true).Kind == CallerKind.HostCli
-                && credentials?.IsCredentialed(channel) != true && GrantCommands.PersonInvocation(
-                    local.Peer?.Ancestry ?? ProcessAncestry.Unknown, () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector()));
+                && credentials?.IsCredentialed(channel) != true && (op == MailboxPersonCommands.Op
+                    ? local.Peer?.Ancestry.Complete == true : GrantCommands.PersonInvocation(
+                    local.Peer?.Ancestry ?? ProcessAncestry.Unknown, () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector())));
             if (!Person() || (op == MailboxPersonCommands.Op ? inbox is null : priority is null))
             { throw Refuse(op, callers.Classify(channel), "person-invoked host CLI required", log); }
             return op == MailboxPersonCommands.Op ? inbox!(data) : priority!(op, data, Person);

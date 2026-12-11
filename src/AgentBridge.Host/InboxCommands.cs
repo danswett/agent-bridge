@@ -9,14 +9,16 @@ namespace AgentBridge.Host;
 // go over the pipe, whose person gate refuses an agent, script or credentialed caller; `inbox read` is the agent's verb.
 internal static class InboxCommands
 {
-    internal const string Usage = "agent-bridge-host inbox show|spill|purge|ring --session-id <id> [--sender <id>] [--through m<N>] [--text m<N>] [--profile <name>]";
+    internal const string Usage = "agent-bridge-host inbox show|spill|purge|ring|resume --session-id <id> [--sender <id>] [--through m<N>] [--text m<N>] [--profile <name>]";
 
     internal static Task<int> RunAsync(IReadOnlyList<string> args, string root, Func<bool> refused, TextWriter output, TextWriter error) =>
         RunAsync(args, root, refused, output, error, async (endpoint, data) =>
         {
             await using var channel = await LocalClient.ConnectAsync(endpoint);
             await channel.HelloAsync();
-            return await channel.CallAsync(MailboxPersonCommands.Op, data);
+            return data is InboxPersonRequest { Verb: "resume" } request
+                ? await channel.CallAsync(QueueRecovery.Op, new { id = request.Session })
+                : await channel.CallAsync(MailboxPersonCommands.Op, data);
         });
 
     internal static async Task<int> RunAsync(IReadOnlyList<string> args, string root, Func<bool> refused, TextWriter output, TextWriter error,
@@ -24,7 +26,7 @@ internal static class InboxCommands
     {
         if (refused()) { return 4; }
         int Invalid() { error.WriteLine("usage: " + Usage); return 2; }
-        if (args.Count < 2 || args[0] != "inbox" || args[1] is not ("show" or "spill" or "purge" or "ring")) { return Invalid(); }
+        if (args.Count < 2 || args[0] != "inbox" || args[1] is not ("show" or "spill" or "purge" or "ring" or "resume")) { return Invalid(); }
         var verb = args[1];
         var options = new Dictionary<string, string>();
         for (var i = 2; i < args.Count; i++)
@@ -34,7 +36,7 @@ internal static class InboxCommands
         }
         var profile = options.GetValueOrDefault("--profile", "default");
         if (!options.TryGetValue("--session-id", out var session) || !Identity.IsValidProfile(profile)
-            || verb == "ring" && options.Keys.Any(k => k is "--sender" or "--through") || verb != "show" && options.ContainsKey("--text"))
+            || verb is "ring" or "resume" && options.Keys.Any(k => k is "--sender" or "--through") || verb != "show" && options.ContainsKey("--text"))
         { return Invalid(); }
         try
         {

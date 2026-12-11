@@ -8,6 +8,10 @@
     <StackPanel Spacing="12" AutomationProperties.AutomationId="SessionQueue">
         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}"
                    TextWrapping="Wrap" Text="{x:Bind Card.Queue.Note, Mode=OneWay}" AutomationProperties.LiveSetting="Polite" />
+        <TextBlock Text="{x:Bind Card.Queue.ParkReason, Mode=OneWay}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+        <Button Content="Resume delivery" Click="OnResume" IsEnabled="{x:Bind Card.Queue.CanResume, Mode=OneWay}"
+                AutomationProperties.AutomationId="ResumeQueue" />
+        <TextBlock Text="{x:Bind Card.Queue.ResumeNote, Mode=OneWay}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
         <ItemsControl ItemsSource="{x:Bind Card.Queue.Messages, Mode=OneWay}" IsTabStop="False">
             <ItemsControl.ItemTemplate>
                 <DataTemplate x:DataType="core:QueueMessageRow">
