@@ -51,7 +51,8 @@ public sealed class LocalFleetRegistryTests
         Assert.Null(recovered.Launch);
         Assert.Null(recovered.HealthReader);
         var completed = await reader.ReadForIdAsync("agent_bridge_aaaaaaaaaaaaaaaa", null, default);
-        Assert.Contains("refused: lookupUnavailable", JsonSerializer.Serialize(FleetList.Find(completed, "agent_bridge_aaaaaaaaaaaaaaaa", null)));
+        // A recovered row for the ID on an offline machine is a typed targetUnreachable (#6405), not a registry outage.
+        Assert.Contains("refused: " + FleetLookupOutcome.TargetUnreachable, JsonSerializer.Serialize(FleetList.Find(completed, "agent_bridge_aaaaaaaaaaaaaaaa", null)));
         cache.ApplyChanged(JsonSerializer.SerializeToElement(new { t = "registry-changed", generation = Generation, revision = 1,
             machine = "M", online = true, record = Frame().GetProperty("record") }));
         connection.RegistrySnapshot = cache.Snapshot;
