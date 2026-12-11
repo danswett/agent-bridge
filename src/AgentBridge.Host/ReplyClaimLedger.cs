@@ -9,10 +9,10 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
-public enum ReplyClaimState { Acquired, Claimed, Delivered, Unconfirmed, Released, Expired, RequestReused, Stale, Full, Unavailable, Missing }
+public enum ReplyClaimState { Acquired, Claimed, Delivered, Unconfirmed, Released, Expired, RequestReused, Stale, Full, Unavailable, Missing, Queued }
 public sealed record ReplyClaimResult(ReplyClaimState State, Guid Generation = default);
 
-// Immediate local reply authority only: no payload, queue, injector evidence or network state.
+// Reply identity authority only: no payload, injector evidence or network state.
 public sealed partial class ReplyClaimLedger
 {
     public const string FolderName = "reply-claims", JournalName = "journal.bin",
@@ -23,8 +23,9 @@ public sealed partial class ReplyClaimLedger
     { PropertyNameCaseInsensitive = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         RespectRequiredConstructorParameters = true, MaxDepth = 8 };
     sealed record Control(int V, string Profile, string Phase, long Sequence, string Hash);
+    sealed record QueueBinding(Guid Request, string Peer);
     sealed record Row(int V, long Sequence, string Previous, string Session, string Request, string Text,
-        string Attachments, Guid Generation, DateTimeOffset First, ReplyClaimState State);
+        string Attachments, Guid Generation, DateTimeOffset First, ReplyClaimState State, QueueBinding? Queue = null);
     sealed record Replay(Dictionary<(string, string), Row> Rows, Control Tip, int Frames = 0, long Length = 0, bool HasSnapshot = false);
     readonly object gate = new();
     readonly string profile, folder, path, markerPath, migrationPath, binding;
@@ -38,6 +39,7 @@ public sealed partial class ReplyClaimLedger
     readonly long compactBytes;
     byte[]? frameKey;
     bool failed;
+    internal Func<string, Guid, string, DateTimeOffset?>? QueueCompleted { get; set; }
 
     public ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time = null)
         : this(profileFolder, key, log, time, null) { }
@@ -100,7 +102,9 @@ public sealed partial class ReplyClaimLedger
     public ReplyClaimResult Find(string session, string request, string textHash, string attachmentHash) =>
         Read(session, request, textHash, attachmentHash, acquire: false);
 
-    ReplyClaimResult Read(string session, string request, string textHash, string attachmentHash, bool acquire)
+    internal ReplyClaimResult Queue(string session, string request, string textHash, string attachmentHash, Guid uuid, string peer) =>
+        Read(session, request, textHash, attachmentHash, acquire: true, queued: new(uuid, peer));
+    ReplyClaimResult Read(string session, string request, string textHash, string attachmentHash, bool acquire, QueueBinding? queued = null)
     {
         Validate(session, request);
         if (!Digest(textHash) || !Digest(attachmentHash)) { throw new ArgumentException("reply hashes must be SHA-256 hex"); }
@@ -120,7 +124,7 @@ public sealed partial class ReplyClaimLedger
             if (old is not null && old.State is not (ReplyClaimState.Released or ReplyClaimState.Expired))
             { state = Append(state, old with { State = ReplyClaimState.Expired }); }
             var row = new Row(1, 0, Genesis, session, id, textHash.ToUpperInvariant(), attachmentHash.ToUpperInvariant(),
-                Guid.NewGuid(), time.GetUtcNow(), ReplyClaimState.Claimed);
+                Guid.NewGuid(), time.GetUtcNow(), queued is null ? ReplyClaimState.Claimed : ReplyClaimState.Queued, queued);
             _ = Append(state, row); return new(ReplyClaimState.Acquired, row.Generation);
         });
     }
@@ -138,6 +142,7 @@ public sealed partial class ReplyClaimLedger
             if (!state.Rows.TryGetValue((session, Hash(Encoding.UTF8.GetBytes(request))), out var old)
                 || old.Generation != generation || !Live(old)) { return new(ReplyClaimState.Stale); }
             if (old.State == ReplyClaimState.Delivered || old.State == next
+                || old.State == ReplyClaimState.Queued && next == ReplyClaimState.Unconfirmed
                 || (old.State == ReplyClaimState.Unconfirmed && next == ReplyClaimState.Released)) { return new(old.State, old.Generation); }
             _ = Append(state, old with { State = next }); return new(next, generation);
         }, new(noKeysSent ? ReplyClaimState.Unavailable : ReplyClaimState.Unconfirmed, generation));
@@ -198,7 +203,7 @@ public sealed partial class ReplyClaimLedger
                 || string.IsNullOrWhiteSpace(row.Session) || row.Session.Length > 1024 || !Digest(row.Request)
                 || !Digest(row.Text) || !Digest(row.Attachments) || row.Generation == Guid.Empty || row.First.Offset != TimeSpan.Zero
                 || row.State is not (ReplyClaimState.Claimed or ReplyClaimState.Delivered or ReplyClaimState.Unconfirmed
-                    or ReplyClaimState.Released or ReplyClaimState.Expired))
+                    or ReplyClaimState.Released or ReplyClaimState.Expired or ReplyClaimState.Queued))
             { throw new InvalidDataException("invalid row"); }
             rows[(row.Session, row.Request)] = row; owed = Math.Max(0, owed - 1);
             tip = tip with { Sequence = row.Sequence, Hash = Hash(bytes) };
@@ -265,7 +270,11 @@ public sealed partial class ReplyClaimLedger
     [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(SafeFileHandle handle);
     bool Live(Row row) => row.State is not (ReplyClaimState.Released or ReplyClaimState.Expired)
-        && time.GetUtcNow() - row.First < TimeSpan.FromHours(24);
+        && (row.State == ReplyClaimState.Queued
+            // Only durable terminal evidence starts retention; missing evidence keeps the reservation indefinitely.
+            ? row.Queue is not { } queued || QueueCompleted?.Invoke(row.Session, queued.Request, queued.Peer) is not { } at ||
+                time.GetUtcNow() - at < TimeSpan.FromHours(24)
+            : time.GetUtcNow() - row.First < TimeSpan.FromHours(24));
     static void CheckPrivate(string file)
     {
         if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0

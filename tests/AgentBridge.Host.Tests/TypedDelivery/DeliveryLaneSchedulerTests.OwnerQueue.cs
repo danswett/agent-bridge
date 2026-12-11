@@ -211,6 +211,102 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Concurrent_direct_and_owner_lane_routes_share_one_person_claim(bool directFirst)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "");
+        using var key = P256KeyPair.Generate();
+        var ledger = new ReplyClaimLedger(Path.Combine(fixture.Root, "claims"), key, _ => { }, fixture.Time);
+        Assert.True(ledger.Initialize());
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
+        { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, History = new PersonReplyHistory(ledger) });
+        LaneComposition Open() => new(() => new() { LaneDelivery = true }, () => true, gate, replier,
+            LaneScreens.Create(source, console, fixture.Time), Path.Combine(fixture.Root, "lane"), _ => { }, fixture.Time);
+        using var lane = Open();
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
+        var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => true, () => null, _ => null)
+        { BeforeAdmission = () => { if (directFirst) { Assert.Equal(AnswerOutcome.Delivered, replier.ReplyAsync(request, "person").GetAwaiter().GetResult().Outcome); console.Text = ""; } } };
+        var offered = await owner.OfferAsync(request, new("person", Local: true), () => true);
+        if (!directFirst)
+        {
+            fixture.Time.Advance(TimeSpan.FromHours(25));
+            Assert.Equal(AnswerOutcome.Unconfirmed, (await replier.ReplyAsync(request, "person")).Outcome);
+        }
+        lane.Dispose(); using var restarted = Open();
+        _ = new OwnerReplyQueue(restarted, source, replier, console, () => "account", _ => true, () => null, _ => null);
+        await restarted.Screens.RefreshAsync(id);
+        await restarted.Resolve().Scheduler!.DeliverNextAsync(id);
+        Assert.Equal(1, console.Submits);
+        Assert.Equal(directFirst ? AnswerOutcome.Delivered : AnswerOutcome.Queued, offered?.Outcome);
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("delivered")]
+    [InlineData("uncertain")]
+    [InlineData("dropped")]
+    public async Task Queued_person_claims_reclaim_capacity_only_after_durable_terminal_retention(string outcome)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "");
+        using var key = P256KeyPair.Generate();
+        List<DeliveryJournalRecord> disk = [];
+        ReplyClaimLedger ledger = null!; PersonReplyHistory history = null!; OwnerReplyQueue owner = null!;
+        var authorized = true;
+        LaneComposition Open()
+        {
+            ledger = new(Path.Combine(fixture.Root, "claims"), key, _ => { }, fixture.Time, null, maxClaims: 1, compactBytes: 1);
+            Assert.True(ledger.Initialize()); history = new(ledger);
+            var gate = new DeliveryGate();
+            var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
+            { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, History = history });
+            var lane = new LaneComposition(() => new() { LaneDelivery = true }, () => true, gate, replier,
+                LaneScreens.Create(source, console, fixture.Time), Path.Combine(fixture.Root, "lane"), _ => { }, fixture.Time,
+                open: () => new DeliveryJournal(new byte[32], bytes => {
+                    var row = JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!;
+                    if (outcome == "uncertain" && row.State == "delivered") { throw new IOException("terminal write failed"); }
+                    disk.Add(row);
+                }, _ => { }, disk, time: fixture.Time));
+            owner = new(lane, source, replier, console, () => "account", _ => authorized, () => null, _ => null);
+            return lane;
+        }
+        var request = new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "reply", IntentSource = () => ReplyIntent.Steer };
+        using var first = Open();
+        Assert.Equal(AnswerOutcome.Queued, (await owner.OfferAsync(request, new("person", Local: true), () => true))?.Outcome);
+        fixture.Time.Advance(TimeSpan.FromHours(25));
+        Assert.Equal(AnswerOutcome.Unconfirmed, history.Find(request, "person", true)?.Outcome);
+        if (outcome != "pending")
+        {
+            authorized = outcome != "dropped";
+            await first.Screens.RefreshAsync(id);
+            await first.Resolve().Scheduler!.DeliverNextAsync(id);
+            Assert.Equal(outcome == "uncertain", first.JournalUncertain);
+            Assert.Equal(outcome == "dropped" ? 0 : 1, console.Submits);
+        }
+        fixture.Time.Advance(TimeSpan.FromHours(23));
+        first.Dispose(); using var restarted = Open();
+        Assert.NotNull(history.Find(request, "person", true));
+        fixture.Time.Advance(TimeSpan.FromHours(2));
+        var terminal = outcome is "delivered" or "dropped";
+        Assert.Equal(terminal, history.Find(request, "person", true) is null);
+        Assert.Equal(terminal ? ReplyClaimState.Acquired : ReplyClaimState.Full,
+            ledger.Acquire(id, "next", new('A', 64), new('B', 64)).State);
+    }
+
+    [Theory]
     [InlineData("revoke")]
     [InlineData("expiry")]
     [InlineData("reset")]

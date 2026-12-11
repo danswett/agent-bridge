@@ -113,13 +113,17 @@ memory-cache expiry. A new claim is flushed before entering the delivery body.
 Delivered stays delivered; surviving claimed/unconfirmed records return uncertainty,
 never another typing attempt. Proven `NoKeysSent` results release only their own
 generation; unavailable evidence never falls back to memory. Existing 24-hour
-retention and per-session capacity limits apply, covering the clients' retry horizon.
+retention applies to direct claims, covering the clients' retry horizon. Queued
+reservations share the per-session capacity and stay live while pending or uncertain.
+Only authenticated, durable lane terminal evidence starts their 24-hour retention,
+at completion rather than queue admission; expiry and compaction then reclaim them.
+The same terminal lookup works after restart and with lane delivery switched off.
 The host-local state follows the placement and departure rules above. Answers keep
 their separate `AttemptLedger`; mailbox-filed replies retain their mailbox receipt
 authority and are looked up there first, not retyped through this claim.
 Original attempt results retain cleared-draft escrow even after a later refusal
 or failed completion write; that draft is never persisted. Internal lane requests
-skip person history, but the owner lane checks it before accepting an unknown UUID,
+skip person history, but the owner lane atomically reserves it before accepting an unknown UUID,
 so a directly delivered reply retried after a restart is answered from its claim.
 Other ingress refuses a known person claim but otherwise keeps its existing behavior
 when person history is unavailable.

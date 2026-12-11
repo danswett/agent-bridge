@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -12,6 +13,8 @@ internal sealed class PersonReplyHistory(ReplyClaimLedger ledger) : IReplyHistor
     public string Binding(ReplyRequest request, string peer) => Convert.ToHexString(SHA256.HashData(
         JsonSerializer.SerializeToUtf8Bytes(new { peer, request.Id, request.Text, request.Attachments, request.Mode, request.Clear }, ProtocolJson.Options)));
     static string RequestId(ReplyRequest request) => "person:" + Guid.Parse(request.Request).ToString("D");
+    internal void Observe(LaneComposition lane) =>
+        ledger.QueueCompleted = (session, id, peer) => lane.Terminal(id, session, new(peer, Owner: true))?.At;
 
     public ReplyResult? Find(ReplyRequest request, string peer, bool person)
     {
@@ -21,14 +24,16 @@ internal sealed class PersonReplyHistory(ReplyClaimLedger ledger) : IReplyHistor
         { KeyDisposition = ReplyKeyDisposition.NoKeysSent };
     }
 
-    public async Task<ReplyResult> DeliverAsync(ReplyRequest request, string peer, Func<Task<ReplyResult>> deliver)
+    public async Task<ReplyResult> DeliverAsync(ReplyRequest request, string peer, Func<Task<ReplyResult>> deliver, bool queued = false)
     {
         var id = RequestId(request);
-        var claim = ledger.Acquire(request.Id, id, Binding(request, peer), NoAttachments);
+        var claim = queued ? ledger.Queue(request.Id, id, Binding(request, peer), NoAttachments, Guid.Parse(request.Request), peer)
+            : ledger.Acquire(request.Id, id, Binding(request, peer), NoAttachments);
         if (claim.State != ReplyClaimState.Acquired) { return Result(claim); }
         ReplyResult result;
         try { result = await deliver(); }
         catch { ledger.Complete(request.Id, id, claim.Generation, delivered: false); throw; }
+        if (queued && result.Outcome == AnswerOutcome.Queued) { return result; }
         var completed = result.KeyDisposition == ReplyKeyDisposition.NoKeysSent && result.Outcome != AnswerOutcome.Delivered
             ? ledger.Release(request.Id, id, claim.Generation, noKeysSent: true)
             : ledger.Complete(request.Id, id, claim.Generation, result.Outcome == AnswerOutcome.Delivered);
