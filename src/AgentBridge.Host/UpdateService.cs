@@ -126,6 +126,19 @@ public sealed class UpdateService
             now = value;
             if (value is null) { return; }
             record = new UpdateNowRecord(value.Folder, time.GetUtcNow(), log);
+            foreach (var entry in record.Pending)
+            {
+                if (entry.Command is not { } command
+                    || value.Manage.Reverify(command, UpdateProtocol.NowAction, entry.By) is not { } signed
+                    || signed.Request != entry.Request
+                    || UpdateNowRules.Read(signed.Body).Args is not { } args)
+                {
+                    log("update now: a retained dispatch did not verify and was not handed to the app");
+                    continue;
+                }
+                asks.Add(new UpdateAsk(entry.Request, UpdateAskKind.Install, entry.By, signed.IssuedAt,
+                    new UpdateNowAsk(args.Release!, args.Accept, signed.IssuedAt + UpdateProtocol.NowLife)));
+            }
             value.Sessions.Changed += (_, _) => SessionsChanged();
         }
     }
@@ -164,8 +177,13 @@ public sealed class UpdateService
             lock (gate)
             {
                 Prune();
-                if (readOnly) { asks.Clear(); }
-                return [.. asks];
+                if (readOnly)
+                {
+                    // Retry unsaved cancellations on the next read without breaking host status.
+                    asks.RemoveAll(a => a.Now is null || record?.Take(a.Request, cancel: true) != false);
+                    return [];
+                }
+                return [.. asks.Where(a => a.Now is null || Volatile.Read(ref carries))];
             }
         }
     }
@@ -302,10 +320,16 @@ public sealed class UpdateService
             {
                 reported = reported with { Back = null };
             }
+            took = !carries && report.CarriesUpdateNow && asks.Any(a => a.Now is not null);
             Volatile.Write(ref carries, report.CarriesUpdateNow);
             foreach (var request in report.Taken ?? [])
             {
-                if (asks.RemoveAll(a => a.Request == request) == 0) { continue; }
+                if (!asks.Any(a => a.Request == request)) { continue; }
+                if (record?.Take(request) == false)
+                {
+                    throw new InvalidOperationException("this machine could not record the app taking an Update now dispatch");
+                }
+                asks.RemoveAll(a => a.Request == request);
                 took = true;
                 this.taken[request] = time.GetUtcNow();
             }
@@ -541,7 +565,10 @@ public sealed class UpdateService
             {
                 // A capped press becomes ordinary Install: no signed departure authority or slot.
                 // Otherwise keep the command so its departure can be verified again after a restart.
-                record!.Answer(press.Request, "accepted", null, null, whenIdle ? null : signed);
+                if (!record!.Answer(press.Request, "accepted", null, null, whenIdle ? null : signed))
+                {
+                    return RefusedNow(peer, ManageReason.Unavailable, "this machine could not record the accepted press, so it was not handed to the app");
+                }
                 asks.Add(new UpdateAsk(press.Request, UpdateAskKind.Install, press.By, time.GetUtcNow(),
                     whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until)));
             }
@@ -775,15 +802,13 @@ public sealed class UpdateService
         return $"in {minutes} minute{(minutes == 1 ? "" : "s")}";
     }
 
-    // Under the gate: an ask the app has not taken in AskKept (it was not running, or hung) goes,
-    // as does an Update now's past its life, and so does the memory of one it took. While the app
-    // reporting doesn't say it carries Update now (gone, or an older one), Update now's asks go
-    // too: one that doesn't read now would take the ask for a plain Install.
+    // Signed acceptance outlives dispatch expiry; only a terminal/replaced record drops its ask.
+    // A disconnected or older app is not handed it, but does not erase it either.
     void Prune()
     {
         var now = time.GetUtcNow();
-        var carrying = Volatile.Read(ref carries);
-        asks.RemoveAll(a => now - a.At > AskKept || a.Now is { } n && (now >= n.Until || !carrying));
+        asks.RemoveAll(a => a.Now is null ? now - a.At > AskKept
+            : record?.Find(a.Request, now) is not { Outcome: "accepted", Done: false });
         foreach (var (request, at) in taken.Where(t => now - t.Value > AskKept).ToList()) { taken.Remove(request); }
     }
 
