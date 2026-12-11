@@ -25,7 +25,7 @@ size_cap:
     - { pr: 6458, head: 464ced156e87e6234d53d919e19565934b7deacb, reason: "Owner S45 Dec 9 size exception <=500 WHOLE re-pointed (setup registers MCP, beta P0 #5880), 498 WHOLE, exact head only, void on growth" }
     - { pr: 6425, head: 1dd5cc32c006d97bd29b70cea514fcacd123012f, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (grantless native fleet launch), exact head only, void on growth" }
     - { pr: 6612, head: 604e30463065f4a339ffff1ac7bfbc02eca0425b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1100 WHOLE (typed pre-key recovery consolidation), exact head only, void on growth" }
-    - { pr: 6461, head: 494f587c90638ceb706cb1a5e115823de1626a5a, reason: "Owner 09:0x PT Dec 10 size ceiling <=1130 WHOLE (bound and recover transaction scratch) after merge-main, 1130 WHOLE, exact head only, void on growth" }
+    - { pr: 6461, head: 5e9399e07154e88b2b8445303124a7e4bc2d22de, reason: "Owner 00:1x PT Dec 11 size ceiling <=1191 WHOLE (bound and recover transaction scratch), raised from 1130, 1191 WHOLE, exact head only, void on growth" }
     - { pr: 6461, head: e9097f628ef86dda8f82a83e7979c3a6c45e606b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1113 WHOLE (bound and recover transaction scratch), exact head only, void on growth" }
     - { pr: 6611, head: a54c6cabb701695376901c8284db9e2903a4ae72, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE (updates interruption vs owner cancel), exact head only, void on growth" }
     - { pr: 6606, head: 251628ffde3bf64fdeafbf91482e033c8b28ccf5, reason: "Owner standing size ceiling <=690 WHOLE (concurrent fleet end operations), 690 WHOLE, exact head only, void on growth" }
