@@ -46,7 +46,7 @@ public sealed class FeedbackReviewTests
     }
 
     [Fact]
-    public async Task Recovery_reviews_the_previous_run_without_collecting_optional_content_or_sending_automatically()
+    public async Task Recovery_reviews_the_previous_run_without_optional_content_and_sends_it_once_with_no_click()
     {
         var sender = new FakeSender();
         var send = new FeedbackSendViewModel(sender);
@@ -63,10 +63,28 @@ public sealed class FeedbackReviewTests
         Assert.Null(request.ScreenshotPng);
         await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
         Assert.Equal("Previous app run", Assert.Single(vm.Rows).Label);
-        Assert.Empty(sender.Sent);
-        await send.SendAsync();
-        await send.SendAsync();
         Assert.Single(sender.Sent);
+        Assert.Equal(FeedbackSendState.Sent, send.State);
+        await send.SendAsync();
+        await send.RetryAsync();
+        Assert.Single(sender.Sent);
+    }
+
+    [Fact]
+    public async Task Closing_recovery_during_its_automatic_upload_lets_the_upload_finish()
+    {
+        var sender = new FakeSender { Hold = new() };
+        var send = new FeedbackSendViewModel(sender);
+        var source = new Source();
+        var vm = new FeedbackReviewViewModel(source, send, ui: source, recovery: new PreviousRun(true));
+        vm.Start();
+        await Finish(source.Calls[0].Done, t => t.SetResult(new FeedbackGatherResult.Ready(Bundle("Previous app run"))));
+        Assert.Equal(FeedbackSendState.Sending, send.State);
+        var sent = Assert.Single(sender.Sent);
+        vm.Close();
+        Assert.False(send.IsClosed);
+        Assert.True(sender.Hold.TrySetResult(new FeedbackSendResult.Sent(DateTimeOffset.UnixEpoch)));
+        Assert.Same(sent, Assert.Single(sender.Sent));
     }
 
     [Fact]
