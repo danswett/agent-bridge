@@ -4673,9 +4673,19 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         foreach (var kind in new[] { UpdateAskKind.Check, UpdateAskKind.Install, UpdateAskKind.Check })
         {
             var request = Guid.NewGuid().ToString();
+            var previous = auto.State.Last;
             await AskedAsync(kind, request);
-            Assert.Equal((!newer && outcome == UpdateOutcome.Current ? UpdateOutcome.Refused : UpdateOutcome.Failed, request), (auto.State.Last!.Outcome, auto.State.Last.Request));
-            Assert.Equal(HeldCheckReason, auto.State.Last.Reason);
+            if (kind == UpdateAskKind.Install)
+            {
+                Assert.Equal(request, auto.State.Request);
+                Assert.Equal(request, prefs.UpdateInstallAsked);
+                Assert.Equal(previous, auto.State.Last);
+            }
+            else
+            {
+                Assert.Equal((!newer && outcome == UpdateOutcome.Current ? UpdateOutcome.Refused : UpdateOutcome.Failed, request), (auto.State.Last!.Outcome, auto.State.Last.Request));
+                Assert.Equal(HeldCheckReason, auto.State.Last.Reason);
+            }
             Assert.Equal(newer ? "0.2.0" : null, auto.State.Available);
         }
         Assert.Equal(newer ? 3 : 2, updater.Checks);

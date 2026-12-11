@@ -1224,7 +1224,7 @@ public sealed class AutoUpdater
         // The presses this check answers; any that come while it runs get a check of their own.
         var check = Asked(UpdateAskKind.Check);
         var install = Asked(UpdateAskKind.Install);
-        var waitingForDiscovery = false;
+        var waitingForFeed = false;
         string? found;
         try
         {
@@ -1239,7 +1239,7 @@ public sealed class AutoUpdater
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at))
                 {
-                    waitingForDiscovery = discoveryHeld;
+                    waitingForFeed = checksHeldUntil is { } held && now < held;
                     throw new InvalidOperationException(failed);
                 }
                 found = updater.Found;
@@ -1249,7 +1249,7 @@ public sealed class AutoUpdater
                 // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
                 if (!relayChanged && checksHeldUntil is { } until && now < until)
                 {
-                    waitingForDiscovery = discoveryHeld;
+                    waitingForFeed = true;
                     throw new InvalidOperationException(checksHeld);
                 }
                 var from = updater.Source;
@@ -1265,7 +1265,7 @@ public sealed class AutoUpdater
                     if (CheckHeld(e, out var retryAt, out var limited))
                     {
                         relayChanged = false;
-                        waitingForDiscovery = !limited;
+                        waitingForFeed = true;
                         var held = HoldChecks(now, retryAt, e.Message, limited);
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);
@@ -1285,7 +1285,7 @@ public sealed class AutoUpdater
         {
             var outcome = checksHeldUntil is { } until && now < until && KnownCurrent(prefs().LastUpdate) ? UpdateOutcome.Refused : UpdateOutcome.Failed;
             Finish(ref checkRequest, check, outcome, e.Message);
-            if (!waitingForDiscovery) { Finish(ref installRequest, install, outcome, e.Message); }
+            if (!waitingForFeed) { Finish(ref installRequest, install, outcome, e.Message); }
             throw;
         }
         if (found is not null) { Downloaded(found); }
