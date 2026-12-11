@@ -371,6 +371,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool Recall()
     { lock (sync) { try { return !disposed && refusal is null && (journal ??= open()) is not null; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } } }
 
+    internal DeliveryTerminalOutcome? Terminal(Guid request, string target, DeliverySender sender) =>
+        Recall() && Known() is { Uncertain: false } known ? known.Terminal(request, target, sender) : null;
+
     // Whether this run's lane journal knows the UUID, under any sender or route.
     internal bool Holds(Guid request) => Known() is { } known && (known.MailboxOwns(request) || known.Find(request) is not null);
 

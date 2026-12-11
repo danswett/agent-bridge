@@ -1088,6 +1088,16 @@ the session is idle or still working. Request `data`:
 | `mode` | Optional: `queue` (a new turn after the running one) or `steer` (join the running turn). Absent or `null` means `steer`, today's behaviour; an unknown value or wrong type is a request error (`ok: false`, nothing typed), never defaulted. Agent senders using the extension below explicitly send `queue` unless marked urgent, then `steer`. A person's app or PWA reply stays `steer` by leaving it absent |
 | `progress` | Optional, as for `session.answer` ([Progress](#progress)) |
 
+**Person reply history (#6411).** New hosts additionally retain authenticated person
+reply claims for 24 hours across restarts, bound to the sender, session and body.
+A matching delivered claim returns `delivered` without typing (and without the original
+attachment bindings, which are not persisted); an acquired or
+uncertain claim returns `unconfirmed` without retrying keys. Reusing the UUID with
+another sender or body is refused. No reply text or cleared draft is persisted.
+See [the durable claim contract](../design/reply-deduplication.md#person-replies-6411).
+Older hosts retain only their in-memory reply outcomes; existing client restart
+fences remain unchanged.
+
 **Compatibility (#2468).** These fields are additive within v1. A sender asks `hello`
 first. Without `sessions.reply.queue` it still sends `mode: "queue"` rather than lose
 the prompt, but reports "sent, not queued: this host steers" and records
