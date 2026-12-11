@@ -90,7 +90,8 @@ bounded to 16 exceptions and 8192 characters total; no exception messages are re
 Each profile keeps owned `runs/<profile>/run-marker.<id>.json` records under `Paths.AppData`
 (the demo uses `runs/demo`). A per-record lifetime file lease spans Windows sessions;
 startup captures only the latest abandoned run in `RunMarker.Previous`, never a running
-copy's evidence. All abandoned records are reclaimed only after the new marker is durable.
+copy's evidence. All abandoned records are reclaimed only after the new marker and
+the selected run's strict recovery report are durable; failed report storage preserves the markers.
 Recovery leases span selection, replacement and cleanup. Cleanup failures are returned
 as `RecoveryWarnings` and written to `app.log`; the new marker stays owned and usable.
 Empty/corrupt records count as unclean. Marker writes flush a
@@ -138,8 +139,9 @@ if the dialog cannot open, the offer stays pending for the next ready foreground
 The recovery review starts expanded and shows the exact structured report; optional
 notes, screenshots and session turns are hidden. With an available sender the report is
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
-that upload finish, and a failure offers Try again where permitted. A clean run, demo or
-self-test does not offer a recovery report. The existing recipient-key, upload setting and
+that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
+uploads are retained without automatic replay. A clean run can offer retained pending
+custody; demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
 accepting-relay checks remain: when unavailable, the notice says the report was not sent and
 why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
 Close only, without collecting other feedback sources.
@@ -913,12 +915,12 @@ controls consume that same contract; this extraction does not disable or remove 
     and its own "Restart to update now?" dialog (the phone's confirmation stands in), but nothing
     else: another profile running, a build folder, the probes' hold and the checked package copy
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
-    while an answer or reply is being typed. Once confirmed, turns, questions and approvals never
-    hold the update, even if the snapshot changes (owner correction, 2026-11-30 in the protocol).
+    while an answer or reply is being typed. Once durably accepted, turns, questions and approvals never
+    hold the update within its consent window, even after a quiet-machine press without a dialog (#6513 in the protocol).
     What was confirmed covers the machine for 15 minutes from its signature; after that the press is kept and installs only at a quiet moment (#6507). A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
-    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
-    question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
+    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a Codex usage
+    check, held at most 11 minutes; older hosts may also report session-activity holds), and
     how it ended as one too (`last.code`), which they word themselves; the app's log names the
     device that pressed it and what it went over.
     On this app's Machines page, another machine reporting `installing` with `requestNow`
@@ -1117,10 +1119,17 @@ controls consume that same contract; this extraction does not disable or remove 
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
-    is cut; an install going ahead by itself keeps its press and starts no backoff for it (#6493),
-    and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
-    logged when the refused release changes, not once per retry. Local Restart to update and
-    an Update now whose host has already departed still report stop failures. An install going
+    is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
+    This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
+    never its private location or a process-local change counter, separately from failed-update backoff; old device
+    presses still end on app restart rather than authorizing an install over unobserved sessions.
+    Local Restart to update releases the updater while waiting, pins its release and source, and
+    retries once after at most five minutes, checking the package and machine and asking for fresh
+    confirmation. Cancel restart in the banner ends that wait without stopping the host.
+    A fresh signed Update now keeps its immediate/departure rules, without inheriting that backoff.
+    Repeated delivery refusals keep that install queued; the delivery hold is logged when the
+    refused release changes, not once per retry. An Update now whose host has already departed
+    and unrelated stop failures still report failure. An install going
     ahead by itself (a device's Install, or Install between turns)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
@@ -1137,6 +1146,10 @@ controls consume that same contract; this extraction does not disable or remove 
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
     probe. Quit's bounded recovery attempt can time out before the host returns (see below).
+    Delivery needs no new updater journal: accepted queued payloads are already flushed to the
+    protected delivery queue before acceptance. The stop fence waits for active typing's durable
+    result before stopping the pump; the next host restores only authenticated pending IDs under
+    fresh account/process authority. Completed or ambiguous sends are never replayed.
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for

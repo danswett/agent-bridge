@@ -6,7 +6,7 @@ using Xunit;
 
 // #5865 (docs/design/doorbell-mailbox-delivery.md, sections 1 and 5): the route-once decision in live lane delivery
 // behind messageDelivery.mailbox, one doorbell per idle safe point for every unread message, and the re-ring.
-public sealed class MailboxDeliveryTests : IDisposable
+public sealed partial class MailboxDeliveryTests : IDisposable
 {
     const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-delivery-" + Guid.NewGuid().ToString("N"));
@@ -25,6 +25,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
+    readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -90,9 +91,10 @@ public sealed class MailboxDeliveryTests : IDisposable
         var store = new MailboxStore(Path.Combine(folder, sub ?? "a"), journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => { if (failRemove) { throw new IOException("locked"); } blobs.Remove(id); }, () => 2L << 30, _ => { }, time, caps);
         var gate = new DeliveryGate(time);
-        var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
+        var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
-            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
+            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
+            _ => new HashSet<Guid>()) : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -199,18 +201,15 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     [Fact]
-    public async Task A_settled_unanswered_doorbell_re_rings_after_10_minutes_and_a_lost_proof_stops_ringing()
+    public async Task Fresh_mail_and_a_reconnected_reader_reconcile_without_inheriting_a_settled_hint_delay()
     {
         var rig = Open();
         Offer(rig);
         await rig.Lane.DeliverNextAsync(S);
         Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.False(rig.Lane.HasPending(S));
         Offer(rig);
-        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
-        Assert.Single(composer.Typed);
-        for (var minute = 1; minute < 10; minute++)
-        { time.Advance(TimeSpan.FromMinutes(1)); Assert.False(rig.Lane.HasPending(S)); await rig.Lane.DeliverNextAsync(S); Assert.Single(composer.Typed); }
-        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.True(rig.Lane.HasPending(S));
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
         Assert.True(rig.Ringer.Sighted(target, composer.Typed[^1], ++position));
@@ -219,6 +218,35 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(2, composer.Typed.Count);
         Assert.False(rig.Lane.HasPending(S));
+        doors.Advertise(target);
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[^1], ++position));
+        doors.Advertise(target); // repeated proof is not a reconnect
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(3, composer.Typed.Count);
+        foreach (var e in rig.Journal.Mailbox(S)) { rig.Store.Commit(S, [new(e.Id, "read")]); }
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(3, composer.Typed.Count);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_manual_or_interrupted_hint_that_settles_does_not_trigger_an_immediate_duplicate(bool manual)
+    {
+        var rig = Open(); Offer(rig);
+        if (manual) { Assert.Equal("rung", rig.Ringer.Ring(target, ++position)); }
+        else
+        {
+            composer.RefuseEnter = true;
+            Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+            composer.RefuseEnter = false; composer.Holding = false;
+        }
+        Assert.True(rig.Ringer.Sighted(target, Assert.Single(composer.Typed), ++position));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(time.GetUtcNow().AddMinutes(10), rig.Mail!.WakeAt(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
     }
 
     sealed class NoSessions : AgentBridge.Host.Core.ISessionSource
@@ -264,7 +292,7 @@ public sealed class MailboxDeliveryTests : IDisposable
                 if (why == "failed-open") { return null; }
                 var store = new MailboxStore(Path.Combine(folder, "route"), journal, _ => true, _ => false, _ => { }, () => 2L << 30, _ => { }, time,
                     why is "full" or "unknown-mode" ? new MailboxCaps(64, 0, 0) : null);
-                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate),
+                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version),
                     journal, _ => ++position, _ => null, _ => new HashSet<Guid>());
             },
             MailboxOff = () => MailboxDelivery.IsOff(mode),
@@ -296,7 +324,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             {
                 store = new MailboxStore(Path.Combine(folder, "route"), journal, _ => true, _ => false, id => { if (!proven) { throw new IOException("locked"); } removed.Add(id); }, () => 2L << 30, _ => { }, time,
                     new MailboxCaps(unit + 8, 0, 0));
-                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate),
+                return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version),
                     journal, _ => ++position, _ => null, _ => new HashSet<Guid>());
             },
             MailboxOff = () => MailboxDelivery.IsOff(mode),
@@ -311,10 +339,10 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
-    // look for each; the backoff itself is not pending work, so offers and wakes inside it never refresh the console.
+    // look for each; unchanged mail's reminder delay is not pending work. Fresh mail must wake immediately.
     // #5984: a pump replaced inside either window recovers that look.
     [Theory, InlineData(false), InlineData(true)]
-    public async Task The_pump_looks_again_when_the_proof_window_closes_and_the_re_ring_falls_due_without_refreshing_in_the_backoff(bool replace)
+    public async Task The_pump_recovers_proof_and_reminder_timers_but_fresh_mail_bypasses_the_reminder(bool replace)
     {
         var (reads, gate, blobs) = (0, new DeliveryGate(time), new Dictionary<Guid, DeliveryQueueItem>());
         DoorbellRinger? ringer = null;
@@ -327,7 +355,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             {
                 var store = new MailboxStore(Path.Combine(folder, "pump"), journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey,
                     id => blobs.Remove(id), () => 2L << 30, _ => { }, time, null);
-                ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate);
+                ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
                 return new MailboxDelivery(() => mode, _ => agent, _ => false, readers, store, ringer, journal, _ => ++position,
                     _ => (() => current, () => revoked), _ => new HashSet<Guid>());
             },
@@ -354,13 +382,20 @@ public sealed class MailboxDeliveryTests : IDisposable
             Assert.True(ringer!.Sighted(target, composer.Typed[0], ++position));
             time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
             seen = reads;
-            Assert.Equal(DeliveryOfferState.Queued, Mail());
             await Replace();
-            for (var minute = 1; minute < 10; minute++) { time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync(); }
+            time.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(3)); await pump.WhenIdleAsync();
             Assert.Equal(seen, reads);
             Assert.Single(composer.Typed);
-            time.Advance(TimeSpan.FromMinutes(1)); await pump.WhenIdleAsync();
-            Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
+            time.Advance(TimeSpan.FromSeconds(1)); await pump.WhenIdleAsync();
+            Assert.Equal(Doorbell.Format(new(1, 1, 1, 1, S)), composer.Typed[^1]);
+            Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position));
+            Assert.Equal(DeliveryOfferState.Queued, Mail()); await pump.WhenIdleAsync();
+            Assert.Equal(Doorbell.Format(new(2, 2, 1, 2, S)), composer.Typed[^1]);
+            Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position));
+            doors.Close(target); doors.Advertise(target); await pump.WhenIdleAsync();
+            Assert.Equal(Doorbell.Format(new(3, 2, 1, 2, S)), composer.Typed[^1]);
+            doors.Advertise(target); await pump.WhenIdleAsync();
+            Assert.Equal(4, composer.Typed.Count);
         }
         finally { await pump.DisposeAsync(); }
     }
@@ -489,7 +524,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     // #6417: one message whose authority is unknown after a restart (its payload cannot be loaded) is held alone and the doorbell
-    // still rings for the rest; a known message whose authority is not current (session-wide fences live there) still holds it all.
+    // still rings for the rest; with no known message current there is nothing to announce.
     [Theory, InlineData(false), InlineData(true)]
     public async Task One_unverifiable_message_is_held_alone_and_the_rest_rings_unless_known_authority_is_not_current(bool blocked)
     {
@@ -500,6 +535,22 @@ public sealed class MailboxDeliveryTests : IDisposable
         (current, _) = (!blocked, unknown.Add(bad));
         Assert.Equal(blocked ? LaneResult.Waiting : LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(blocked ? 0 : 1, composer.Typed.Count);
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+    }
+
+    // #6417: a known message whose own authority is not current is held alone too, and the rest still rings; stale or unknown
+    // authority never counts as allowed, so with nothing else current there is no ring.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_message_whose_own_authority_is_not_current_is_held_alone_and_the_rest_rings(bool rings)
+    {
+        var before = Open();
+        var (bad, good) = (Guid.NewGuid(), Guid.NewGuid());
+        (_, _) = (Offer(before, id: bad), Offer(before, id: good));
+        var rig = Open(from: before);
+        stale.Add(bad);
+        if (!rings) { unknown.Add(good); }
+        Assert.Equal(rings ? LaneResult.HandedOff : LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(rings ? 1 : 0, composer.Typed.Count);
         Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
     }
 

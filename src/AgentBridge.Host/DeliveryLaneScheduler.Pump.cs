@@ -57,7 +57,7 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
-    // #5979 F4: owed mail waiting out its re-ring backoff is not pending work, so a wake then does not refresh the console;
+    // #5979 F4: unchanged unread mail waiting for its reminder is not pending work, so a wake then does not refresh the console;
     // the pump's WakeAt timer returns when it is due.
     internal bool HasPending(string session)
     {
@@ -74,13 +74,13 @@ internal sealed partial class DeliveryLaneScheduler
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
     // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.
     // Since is the ringer's park time, not this first read's: a late first look must not understate the stall.
-    readonly Dictionary<string, ((string Id, DateTimeOffset Since) Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
+    readonly Dictionary<string, ((string Id, DateTimeOffset Since, string Blocker) Ring, QueueDeferral Deferral)> ringParked = new(StringComparer.Ordinal);
     QueueDeferral? RingParked(string session)
     {
         if (dispatching.Contains(session) || Mailbox?.ParkedRing(session) is not { } ring) { ringParked.Remove(session); return null; }
         if (ringParked.TryGetValue(session, out var known) && known.Ring == ring) { return known.Deferral; }
         // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
-        ringParked[session] = (ring, new("doorbell-parked", ring.Since, ring.Since, 0, false) { LaneError = "composer-unverified" });
+        ringParked[session] = (ring, new("doorbell-parked", ring.Since, ring.Since, 0, false) { LaneError = "composer-unverified", Blocker = ring.Blocker });
         return ringParked[session].Deferral;
     }
 
@@ -88,7 +88,8 @@ internal sealed partial class DeliveryLaneScheduler
     // settle it; diagnostics name it from its record time. Status only: pending work and wakes stay as they were. Under sync.
     QueueDeferral? RingDeferral(string session) => RingParked(session) ??
         (Mailbox is null && journal.Rings(session).FirstOrDefault(r => r.Pending) is { } pending
-            ? new("doorbell-parked", pending.At, pending.At, 0, false) { LaneError = "composer-unverified" } : null);
+            ? new("doorbell-parked", pending.At, pending.At, 0, false) { LaneError = "composer-unverified",
+                Blocker = journal.Uncertain ? "journal-uncertain" : journal.RingsDamaged ? "journal-damaged" : "mailbox-unavailable" } : null);
 
     // #5865: the doorbell's safe point, under the same fences as a typed handoff: typed items first, then only an idle,
     // positively empty composer of the same live target. Claims the session's dispatch slot for the ring.
