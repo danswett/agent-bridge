@@ -85,6 +85,28 @@ public sealed class LiteAgentSendTests : IDisposable
     }
 
     [Fact]
+    public async Task Reply_to_is_forwarded_only_for_the_authenticated_session_and_echoes_receiver_confirmation()
+    {
+        var marker = Guid.NewGuid();
+        var caller = SessionCaller();
+        sender.Next = sender.Next with { ReplyTo = marker };
+        var reply = Assert.IsType<LiteSendReply>(await Send(caller, Body[..^1] + $",\"replyTo\":\"{marker:D}\"}}"));
+        Assert.Equal(marker, Assert.Single(sender.Calls).Input.ReplyTo);
+        Assert.Equal(marker, reply.ReplyTo);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("\"00000000-0000-0000-0000-000000000000\"")]
+    public async Task Malformed_reply_metadata_refuses_before_audit_or_delivery(string marker)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(SessionCaller(), Body[..^1] + $",\"replyTo\":{marker}}}"));
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
+    }
+
+    [Fact]
     public async Task An_unwired_sender_reports_off_with_the_caller_id()
     {
         const string request = "abcdefab-1234-4234-8234-abcdefabcdef";

@@ -17,6 +17,19 @@ At 30 seconds or later it refuses the result, preserves the previous snapshot,
 cleans up any temporary file and logs `refused (TimeoutException)`. It does not
 replay the attempt. Existing cancellation and uncertain-write handling remain.
 
+A caller cancellation already requested before admission follows the same audited
+refusal path as cancellation during an admitted cycle, without starting a roster
+read or changing the snapshot. Nonblocking overlap admission does not itself throw
+on cancellation; the admitted cycle checks its linked token inside that path.
+Cancellation of one cycle does not stop a later uncancelled cycle.
+
+Queued work also rechecks `fleet.rosterSnapshot`, `FLEET_BOARD=off` and the adjacent
+`roster-snapshot.off` immediately before invoking the reader. Revocation after
+admission therefore refuses the queued read, preserves the old snapshot and logs
+`refused (InvalidOperationException)` without an immediate retry. Re-enabling the
+job permits a later cycle; it does not replay the refused attempt. Publication
+still independently rechecks enablement inside the completion fence.
+
 The job can run on any opted-in serving host. Its timestamps and pending read are
 process-local; the JSON output is a disposable local cache, never registry authority.
 When that host leaves, no in-process timer can observe the outage; consumers still

@@ -14,6 +14,7 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? PriorityPrevious { get; init; }
     public string? PriorityBinding { get; init; }
     public string? TerminalHmac { get; init; }
+    public string? ScratchHmac { get; init; }
     public string? ReplayHmac { get; init; }
     public MailboxFields? Mailbox { get; init; }
 }
@@ -22,6 +23,8 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
 public sealed partial class DeliveryJournal : IDisposable
 {
     static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    const string ScratchDomain = "scratch-history-v1";
+    const string ScratchEpoch = "scratch-epoch-v1:";
     internal const string KeysMarked = "keys-marked";
     readonly object gate = new();
     readonly HMACSHA256 hmac;
@@ -37,12 +40,20 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly HashSet<(string, string)> unverified = [];
     readonly HashSet<DeliveryJournalRecord> replayEvidence = [];
     internal bool Uncertain { get; private set; }
+    internal bool ScratchHistoryAvailable { get; private set; }
+    bool scratchBlocked;
+    readonly List<DeliveryJournalRecord> scratchHistory = [];
+    byte[] scratchStamp = [];
+    bool scratchEpoch, scratchModern, scratchDamaged;
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
         : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time) =>
+            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time)
+    {
         // Cut only after replay accepted every complete record: a replay refusal must leave the tail for review too.
         CutTornTail(JournalFile(diagnosticsFile), tail, log);
+        ScratchHistoryAvailable = File.Exists(JournalFile(diagnosticsFile));
+    }
 
     // HostKey has already required Windows and made this folder private.
     static IPriorityAnchor HeadAnchor(string diagnosticsFile) => OperatingSystem.IsWindows()
@@ -58,9 +69,15 @@ public sealed partial class DeliveryJournal : IDisposable
         this.anchor = anchor;
         hmac = new HMACSHA256(key);
         CryptographicOperations.ZeroMemory(key);
-        this.append = append;
+        this.append = bytes =>
+        {
+            if (scratchBlocked) { throw new IOException("Scratch protection failed; reopen before writing delivery history."); }
+            append(bytes);
+            TrackScratch(bytes);
+        };
         this.log = log;
         var records = (reservations ?? []).ToArray();
+        ScratchHistoryAvailable = reservations is not null;
         var stateCounts = new Dictionary<DeliveryState, int>();
         var invalidStates = 0;
         var unavailableBodies = 0;
@@ -69,7 +86,24 @@ public sealed partial class DeliveryJournal : IDisposable
         var facts = records.Where(r => r.State == "priority" && Matches(r, "")).ToArray();
         foreach (var r in records)
         {
+            var epoch = r.Session is "" && r.Reason?.StartsWith(ScratchEpoch, StringComparison.Ordinal) == true;
+            var boundary = epoch && !scratchEpoch && !scratchDamaged && r.State == "dropped" && r.Header.N == 0 &&
+                r.Header.From == "system" && r.Reason == ScratchEpoch + Convert.ToHexString(scratchStamp) && Matches(r, "");
+            TrackScratch(JsonSerializer.SerializeToUtf8Bytes(r, ProtocolJson.Options));
+            if (epoch)
+            {
+                if (boundary) { scratchHistory.Clear(); scratchEpoch = true; }
+                else { scratchDamaged = true; scratchHistory.Add(r); log("delivery scratch epoch rejected; cleanup deferred"); }
+                continue;
+            }
             if (r.Mailbox is not null) { ReplayMailbox(r); continue; }
+            var modern = r.ScratchHmac is { } proof && Matches(r with { Hmac = proof }, "", scratch: true);
+            if (!(r.Header.N == 0 && Matches(r, "") || modern || Authentic(r)))
+            {
+                scratchHistory.Add(r);
+                scratchDamaged |= r.Header.N == 0 || r.ScratchHmac is not null || scratchModern || scratchEpoch;
+            }
+            scratchModern |= modern;
             RememberTerminal(r);
             var validState = Enum.TryParse<DeliveryState>(r.State, true, out var state) && Enum.IsDefined(state);
             if (validState) { stateCounts[state] = stateCounts.GetValueOrDefault(state) + 1; }
@@ -152,6 +186,73 @@ public sealed partial class DeliveryJournal : IDisposable
     static string JournalFile(string diagnosticsFile) =>
         Path.Combine(Path.GetDirectoryName(Path.GetFullPath(diagnosticsFile))!, "delivery.jsonl");
 
+    void TrackScratch(byte[] bytes) => scratchStamp = SHA256.HashData([.. scratchStamp, .. bytes]);
+
+    internal bool NeedsScratchEpoch
+    {
+        get { lock (gate) { return !Uncertain && !scratchEpoch && !scratchDamaged && scratchHistory.Count > 0 && !mailboxDamaged; } }
+    }
+
+    internal void EstablishScratchEpoch(Action protect)
+    {
+        lock (gate)
+        {
+            if (!NeedsScratchEpoch) { throw new InvalidOperationException("Legacy scratch protection is not eligible."); }
+            try { protect(); }
+            catch { log("legacy scratch upgrade deferred; history kept and no epoch written"); throw; }
+            ProtectScratch(() =>
+            {
+                // This boundary attests protection of existing artifacts, never the truth of legacy UUIDs.
+                var now = time.GetUtcNow();
+                var record = new DeliveryJournalRecord("", new("system", Guid.NewGuid().ToString("D"), null, now, "normal", 0),
+                    "dropped", now, "", Reason: ScratchEpoch + Convert.ToHexString(scratchStamp));
+                record = record with { Hmac = Convert.ToBase64String(Mac(record, "")) };
+                append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options));
+                scratchHistory.Clear();
+                scratchEpoch = true;
+            });
+        }
+    }
+
+    internal bool VerifyScratchHistory(Func<Guid, DeliveryQueueItem?>? load = null)
+    {
+        lock (gate)
+        {
+            if (load is not null)
+            {
+                scratchHistory.RemoveAll(r => Guid.TryParseExact(r.Header.Id, "D", out var id) &&
+                    load(id) is { } item && Matches(r, item.Body));
+            }
+            return scratchHistory.Count == 0;
+        }
+    }
+
+    internal bool AuthenticatesStoredBody(DeliveryQueueItem item)
+    {
+        lock (gate)
+        {
+            if (mailbox.TryGetValue(item.Request.ToString("D"), out var entry))
+            { return SameOffer(item, entry.Class, evenHeld: true) == true; }
+            return Find(item.Request) is { } record && record.Session == item.Target &&
+                record.Header.From.Split(" (", StringSplitOptions.None)[0] == new DeliverySender(item.Sender.Id, Owner: item.Sender.Owner).From &&
+                MatchesOffer(record, item.Body);
+        }
+    }
+
+    // Mailbox initialization can fall back to typed delivery; its journal must keep the same refusal.
+    internal void ProtectScratch(Action protect)
+    {
+        lock (gate)
+        {
+            try { protect(); }
+            catch
+            {
+                Uncertain = scratchBlocked = true;
+                log("delivery scratch protection failed; all journal writes refused until reopen");
+                throw;
+            }
+        }
+    }
     internal void PayloadRemovalFailed(Exception error) =>
         log($"queued payload removal failed ({error.GetType().Name}); retained for a later cleanup");
 
@@ -313,6 +414,8 @@ public sealed partial class DeliveryJournal : IDisposable
             { record = record with { ReplayHmac = Convert.ToBase64String(Mac(record, "typed-replay-identity-v1")) }; }
             if (state is DeliveryState.Delivered or DeliveryState.Dropped or DeliveryState.Refused)
             { record = record with { TerminalHmac = Convert.ToBase64String(TerminalMac(record)) }; }
+            // Domain-separated metadata proof verifies UUIDs after the typed payload has been removed.
+            record = record with { ScratchHmac = Convert.ToBase64String(Mac(record with { Hmac = "", TerminalHmac = null, ReplayHmac = null }, "", scratch: true)) };
             try { append(JsonSerializer.SerializeToUtf8Bytes(record, ProtocolJson.Options)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             {
@@ -348,7 +451,7 @@ public sealed partial class DeliveryJournal : IDisposable
         }
     }
 
-    bool Matches(DeliveryJournalRecord record, string body)
+    bool Matches(DeliveryJournalRecord record, string body, bool scratch = false)
     {
         // JSON can deliver a null MAC; that is unverifiable evidence, not an exception that drops the whole journal.
         if (record.Hmac is null)
@@ -358,7 +461,8 @@ public sealed partial class DeliveryJournal : IDisposable
         }
         try
         {
-            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac), Mac(record with { Hmac = "", TerminalHmac = null, ReplayHmac = null }, body));
+            return CryptographicOperations.FixedTimeEquals(Convert.FromBase64String(record.Hmac),
+                Mac(record with { Hmac = "", TerminalHmac = null, ScratchHmac = null, ReplayHmac = null }, body, scratch));
         }
         catch (EncoderFallbackException)
         {
@@ -369,8 +473,9 @@ public sealed partial class DeliveryJournal : IDisposable
         { log("delivery journal verification refused (invalid MAC); no success acknowledgement"); return false; }
     }
 
-    byte[] Mac(DeliveryJournalRecord record, string body) =>
-        hmac.ComputeHash(StrictUtf8.GetBytes(JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
+    byte[] Mac(DeliveryJournalRecord record, string body, bool scratch = false) =>
+        hmac.ComputeHash(StrictUtf8.GetBytes((scratch ? ScratchDomain + "\0" : "") +
+            JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
 
     static void Append(string file, byte[] bytes)
     {

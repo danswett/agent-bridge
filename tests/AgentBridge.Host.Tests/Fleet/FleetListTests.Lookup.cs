@@ -221,6 +221,40 @@ public sealed partial class FleetListTests
         Assert.Equal(["fleet.find outcome=" + outcome], lookupLines);
     }
 
+    // A relay blip or a registry stream that is not ready yet can clear within the backoff: each retry reads the current
+    // publication, one that answers on the last attempt is used, and only exhaustion becomes lookupUnavailable.
+    [Theory]
+    [InlineData("refused: local fleet registry unavailable: not-ready", true)]
+    [InlineData("refused: local fleet registry unavailable: not-ready", false)]
+    [InlineData("timeout", true)]
+    [InlineData("io", false)]
+    public async Task A_transient_lookup_failure_recovers_on_the_last_retry_or_exhausts_as_lookupUnavailable(string failure, bool recover)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reads = 0;
+        var source = new LookupRoster(() =>
+        {
+            Assert.True(RegistryReads.FreshRequested);
+            if (++reads <= 3 || !recover)
+            {
+                throw failure switch
+                {
+                    "timeout" => new TimeoutException("private-detail"),
+                    "io" => new IOException("private-detail"),
+                    _ => new InvalidOperationException(failure),
+                };
+            }
+            return Task.FromResult(new FleetRosterSnapshot("account", [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)]));
+        });
+        var find = Lookup(source).FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}"}"""));
+        if (recover) { Assert.Equal("found", JsonSerializer.SerializeToElement(await find, Web).GetProperty("result").GetString()); }
+        else { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => find)).Message); }
+        Assert.Equal(4, reads);
+        Assert.Equal(new[] { 1, 2, 4 }.Select(s => TimeSpan.FromSeconds(s)), lookupDelays);
+        Assert.Equal(["fleet.find outcome=" + (recover ? "found" : "unavailable")], lookupLines);
+        Assert.False(RegistryReads.FreshRequested);
+    }
+
     [Theory, InlineData(false), InlineData(true)]
     public async Task Revocation_or_cancellation_during_backoff_stops_before_another_read(bool cancel)
     {
@@ -235,7 +269,31 @@ public sealed partial class FleetListTests
         else { Assert.Equal("refused: the credential is no longer live", (await Assert.ThrowsAsync<InvalidOperationException>(Find)).Message); }
         Assert.Equal(1, reads);
         Assert.Single(lookupDelays);
-        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+        Assert.Equal(["fleet.find outcome=" + (cancel ? "cancelled" : "unavailable")], lookupLines);
+    }
+
+    // #6877: a client that hangs up mid-backoff (its 15 s reply wait is shorter than the 1+2+4 s backoff plus reads) must not
+    // keep the host waiting out the remaining delays or reading the registry for nobody.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_client_that_hangs_up_during_backoff_ends_the_lookup_before_the_next_delay_elapses()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var reads = 0;
+        var op = new FleetList(store, new LookupRoster(() => { reads++; throw new IOException("registry down"); }), audit: new AgentAuditLog(root))
+        {
+            LookupRetryDelay = (delay, ct) => { lookupDelays.Add(delay); return Task.Delay(delay, clock, ct); },
+            LogLookup = lookupLines.Add,
+        };
+        var chan = Hello(AgentProtocol.ScopeRead);
+        var find = op.FindAsync(chan, Body($$"""{"sessionId":"{{Node}}"}"""));
+        Assert.Equal([TimeSpan.FromSeconds(1)], lookupDelays);
+        chan.Gone.SetResult();
+        // The fake clock never moves here, so only the hang-up can end the first backoff; the guard is for the red case only.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => find.WaitAsync(TimeSpan.FromSeconds(10)));
+        clock.Advance(TimeSpan.FromSeconds(7));
+        Assert.Equal(1, reads);
+        Assert.Equal([TimeSpan.FromSeconds(1)], lookupDelays);
+        Assert.Equal(["fleet.find outcome=cancelled"], lookupLines);
     }
 
     [WindowsFact("Lookup uses Windows credential attribution")]

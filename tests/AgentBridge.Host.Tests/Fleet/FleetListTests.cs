@@ -710,7 +710,8 @@ public sealed partial class FleetListTests : IDisposable
         public string PeerName => "fixture";
         public string PeerKind => "fixture";
         public bool IsOpen => true;
-        public Task Closed => Task.Delay(Timeout.Infinite);
+        public TaskCompletionSource Gone { get; } = new();
+        public Task Closed => Gone.Task;
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 }

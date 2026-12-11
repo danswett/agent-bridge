@@ -33,6 +33,7 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
         var agent = request.Agent == "agency" ? "copilot" : request.Agent;
         if (agent is not ("copilot" or "claude" or "codex")) { throw new ArgumentException("Choose copilot (also Agency), claude or codex."); }
         if (request.Action is not ("install" or "remove")) { throw new ArgumentException("Choose install (also repair) or remove."); }
+        if (request.RegisterMcp && request.Action != "install") { throw new ArgumentException("MCP registration is available only during setup or repair."); }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         limit.CancelAfter(TimeSpan.FromMinutes(3));
         await mutations.WaitAsync(limit.Token);

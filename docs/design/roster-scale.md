@@ -13,6 +13,8 @@ Related: [fit-before-sign](https://github.com/danswett/agent-bridge/issues/2837)
 
 ## Current limits and failure
 
+**Publication update (#6394):** discovery no longer caps at 250 rows. Readers can now assemble page sets: the relay streams and reads each committed set as one frame per page to readers that send `registry.pages`, and `RelayRegistryCache` assembles a machine's set into one record before `FleetList` reads it. Production still keeps page publication dark, even with `registryPagesV1`, until (1) readers without `registry.pages` (the PWA, older hosts) degrade to the legacy path per machine instead of `update-needed` for the account, (2) the reader's 256-frame / 8 MiB baseline budget, which counts pages, scales or degrades an over-budget machine to a heartbeat-only record, and (3) a machine above 32 pages keeps heartbeating. The production limits below still apply.
+
 `src/AgentBridge.Host/Fleet/FleetPublisher.cs`, `PublishAsync`, selects
 `Take(64)` and removes trailing sessions until the signed record fits 16 KiB.
 It sets `truncated`/`total`; idle sessions compete for that same budget.
@@ -25,9 +27,9 @@ large machine deny all fleet lookups, including matches on other machines.
 
 ## Chosen publication scheme (subsequent slices, not shipped here)
 
-Superseded for now by the Dec 2 negotiated cap raise (96 KiB records, 128 KiB
-registry frames): sharding is dropped unless measured need returns above 64
-sessions per machine. The paging sketch below is deferred, not the current plan.
+The Dec 2 negotiated cap raise (96 KiB records, 128 KiB registry frames) carries
+up to 64 fully enriched rows in one record; above that, legacy page sets (#6394,
+above) will carry the rest once enabled. The v2 sketch below remains deferred.
 The R1 full-enrichment vector needs 73,417 signed bytes reserved at 64 rows, so
 all 64 rows fit under the negotiated record cap.
 Use capability-negotiated `rosterPages`, with independently signed v2 records:

@@ -32,7 +32,7 @@ goes to stderr. `launches status|list` are unchanged and keep their own output
 | `fleet end --grant <id> --session <session-id> [--target <node id>] --request <uuid>` | Agent subject | Stop under a grant, local or remote |
 | `launches status --request <uuid> --json` | Same user | Existing read of an outcome ([host-launch.md](../host-launch.md), #3533); wrappers always pass `--json` |
 
-**Phase 1 (owner Dec 8, [#6381](https://github.com/danswett/agent-bridge/issues/6381); [#6384](https://github.com/danswett/agent-bridge/issues/6384)):** `fleet launch --grant 00000000-0000-0000-0000-000000000000` (the all-zero id) needs no issued grant. It runs the ordinary agent launch pipeline under the launching agent's own principal, local or remote (the remote receiver checks the signed own-account subject). It needs no grant store, counters or caps. It is refused with `kill-switch` when `launch.enabled`, `agents.enabled` or `agents.launch.enabled` is off or the host is read-only. It is refused with `scope` for an excluded session or workspace, or for `allowAll` without `agents.inbound.local.launch.allowAllLaunch`. The `policy` and `diskLow` refusals also apply. These are rechecked at dispatch. `fleet end` still needs a grant.
+**Phase 1 (owner Dec 8, [#6381](https://github.com/danswett/agent-bridge/issues/6381); [#6384](https://github.com/danswett/agent-bridge/issues/6384)):** `fleet launch --grant 00000000-0000-0000-0000-000000000000` (the all-zero id) needs no issued grant. It runs the ordinary agent launch pipeline under the launching agent's own principal, local or remote (the remote receiver checks the signed own-account subject). It needs no grant store, counters or caps. It is refused with `kill-switch` when `launch.enabled`, `agents.enabled` or `agents.launch.enabled` is off or the host is read-only. It is refused with `scope` for an excluded session or workspace, or for `allowAll` without `agents.inbound.local.launch.allowAllLaunch`. The `policy` and `diskLow` refusals also apply. These are rechecked at dispatch. `fleet end --grant 00000000-0000-0000-0000-000000000000` ([#6409](https://github.com/danswett/agent-bridge/issues/6409)) ends by the host's own launch record ([host-launch.md](../host-launch.md), Stopping), single or batch; it needs canonical session ids, and a 16-hex id exits 2 `bad-argument` before anything is sent.
 With `agents.restrictions` off, live session credentials, including fleet-issued `read+reply` depth-1 credentials, can launch and watch without grant scope/depth gates; real-grant validation is unchanged. The workspace must still be an isolated `launch.workspaces` entry, but need not appear in the grant's inbound allowlist. The remote account and any explicit Agency profile's machine allowlist are rechecked at dispatch too. Hourly, attempt and live-session limits do not meter all-zero-grant launches; durable request-id deduplication still applies. Registration requires the same process-bound audit evidence as real grants, including for a late `--wait` confirmation.
 The grantless follow-up watch reads the launching principal's existing request, never a new launch admission, and cancels when its requesting channel closes. Remote watches travel to the selected host as a signed `watchUntil` read; they use the CLI deadline rather than the ordinary 30-second relay request timeout.
 `grants issue` and `grants revoke` keep guard 67 and the person confirmation path:
@@ -171,6 +171,22 @@ also exits 2.
   `session` is resolved **only among sessions launched under the same `grant`** (the
   receiver's own launch records, G3). Either form matches; an id outside that set,
   including a live session of another grant or none, refuses `scope`.
+
+For a new single or batch end, the authenticated pipe adapter resolves each target
+through `fleet.find` with `fresh:true`, pinned to the command host. A unique live
+own-account row must match the requested ID and publish its full session identity.
+Ambiguous, missing (including retained ended targets), offline, incomplete or
+unverified answers refuse that target with `scope` before any stop effect. An
+unavailable or malformed roster reply refuses it with `unavailable`, with no
+consumer fallback. The roster adapter's existing bounded read retries remain.
+Absence is never end proof. Durable replay is checked before target resolution:
+same-ID retries return the recorded outcome even after the session leaves the
+roster, and one unresolved batch target does not prevent the others from ending.
+The original command IDs, target pin and request identity are preserved for
+command-side authorization and durable replay; roster presence grants no authority.
+This target-resolution cut does not migrate the command service's safety guards,
+add remote batch routing, or complete the remaining End input gaps in
+[the consumer boundary](roster-consumer-boundary.md).
 
 ## Batch end payload contract and CLI
 

@@ -1,0 +1,6 @@
+{"Order":100,"Args":[],"Code":2,"Text":"pages-candidate: invalid arguments, snapshot or manifest; selection undetermined.","Usage":[
+  "  pages-candidate --input FILE --manifest FILE",
+  "      Offline Pages candidate from {runs:[...],full:{SHA:run-or-null}} and pages-jobs.json.",
+  "      JSON: sha, jobs, reason, lookup. A non-null lookup requests that SHA's FULL jobs;",
+  "      add the run (or null if absent) to full and evaluate again. Exit 2 refuses input."
+]}

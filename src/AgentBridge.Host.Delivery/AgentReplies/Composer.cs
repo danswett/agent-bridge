@@ -1,3 +1,4 @@
+using System.Globalization;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.AgentReplies;
@@ -39,7 +40,7 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
         var last = rows.Count - 1;
         while (last > Rows[^1].Row && rows[last].Trim().Length == 0) { last--; }
         var (columns, lines) = agent == AgentKind.Claude
-            ? (Rows[^1].Text.TrimEnd().Length - 3, rows.Count - (last - Rows[^1].Row) - Rows[0].Row - 2)
+            ? (Rows[^1].Text.TrimEnd().Length - 4, rows.Count - (last - Rows[^1].Row) - Rows[0].Row - 2)
             : (rows.Max(r => r.TrimEnd().Length) - 3, rows.Count - Rows[0].Row - 3);
         return columns <= 0 || lines <= 0 ? null
             : text => text.Split('\n').Sum(line => Copilot.CopilotInputBoxReader.Wrapped(line + " ", columns)) <= lines;
@@ -53,6 +54,43 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     // output takes typed keys in slowly, and shows them as it does.
     public bool Begins(string words) => Dense(Content) is { Length: > 0 } dense && dense.Length < Dense(words).Length
         && Dense(words).StartsWith(dense, StringComparison.Ordinal);
+
+    // Code 2.1.334: two-cell gutter, rule-width-minus-four input; only proven display-cell wraps may drop one ASCII space.
+    internal bool HoldsExactly(AgentKind agent, string words)
+    {
+        var at = 0;
+        var previous = "";
+        foreach (var (row, i) in (agent == AgentKind.Claude ? Rows.Skip(1).SkipLast(1) : Rows).Select((r, i) => (r.Text, i)))
+        {
+            if (agent == AgentKind.Claude && (row.Length < 2 || (i == 0 ? row[1] is not (' ' or '\u00A0') : !row.StartsWith("  ", StringComparison.Ordinal)))) { return false; }
+            var line = i == 0 || agent == AgentKind.Claude ? row[Math.Min(2, row.Length)..] : row;
+            line = agent == AgentKind.Claude ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
+            if (i > 0 && agent == AgentKind.Claude)
+            {
+                var rest = words[at..];
+                var gap = rest.StartsWith(' ') ? 1 : 0;
+                // Past a space, the whole next word must not have fit; cut without one, its next character.
+                var next = Cells(gap == 1 ? rest[1..].Split(' ')[0] : rest.Length > 0 ? StringInfo.GetNextTextElement(rest) : "");
+                var (columns, used) = (Rows[^1].Text.Length - 4, Cells(previous));
+                if (columns <= 0 || used < 0 || next < 0 || used > columns || used + gap + next <= columns || Cells(words) < 0) { return false; }
+                at += gap;
+            }
+            else { while (i > 0 && at < words.Length && char.IsWhiteSpace(words[at])) { at++; } }
+            if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return false; }
+            at += line.Length;
+            previous = line;
+        }
+        return at > 0 && (agent == AgentKind.Claude ? words.AsSpan(at).Trim(' ').IsEmpty : words.AsSpan(at).IsWhiteSpace());
+    }
+
+    // -1 unless every character is its own assigned cluster of known width. A lone surrogate reads as U+FFFD.
+    internal static int Cells(string text) => StringInfo.ParseCombiningCharacters(text).Length == text.EnumerateRunes().Count() && !text.EnumerateRunes().Any(r => r.Value == 0xFFFD
+        || CharUnicodeInfo.GetUnicodeCategory(r.Value) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.NonSpacingMark or UnicodeCategory.OtherNotAssigned
+            or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark) ? text.EnumerateRunes().Sum(r => Wide(r.Value) ? 2 : 1) : -1;
+    // Only ranges wholly East Asian Wide or Fullwidth in Unicode 15 (U+3248-324F are ambiguous): one missed counts one, which refuses, never admits.
+    static bool Wide(int c) => c is >= 0x1100 and <= 0x115F or 0x2705 or 0x274C or >= 0x2E80 and <= 0x303E or >= 0x3041 and <= 0x3247 or >= 0x3250 and <= 0x4DBF
+        or >= 0x4E00 and <= 0xA4CF or >= 0xAC00 and <= 0xD7A3 or >= 0xF900 and <= 0xFAFF or >= 0xFE30 and <= 0xFE4F or >= 0xFF01 and <= 0xFF60 or >= 0xFFE0 and <= 0xFFE6 or >= 0x1F300 and <= 0x1F320
+        or >= 0x1F400 and <= 0x1F43E or >= 0x1F442 and <= 0x1F4FC or >= 0x1F500 and <= 0x1F53D or >= 0x1F600 and <= 0x1F64F or >= 0x1F680 and <= 0x1F6C5 or >= 0x1F947 and <= 0x1F9FF or >= 0x20000 and <= 0x3FFFD;
 
     static string Dense(string text) => string.Concat(text.Where(c => !char.IsWhiteSpace(c)));
 }

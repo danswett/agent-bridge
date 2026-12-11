@@ -8,7 +8,8 @@ static class ReleaseFullRunCommand
           release-full-run --sha SHA [--repository OWNER/REPO] [--rows JSON]
               Without rows, prints the bounded FULL-run API path scoped to repository and SHA.
               With a JSON array of TSV rows, prints the first exact-SHA main push, workflow_run
-              or workflow_dispatch row as JSON (Id, Conclusion), or null. No network or publish.
+              or workflow_dispatch row that was not skipped as JSON (Id, Conclusion), or null.
+              No network or publish.
         """;
 
     [QualityCommand("release-full-run", Usage)]
@@ -44,6 +45,9 @@ static class ReleaseFullRunCommand
             {
                 var fields = (row ?? "").Split('\t');
                 if (fields.Length < 5 || (fields.Length > 5 && fields[5].Length != 0 && fields[5] != repository))
+                    continue;
+                // A skipped run tested nothing: full.yml skips every job for a CI completion that wasn't a push (#2567).
+                if (fields[1] == "skipped")
                     continue;
                 if (fields[2] == sha && fields[3] is "push" or "workflow_run" or "workflow_dispatch" && fields[4] == "main")
                 {

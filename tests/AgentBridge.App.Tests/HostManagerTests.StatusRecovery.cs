@@ -1,6 +1,8 @@
+using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -127,26 +129,40 @@ public sealed partial class HostManagerTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
     [Trait("Category", "Network")]
-    public async Task Status_recovery_honors_its_shared_deadline_and_the_callers_cancellation(bool callerCancels)
+    public async Task Status_recovery_honors_its_shared_deadline_and_the_callers_cancellation(bool callerCancels, bool replyBeforeSendCompletes)
     {
         var clock = new FakeTimeProvider(Make.T0);
         using var cancellation = new CancellationTokenSource();
-        var m = new HostManager(manager.Layout, tasks, processes,
-            ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+        var flushingStatus = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<LocalChannel> Connect(CancellationToken ct)
+        {
+            if (!replyBeforeSendCompletes) { return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct); }
+            var stream = await LocalClient.ConnectStreamAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            var held = new StatusReplyBeforeFlush(stream, flushingStatus);
+            var channel = new LocalChannel(held, "host", "host", "host", null);
+            held.ReplyReceived = async () =>
+                Assert.Equal("test.status-replied", (await channel.Events.ReadAsync().AsTask().WaitAsync(FakeHost.Patience)).Name);
+            channel.Start();
+            return channel;
+        }
+        var m = new HostManager(manager.Layout, tasks, processes, Connect,
             userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         {
             Time = clock,
             ProbeCallTimeout = TimeSpan.FromMinutes(1),
         };
         Hermetic(m);
-        host.On(HostOps.Status, _ =>
+        host.OnAsync(HostOps.Status, async _ =>
         {
+            if (replyBeforeSendCompletes) { await flushingStatus.Task.WaitAsync(FakeHost.Patience); }
             if (callerCancels) { cancellation.Cancel(); }
             else { clock.Advance(TimeSpan.FromMinutes(1)); }
-            return host.Status;
+            return new ChannelReply(host.Status, async ch => { await ch.SendEventAsync("test.status-replied", new { }); });
         });
         host.StopsWhenAsked();
         host.Start();
@@ -156,6 +172,43 @@ public sealed partial class HostManagerTests
 
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.False(File.Exists(StopMarker));
+    }
+
+    // A pipe can deliver the reply before its request's flush completes. The event after the
+    // reply proves the read loop has received both before the held flush is allowed to finish.
+    sealed class StatusReplyBeforeFlush(Stream stream, TaskCompletionSource flushingStatus) : Stream
+    {
+        bool status;
+        public Func<Task> ReplyReceived = null!;
+        public override bool CanRead => true;
+        public override bool CanWrite => true;
+        public override bool CanSeek => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => stream.ReadAsync(buffer, ct);
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
+        {
+            using var request = JsonDocument.Parse(buffer[4..]);
+            status = request.RootElement.GetProperty("op").GetString() == HostOps.Status;
+            await stream.WriteAsync(buffer, ct);
+        }
+        public override async Task FlushAsync(CancellationToken ct)
+        {
+            await stream.FlushAsync(ct);
+            if (!status) { return; }
+            flushingStatus.TrySetResult();
+            await ReplyReceived();
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { stream.Dispose(); }
+            base.Dispose(disposing);
+        }
     }
 
     [Theory]
