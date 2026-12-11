@@ -105,6 +105,12 @@ public sealed partial class ReleaseDiscovery : IDisposable
     // How the lock file is opened; a test stands in for a disk that fails.
     internal Func<string, FileStream> OpenLock { get; set; } =
         path => new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    internal Func<string, string> ReadState { get; set; } = File.ReadAllText;
+    internal Action<string, string> ReplaceState { get; set; } = (path, text) =>
+    {
+        File.WriteAllText(path + ".tmp", text);
+        File.Move(path + ".tmp", path, overwrite: true);
+    };
 
     // folder: the app's data folder, which the app and every profile's host share. log: where
     // which source answered is said (the app's or the host's log). cdn: ReadCdnFirst, which only
@@ -705,12 +711,14 @@ public sealed partial class ReleaseDiscovery : IDisposable
     // The file, unless this process's last write didn't take and the file is still the one it
     // was laid over: then what this process holds is newer, and the older file must not undo its
     // backoff (a full disk, a file another process holds).
-    State Read()
+    State Read() => Read(out _);
+    State Read(out bool unavailable)
     {
+        unavailable = false;
         try
         {
             if (!File.Exists(StatePath)) { return memory; }
-            var disk = JsonSerializer.Deserialize(File.ReadAllText(StatePath), ReleaseDiscoveryJson.Default.State) ?? new State();
+            var disk = JsonSerializer.Deserialize(ReadState(StatePath), ReleaseDiscoveryJson.Default.State) ?? new State();
             var now = time.GetUtcNow();
             var backoff = Sane(memory, now).NotBefore is { } wait && wait > now && wait > (Sane(disk, now).NotBefore ?? DateTimeOffset.MinValue) ? memory : disk;
             disk = disk with { HaltPolicy = MergePolicy(memory.HaltPolicy, disk.HaltPolicy),
@@ -720,7 +728,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
             return memory = disk;
         }
         catch (JsonException) { return memory = memory with { GitHubAnsweredAt = null, RelayBootstrapAt = DateTimeOffset.MinValue }; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return memory; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unavailable = true; return memory; }
     }
 
     // Unsaved expiry fails closed here, but cannot revoke an older file across a
@@ -730,9 +738,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
         memory = state = state with { Saved = time.GetUtcNow() };
         try
         {
-            var temp = StatePath + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(state, ReleaseDiscoveryJson.Default.State));
-            File.Move(temp, StatePath, overwrite: true);
+            ReplaceState(StatePath, JsonSerializer.Serialize(state, ReleaseDiscoveryJson.Default.State));
             (unsaved, underneath) = (false, state.Saved);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unsaved = true; }
