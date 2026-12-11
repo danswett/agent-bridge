@@ -1405,6 +1405,7 @@ public partial class MergeRuleTests
     [InlineData("src/AgentBridge.App.Core/ReplyViewModel.cs", true)]
     [InlineData("src/AgentBridge.App.Core/EndSessionViewModel.cs", true)]
     [InlineData("src/AgentBridge.App.Core/ToastResponder.cs", true)]
+    [InlineData("src/AgentBridge.App.Core/SelfTestShard.cs", true)]
     [InlineData("src/AgentBridge.App.Core/MachineTabs.cs", false)]
     [InlineData("pwa/js/transfer.js", true)]
     [InlineData("pwa/js/launch.js", true)]
