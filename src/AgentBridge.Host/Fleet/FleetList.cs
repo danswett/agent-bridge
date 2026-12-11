@@ -39,6 +39,7 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
 {
     [JsonIgnore] internal FleetDecisionFields? Decisions { get; init; }
     [JsonIgnore] public RosterSessionHealth? HealthData { get; init; }
+    [JsonIgnore] public ContextWindowUse? ContextUse { get; init; }
 }
 
 public interface IFleetRoster
@@ -265,7 +266,13 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
             s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null,
             s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
-        { Decisions = FleetDecisionFields.Read(s), HealthData = RosterSessionHealth.Read(s) };
+        { Decisions = FleetDecisionFields.Read(s), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s) };
+
+    // Only the closed, valid measurement (roster.md "contextUse"); anything else is unknown.
+    static ContextWindowUse? ReadContextUse(JsonElement s) =>
+        RosterModelContext.Valid(s) && s.TryGetProperty("contextUse", out var use)
+            ? new(use.GetProperty("windowTokens").GetInt64(), use.GetProperty("usedTokens").GetInt64(), use.GetProperty("percent").GetDouble(), use.GetProperty("coverage").GetString()!)
+            : null;
 
     static SessionEvidence? ReadDisplayEvidence(JsonElement row)
     {
@@ -342,6 +349,8 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TranscriptBytesUnavailable { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Effort { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ContextTier { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SessionId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ContextWindowUse? ContextUse { get; init; }
 
     // A row from an offline machine is only ever its cached last copy, so it is always stale.
     [JsonExtensionData] public Dictionary<string, JsonElement>? EvidenceFields
@@ -640,6 +649,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             Model = RosterModelContext.ValidModel(s.Model) ? s.Model : null, Compactions = s.HealthData?.Compactions,
             TranscriptBytes = s.HealthData?.TranscriptBytes, TranscriptBytesUnavailable = s.HealthData?.TranscriptBytesUnavailable,
             Effort = s.HealthData?.Effort, ContextTier = s.HealthData?.ContextTier,
+            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null,
         })).ToList(),
         ProjectMachines(machines, now));
 
