@@ -41,7 +41,7 @@ public sealed class UsageProbeTests : IDisposable
         DaemonConnectTimeout = daemonConnect ?? TimeSpan.FromSeconds(5),
     };
 
-    UsageProbes Probes(ICodexDaemon? daemon = null, FakeLeases? leases = null, string? seen = null) => new()
+    UsageProbes Probes(ICodexDaemon? daemon = null, FakeLeases? leases = null, string? seen = null, Func<string, string>? leaseFile = null) => new()
     {
         ClaudeAccountSeen = seen,
         Launcher = launcher,
@@ -51,6 +51,7 @@ public sealed class UsageProbeTests : IDisposable
         Daemon = daemon ?? new FakeDaemon(null),
         ParentOf = _ => null,
         Lease = leases is null ? _ => new FakeLeases.Held(() => { }) : leases.Take,
+        LeaseFile = leaseFile,
     };
 
     void Log(string line) { lock (log) { log.Add(line); } }
@@ -98,6 +99,24 @@ public sealed class UsageProbeTests : IDisposable
     }
 
     string Seen => Path.Combine(f.Root, "profile", "usage-claude-account.json");
+
+    [Fact]
+    public async Task A_refresh_capable_Claude_probe_hands_its_account_lease_to_durable_custody()
+    {
+        ClaudeSaved(Now.AddMinutes(-20));
+        ClaudeScript(refresh: true);
+        string LeaseFile(string key) => Path.Combine(f.Root, key + ".lock");
+        var claude = new ClaudeUsageCollector(Options(), time, Probes(leaseFile: LeaseFile), Log);
+
+        await claude.CollectAsync();
+        await Settled(claude);
+
+        var command = Assert.Single(UsageProbesStarted).Command;
+        var custody = Assert.IsType<ProbeCustody>(command.Custody);
+        Assert.False(command.Stdio);
+        Assert.Equal(LeaseFile(UsageProbes.LeaseKey(AgentKind.Claude, f.ClaudeHome)), custody.LeaseFile);
+        Assert.NotNull(custody.Handed);
+    }
 
     // What claude auth logout (Claude Code 2.1.317) leaves: the account and its reading gone, the rest kept.
     void ClaudeLoggedOut() => File.WriteAllText(AccountPath, """{"numStartups":3,"theme":"dark"}""");
@@ -1175,6 +1194,23 @@ public sealed class UsageProbeTests : IDisposable
         await Until(() => leases.Count == 0);
         Assert.Equal(CodexProbeKind.Reading, (await RunToEnd(new CodexUsageProbe(Options(), Probes(leases: leases), time, Log).Start())).Kind);
         Assert.Equal(2, launcher.Started.Count);
+    }
+
+    [Fact]
+    public async Task A_launcher_that_keeps_the_app_server_is_handed_its_lease_and_the_file_to_take_it_over_with()
+    {
+        var leases = new FakeLeases();
+        AppServer();
+        var probe = new CodexUsageProbe(Options(), Probes(leases: leases, leaseFile: key => Path.Combine(f.Root, key + ".lock")), time, Log).Start();
+        await Until(() => launcher.Started.Count == 1);
+
+        var custody = launcher.Started.Single().Command.Custody!;
+        Assert.Equal(Path.Combine(f.Root, UsageProbes.LeaseKey(AgentKind.Codex, f.CodexHome) + ".lock"), custody.LeaseFile);
+        Assert.Equal(Options().CodexCeiling, custody.Ceiling);
+        Assert.Equal(1, leases.Count);
+        custody.Handed.Dispose();
+        Assert.Equal(0, leases.Count);
+        await RunToEnd(probe);
     }
 
     [Fact]

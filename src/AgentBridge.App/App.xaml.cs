@@ -97,12 +97,20 @@ public partial class App : Application
         }
 
         var prefsFile = Path.Combine(appData, $"{options.Profile}-settings.json");
+        // Before anything loads the saved layout: one a layout cycle ended the last run with would crash every start (#3782).
+        if (options.SelfTest is null && !options.Demo && Program.Marker?.Previous is { } lastRun) { LayoutReset.Apply(lastRun, appData, options.Profile, AppLog.Write); }
         var firstInstall = installed && !options.Demo && options.SelfTest is null && AppPreferences.IsFirstRun(prefsFile);
         var prefs = AppPreferences.Load(prefsFile);
         if (firstInstall) { prefs = prefs with { GuidePending = true }; }
         AppPreferences Prefs() => prefs;
         void SavePrefs(AppPreferences next)
         {
+            if (next.UpdateDownloadTarget != prefs.UpdateDownloadTarget)
+            {
+                next.Save(prefsFile);
+                prefs = next;
+                return;
+            }
             prefs = next;
             try { next.Save(prefsFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"settings not saved: {e.Message}"); }
         }
@@ -203,7 +211,7 @@ public partial class App : Application
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
-            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery); }
+            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery, availability: feedbackFactory.Availability); }
             var selected = feedbackMain.Selected;
             var sessionHost = selected is null ? null : feedbackMain.MachineOf(feedbackMain.KeyOf(selected).Split('\n', 2)[0])?.Host;
             var sources = new AppFeedbackSources(

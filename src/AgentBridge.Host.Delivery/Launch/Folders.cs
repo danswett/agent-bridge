@@ -125,6 +125,45 @@ public static class Folders
         return workspaces.FirstOrDefault(w => Physical(w.Path) is { } root && Same(physical, root));
     }
 
+    // A Copilot session started in a folder of repositories (~/repos) lists every AGENTS.md and
+    // CLAUDE.md below it in its instructions; with about 2,200 of them on a fleet VM every turn
+    // failed for want of context (2026-12-10). Such a launch starts in this empty folder inside
+    // the workspace instead: Copilot trusts it as it trusts the workspace, so no trust question.
+    public const string StartFolder = ".agent-bridge-workspace";
+
+    // A folder that is not itself a git checkout but holds one directly below it. Unreadable is no.
+    public static bool HoldsRepositories(string folder)
+    {
+        try
+        {
+            if (Path.Exists(Path.Combine(folder, ".git"))) { return false; }
+            return Directory.EnumerateDirectories(folder).Any(d => Path.Exists(Path.Combine(d, ".git")));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+    }
+
+    // The workspace's start folder, made if missing; null unless it really is that folder, no
+    // link, so a launch cannot be carried anywhere a resume or a fleet stop would not follow.
+    public static string? StartIn(string workspace)
+    {
+        try
+        {
+            if (Physical(workspace) is not { } root) { return null; }
+            var start = Path.Combine(root, StartFolder);
+            Directory.CreateDirectory(start);
+            return Physical(start) is { } physical && Same(physical, start) ? physical : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    // The approved workspace a session's folder is, itself or as that workspace's start folder.
+    public static WorkspaceConfig? Launched(IReadOnlyList<WorkspaceConfig> workspaces, string folder)
+    {
+        if (Exactly(workspaces, folder) is { } exact) { return exact; }
+        if (Physical(folder) is not { } physical || !string.Equals(Path.GetFileName(physical), StartFolder, Case)) { return null; }
+        return Path.GetDirectoryName(physical) is { } parent ? Exactly(workspaces, parent) : null;
+    }
+
     static string Trim(string path)
     {
         var root = Path.GetPathRoot(path) ?? "";

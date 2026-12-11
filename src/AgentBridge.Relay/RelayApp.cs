@@ -52,6 +52,9 @@ public static class RelayApp
         builder.Services.AddSingleton(sp => new AccountRecordService(rosterStore, sp.GetRequiredService<IRecordAdmission>(),
             sp.GetRequiredService<ILogger<AccountRecordService>>(), sp.GetRequiredService<TimeProvider>()));
         builder.Services.AddHostedService<RosterWriter>();
+        var registryStore = RegistrySnapshot.CreateStore(options.Roster);
+        builder.Services.AddSingleton(sp => new RegistrySnapshot(sp.GetRequiredService<RelayHub>(), options, sp.GetRequiredService<RelayMetrics>(), sp.GetRequiredService<ILogger<RegistrySnapshot>>(), registryStore));
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<RegistrySnapshot>());
         builder.Services.AddSingleton<HourlyStats>();
         builder.Services.AddHostedService<StatsWriter>();
         var insights = options.ApplicationInsightsConnectionString ?? builder.Configuration["APPLICATIONINSIGHTS_CONNECTION_STRING"];
@@ -59,6 +62,9 @@ public static class RelayApp
         builder.Services.AddSingleton(sp => new RelayMetrics(sp.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>(), () => Volatile.Read(ref theHub)?.Online ?? 0, () => Volatile.Read(ref theHub)?.OnlineByKind() ?? [], () => Volatile.Read(ref theHub)?.Draining ?? false));
         var devicesStore = DeviceRoster.CreateStore(options.Roster);
         builder.Services.AddSingleton(sp => new DeviceRoster(options, sp.GetRequiredService<RelayMetrics>(), sp.GetRequiredService<ILogger<DeviceRoster>>(), devicesStore));
+        builder.Services.AddSingleton(sp => new LaunchClaimService(devicesStore,
+            (account, device, ct) => sp.GetRequiredService<DeviceRoster>().HostsApprovedAsync(account, device, device, ct),
+            sp.GetRequiredService<ILogger<LaunchClaimService>>(), sp.GetRequiredService<TimeProvider>()));
         var messageStore = RelayMessageIngress.CreateStore(options.Messages);
         builder.Services.AddSingleton(sp => new RelayMessageIngress(messageStore, sp.GetRequiredService<DeviceRoster>(),
             sp.GetRequiredService<ILogger<RelayMessageIngress>>(), sp.GetRequiredService<ILogger<RelayMessageQueue>>()));

@@ -4,6 +4,9 @@ using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using Codec = AgentBridge.Roster.Codec;
 using AgentBridge.Host.Lite;
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.HomeAssistant;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -39,19 +42,19 @@ public class LiteReceiverTests
         public readonly LiteReceiver Receiver;
         public readonly List<string> Log = [];
         public LiteChannel Channel = new(Peer, "host", PeerStatic, Self, Account, true);
-        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null)
+        public Rig(LiteDelivery? delivery = null, ILiteDeliver? custom = null, Func<VerifiedEnvelope, Guid, bool, string?>? claimReply = null)
         {
             Deliver = new(delivery ?? new LiteDelivery(true, null));
-            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add);
+            Receiver = new(Mode, custom ?? Deliver, Time, Log.Add) { ClaimReply = claimReply };
         }
 
         public byte[] Point { get { var q = Key.ExportParameters(false).Q; return [0x04, .. q.X!, .. q.Y!]; } }
         public void Dispose() => Key.Dispose();
-        public JsonElement Request(string text = "hello", string? id = null, string? machine = null, string? add = null, string? target = null, string? signedText = null, byte[]? point = null, long killEpoch = 0, string? session = null)
+        public JsonElement Request(string text = "hello", string? id = null, string? machine = null, string? add = null, string? target = null, string? signedText = null, byte[]? point = null, long killEpoch = 0, string? session = null, string targetSession = "agent-b2")
         {
             var sender = new LiteSender(Account, machine ?? Peer, add ?? Codec.Base64Url(SHA256.HashData(PeerStatic)), session ?? "agent-a1",
                 Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
-            var sealedBytes = LiteProfile.Seal(sender, new LiteTarget(target ?? Self, "agent-b2", Codec.Base64Url(new byte[12])), id ?? Id("1"),
+            var sealedBytes = LiteProfile.Seal(sender, new LiteTarget(target ?? Self, targetSession, Codec.Base64Url(new byte[12])), id ?? Id("1"),
                 Encoding.UTF8.GetBytes(signedText ?? text), Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
             return JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(sealedBytes), text, killEpoch, signPoint = Codec.Base64Url(point ?? Point) });
         }
@@ -72,13 +75,143 @@ public class LiteReceiverTests
 
     static string Id(string n) => new Guid(int.Parse(n), 0, 0, new byte[8]).ToString("D");
 
-    sealed class Querying : ILiteDeliver, ILiteReplayQuery
+    const string Asker = "11111111-2222-4333-8444-555555555555", Answerer = "01234567-89ab-cdef-0123-456789abcdef";
+    static readonly SessionProcess AskerProcess = new(42, Start);
+    static readonly AgentCredential AskerCredential = new("fixture", Asker, "launch", 42, Start, "s", 0, [], Start, DateTimeOffset.MaxValue);
+    static JsonElement ReplyTo(JsonElement request, Guid marker)
+    {
+        var data = request.Deserialize<Dictionary<string, JsonElement>>()!;
+        data["replyTo"] = JsonSerializer.SerializeToElement(marker);
+        return JsonSerializer.SerializeToElement(data);
+    }
+
+    [Theory]
+    [InlineData("first", null)]
+    [InlineData("second", "replyMarkerUsed")]
+    [InlineData("busy", "replyMarkerUsed")]
+    [InlineData("unknown", "replyMarkerUnknown")]
+    [InlineData("expired", "replyMarkerExpired")]
+    [InlineData("session", "replyMarkerBinding")]
+    [InlineData("machine", "replyMarkerBinding")]
+    [InlineData("target", "replyMarkerBinding")]
+    [InlineData("process", "replyMarkerBinding")]
+    public async Task Reply_marker_admission_consumes_once_and_refuses_unknown_expired_or_wrong_bindings(string use, string? code)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-replyto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var time = new FakeTimeProvider(Start);
+            using var markers = new ReplyMarkers(root, () => Account, time);
+            var marker = markers.Expect(AskerCredential, use == "machine" ? Self : Peer, Answerer);
+            using var r = new Rig(delivery: use == "busy" ? new LiteDelivery(false, "busy") : null, claimReply: (reply, correlation, replay) =>
+                markers.Claim(correlation, reply, _ => use == "process" ? AskerProcess with { Id = 43 } : AskerProcess, replay));
+            if (use is "second" or "busy")
+            {
+                var first = await r.Send(ReplyTo(r.Request(session: Answerer, targetSession: HaContract.NodeId(Asker)), marker));
+                if (use == "busy") { Refused(first, "busy"); } else { Assert.Equal("delivered", first.Status); }
+            }
+            if (use == "expired") { time.Advance(TimeSpan.FromDays(1)); }
+            var ack = await r.Send(ReplyTo(r.Request(id: Id("2"), session: use == "session" ? Asker : Answerer,
+                targetSession: HaContract.NodeId(use == "target" ? Answerer : Asker)), use == "unknown" ? Guid.NewGuid() : marker));
+            Assert.Equal(code is null ? "delivered" : "refused", ack.Status);
+            Assert.Equal(code, ack.Code);
+            Assert.Equal(use is "first" or "second" or "busy" ? 1 : 0, r.Deliver.Calls);
+            if (code is null) { Assert.Equal(marker, ack.ReplyTo); Assert.False(markers.NotSent(marker)); }
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
+
+    [Theory]
+    [InlineData(LiteKind.Delivered, true)]
+    [InlineData(LiteKind.Queued, false)]
+    [InlineData(LiteKind.Unconfirmed, true)]
+    public async Task A_reply_claim_survives_restart_without_clearing_the_outstanding_marker(LiteKind outcome, bool sameRequest)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-replyto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Guid marker;
+            using (var markers = new ReplyMarkers(root, () => Account))
+            {
+                marker = markers.Expect(AskerCredential, Peer, Answerer);
+                using var r = new Rig(new LiteDelivery(outcome == LiteKind.Delivered, null) { Outcome = outcome },
+                    claimReply: (reply, correlation, replay) => markers.Claim(correlation, reply, _ => AskerProcess, replay));
+                Assert.Equal(outcome.ToString().ToLowerInvariant(), (await r.Send(ReplyTo(r.Request(session: Answerer, targetSession: HaContract.NodeId(Asker)), marker))).Status);
+            }
+            using var restarted = new ReplyMarkers(root, () => Account);
+            using var again = new Rig(claimReply: (reply, correlation, replay) => restarted.Claim(correlation, reply, _ => AskerProcess, replay));
+            Refused(await again.Send(ReplyTo(again.Request(id: Id(sameRequest ? "1" : "2"), session: Answerer, targetSession: HaContract.NodeId(Asker)), marker)), "replyMarkerUsed");
+            Assert.Equal(0, again.Deliver.Calls);
+            var evidence = new AgentBridge.Host.Delivery.ReplyEvidence(Guid.Parse(Id("1")), Account, Peer, Answerer, Asker, AskerProcess);
+            Assert.True(restarted.Delivered(marker, evidence));
+            Assert.False(restarted.Observe(marker, evidence, AgentBridge.Protocol.SessionStatus.Idle));
+            Assert.True(restarted.Observe(marker, evidence, AgentBridge.Protocol.SessionStatus.Working));
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
+
+    [Fact]
+    public async Task A_failed_claim_write_refuses_delivery_and_does_not_consume_the_marker()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-replyto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var markers = new ReplyMarkers(root, () => Account);
+            var marker = markers.Expect(AskerCredential, Peer, Answerer);
+            using var r = new Rig(claimReply: (reply, correlation, replay) => markers.Claim(correlation, reply, _ => AskerProcess, replay));
+            var path = Path.Combine(root, "reply-expectations", "markers.json");
+            File.Move(path, path + ".saved");
+            Directory.CreateDirectory(path);
+            try
+            {
+                Refused(await r.Send(ReplyTo(r.Request(session: Answerer, targetSession: HaContract.NodeId(Asker)), marker)), "replyMarkerUnwritable");
+                Assert.Equal(0, r.Deliver.Calls);
+            }
+            finally { Directory.Delete(path); File.Move(path + ".saved", path); }
+            Assert.Equal("delivered", (await r.Send(ReplyTo(r.Request(id: Id("2"), session: Answerer, targetSession: HaContract.NodeId(Asker)), marker))).Status);
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
+
+    [Theory]
+    [InlineData(false, "replyUnavailable")]
+    [InlineData(true, LiteReceiver.NotSameAccount)]
+    public async Task Reply_metadata_never_delivers_without_a_verified_channel_and_claim_handler(bool untrusted, string code)
+    {
+        using var r = new Rig();
+        if (untrusted) { r.Channel = r.Channel with { InPresence = false }; }
+        Refused(await r.Send(ReplyTo(r.Request(), Guid.NewGuid())), code);
+        Assert.Equal(0, r.Deliver.Calls);
+    }
+
+    sealed class Querying(LiteKind first = LiteKind.Pending) : ILiteDeliver, ILiteReplayQuery
     {
         public int Offers, Queries;
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
-        { Offers++; return Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Pending }); }
+        { Offers++; return Task.FromResult(new LiteDelivery(false, null) { Outcome = first }); }
         public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
         { Queries++; return Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed }); }
+    }
+
+    [Theory]
+    [InlineData(LiteKind.Queued)]
+    [InlineData(LiteKind.Unconfirmed)]
+    public async Task A_replay_claim_refusal_preserves_the_original_delivery_receipt(LiteKind outcome)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-replyto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var markers = new ReplyMarkers(root, () => Account);
+            var marker = markers.Expect(AskerCredential, Peer, Answerer);
+            var delivery = new Querying(outcome);
+            using var r = new Rig(custom: delivery, claimReply: (reply, correlation, replay) => markers.Claim(correlation, reply, _ => AskerProcess, replay));
+            var request = r.Request(session: Answerer, targetSession: HaContract.NodeId(Asker));
+            Assert.Equal(outcome.ToString().ToLowerInvariant(), (await r.Send(ReplyTo(request, marker))).Status);
+            Refused(await r.Send(ReplyTo(request, Guid.NewGuid())), "replyMarkerUnknown");
+            Receipt(await r.Send(r.Probe(session: Answerer)), outcome.ToString().ToLowerInvariant(), Id("1"));
+            Assert.Equal((1, 0), (delivery.Offers, delivery.Queries));
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
     }
 
     [Fact]

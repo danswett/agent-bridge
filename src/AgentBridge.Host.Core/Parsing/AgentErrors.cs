@@ -84,6 +84,7 @@ internal static class AgentErrors
         var attention = new Attention
         {
             Kind = AttentionKind.Error, Since = at, Agent = AgentKind.Copilot,
+            Failure = CopilotTurnErrors.Classify(data),
             ErrorType = type switch
             {
                 "query" => AgentErrorType.Query, "execution" => AgentErrorType.Execution,

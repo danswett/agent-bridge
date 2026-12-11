@@ -32,6 +32,9 @@ goes to stderr. `launches status|list` are unchanged and keep their own output
 | `fleet end --grant <id> --session <session-id> [--target <node id>] --request <uuid>` | Agent subject | Stop under a grant, local or remote |
 | `launches status --request <uuid> --json` | Same user | Existing read of an outcome ([host-launch.md](../host-launch.md), #3533); wrappers always pass `--json` |
 
+**Phase 1 (owner Dec 8, [#6381](https://github.com/danswett/agent-bridge/issues/6381); [#6384](https://github.com/danswett/agent-bridge/issues/6384)):** `fleet launch --grant 00000000-0000-0000-0000-000000000000` (the all-zero id) needs no issued grant. It runs the ordinary agent launch pipeline under the launching agent's own principal, local or remote (the remote receiver checks the signed own-account subject). It needs no grant store, counters or caps. It is refused with `kill-switch` when `launch.enabled`, `agents.enabled` or `agents.launch.enabled` is off or the host is read-only. It is refused with `scope` for an excluded session or workspace, or for `allowAll` without `agents.inbound.local.launch.allowAllLaunch`. The `policy` and `diskLow` refusals also apply. These are rechecked at dispatch. `fleet end` still needs a grant.
+With `agents.restrictions` off, live session credentials, including fleet-issued `read+reply` depth-1 credentials, can launch and watch without grant scope/depth gates; real-grant validation is unchanged. The workspace must still be an isolated `launch.workspaces` entry, but need not appear in the grant's inbound allowlist. The remote account and any explicit Agency profile's machine allowlist are rechecked at dispatch too. Hourly, attempt and live-session limits do not meter all-zero-grant launches; durable request-id deduplication still applies. Registration requires the same process-bound audit evidence as real grants, including for a late `--wait` confirmation.
+The grantless follow-up watch reads the launching principal's existing request, never a new launch admission, and cancels when its requesting channel closes. Remote watches travel to the selected host as a signed `watchUntil` read; they use the CLI deadline rather than the ordinary 30-second relay request timeout.
 `grants issue` and `grants revoke` keep guard 67 and the person confirmation path:
 an agent or script credential, or untraceable ancestry, exits 4 before any signing
 or mutation. A grant cannot call either. Phone issuance is a later slice.
@@ -41,6 +44,14 @@ exact node (device) id, never a machine name; the local node id counts as local.
 They do not replace the person `stop <session> [--confirm <token>]` verb, which is
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
+
+Explicit remote launches refresh the same account-scoped native roster used by
+`fleet list` before sending. An offline or missing machine refuses `target-offline`;
+an unavailable or invalidated roster refuses `unavailable`, with no cached-presence
+fallback. The source rechecks its account, credential, kill switch and current host
+presence after the read; the native peer request then checks the live connection.
+No Home Assistant sensor or connection participates in availability. Existing
+receiver-side launch admission, trust and uncertainty handling remain unchanged.
 
 For an Error or Not responding session, recovery requires both a person-issued
 grant and the host's exact-process launch record (fleet origin or explicit persisted

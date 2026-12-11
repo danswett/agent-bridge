@@ -123,8 +123,9 @@ These steps distinguish current host capabilities from pending setup work; they 
 installed build has them. Use the verification steps above; report a missing control or refusal.
 **You do not need anything from `slipgates-fleet`, a source checkout or Node.** The installed
 host contains `send`, `sessions find`, `fleet list` and the built-in .NET MCP server.
-There is no verified "turn everything on" button today; the checklist below separates working
-checks from missing product/setup work.
+**Set up / Repair** registers the packaged MCP server with your consent; manual MCP
+registration commands are not needed. The checklist below verifies the defaults rather than
+treating setup alone as proof that every session is ready.
 Configuration changes, grants, permission and trust decisions are **your actions at the PC**,
 never tasks for an agent. Examples use the default host profile:
 
@@ -156,6 +157,11 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    **Until the signed roster lands, "same person" means the same relay sign-in: a stolen
    login counts.** This is not signed-device-roster verification; see
    [the beta messaging risk](design/beta-messaging.md#2-what-same-person-means-here).
+
+   `agentMessaging.laneDelivery` defaults to `true` when absent, including on upgrades.
+   Fresh installs seed `scope: same-person` and `laneDelivery: true`.
+   Existing off/kill choices are preserved; an explicit `laneDelivery: false` still opts out
+   of lane delivery. These defaults do not widen receiving eligibility or CLI permissions.
 
    **On does not mean every session can receive.** Supported Windows app/host launches
    normally inherit `AGENT_BRIDGE_TOKEN`, a process-bound `read` credential sufficient for
@@ -213,26 +219,31 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
 
    With a connected, credential-bearing MCP server, agents use `send_to_agent_session`
    with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
-   This is the same host-authorized, same-person send, not `reply_to_agent_session`.
+   This is the same host-authorized, same-person send and the only agent messaging tool;
+   the .NET server no longer offers `reply_to_agent_session`.
 
    **Copilot CLI / Agency setup:** with messaging on, confirm **Set up / Repair** (or **Set up MCP**
    on a healthy row) in Settings to register the packaged .NET server as `slipgates`.
    Existing config is backed up before changing it; migration and backup paths appear in the result.
    Turning messaging on also asks for registration consent; turning it off removes only the owned entry.
    Updates refresh prior consent, never silently register a new profile. No repo or Node install is needed.
-   Claude registration remains manual; automatic Claude setup is **not shipped here**.
+   **Claude Code / Codex:** confirm **Set up / Repair** (or **Set up MCP** on a healthy standalone
+   row, also migrated Codex) to register the packaged server idempotently. Foreign/edited entries, including extra Codex settings, are refused.
+   Codex's raw user entry must match its CLI inventory; even dry-run setup queries that CLI. Project overrides cannot authorize user-config edits.
    Hooks alone are not MCP proof. Never save a token in the entry's `env`.
    Registration is **user-wide**: any session of that CLI can read local titles/latest answers
    without a token; content reads can include folders/questions. Register only if you accept
    that scope. At your PC, withdraw with `copilot mcp remove slipgates` or
-   `claude mcp remove --scope user slipgates`. A read does not prove MCP received a credential.
+   `claude mcp remove --scope user slipgates` or `codex mcp remove slipgates`. A read does not prove MCP received a credential.
+   Removing the hook connection also removes owned Copilot MCP registration; Claude and Codex MCP entries remain.
    Start fresh app-launched sessions. In Copilot use `/mcp list` then `/mcp get slipgates`;
    in Claude use `/mcp`. Confirm a connected server and an actual `list_agent_sessions` /
    `read_agent_session` result, not just a saved entry. Missing command/server: report the
    CLI/app version; never install fleet tools or bypass trust to compensate.
-   MCP reads are local-only. `reply_to_agent_session` uses refused person `session.reply`;
-   `launch_agent_session` supplies no grant and is refused; `end_agent_session` has only
-   the narrow agent-started target route below. Registration cannot fix those missing routes.
+   MCP reads are local-only. `reply_to_agent_session` is not offered (#6401);
+   `launch_agent_session` uses the native Phase 1 grantless path in step 4 below.
+   `end_agent_session` has only the narrow agent-started target route below.
+   Registration does not restore legacy reply or widen the end route.
 
    **See or clear messages:** inspect received text in the target CLI and its app/phone
    conversation. Windows session rows can show a queued-count badge, but there is
@@ -264,38 +275,33 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    Workspace approval and Allow all do not imply this opt-in. To stop new person launches,
    run `& $bridge config set launch.enabled false` and restart the host; use `true` to restore.
 
-4. **Let an agent start agents only deliberately.** This is an advanced, grant-bound path,
-   off by default: `agents.enabled: false` and `agents.launch.enabled: false`.
-   There is no general app policy switch or `config set` for these launch-policy keys.
-   At your PC, merge your choices into `%LOCALAPPDATA%\AgentBridge\default\config.json`.
-   Both switches must be true, with all four `agents.limits` values explicitly stated:
-   `launchesPerOriginPerHour: 3`, `launchesPerMachinePerHour: 10`, `liveAgentLaunched: 6`,
-   `agentLaunchedIdleHours: 2` are the defaults (ceilings 60, 60, 60 and 24).
-   Missing/invalid required limits refuse launch. The idle-hours value is not an automatic
-   ending timer in this build. Policy checks reload without restarting; hourly/live caps apply.
+4. **Agent launches use the native Phase 1 path.** With `agents.restrictions` off
+   (the Phase 1 default), a live agent can start a session without a receiver grant or
+   grant pin, including from an agent-started session. The .NET MCP `launch_agent_session`
+   uses that same path, not Home Assistant. The signed-in own-account boundary,
+   workspace/provider/trust checks, exclusions and launch kill switches still apply.
+   A beta tester's agent can launch a session with only the installed product after the owner's
+   local opt-in below; Phase 1 is grantless, and grants belong to Phase 2.
+   `agents.enabled` and `agents.launch.enabled` default off. Before using agent launches,
+   the owner must personally set both to `true` in the existing `agents` object of
+   `config.json` on that machine; `config set` cannot change these keys. Agents must not
+   make this opt-in themselves. `launch.enabled` defaults on but must stay enabled;
+   read-only mode also refuses launches. Never widen policy or retry around a refusal.
 
-   These switches are **not sufficient**. The receiving host needs an
-   `agents.inbound.local.launch` grant for approved **isolated** workspaces
-   (`workspace add <new Git folder> --label IsolatedProject --isolate`), approved agent IDs and
-   `permissions: ask`. Keep `allowAllLaunch` false: agent launches here are Ask-only.
-   The folder picker above approves without isolation; adding that same path with
-   `--isolate` refuses as `already-approved`, not an upgrade. Choose a distinct,
-   not-yet-approved Git workspace and an unused label for the `--isolate` approval;
-   use that label in the grant. Then restart the receiving host when safe and reload
-   launch choices; preserve unrelated settings.
-   On a fresh supported Windows launch, tick **May start agents (the session can start more
-   sessions)** when offered; it is not a phone control, and is hidden for Codex/resume/transfer.
-   That person-started session gets depth-zero `read+reply+launch`; adopted sessions and
-   agent-started children cannot launch further children.
+   Select `agent` and `workspace` from `get_launch_options`; both are required by the
+   .NET tool. An optional `name` labels the new session. Legacy `role` and `resume`
+   arguments are rejected, not silently dropped. The result preserves the native
+   `started`, `refused` or `unconfirmed` outcome, registration and refusal reason.
+   `request` is the MCP lookup key; `launch_request` is the native UUID accepted by
+   `wait_for_launch` when that tool is available (`read+reply+launch` scope).
+   Other accepted scopes can use `read_launch_result` for this server's remembered result.
+   An unconfirmed launch may have started: do not retry with a new key.
+   The older Node MCP server still uses its legacy launch request, not this native path.
 
-   You must also issue a subject-bound receiver grant with explicit scope, caps and lifetime:
-   `& $bridge grants issue <grant-file>` asks you to confirm its exact displayed digest.
-   The agent uses `fleet launch --grant <grant-ID> --request <new-UUID> ...` under that grant;
-   the shipped MCP `launch_agent_session` supplies no grant and is refused, even with the tick.
-   The [host policy reference](host-config.md) describes the intersecting limits/exclusions.
-   Turn `agents.launch.enabled` false to stop new agent grant launches; `agents.enabled: false`
-   also stops agent ending/resume. Revoke a grant with
-   `& $bridge grants revoke <grant-ID> <generation>`; never widen or retry around a refusal.
+   Grants and hourly/live grant caps belong to the restrictions-on path (Phase 2,
+   #6381); this tool never mints a grant or falls back to another launch route.
+   Allow all still needs the owner's explicit `allowAllLaunch` opt-in.
+   The [host policy reference](host-config.md) describes the policy settings.
 
 5. **End a session, not the host.** Choose **End session** on its Windows or phone card.
    If it is not idle, read the warning and press again in the confirmation window.
@@ -354,7 +360,7 @@ permission to enable every wide switch; normal CLI trust and paid-usage warnings
    Do not use MCP end on these person-started sessions; that route must refuse them.
 5. **Record the limits:** this does not confirm grant-based agent launch/end or remote MCP
    messaging. **Owner/setup follow-up needed:** beta acceptance of relay-sign-in/local-read
-   risks, automatic MCP registration and safe default-Ask receiving. Missing code cannot be
+   risks and safe default-Ask receiving. Missing code cannot be
    enabled by consent. Keep agent grants deliberate and resume/other holds unchanged.
 
 ## Known issues

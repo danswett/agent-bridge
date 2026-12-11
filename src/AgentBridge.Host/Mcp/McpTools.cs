@@ -17,8 +17,6 @@ public interface IMcpCalls
 // validated (the server does that, PR7b); nothing here widens what the host allows, and only send reaches another machine, by the host's own agent.send.
 public static class McpTools
 {
-    static readonly string[] LaunchSettings = ["agent", "workspace", "profile", "resume", "model", "effort", "context", "permissions", "role"];
-    const string DefaultWorkerRole = "default";
     const int Remembered = 200;
 
     static JsonNode? Node(JsonElement element) => element.ValueKind is JsonValueKind.Undefined ? null : JsonNode.Parse(element.GetRawText());
@@ -99,7 +97,7 @@ public static class McpTools
         return result;
     }
 
-    // Reads one session. With since (what reply returned) the answer is done only once the turn marker has moved and the session is no
+    // Reads one session. With since (what an earlier read returned) the answer is done only once the turn marker has moved and the session is no
     // longer working, so a stale answer is never handed back as the reply.
     public static async Task<JsonObject> ReadSessionAsync(IMcpCalls host, string id, string? since, double waitSeconds, Func<TimeSpan, Task>? sleep = null, CancellationToken ct = default)
     {
@@ -126,29 +124,6 @@ public static class McpTools
             }
             await sleep(TimeSpan.FromMilliseconds(Math.Min(1000, Math.Max(50, (deadline - DateTime.UtcNow).TotalMilliseconds))));
         }
-    }
-
-    public static async Task<JsonObject> ReplyAsync(IMcpCalls host, string id, string text, CancellationToken ct = default)
-    {
-        var before = Node(await host.CallAsync("session.get", new { id }, ct: ct));
-        if (before is not JsonObject b || b["missing"] is not null) { return new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = "No such session." }; }
-        var sent = Encoding.UTF8.GetByteCount(text);
-        var since = TurnMarker(b);
-        JsonObject? result;
-        try { result = Node(await host.CallAsync("session.reply", new { id, request = Guid.NewGuid().ToString(), text }, ct: ct))?.AsObject(); }
-        catch (McpToolException e)
-        {
-            // A timeout leaves the reply possibly delivered: say so, with since, rather than throwing.
-            return e.Kind == McpFailure.Unavailable
-                ? new JsonObject { ["id"] = id, ["outcome"] = "unknown", ["reason"] = e.Message, ["sent"] = sent, ["since"] = since }
-                : new JsonObject { ["id"] = id, ["outcome"] = "refused", ["reason"] = e.Message, ["sent"] = sent };
-        }
-        var outcome = result?["outcome"] is JsonValue o && o.TryGetValue<string>(out var ov) ? ov : null;
-        var answer = new JsonObject { ["id"] = id, ["outcome"] = outcome };
-        if (result?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
-        answer["sent"] = sent;
-        if (outcome != "refused") { answer["since"] = since; }
-        return answer;
     }
 
     const string NoGrant = "00000000-0000-0000-0000-000000000000";
@@ -186,22 +161,40 @@ public static class McpTools
     public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default)
     {
         var request = options["request"] is JsonValue rq && rq.TryGetValue<string>(out var key) && key.Length > 0 ? key : Guid.NewGuid().ToString();
-        var data = new JsonObject { ["request"] = request };
-        foreach (var setting in LaunchSettings)
+        // Keep legacy MCP request keys stable across reconnects; the native route requires a UUID.
+        var id = Guid.TryParseExact(request, "D", out var uuid) && uuid != Guid.Empty ? uuid : AgentPipeLaunch.LaunchId("mcp", request);
+        var permissions = (string?)options["permissions"] switch { null or "Ask permission" => "ask", "Allow all" => "allowAll", var p => p };
+        var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
+            (string)options["workspace"]!, (string)options["agent"]!, Model: (string?)options["model"],
+            LaunchProfile: (string?)options["profile"], Effort: (string?)options["effort"], Context: (string?)options["context"],
+            Permissions: permissions, Prompt: (string?)options["prompt"]);
+        var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
+        try
         {
-            var value = options[setting];
-            if (setting == "role" && !options.ContainsKey("role")) { value = DefaultWorkerRole; }
-            if (value is null) { continue; }
-            if (setting == "permissions" && value is JsonValue pv && pv.TryGetValue<string>(out var perm)) { value = perm switch { "Ask permission" => "ask", "Allow all" => "allowAll", _ => perm }; }
-            data[setting] = value.DeepClone();
+            var wire = await host.CallAsync(LaunchProtocol.Launch, data, ct: ct);
+            if (wire.ValueKind != JsonValueKind.Object || !wire.TryGetProperty("grant", out _)
+                || !wire.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Object
+                || !result.TryGetProperty("outcome", out var outcome) || outcome.ValueKind != JsonValueKind.String)
+            { throw new JsonException("Missing native launch outcome."); }
+            var receipt = wire.Deserialize<FleetLaunchReceipt>(ProtocolJson.Options);
+            if (receipt?.Result is null || receipt.Request != id || receipt.Grant != Guid.Empty)
+            { throw new JsonException("Invalid native launch receipt."); }
+            answer["outcome"] = receipt.Result.Outcome.ToString().ToLowerInvariant();
+            answer["registered"] = receipt.Registered;
+            answer["permissions"] = receipt.Permissions;
+            if ((receipt.Reason ?? receipt.Result.Reason) is { } reason) { answer["reason"] = reason; }
+            if (receipt.Result.Session is { } session) { answer["session"] = session; }
         }
-        if (options["prompt"] is JsonValue p && p.TryGetValue<string>(out var prompt) && prompt.Length > 0) { data["prompt"] = prompt; }
-        JsonNode? result;
-        try { result = Node(await host.CallAsync("session.launch", data, ct: ct)); }
-        catch (McpToolException e) when (e.Kind == McpFailure.Refused) { result = new JsonObject { ["outcome"] = "refused", ["reason"] = e.Message }; }
-        var answer = new JsonObject { ["request"] = request, ["outcome"] = result?["outcome"]?.DeepClone() };
-        if (result?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
-        if (result?["session"] is { } session) { answer["session"] = session.DeepClone(); }
+        catch (McpToolException e)
+        {
+            answer["outcome"] = e.Kind == McpFailure.Refused ? "refused" : "unconfirmed";
+            answer["reason"] = e.Message;
+        }
+        catch (JsonException)
+        {
+            answer["outcome"] = "unconfirmed";
+            answer["reason"] = "Invalid native launch receipt; the session may have started. Do not retry with a new request.";
+        }
         ledger.Remember(request, answer);
         return answer;
     }

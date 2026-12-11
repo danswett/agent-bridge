@@ -127,10 +127,13 @@ public sealed class FoldStore
 
 // When an update is ready on this machine (owner decision on #689, 6674007815; Product's names,
 // 6674016765). Restart to update, for a machine a person uses: it waits for their press (#516).
-// Install between turns, for a machine agents use: it installs by itself at the first moment no
-// session there has a turn running or a question waiting (AutoUpdater).
+// Install between turns, for a machine agents use: running turns never hold it, but a question
+// waiting or an unread session still does (AutoUpdater, #6500).
 [UnknownAs(RestartToUpdate)]
 public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
+
+public sealed record UpdateDeliveryRetry(string Release, string Source, int Attempts, DateTimeOffset RetryAt);
+public sealed record UpdateJournal(UpdatePhase Phase, string? From, string? To, string? Request);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
 // the host may do (that is the host's config.json, changed through host.settings).
@@ -181,7 +184,12 @@ public sealed record AppPreferences
     public DateTimeOffset? UpdateRetryAt { get; init; }
     // The release those failures were of: a different release pending is not held by them.
     public string? UpdateFailedRelease { get; init; }
+    public UpdateDownloadTarget? UpdateDownloadTarget { get; init; }
+    // Delivery-busy is a safe deferral, not an install failure or permission to resume an old press.
+    public UpdateDeliveryRetry? UpdateDeliveryRetry { get; init; }
     public UpdateResult? LastUpdate { get; init; }
+    // Phase boundaries only, never live progress, feed locations or authority to replay a press.
+    public UpdateJournal? UpdateInProgress { get; init; }
     // The last observed return on the recorded target, kept independently of later press results.
     public UpdateBack? UpdateReturned { get; init; }
     // The presses from other devices this app has taken on, the latest last: one the host still
@@ -228,6 +236,17 @@ public sealed record AppPreferences
     public void Save(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(this, Json));
+        var temp = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(JsonSerializer.SerializeToUtf8Bytes(this, Json));
+                stream.Flush(flushToDisk: true);
+            }
+            if (File.Exists(path)) { File.Replace(temp, path, null); }
+            else { File.Move(temp, path); }
+        }
+        finally { File.Delete(temp); }
     }
 }

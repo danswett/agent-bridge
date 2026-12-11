@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 public static class SendCommands
 {
-    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--topic <word>] [--profile <name>]";
+    public const string Usage = "agent-bridge-host send (--session-id <id> [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [--priority normal|urgent | --urgent] [--reason <text>] [--topic <word>] [--profile <name>]";
 
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
@@ -42,7 +42,7 @@ public static class SendCommands
                     if (!values.TryAdd(flag[..equals], flag[(equals + 1)..])) { throw new ArgumentException(); }
                     continue;
                 }
-                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile" or "--priority" or "--request-id") ||
+                if (flag is not ("--machine" or "--session" or "--session-id" or "--text" or "--text-file" or "--reason" or "--topic" or "--profile" or "--priority" or "--request-id" or "--reply-to") ||
                     i + 1 == args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal) ||
                     !values.TryAdd(flag, args[++i])) { throw new ArgumentException(); }
             }
@@ -54,6 +54,9 @@ public static class SendCommands
             var textFile = values.GetValueOrDefault("--text-file");
             var reason = values.GetValueOrDefault("--reason");
             var requestId = values.GetValueOrDefault("--request-id");
+            var replyToText = values.GetValueOrDefault("--reply-to");
+            if (replyToText is not null && !AgentLiteSender.ValidRequest(replyToText)) { throw new ArgumentException(); }
+            Guid? replyTo = replyToText is null ? null : Guid.Parse(replyToText);
             if (urgent && values.ContainsKey("--priority")) { throw new ArgumentException(); }
             var priority = values.GetValueOrDefault("--priority", urgent ? "urgent" : "normal");
             var topic = values.GetValueOrDefault("--topic");
@@ -83,7 +86,7 @@ public static class SendCommands
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             if (string.IsNullOrWhiteSpace(token))
             { error.WriteLine("send: agent credential required"); return Finish(new("refused", "credentialMissing", "")); }
-            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic),
+            var result = await ExecuteAsync(new(machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo),
                 root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay);
             return Finish(result.Reply);
         }
@@ -112,7 +115,7 @@ public static class SendCommands
     }
 
     internal sealed record Input(string? Machine, string? Session, string? SessionId, string Text,
-        string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null, string? Topic = null);
+        string Priority = "normal", string? Reason = null, bool ExpectsReply = false, string? RequestId = null, string? Topic = null, Guid? ReplyTo = null);
 
     // Both doors use this typed operation; a supplied MCP exchange is already authenticated by McpHost.
     internal static async Task<(LiteSendReply Reply, int Exit)> ExecuteAsync(Input input, string root, string profile,
@@ -120,7 +123,7 @@ public static class SendCommands
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null, CancellationToken ct = default,
         bool retryBusy = true)
     {
-        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic) = input;
+        var (machine, session, sessionId, text, priority, reason, expects, requestId, topic, replyTo) = input;
         var byId = sessionId is not null;
         var sent = false;
         var busyExhausted = false;
@@ -130,7 +133,7 @@ public static class SendCommands
             if (machine is not null && !Wire.IsDeviceId(machine) ||
                 (byId ? !FleetSessionMatch.IsId(sessionId) || session is not null
                     : machine is null || session is not { Length: 29 } || !FleetSessionMatch.IsId(session)) ||
-                expects && !byId || requestId is not null && !AgentLiteSender.ValidRequest(requestId) ||
+                expects && !byId || replyTo == Guid.Empty || requestId is not null && !AgentLiteSender.ValidRequest(requestId) ||
                 string.IsNullOrWhiteSpace(text) || text.Length > LiteAgentSend.MaxText ||
                 text.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t'))) { throw new ArgumentException(); }
             var reply = await SendAsync();
@@ -156,14 +159,14 @@ public static class SendCommands
                 if (byId)
                 {
                     var pin = machine;
-                    // Match FleetList.Find's exact refusal; changed wording deliberately fails closed.
+                    // Hosts before #6328 refuse an absent, stale or offline ID with this one wording; changed wording deliberately fails closed.
                     var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
                     var found = await FindAsync();
                     var result = SessionsFindCommands.Text(found, "result");
                     if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
                     {
                         error.WriteLine($"send: refused; fleet.find {result}");
-                        return new("refused", result, "");
+                        return new("refused", result, AgentLiteSender.ValidRequest(requestId) ? requestId! : "");
                     }
                     if (result != "found") { throw new InvalidDataException("invalid fleet.find result"); }
                     var target = Target(found);
@@ -252,7 +255,7 @@ public static class SendCommands
                 for (var attempt = 0; ; attempt++)
                 {
                     var sentAt = attempt == 0 ? (long?)null : firstSent;
-                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId };
+                    object body = expects ? new { machine, session, text, priority, reason, topic, sentAt, request = requestId, expectsReply = true, sessionId, replyTo } : new { machine, session, text, priority, reason, topic, sentAt, request = requestId, replyTo };
                     sent = true;
                     var response = (await exchange(LiteAgentSend.Op, body)).Deserialize<LiteSendReply>(ProtocolJson.Options)
                         ?? throw new JsonException();
@@ -263,6 +266,7 @@ public static class SendCommands
                         !string.Equals(response.Request, requestId, StringComparison.OrdinalIgnoreCase)) { throw new JsonException(); }
                     // A host that ignored expectsReply wrote no marker: a send that may have left without one is never reported as handled.
                     if (expects && response.Correlation is null && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
+                    if (replyTo is not null && response.ReplyTo != replyTo && response.Outcome is not ("off" or "refused" or "undeliverable")) { throw new JsonException(); }
                     // A receiver refusal (deliveryFailed, or busy/notReplyTarget after MayHaveBeenSent) can follow keys already typed,
                     // and an older host reports it as plain refused with no marker. Only a host that vouches nothingSent is believed;
                     // any other expects-reply refusal, or busy refusal, is unconfirmed (exit 2, do not resend), keeping its code.
@@ -271,7 +275,7 @@ public static class SendCommands
                         error.WriteLine($"send: unconfirmed; do not resend; {response.Code}");
                         return response with { Outcome = "unconfirmed" };
                     }
-                    if (response is not { Outcome: "refused", Code: LiteCodes.Busy } || !retryBusy) { return response; }
+                    if (response is not { Outcome: "refused", Code: LiteCodes.Busy } || !retryBusy || replyTo is not null) { return response; }
                     sent = false; // Only the validated nothingSent receipt clears dispatch uncertainty before a retry.
                     if (attempt == BusyRetryDelays.Length)
                     {
@@ -293,13 +297,14 @@ public static class SendCommands
         {
             var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
             var code = sent && Regex.Match(detail, @"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;
-            if (!sent && e is HostErrorException or McpToolException
-                && detail is "refused: lookupUnavailable" or "refused: registryIncomplete")
-            { code = detail["refused: ".Length..]; }
+            if (!sent && e is HostErrorException or McpToolException && FleetLookupOutcome.Code(detail) is { } lookup)
+            { code = lookup; }
             // Exception wording is not a structured nothingSent receipt, including terminal audit failures.
             var refused = !sent;
             error.WriteLine($"send: {(refused ? "not sent" : "unconfirmed; do not resend")}; {detail}");
-            return (new(refused ? "refused" : "unconfirmed", code ?? (sent ? "unconfirmed" : "notSent"), "", NothingSent: refused ? true : null), refused ? 1 : 2);
+            // A caller-supplied request id is still the lookup key for what may have been sent (#6399); never answer it with "".
+            return (new(refused ? "refused" : "unconfirmed", code ?? (sent ? "unconfirmed" : "notSent"),
+                AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: refused ? true : null), refused ? 1 : 2);
         }
     }
 

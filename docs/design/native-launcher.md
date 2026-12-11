@@ -220,6 +220,22 @@ A claim key is an opaque caller string up to 200 characters with the fleet gramm
 - **No interim source-host-only mode (owner decision Q3).** Claimed launches ship only after the relay's atomic reservation lands. A roster cross-check never substitutes for it.
 - **Legacy holders are not an empty index.** Native claimed admission also waits for the fenced legacy handover in 4.8; an absent native reservation never proves that a legacy key is free.
 
+**S8 relay primitive (#5556).** `launchClaimReservationsV1` advertises authenticated
+host controls `claim-reserve`, `claim-renew` and `claim-release`. Each carries a positive
+integer `id`, opaque `key` and canonical UUID `requestId`; renew/release also require
+the relay-issued `reservation` fence. Optional `sessionId` binds once; reserve accepts
+`legacy: true` for a blocking legacy import. `claim-result` echoes `id`, with `error`
+and `holder` (device, requestId, reservation, sessionId, legacy, since, renewedUntil,
+state). Errors are `bad-request`, `needs-device-approval`, `claim-held`, `not-holder`,
+`conflict`, `claim-full` or `unavailable`. Only currently approved, enforced-roster
+hosts participate; account/device identity comes from the authenticated socket.
+The device-log store (no roster-age deletion) keeps at most 256 keys per account,
+with shared-store ETag CAS across replicas. Renewals last five minutes; expiry
+reports `unknown` and never frees either native or legacy holds. Release requires
+the owning device, request and fence; its host must first verify the exit rules above.
+Renewal timestamps never regress when a replica's clock is behind.
+This adds no host admission, handover completion, launch rollout or authority.
+
 ### 4.5 Display role from the first roster row ([#4972](https://github.com/danswett/agent-bridge/issues/4972))
 
 The host already carries `displayRole` from the grant input through provenance to the publisher. What remains:

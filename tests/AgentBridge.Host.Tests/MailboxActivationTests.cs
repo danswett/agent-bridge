@@ -192,12 +192,37 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.DoesNotContain(console.Sent, s => s.Enter);
     }
 
-    [Fact]
-    public void A_fresh_Working_delivery_override_with_a_verified_background_wait_can_still_submit()
+    [Theory]
+    [InlineData(SessionStatus.Idle, "paste"), InlineData(SessionStatus.Working, "paste")]
+    [InlineData(SessionStatus.Idle, "enter"), InlineData(SessionStatus.Working, "enter")]
+    [InlineData(SessionStatus.Idle, "recovery"), InlineData(SessionStatus.Working, "recovery")]
+    public void A_fresh_background_wait_holds_every_doorbell_key_until_the_turn_ends(SessionStatus status, string phase)
     {
         source.Activity = new() { Background = new() { Agents = 1 } };
-        console.AfterPaste = () => { source.DeliveryStatus = SessionStatus.Working; console.Rows[^1] += " Waiting for background agents ctrl+c clear input"; };
-        Assert.Equal(DoorbellKeys.Submitted, Composer().Type(S, Ring, () => true, () => true));
+        var composer = phase == "recovery" ? Interrupted() : Composer();
+        void Wait()
+        {
+            source.DeliveryStatus = status;
+            console.Rows[^1] += " Waiting for background agents " + (phase == "paste" ? "ctrl+c stop agents" : "ctrl+c clear input");
+        }
+        if (phase == "paste")
+        {
+            Assert.True(composer.CanType(S, Ring));
+            Wait();
+            Assert.False(composer.CanType(S, Ring));
+        }
+        else if (phase == "enter") { console.AfterPaste = Wait; }
+        else { Wait(); }
+        if (phase == "recovery") { Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); }
+        else { Assert.Equal(phase == "paste" ? DoorbellKeys.NotTyped : DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true)); }
+        Assert.Equal(phase == "paste" ? 0 : 1, console.Sent.Count);
+        Assert.DoesNotContain(console.Sent, send => send.Enter);
+        if (phase != "paste")
+        {
+            source.DeliveryStatus = SessionStatus.Idle; console.Rows = Box(Ring);
+            Assert.True(composer.SubmitOwnPrefix(S, Ring, () => true));
+            Assert.Single(console.Sent, send => send.Enter);
+        }
     }
 
     [Theory, InlineData(""), InlineData("someone else's words")]
@@ -238,30 +263,44 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.False(gate.Proven(new(S, 43, Started.AddMinutes(1).UtcTicks)));
     }
 
-    sealed class Typed : ISessionReplier { public readonly List<string> Sent = []; public bool Available => true;
-        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null) { Sent.Add(request.Id); throw new InvalidOperationException("typed"); } }
+    sealed class Typed : ISessionReplier { public readonly List<string> Sent = []; public bool Available => true; public bool Complete;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
+        {
+            Sent.Add(request.Id);
+            if (!Complete) { throw new InvalidOperationException("typed"); }
+            if (request.StillCurrent?.Invoke() != true) { return Task.FromResult(new ReplyResult(AnswerOutcome.Refused)); }
+            _ = request.HandoffText!();
+            request.KeysGoing?.Invoke();
+            return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
+        } }
 
     readonly Typed typed = new(); string mode = MessageDeliverySettings.All;
     int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
+    bool fleet; Func<string, bool>? fleetProof; (bool? Idle, bool? Empty) laneBox = (true, true); InboxReaderAdverts adverts = null!;
+    InboxReadOps inbox = null!; ProvenReaderGate readerProof = null!;
+        Action<string>? onLog; void Log(string line) { logs.Add(line); onLog?.Invoke(line); }
 
-    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default")
+    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false)
     {
         var profileFolder = Path.Combine(root, profile);
-        gate = new DeliveryGate(time); var adverts = new InboxReaderAdverts(source);
+        gate = new DeliveryGate(time); adverts = new InboxReaderAdverts(source);
+        inbox = new InboxReadOps(() => opened, adverts);
+        readerProof = new(adverts);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
-            new((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), time), profileFolder, _ => { }, time,
-            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, logs.Add,
-                (_, _, _) => true, () => readOnly ? "read-only" : null) };
+            new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,
+            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
+                (_, _, _) => true, () => readOnly ? "read-only" : null, id => fleetProof?.Invoke(id) ?? fleet) };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); if (reader) { adverts.Read(First); }
-        return (lane, new DeliveryDispatchPump(lane, source, _ => { }));
+        return (lane, new DeliveryDispatchPump(lane, source, logs.Add, startHeld: held));
     }
 
-    async Task<Guid> Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null)
+    async Task<Guid> Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null, string? priority = null)
     {
         var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
         var item = new DeliveryQueueItem(request, S, S, sender, words, "account", process ?? source.Process!, time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(request, S, sender, words, () => true, durable: item).State); await pump.WhenIdleAsync();
+        Assert.Equal(DeliveryOfferState.Queued,         lane.Offer(request, S, sender, words, () => true, durable: item,
+                    priority: priority is null ? null : new(priority)).State); await pump.WhenIdleAsync();
         return request;
     }
 
@@ -366,7 +405,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; } (ttl, console.AfterPaste) = (2, () => laneOn = false);
         var (lane, pump) = Open(reader: true); await using var pumping = pump;
         string State() => string.Join(",", journal!.Mailbox(S).Select(e => e.State + e.Reason));
-        await Send(lane, pump, "private words"); Assert.DoesNotContain(console.Sent, s => s.Enter);
+        await Send(lane, pump, "private words", priority: "fyi"); Assert.DoesNotContain(console.Sent, s => s.Enter);
         time.Advance(TimeSpan.FromMinutes(1)); Assert.Equal("mailboxed", State());
         time.Advance(TimeSpan.FromMinutes(1)); Assert.Equal("droppedttl", State());
         (laneOn, console.AfterPaste) = (true, null); await Send(lane, pump, "more words");
@@ -395,7 +434,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; } ttl = 2;
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
-        await Send(lane, pump, "private words");
+        await Send(lane, pump, "private words", priority: "fyi");
         ProcessAncestry caller = new([new PeerProcess(42, Started, "node.exe")], true); var page = commit ? opened!.Read(S, caller).Page : null;
         failing = true;
         if (commit) { Assert.Throws<IOException>(() => opened!.Commit(S, caller, page!)); } else { time.Advance(TimeSpan.FromMinutes(2)); }

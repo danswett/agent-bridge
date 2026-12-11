@@ -9,7 +9,7 @@ static class MergeRuleBackstopCommand
     const string Usage = """
           merge-rule-backstop --repository OWNER/REPO --run-id ID [--now TIME]
               Read-only cron queue backstop; prints proceed=true or proceed=false.
-              Uncertain reads warn and proceed. Existing workflow callers remain unchanged.
+              Uncertain reads warn and proceed; warnings remain on standard output.
         """;
     static readonly string[] Active = ["queued", "pending", "waiting", "in_progress"];
     static readonly string[] Queued = ["queued", "pending", "waiting"];

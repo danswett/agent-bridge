@@ -35,7 +35,7 @@ internal static class PrResultCi
         var rows = execute("git", ["ls-tree", "-r", sha, "-z"]).Split('\0', StringSplitOptions.RemoveEmptyEntries);
         Require(rows.All(row => row.Contains('\t') && !Regex.IsMatch(row[(row.IndexOf('\t') + 1)..], @"[\x00-\x1f\x7f]")));
         var policy = rows.Where(row => Regex.IsMatch(row,
-            @"\t(?:(?:\.github|quality|tools|build|\.config|tests/AgentBridge\.Quality\.Tests)/|src/AgentBridge\.Transport/ProfileFolders\.cs$|.*(?:\.csproj|\.slnx?|\.props|\.targets|global\.json|nuget\.config)$)",
+            @"\t(?:(?:\.github|quality|tools|build|\.config|tests/AgentBridge\.Quality\.Tests)/|src/AgentBridge\.Transport/ProfileFolders\.cs$|src/AgentBridge\.App\.Core/SelfTestShard\.cs$|.*(?:\.csproj|\.slnx?|\.props|\.targets|global\.json|nuget\.config)$)",
             RegexOptions.CultureInvariant)).ToArray();
         Require(policy.Length > 0);
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join('\n', policy))));

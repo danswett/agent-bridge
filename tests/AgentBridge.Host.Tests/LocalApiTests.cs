@@ -487,6 +487,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var ch = await ConnectAsync();
         Assert.Contains(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
         Assert.Contains(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.Contains(HostOps.AgentMcpMultiAgentSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         var result = await ch.CallAsync<AgentSetupResult>(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install"));
 
@@ -506,9 +507,10 @@ public sealed class LocalApiTests : IAsyncLifetime
         var ch = await ConnectAsync();
         Assert.DoesNotContain(HostOps.AgentSetupCapability, (await ch.HelloAsync()).Capabilities);
         Assert.DoesNotContain(HostOps.AgentMcpSetupCapability, (await ch.HelloAsync()).Capabilities);
+        Assert.DoesNotContain(HostOps.AgentMcpMultiAgentSetupCapability, (await ch.HelloAsync()).Capabilities);
 
         await Assert.ThrowsAsync<HostErrorException>(() =>
-            ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install")));
+            ch.CallAsync(HostOps.AgentsSetup, new AgentSetupRequest("claude", "install", true)));
 
         Assert.Null(IntakeState.Load(profile).State);
         Assert.False(setup.RestartRequired);
@@ -1432,10 +1434,74 @@ public sealed class LocalApiTests : IAsyncLifetime
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Canonical_update_reports_survive_agent_or_unreadable_app_ancestry_without_person_authority(bool agent)
+    {
+        var image = Path.Combine(Path.GetTempPath(), "canonical-app", CallerGuard.AppExecutable);
+        ProcessAncestry Chain(bool insideAgent) => new(
+            [new PeerProcess(30, DateTimeOffset.UtcNow, image),
+                new PeerProcess(20, DateTimeOffset.UtcNow, insideAgent ? @"C:\bin\copilot.exe" : @"C:\Windows\explorer.exe")],
+            Complete: insideAgent);
+        var chain = Chain(agent);
+        var guard = new CallerGuard(() => [], image, ancestryOf: _ => chain);
+        Assert.NotEqual(CallerKind.App, guard.Classify(chain).Kind);
+        callers.Current = guard;
+        var reporter = await ConnectAsync();
+        var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Phase = UpdatePhase.Downloading, Progress = 25 };
+
+        await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
+        Assert.Equal(state, updates.State());
+        chain = Chain(!agent);
+        state = state with { Progress = 75 };
+        await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
+        Assert.Equal(state, updates.State());
+
+        foreach (var op in new[] { HostOps.Stop, HostOps.Restart, HostOps.UpdateDepart, UpdateProtocol.Install })
+        {
+            await Assert.ThrowsAsync<HostErrorException>(() => reporter.CallAsync(op, new { request = Guid.NewGuid().ToString() }));
+        }
+        Assert.Equal(0, stops);
+        Assert.Equal(0, restarts);
+        Assert.Equal(state, updates.State());
+    }
+
+    [Theory]
+    [InlineData(@"C:\other\AgentBridge.exe")]
+    [InlineData(@"C:\app\agent-bridge-host.exe")]
+    [InlineData(@"C:\bin\copilot.exe")]
+    [InlineData(null)]
+    public async Task Canonical_update_reporting_rejects_other_executables_and_unknown_peers(string? image)
+    {
+        var chain = image is null ? ProcessAncestry.Unknown
+            : new ProcessAncestry([new PeerProcess(30, DateTimeOffset.UtcNow, image),
+                new PeerProcess(20, DateTimeOffset.UtcNow, @"C:\app\AgentBridge.exe")], Complete: false);
+        callers.Current = new CallerGuard(() => [], @"C:\app\AgentBridge.exe", ancestryOf: _ => chain);
+        var other = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport,
+            new UpdateReport(new UpdateState { Current = "9.9.9", Installer = true, Progress = 75 })));
+        Assert.NotEqual("9.9.9", updates.State().Current);
+    }
+
+    [Fact]
+    public async Task Canonical_update_reporting_does_not_resolve_an_unverified_image_name_against_the_hosts_working_folder()
+    {
+        var chain = new ProcessAncestry([new PeerProcess(30, null, CallerGuard.AppExecutable)], Complete: false);
+        callers.Current = new CallerGuard(() => [], Path.GetFullPath(CallerGuard.AppExecutable), ancestryOf: _ => chain);
+        var other = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport,
+            new UpdateReport(new UpdateState { Current = "9.9.9", Installer = true })));
+        Assert.NotEqual("9.9.9", updates.State().Current);
+    }
+
     sealed class Callers : ICallerGuard
     {
         public ICallerGuard Current { get; set; } = new FixedCallerGuard(new Caller(CallerKind.App, $"the {Product.App}"));
         public Caller Classify(IProtocolChannel channel, bool fresh = false) => Current.Classify(channel, fresh);
+        public bool IsUpdateReporter(IProtocolChannel channel) => Current.IsUpdateReporter(channel);
     }
 
     [Theory]

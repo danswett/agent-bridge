@@ -602,6 +602,36 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    // 2026-12-10: Copilot started in ~/repos listed every repository's AGENTS.md and CLAUDE.md, and
+    // with about 2,200 of them every turn of every new session failed for want of context.
+    [Fact]
+    public async Task A_copilot_session_launched_into_a_folder_of_repositories_starts_in_an_empty_folder_inside_it_and_resumes_there()
+    {
+        Directory.CreateDirectory(Path.Combine(api, "one", ".git"));
+        Directory.CreateDirectory(Path.Combine(app, ".git"));
+        Directory.CreateDirectory(Path.Combine(app, "vendored", ".git"));
+        var ch = await OpenAsync();
+
+        var o = await LaunchAsync(ch, new { agent = "copilot", workspace = "API", prompt = "hello" });
+
+        var start = Path.Combine(api, ".agent-bridge-workspace");
+        Assert.Equal(("started", start), (o.Outcome_, starter.Specs[0].WorkingDirectory));
+        Assert.Equal(("API", start), (o.Launched.GetProperty("workspace").GetString(), o.Launched.GetProperty("cwd").GetString()));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(start));
+        // A workspace that is itself a repository starts in itself, whatever it holds.
+        Assert.Equal("started", (await LaunchAsync(ch, new { agent = "copilot", workspace = "App", prompt = "hello" })).Outcome_);
+        Assert.Equal(app, starter.Specs[1].WorkingDirectory);
+
+        const string Id = "77777777-7777-4777-8777-777777777777";
+        Resumable(Id, start, "Started in the start folder");
+        Serve(Config());
+        var resumable = (await RequestAsync(ch, LaunchProtocol.Options, new { })).GetProperty("resumable").EnumerateArray()
+            .Single(r => r.GetProperty("id").GetString() == Id);
+        Assert.Equal("API", resumable.GetProperty("workspace").GetString());
+        Assert.Equal("started", (await LaunchAsync(ch, new { resume = Id })).Outcome_);
+        Assert.Equal(start, starter.Specs[2].WorkingDirectory);
+    }
+
     // #780: the host's restore record keeps what a launch started a session with, so restoring it
     // after a reboot resumes it as it was launched.
     [Fact]
