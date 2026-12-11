@@ -503,6 +503,46 @@ public sealed class ScratchRecoveryTests : IDisposable
     }
 
     [Fact]
+    public void Lane_restore_keeps_a_held_body_across_missing_history_and_its_later_recreation()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item();
+        var queue = new DeliveryQueueStore(folder);
+        Assert.True(queue.Save(item));
+        Crash(Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, "mailbox")), $"{item.Request:N}.pending"));
+        void Start(DeliveryJournal journal)
+        {
+            _ = new MailboxStore(folder, journal, queue, _ => { });
+            new DeliveryLaneScheduler(journal, new AgentBridge.Host.Delivery.DeliveryGate(TimeProvider.System), _ => (true, true), (_, _, _) => Task.CompletedTask,
+                _ => { }, TimeProvider.System) { QueueStore = queue }.Restore(queue.ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.True(queue.Exists(item.Request));
+        }
+        List<byte[]> lines = [];
+        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        { Start(lost); var unrelated = Item(); lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated)); }
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        Start(recreated);
+    }
+
+    [Fact]
+    public void A_refused_retry_of_a_held_uuid_keeps_its_body_and_markers()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item();
+        var queue = new DeliveryQueueStore(folder);
+        Assert.True(queue.Save(item));
+        var pending = Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, "mailbox")), $"{item.Request:N}.pending");
+        Crash(pending);
+        using var lost = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+        var store = new MailboxStore(folder, lost, queue, _ => { });
+        for (var retry = 0; retry < 2; retry++) { _ = Record.Exception(() => store.Accept(item, "agent", "normal", () => false)); }
+        Assert.True(queue.Exists(item.Request));
+        Assert.True(File.Exists(pending));
+        Assert.True(File.Exists(Path.ChangeExtension(pending, ".held")));
+    }
+
+    [Fact]
     public void A_non_io_scratch_protection_failure_also_blocks_every_later_append()
     {
         List<byte[]> lines = [];

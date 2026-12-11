@@ -129,18 +129,23 @@ internal sealed partial class MailboxStore
             if (Total() + size > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0))
             { log($"mailbox offer refused: reason=storeFull class={senderClass}"); return MailboxAdmission.StoreFull; }
             var pending = Path.Combine(indexFolder, item.Request.ToString("N") + ".pending");
+            // A missing-history hold owns its markers and body: a failed retry of that UUID leaves all three in place.
+            var held = File.Exists(Path.ChangeExtension(pending, ".held"));
             try
             {
-                using (var marker = PrivateFolder.CreateNew(pending)) { marker.Flush(true); }
+                if (!held) { using var marker = PrivateFolder.CreateNew(pending); marker.Flush(true); }
                 if (!save(item)) { throw new InvalidDataException("Mailbox payload does not match its UUID."); }
             }
-            catch { Forget(pending); throw; }
+            catch { if (!held) { Forget(pending); } throw; }
             bool accepted;
             try { accepted = journal.Mailboxed(item, senderClass, priority, size, current); }
-            catch { if (!journal.Uncertain) { remove(item.Request); Forget(pending); } throw; }
+            catch { if (!journal.Uncertain && !held) { remove(item.Request); Forget(pending); } throw; }
             if (!accepted)
-            { remove(item.Request); Forget(pending); log("mailbox offer refused: reason=authorityChanged"); return MailboxAdmission.AuthorityChanged; }
-            Forget(pending);
+            {
+                if (!held) { remove(item.Request); Forget(pending); }
+                log("mailbox offer refused: reason=authorityChanged"); return MailboxAdmission.AuthorityChanged;
+            }
+            if (!held) { Forget(pending); }
             WriteIndex(item.Target);
             return MailboxAdmission.Queued;
         }
