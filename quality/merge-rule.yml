@@ -17,6 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 6848, head: 65445a0b648f8e142368a50a2bd65ef051b521d7, reason: "Owner ~10:45 PT Dec 11 size ceiling <=1250 WHOLE (#4956/#5808 slice 2: deletion-only removal of main-red.ps1, test and fixture), 1174 WHOLE, exact head only, void on growth" }
     - { pr: 6606, head: 3abed5a1d7e26e3632f915065bd13665979d34c0, reason: "Owner 09:4x PT Dec 11 size ceiling <=700 WHOLE (concurrent fleet end operations, merge-main), 694 WHOLE, exact head only, void on growth" }
     - { pr: 6725, head: ee35355e297a073280b1254b47c5769e851c2311, reason: "Owner 08:35 PT Dec 11 size ceiling <=600 WHOLE (atomic reservation + retirement), 534 WHOLE, exact head only, void on growth" }
     - { pr: 6458, head: ed12d05697dd3133907bf338aa1fc95e8dfd0b42, reason: "Owner Dec 10 size ceiling <=500 WHOLE (beta P0 codex launch binding), 500 WHOLE at merge-main head, exact head only, void on growth" }
