@@ -612,7 +612,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
      CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
      architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
-     `app-shards-join` requires all three successful shard results and the unchanged whole `app` result from that run.
+     `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
      `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
      and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
      Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join

@@ -125,11 +125,13 @@ public class CatalogTests
             line => line.TrimStart().StartsWith("$roots = '", StringComparison.Ordinal)).Split('\'')[1];
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
+        var sensitive = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml")).SensitivePaths.Select(path => new Glob(path, ignoreCase: true)).ToArray();
         var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")),
             line => line.TrimStart().StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal));
         foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
         {
             var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');
+            Assert.Contains(sensitive, glob => glob.IsMatch(file));
             if (file.StartsWith("tools/AgentBridge.Quality/", StringComparison.Ordinal)) continue;
             Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
             Assert.Contains(file, catalog.GlobalTriggers);
