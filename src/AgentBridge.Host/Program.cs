@@ -1330,6 +1330,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsAwaitingAnswer: relay.Capabilities.Contains(RegistrySessionStates.RelayCapability),
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
+                relaySupportsSessionHealth: relay.Capabilities.Contains(RosterSessionHealth.RelayCapability),
                 relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability),
                 relaySupportsAppUpdate: relay.Capabilities.Contains(RosterAppUpdate.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);

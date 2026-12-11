@@ -29,8 +29,8 @@ namespace AgentBridge.Host;
 // recorded durably before the app is asked (UpdateNowRecord), and is answered confirm, asking the
 // app nothing, when the machine is busier than the person confirmed. busy is the host's own view of
 // its sessions. Leaving is DepartAsync, the host's half of the app-only departure step #870 owns:
-// it takes #805's lease as purpose Update, compares what is busy with the confirmation again with
-// the lease held, announces, and commits with Update now's own allowance or a slot of the shared
+// it takes #805's lease as purpose Update without another session-activity check, announces,
+// and commits with Update now's own allowance or a slot of the shared
 // cap spent under ManageService's lock. The app calls it over the pipe (host.update.depart), the
 // departure step #870's lane owns, wired here minimally to the design's contract.
 public sealed class UpdateService
@@ -82,7 +82,7 @@ public sealed class UpdateService
     bool busyPushPending;
     DateTimeOffset busyPushedAt;
 
-    sealed record NowPress(SignedPress Signed, string Release, UpdateBusy? Accept, bool Batch, bool Unchecked);
+    sealed record NowPress(SignedPress Signed, string Release, bool Batch, bool Unchecked);
     readonly SemaphoreSlim policyTurn = new(1, 1);
     HaltPolicySnapshot policy = new(null, null, false);
 
@@ -473,7 +473,7 @@ public sealed class UpdateService
     // Update now's own rate limit; then, recorded before anything else, its args, the switch, the
     // app, a sign-in, another Update now, the restart slots, the release shown, and what is busy
     // against what the person confirmed. Only then is the app asked.
-    async Task<UpdateCommandResult> AskNowAsync(string peer, UpdateCommand command, SignedCommand signed)
+    internal async Task<UpdateCommandResult> AskNowAsync(string peer, UpdateCommand command, SignedCommand signed)
     {
         if (now is not { } parts || record is null) { return RefusedNow(peer, ManageReason.Unavailable, "this machine's host does not offer Update now"); }
         // A client never sends both (security review, Low): one that did is caught here, rather than
@@ -560,8 +560,8 @@ public sealed class UpdateService
         {
             return RefusedNow(peer, blocked, blocked == "halted" ? "this release has been halted" : "bad-release protection is stale or unreadable");
         }
-        // The early answer, from the snapshot now: the same comparison is made again when the
-        // host acts, with the lease held (DepartAsync).
+        // Consent is checked before acceptance. Within its 15 minutes, later activity must not
+        // turn this press into a wait for a quiet moment.
         if (!whenIdle && Busy(parts).CoveredBy(args.Accept) != UpdateBusyView.Cover.Covered)
         {
             log($"update now from {press.By}: more is busy than the person confirmed; asked to confirm again");
@@ -569,6 +569,7 @@ public sealed class UpdateService
         }
         var until = press.IssuedAt + UpdateProtocol.NowLife;
         string? refused = null;
+        var refusalCode = ManageReason.Busy;
         lock (gate)
         {
             Prune();
@@ -582,13 +583,17 @@ public sealed class UpdateService
                 // Otherwise keep the command so its departure can be verified again after a restart.
                 if (!record!.Answer(press.Request, "accepted", null, null, whenIdle ? null : signed))
                 {
-                    return RefusedNow(peer, ManageReason.Unavailable, "this machine could not record the accepted press, so it was not handed to the app");
+                    refused = "this machine could not record acceptance, so the app was not asked";
+                    refusalCode = ManageReason.Unavailable;
                 }
-                asks.Add(new UpdateAsk(press.Request, UpdateAskKind.Install, press.By, time.GetUtcNow(),
-                    whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until)));
+                else
+                {
+                    asks.Add(new UpdateAsk(press.Request, UpdateAskKind.Install, press.By, time.GetUtcNow(),
+                        whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until)));
+                }
             }
         }
-        if (refused is not null) { return RefusedNow(peer, ManageReason.Busy, refused); }
+        if (refused is not null) { return RefusedNow(peer, refusalCode, refused); }
         if (NotChecked(protection) is { } notChecked)
         {
             log($"update now: Bad-release protection could not be checked on this machine ({notChecked}); {press.By} pressed Update now through the warning");
@@ -605,13 +610,11 @@ public sealed class UpdateService
     // not gone already nor replaced by a newer press. #805's lease is taken as purpose Update, with the person's
     // press (so it may announce the old way, Legacy, as a remote restart does), waiting DepartWait,
     // up to DepartTries times while an answer, reply or stop is typed or delivered, never cutting
-    // one; then, with the lease held, what is busy is compared with the confirmation before
-    // announcing and again just before committing (past its 15 minutes, as a press with nothing
-    // confirmed); the Update purpose's
+    // one; then, with the lease held, checks for quiet before announcing and committing only
+    // past its 15-minute consent window; the Update purpose's
     // registered conditions are read again; and the commit spends Update now's own slot or a shared
-    // one under ManageService's lock. Anything failing ends it there, the host serving on: waiting
-    // (with its waiting code, the download kept) when the machine is busier than confirmed, else
-    // refused with a code. The lease adds no idle test: what is busy is this consumer's own check.
+    // one under ManageService's lock. A busy machine past the consent window returns waiting;
+    // other failures return refused. The lease adds no idle test.
     public async Task<UpdateDeparture> DepartAsync(string request, CancellationToken cancellationToken = default)
     {
         if (now is not { } parts || record is null) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
@@ -639,7 +642,7 @@ public sealed class UpdateService
             // sent back to waiting is given back, and if that can't be recorded it stays spent
             // (the update is offered again for a new press).
             if (!record.Consume(request)) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
-            result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Accept, args.Batch == true, args.Unchecked == true), cancellationToken);
+            result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), cancellationToken);
             if (result.Outcome == UpdateDepartureOutcome.Waiting && !record.Restore(request))
             {
                 result = UpdateDeparture.Refused(ManageReason.Unavailable);
@@ -675,9 +678,8 @@ public sealed class UpdateService
     async Task<UpdateDeparture> LeaveAsync(UpdateNowParts parts, NowPress press, CancellationToken cancellationToken)
     {
         // Past its 15 minutes the press is not dropped (#6507): it no longer covers what the person
-        // confirmed, so it leaves only a quiet machine, as a press without accept does.
+        // confirmed, so it leaves only a quiet machine.
         var ends = press.Signed.IssuedAt + UpdateProtocol.NowLife;
-        UpdateBusy? Accept() => time.GetUtcNow() >= ends ? null : press.Accept;
         var protection = await RefreshPolicyAsync(cancellationToken);
         if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } blocked) { return UpdateDeparture.Refused(blocked); }
         UpdateState state;
@@ -699,24 +701,22 @@ public sealed class UpdateService
         var committed = false;
         try
         {
-            if (Busy(parts).CoveredBy(Accept()) is var before and not UpdateBusyView.Cover.Covered)
+            if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var before and not UpdateBusyView.Cover.Covered)
             {
                 return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(before));
             }
             var receipt = await parts.Lifecycle.AnnouncePlanned(held, cancellationToken);
             if (receipt.Value is null) { return UpdateDeparture.Refused(ManageService.Reason(receipt.Reason)); }
             // Outside the fence: read-only may probe processes, and other profiles' hosts are listed.
-            // Before the last look at what is busy and at the press's life, so neither can change
-            // unseen while these run.
+            // Before the last look at the press's life and eligibility.
             protection = await RefreshPolicyAsync(cancellationToken);
             parts.Eligibility.Refresh();
             parts.OtherHosts.Refresh();
             UpdateDeparture? late = null;
             var (departure, own, recorded) = parts.Manage.CommitUpdateNow(() =>
             {
-                // Under the cap's lock: an unconfirmed busy machine commits nothing and spends no
-                // slot. Update anyway covers all session churn, within its 15 minutes.
-                if (Busy(parts).CoveredBy(Accept()) is var after and not UpdateBusyView.Cover.Covered)
+                // Under the cap's lock: a busy machine past the consent window spends no slot.
+                if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var after and not UpdateBusyView.Cover.Covered)
                 {
                     late = UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(after));
                     return null;

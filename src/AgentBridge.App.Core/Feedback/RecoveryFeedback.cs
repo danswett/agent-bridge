@@ -30,9 +30,11 @@ static class RecoveryFeedback
             w.WriteEndObject();
         }
         if (buffer.Length > FeedbackLimits.MaxBundleBytes) { return new FeedbackGatherResult.Refused(FeedbackRefusalReason.BundleTooLarge); }
-        return new FeedbackGatherResult.Ready(new FeedbackBundle(buffer.ToArray(), id, createdAt,
-            [new("recovery", "Previous app run", "Structured metadata only. Diagnostic text, names, machine/session identifiers, notes, images and turns are excluded.", buffer.Length, false)]));
+        return new FeedbackGatherResult.Ready(Restore(buffer.ToArray(), id, createdAt));
     }
+
+    internal static FeedbackBundle Restore(byte[] bytes, byte[] id, DateTimeOffset createdAt) => new(bytes, id, createdAt,
+        [new("recovery", "Previous app run", "Structured metadata only. Diagnostic text, names, machine/session identifiers, notes, images and turns are excluded.", bytes.Length, false)]);
 
     public static bool IsAllowed(JsonElement root)
     {

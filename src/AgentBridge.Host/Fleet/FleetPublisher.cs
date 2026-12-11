@@ -22,6 +22,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     string? lastContent;
     bool invalidOffersReported;
     bool invalidModelContextReported;
+    bool invalidSessionHealthReported;
     public int SkippedInvalidIds { get; private set; }
     // Whether the last sent record omitted held agents; status must not reread a hold that cleared mid-publish.
     internal bool LastSentHeld { get; private set; }
@@ -32,7 +33,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsAppUpdate = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsAppUpdate = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -69,10 +70,14 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             }
             else { invalidOffersReported = false; }
             var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
-            var invalidModelContext = relaySupportsModelContext && ordered.Any(e =>
+            var invalidModelContext = (relaySupportsModelContext || relaySupportsSessionHealth) && ordered.Any(e =>
                 e.Session.Model is { } model && !RosterModelContext.ValidModel(model) || e.Session.ContextUse is { Valid: false });
             if (invalidModelContext && !invalidModelContextReported) { log?.Invoke("fleet model/context: invalid metadata omitted"); }
             invalidModelContextReported = invalidModelContext;
+            var sessionHealth = ordered.ToDictionary(e => e.Session.Id, e => RosterSessionHealth.From(e.Session), StringComparer.Ordinal);
+            var invalidSessionHealth = relaySupportsSessionHealth && sessionHealth.Values.Any(h => !h.IsValid());
+            if (invalidSessionHealth && !invalidSessionHealthReported) { log?.Invoke("fleet session health: invalid metadata omitted"); }
+            invalidSessionHealthReported = invalidSessionHealth;
             var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
@@ -84,13 +89,16 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     var fields = captured[s.Id];
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
                     var proof = proofs[s.Id];
+                    var counters = relaySupportsSessionHealth ? sessionHealth[s.Id].Known() : null;
                     return (id, new
                     {
                         id, node, name = fields.Name,
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
                         sessionRole = fields.SessionRole,
                         displayRole = fields.DisplayRole,
-                        model = relaySupportsModelContext && RosterModelContext.ValidModel(s.Model) ? s.Model : null,
+                        model = (relaySupportsModelContext || relaySupportsSessionHealth) && RosterModelContext.ValidModel(s.Model) ? s.Model : null,
+                        compactions = counters?.Compactions, transcriptBytes = counters?.TranscriptBytes,
+                        transcriptBytesUnavailable = counters?.TranscriptBytesUnavailable, effort = counters?.Effort, contextTier = counters?.ContextTier,
                         contextUse = relaySupportsModelContext && s.ContextUse is { Valid: true } usage ? usage : null,
                         fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
                         state,

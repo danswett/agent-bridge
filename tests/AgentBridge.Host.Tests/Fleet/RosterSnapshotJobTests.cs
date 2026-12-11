@@ -72,6 +72,43 @@ public sealed class RosterSnapshotJobTests : IDisposable
         Assert.Equal("previous", File.ReadAllText(Target));
     }
 
+    [Theory]
+    [InlineData("setting")]
+    [InlineData("board")]
+    [InlineData("file")]
+    public async Task Revocation_after_admission_prevents_the_queued_read_and_a_later_cycle_recovers(string source)
+    {
+        var boardOff = false;
+        var revoke = true;
+        var kill = Path.Combine(folder, "roster-snapshot.off");
+        void Observe(string message)
+        {
+            Log(message);
+            if (!revoke || message != "roster snapshot: attempted") { return; }
+            if (source == "setting") { enabled = false; }
+            else if (source == "board") { boardOff = true; }
+            else { File.WriteAllText(kill, ""); }
+        }
+        await using var job = new RosterSnapshotJob(folder, roster, () => enabled, Observe, time, boardOff: () => boardOff);
+        File.WriteAllText(Target, "previous");
+        await job.CycleAsync();
+
+        Assert.Equal(0, roster.Reads);
+        Assert.Equal("previous", File.ReadAllText(Target));
+        Assert.Contains("roster snapshot: refused (InvalidOperationException); no immediate retry", log);
+        Assert.DoesNotContain("roster snapshot: published", log);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+
+        revoke = false;
+        enabled = true;
+        boardOff = false;
+        File.Delete(kill);
+        await job.CycleAsync();
+        Assert.Equal(1, roster.Reads);
+        Assert.Contains("roster snapshot: published", log);
+        Assert.NotEqual("previous", File.ReadAllText(Target));
+    }
+
     [Fact]
     public async Task Empty_and_oversized_rosters_never_replace_the_last_snapshot()
     {
