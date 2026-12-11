@@ -139,6 +139,8 @@ public class MainRedTests
     [Theory]
     [InlineData("app (win-arm64)", true)]
     [InlineData("app-installer (win-x64)", true)]
+    [InlineData("app-pack (win-arm64)", false)]
+    [InlineData("app-pack (win-x64)", false)]
     [InlineData("app (win-x64)", false)]
     [InlineData("pwa-e2e", false)]
     public void Packaging_gate_echoes_preserve_post_merge_classification_without_hiding_its_own_failure(string job, bool postOnly)

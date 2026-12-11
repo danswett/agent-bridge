@@ -38,7 +38,7 @@ internal sealed class LaneScreens
     }
 
     public static LaneScreens Create(ISessionSource source, IConsoleInjector injector, TimeProvider time, Action<string>? log = null,
-        Func<SessionProcess, bool>? processEnded = null)
+        Func<SessionProcess, bool>? processEnded = null, ComposerSamples? samples = null)
     {
         var diagnostics = new SubmitDeferralLog(time, log ?? (_ => { }));
         string? Failure(string session)
@@ -57,7 +57,7 @@ internal sealed class LaneScreens
         return new(async (session, cancellation) =>
         {
             var value = Failure(session) is { } cause ? (Idle: (bool?)null, Empty: (bool?)null, Footer: cause) :
-                await ReadAsync(source, injector, session, cancellation);
+                await ReadAsync(source, injector, session, cancellation, samples);
             diagnostics.Note(session, value.Idle, value.Empty, value.Footer);
             return (value.Idle, value.Empty);
         }, time) { Adapter = id => source.GetForDelivery(id)?.Agent ?? AgentKind.Unknown, Process = source.ProcessOf, TargetFailure = Failure };
@@ -95,7 +95,8 @@ internal sealed class LaneScreens
         return age >= TimeSpan.Zero && age <= maxAge ? new(snapshot.Idle, snapshot.Empty, snapshot.Seen) : null;
     }
 
-    static async Task<(bool? Idle, bool? Empty, string Footer)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken)
+    static async Task<(bool? Idle, bool? Empty, string Footer)> ReadAsync(ISessionSource source, IConsoleInjector injector, string session, CancellationToken cancellationToken,
+        ComposerSamples? samples = null)
     {
         if (source.GetForDelivery(session) is not { } found || source.ProcessOf(session) is not { } process) { return (null, null, "unknown"); }
         ConsoleScreen screen;
@@ -103,8 +104,15 @@ internal sealed class LaneScreens
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return (null, null, "unreadable"); }
         if (screen.Rows is not { } rows) { return (null, null, "unreadable"); }
         var readings = Map(found, rows);
-        return (readings.Idle, readings.Empty, found.Agent == AgentKind.Copilot ? SubmitGuard.ReadCopilot(rows).Footer : "unknown");
+        var footer = found.Agent == AgentKind.Copilot ? CopilotFooter(rows) : "unknown";
+        // #6307 requirement 3: a Copilot box the host could not check keeps a redacted sample; a box read as a draft, shell or vim does not.
+        if (samples is not null && found.Agent == AgentKind.Copilot && SubmitGuard.ReadCopilot(rows) is { Box: null, Seen: false }) { samples.Note(found.Id, rows, footer); }
+        return (readings.Idle, readings.Empty, footer);
     }
+
+    // #6307: an idle box with an unknown footer names which row kept it from reading as Copilot's own.
+    internal static string CopilotFooter(IReadOnlyList<string> rows) => SubmitGuard.ReadCopilot(rows) is var screen
+        && screen.State is { Main: false } state ? $"unknown anchor={CopilotInputBoxReader.Unanchored(rows, state)}" : screen.Footer;
 
     // Unsafe/unreadable is unknown, never evidence of a person's draft.
     internal static (bool? Idle, bool? Empty) Map(Session session, IReadOnlyList<string> rows)

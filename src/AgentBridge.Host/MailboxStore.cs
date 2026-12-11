@@ -130,6 +130,7 @@ internal sealed partial class MailboxStore
 
     internal object SessionLock(string session) => sessions.GetOrAdd(session, _ => new());
     internal void Trim() { lock (store) { Trim(0); } }
+    internal bool Trimmed(Guid id) { lock (store) { return trimmed.Contains(id); } }
 
     // A reader's fences, page and commit run under the session lock that every mailbox transition takes.
     internal T Locked<T>(string session, Func<T> read) { try { lock (sessions.GetOrAdd(session, _ => new())) { return read(); } } finally { Doubt(); } }

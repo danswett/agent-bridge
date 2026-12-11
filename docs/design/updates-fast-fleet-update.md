@@ -47,8 +47,13 @@ but nothing in `src/` constructs them. The source takes the newest release and i
 from GitHub's HTTPS API (`?per_page=10`, no ETag, :80; was 100 until Nov 23, when it ran past the 4 MiB cap) and checks the body's SHA256 against it (:103-108).
 
 **Modes** (src/AgentBridge.App.Core/Stores.cs:80-106, per machine and profile): `AutoUpdate` (default
-on); `WhenUpdateReady` is `RestartToUpdate` (default, #516) or `InstallBetweenTurns` (#689, 6-hour
-backstop). Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice (docs/design/ui.md:1977-1991).
+on); `WhenUpdateReady` is `RestartToUpdate` (default, #516) or `InstallBetweenTurns` (#689).
+Since #6500, running turns never hold automatic installation: a complete readable snapshot with
+no waiting question admits it promptly, including after a prior refusal clears. Idle snapshots
+still settle for five seconds. Questions/unread sessions retain their separate hold (#6530);
+six-hour waits and return grace are reminders only. The existing stop/apply/reconnect path
+leaves session consoles independent of the host; this does not wire the future slot coordinator.
+Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice (docs/design/ui.md:1977-1991).
 
 **Presses** (docs/protocol/v1-update.md; src/AgentBridge.Host/UpdateService.cs):
 - `update.check` and `update.install` come only over the relay's Noise channel, from a `pwa` or `app`
@@ -198,9 +203,11 @@ positive halts remain. The separate 64 KiB policy-asset limit and digest checks 
 **Cost.** The read moves into `ReleaseDiscovery`'s file and lock, so it is once per machine, not per
 process, and becomes conditional (ETag). Machines are unauthenticated, so a 304 is **not** exempt: it
 costs one of the 60 an hour per IP, as does the 6-hourly revalidation. The budget is therefore **at
-most one policy read per machine per hour**, and an install decision uses the stored policy while it is
+most one successful policy renewal per machine per hour**, and an install decision uses the stored policy while it is
 fresh (below) rather than reading again. Ten machines behind one IP spend about 10 of 60 an hour on
-policy plus revalidation, leaving the rest for checks. If GitHub refuses (403/429) the read follows
+policy plus revalidation, leaving the rest for checks. Failed renewal attempts instead use persisted exponential
+backoff from one minute to an hour, plus up to a minute of jitter; this can spend more requests during an outage,
+but never skips the shared rate-limit deadline. If GitHub refuses (403/429) the read follows
 `NotBefore`; the policy then ages to stale after 6 hours and automatic installs and Update all hold,
 with the plain message of §2. Nothing relaxes the 6-hour deadline and the relay's list is never used in
 its place. Reading with a token would restore the exemption, but a credential on every machine is an
@@ -334,7 +341,7 @@ work not done within 15 minutes. Owner-only presses wait for the roster (#55).
 | Label | Value | Behaviour |
 |---|---|---|
 | Restart to update (default) | `RestartToUpdate` | Downloads, shows `ready`, waits for a press. |
-| Install between turns | `InstallBetweenTurns` | As today: first gap, else the 6-hour backstop. |
+| Install between turns | `InstallBetweenTurns` | No running-turn wait (#6500); idle snapshots settle briefly, questions/unread sessions still hold. |
 | Install as soon as available | `AsSoonAsReady` (new) | Installs once `ready`, through #805's lease (waits for typing or delivery in flight, not turns). Creative's pause warning sits under it. |
 
 - The third mode departs as Update now does (`DepartAsync`) with an automatic request and a planned

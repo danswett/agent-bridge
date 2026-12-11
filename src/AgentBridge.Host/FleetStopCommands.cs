@@ -88,12 +88,15 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             { input = null; return Refused("bad-argument"); }
             // No grant: the session is ended on the host's own launch record alone (#2741), by its exact id.
             var byRecord = input.Grant == Guid.Empty;
-            var subject = caller.Remote is { } remote ? RemoteSubject(remote) : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!);
+            var subject = caller.Remote is { } remote ? RemoteSubject(remote)
+                : FleetGrantLaunch.Subject(credentials, account() ?? "", device, caller.Credential!, byRecord && HostSettings.RestrictionsOff(folder));
             if (caller.Remote is not null && byRecord) { return Refused("scope"); }
             string? Machine()
             {
                 var (settings, problem) = HostSettings.Load(folder);
                 if (problem is not null || settings.SectionProblems.Any() || caller.Credential is { } live && !credentials.IsLive(live)) { return "policy"; }
+                // The restrictions-off opening for a nested caller is rechecked at dispatch, so turning restrictions on refuses one already admitted.
+                if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return "policy"; }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
             var (rows, complete) = GateAuditProjection.Load(folder);
@@ -151,7 +154,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 var observed = source.GetForStop(session) ?? (rootExited ? recoverySession : null);
                 var agent = observed?.Agent.ToString().ToLowerInvariant();
                 var approved = observed?.Cwd is { } cwd && Path.IsPathFullyQualified(cwd)
-                    ? Folders.Exactly(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
+                    ? Folders.Launched(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
                 if (approved is null || agent is null || !LaunchProtocol.Agents.Contains(agent) || workspace is not null && workspace != approved
                     || settings.Agents.ExcludedWorkspaces.Contains(approved.Label)) { return ("scope", null, null); }
                 workspace = approved;
@@ -256,7 +259,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             if (intent is null) { return Refused(reason); }
             if (recovery && outcome == "ended" && (!sessions.HoldRecoveryTree(target!, false)
                 || !store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target!, false, DateTimeOffset.UtcNow), input.Grant, "grant.update"),
-                    new(GrantStoreProblem.None)), allowNew: false).Usable))
+                    new(GrantStoreProblem.None)), allowNew: false, priorEffects: true).Usable))
             { return Receipt("unconfirmed", "audit-unavailable"); }
             if (!audit.Append(intent with { Outcome = outcome, Gate = intent.Gate! with
                 { Phase = "terminal", ReasonCode = reason == "none" ? "none" : outcome == "unconfirmed" ? "unconfirmed" : "refused" } }))

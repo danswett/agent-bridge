@@ -11,6 +11,7 @@ namespace AgentBridge.Host;
 
 public static class FleetLaunchCommands
 {
+    internal const string WatchOp = "fleet.launch.watch";
     sealed record Remaining(int Hour, int Day, int Live);
     sealed record View(Guid? Request = null, Guid? Grant = null, long? Generation = null, string? Target = null,
         string Outcome = "refused", string? Session = null, string? SessionId = null, string? Permissions = null,
@@ -55,7 +56,7 @@ public static class FleetLaunchCommands
                     : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: wait is not null && op == LaunchProtocol.Launch ? Timeout.InfiniteTimeSpan : null);
+                    : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan : null);
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;
@@ -70,9 +71,18 @@ public static class FleetLaunchCommands
                 {
                     view = view with { Outcome = "pending" };
                     stage = LaunchWatch.Op;
-                    var watching = exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
+                    var ungranted = launch.Grant == Guid.Empty;
+                    var selected = launch with { Target = launch.Target is null ? null : view.Target, WatchUntil = deadline };
+                    var watching = ungranted ? exchange(WatchOp, selected)
+                        : exchange(LaunchWatch.Op, new { request = launch.Request.ToString("D"), deadline });
                     var status = await LaunchWatch.UntilAsync(watching, deadline + LaunchWatch.ReplyMargin, time);
-                    (view, exit) = Watched(launch, view, status);
+                    // Keep the first receipt's machine and placement; a refusal with no reason code is the launch's recorded (terminal) outcome.
+                    var placed = view.PlacementReason;
+                    (view, exit) = ungranted ? Received(selected, status) : Watched(launch, view, status);
+                    if (ungranted) { view = view with { PlacementReason = view.PlacementReason ?? placed }; }
+                    if (ungranted && (view.Outcome == "unconfirmed" || (view.Outcome == "refused" && ReadReceipt(status)?.Reason is not null)))
+                    { view = view with { Outcome = "pending", Uncertain = true }; exit = 7; }
+                    else if (ungranted && view.Outcome == "failed") { exit = 9; }
                 }
                 else if (wait is not null && view.Outcome == "failed") { exit = 9; }
                 stage = "complete";
@@ -231,8 +241,9 @@ public static class FleetLaunchCommands
             session = id.ToString("D");
         }
         var confirmed = receipt.Result.Outcome == LaunchOutcome.Started && receipt.Registered;
-        if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null || receipt.Generation <= 0
-            || receipt.Caps is null || receipt.Usage is null || input.Permissions is not null && input.Permissions != receipt.Permissions))
+        if (receipt.Registered && (!confirmed || session is null || receipt.Permissions is null
+            || input.Grant != Guid.Empty && (receipt.Generation <= 0 || receipt.Caps is null || receipt.Usage is null)
+            || input.Permissions is not null && input.Permissions != receipt.Permissions))
         { throw new JsonException("invalid registration"); }
         var outcome = confirmed ? "started" : receipt.Result.Outcome switch
         { LaunchOutcome.Refused or LaunchOutcome.Busy => "refused", LaunchOutcome.Failed => "failed", _ => "unconfirmed" };

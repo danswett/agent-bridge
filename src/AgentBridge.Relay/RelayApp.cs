@@ -52,6 +52,9 @@ public static class RelayApp
         builder.Services.AddSingleton(sp => new AccountRecordService(rosterStore, sp.GetRequiredService<IRecordAdmission>(),
             sp.GetRequiredService<ILogger<AccountRecordService>>(), sp.GetRequiredService<TimeProvider>()));
         builder.Services.AddHostedService<RosterWriter>();
+        var registryStore = RegistrySnapshot.CreateStore(options.Roster);
+        builder.Services.AddSingleton(sp => new RegistrySnapshot(sp.GetRequiredService<RelayHub>(), options, sp.GetRequiredService<RelayMetrics>(), sp.GetRequiredService<ILogger<RegistrySnapshot>>(), registryStore));
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<RegistrySnapshot>());
         builder.Services.AddSingleton<HourlyStats>();
         builder.Services.AddHostedService<StatsWriter>();
         var insights = options.ApplicationInsightsConnectionString ?? builder.Configuration["APPLICATIONINSIGHTS_CONNECTION_STRING"];
