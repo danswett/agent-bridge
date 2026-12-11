@@ -179,13 +179,13 @@ HResult; no frames or log text) is sent once with no click, and closing the dial
 does not cancel it. The dialog says it is being sent, or why it was not.
 Durable custody now stores that exact projection before marker cleanup, under the
 profile's run directory: three reports, at most 16 KiB each / 48 KiB total, oldest
-dropped first with typed outcomes. Corrupt/unreadable entries are discarded when possible;
-failed cleanup blocks new custody, not later valid reads. A failed transfer preserves
+dropped first with typed outcomes. Malformed entries are discarded when possible;
+unreadable entries stay; failed reads or cleanup block new custody, not later valid reads. A failed transfer preserves
 the original marker without disabling current-run recording or layout-reset evidence.
 A report cannot send while its marker remains.
 The existing random `bundleId` is generated once at transfer and reused in the payload
 and encrypted envelope on retries. Only proven acceptance deletes a sent report;
-the bounded eviction and invalid/unreadable-entry discard rules still apply.
+the bounded eviction and invalid-entry discard rules still apply.
 Proven-unsent failures retry on a later launch's foreground recovery dialog, at most
 once per run. A durable request-started disposition survives process death; uncertain
 uploads remain local and are never automatically replayed, including after relaunch.

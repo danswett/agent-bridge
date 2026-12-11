@@ -19,7 +19,6 @@ public sealed class RecoveryReportStoreTests : IDisposable
         Assert.IsType<FeedbackGatherResult.Ready>(await store.GatherAsync(new(), null, default)).Bundle;
     RecoveryCustodyOutcome Capture(RecoveryReportStore store, string name = "fixture") =>
         store.Capture(new(true, "1.2.3", clock.GetUtcNow(), "System.InvalidOperationException"), Path.Combine(folder, $"run-marker.{name}.json"));
-
     sealed class Uplink : IFeedbackUplink
     {
         public long MaxBytes => 8 * 1024 * 1024;
@@ -37,7 +36,6 @@ public sealed class RecoveryReportStoreTests : IDisposable
             return AckLost ? Task.FromException(new IOException("synthetic lost acknowledgment")) : Task.CompletedTask;
         }
     }
-
     [Fact]
     public async Task Startup_stores_before_consuming_and_repeating_an_interrupted_handoff_keeps_the_same_private_payload()
     {
@@ -136,13 +134,16 @@ public sealed class RecoveryReportStoreTests : IDisposable
         store.Report = outcomes.Add;
         File.WriteAllText(Path.Combine(Queue, "corrupt.pending"), "{bad");
         File.WriteAllBytes(Path.Combine(Queue, "oversized.pending"), new byte[RecoveryReportStore.MaxReportBytes + 1]);
-        var locked = Path.Combine(Queue, "locked.pending");
-        using (File.Create(locked))
+        Assert.NotNull(await Read(store));
+        Assert.Contains(RecoveryCustodyOutcome.CorruptDiscarded, outcomes);
+        outcomes.Clear();
+        var locked = files[0];
+        using (File.Open(locked, FileMode.Open, FileAccess.Read, FileShare.None))
         {
             Assert.NotNull(await Read(store));
-            Assert.Contains(RecoveryCustodyOutcome.CorruptDiscarded, outcomes);
+            Assert.DoesNotContain(RecoveryCustodyOutcome.CorruptDiscarded, outcomes);
             Assert.Equal(RecoveryCustodyOutcome.Unavailable, Capture(store, "blocked"));
-            Assert.Equal(files.Order(), Directory.GetFiles(Queue, "*.pending").Where(f => f != locked).Order());
+            Assert.Equal(files.Order(), Directory.GetFiles(Queue, "*.pending").Order());
         }
     }
 

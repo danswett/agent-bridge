@@ -126,7 +126,8 @@ public sealed class RecoveryReportStore : IFeedbackBundleSource
                 if (id is not { Length: 16 } || BlobFormat.Base64Url(id) != idText) { throw new JsonException(); }
                 entries.Add((file, RecoveryFeedback.Restore(buffer[..count], id, root.GetProperty("createdAt").GetDateTimeOffset())));
             }
-            catch (Exception e) when (StorageError(e) || e is JsonException or InvalidOperationException)
+            catch (Exception e) when (StorageError(e)) { Signal(RecoveryCustodyOutcome.Unavailable); if (capturing) { throw; } }
+            catch (Exception e) when (e is JsonException or InvalidOperationException)
             {
                 Signal(RecoveryCustodyOutcome.CorruptDiscarded);
                 try { File.Delete(file); }
