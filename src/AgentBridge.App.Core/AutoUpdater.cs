@@ -734,13 +734,17 @@ public sealed class AutoUpdater
     {
         var retry = prefs().UpdateDeliveryRetry;
         if (retry is null || retry.Release != release || retry.Source != updater.SourceKey) { return null; }
-        // A backwards clock change must not postpone this retry forever.
-        if (retry.RetryAt > now.AddMinutes(5))
-        {
-            retry = retry with { RetryAt = now.AddMinutes(5) };
-            save(prefs() with { UpdateDeliveryRetry = retry });
-        }
         return retry.RetryAt > now ? retry.RetryAt : null;
+    }
+
+    void CapDeliveryRetry(DateTimeOffset now)
+    {
+        var retry = prefs().UpdateDeliveryRetry;
+        // A backwards clock change must not postpone this retry forever.
+        if (retry is not null && retry.RetryAt > now.AddMinutes(5))
+        {
+            save(prefs() with { UpdateDeliveryRetry = retry with { RetryAt = now.AddMinutes(5) } });
+        }
     }
 
     // Bad-release protection here is stale or unreadable (#3307); unknown (null) holds nothing.
@@ -933,6 +937,7 @@ public sealed class AutoUpdater
         {
             // Restart to update and Settings own their install, including its flag and press.
             if (installing || manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1) { return; }
+            CapDeliveryRetry(time.GetUtcNow());
             SourceMoved();
             HoldOverIfCheckedSince();
             if (updater.InstalledVersion is null)
@@ -1612,9 +1617,34 @@ public sealed class AutoUpdater
     public async Task<string?> RestartToUpdateAsync(Func<string, Task<bool>>? confirm = null)
     {
         log("auto-update: manual Restart to update requested");
+        if (Interlocked.Exchange(ref localRestart, 1) == 1) { return "an update is already being installed"; }
         try
         {
-            var why = await RestartToUpdateCoreAsync(confirm);
+            var consent = new LocalInstall();
+            var why = await RestartToUpdateCoreAsync(confirm, consent);
+            var now = time.GetUtcNow();
+            if (why == DeliveryHold && DeliveryRetryAt(consent.Release!, now) is { } retryAt)
+            {
+                using var waiting = new CancellationTokenSource();
+                var delay = retryAt - now;
+                var pause = Task.Delay(delay > TimeSpan.FromMinutes(5) ? TimeSpan.FromMinutes(5) : delay, time, waiting.Token);
+                deliveryWait = waiting;
+                Changed();
+                try
+                {
+                    await pause;
+                }
+                catch (OperationCanceledException) when (waiting.IsCancellationRequested) { why = NotNow; }
+                finally { deliveryWait = null; Changed(); }
+                if (!waiting.IsCancellationRequested)
+                {
+                    consent.Retrying = true;
+                    var warning = WaitingOnYou;
+                    var confirmed = confirm is not null && await confirm(warning ?? "The delivery wait is over. Restart to update now?");
+                    consent.Accepted = confirmed && warning is not null;
+                    why = confirmed ? await RestartToUpdateCoreAsync(confirm, consent) : NotNow;
+                }
+            }
             if (why is not null) { LogManualRefusal(why); }
             return why;
         }
@@ -1623,6 +1653,7 @@ public sealed class AutoUpdater
             log($"auto-update: manual Restart to update failed reason=exception: {e.Message}");
             throw;
         }
+        finally { Volatile.Write(ref localRestart, 0); }
     }
 
     internal void LogManualRefusal(string why) =>
@@ -1641,7 +1672,7 @@ public sealed class AutoUpdater
         _ => "install-refused",
     };
 
-    async Task<string?> RestartToUpdateCoreAsync(Func<string, Task<bool>>? confirm)
+    async Task<string?> RestartToUpdateCoreAsync(Func<string, Task<bool>>? confirm, LocalInstall consent)
     {
         if (updater.InstalledVersion is null) { return NotInstalled; }
         // One install at a time, this one or a device's from the tick: the loser must neither
@@ -1673,17 +1704,9 @@ public sealed class AutoUpdater
             // Settings may have checked, or changed the feed, meanwhile: still the very release
             // read above, or nothing is stopped.
             if (Stale() || Pending != to) { return Again(to); }
-            var consent = new LocalInstall(to, updater.Source);
-            while (true)
-            {
-                var result = await InstallAsync("the person chose Restart to update", confirm: confirm, consent: consent);
-                if (result != DeliveryHold) { return result; }
-                var now = time.GetUtcNow();
-                if (DeliveryRetryAt(to, now) is { } retryAt)
-                {
-                    await Task.Delay(retryAt - now, time);
-                }
-            }
+            consent.Release ??= to;
+            consent.Source ??= updater.Source;
+            return await InstallAsync("the person chose Restart to update", confirm: confirm, consent: consent);
         }
         finally
         {
@@ -1809,12 +1832,17 @@ public sealed class AutoUpdater
     public const string NotNow = "not now";
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
+    int localRestart;
+    CancellationTokenSource? deliveryWait;
+    public bool WaitingForDelivery => deliveryWait is not null;
+    public void CancelDeliveryWait() => deliveryWait?.Cancel();
 
-    sealed class LocalInstall(string release, string source)
+    sealed class LocalInstall
     {
-        public string Release { get; } = release;
-        public string Source { get; } = source;
+        public string? Release { get; set; }
+        public string? Source { get; set; }
         public bool Accepted { get; set; }
+        public bool Retrying { get; set; }
     }
 
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
@@ -1856,7 +1884,7 @@ public sealed class AutoUpdater
         // The host comes back from a failed install, or from the app quitting mid-way (HostManager).
         try
         {
-            if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException("while waiting for delivery"); }
+            if (updater.Ready != to || updater.Source != source) { throw new PackageReplacedException(consent?.Retrying == true ? "while waiting for delivery" : "before the install"); }
             if (departed is null)
             {
                 fileBudget ??= await WaitForFilesAsync();
@@ -1867,7 +1895,7 @@ public sealed class AutoUpdater
                 if (vetted.Why is { } why) { throw new InstallRefusedException(why, vetted.Code); }
                 if (local && !accepted && WaitingOnYou is { } warning)
                 {
-                    if (confirm is null) { return warning; }
+                    if (consent?.Retrying == true || confirm is null) { return warning; }
                     if (!await confirm(warning)) { return NotNow; }
                     accepted = true;
                     if (consent is not null) { consent.Accepted = true; }

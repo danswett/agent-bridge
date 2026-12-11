@@ -1121,8 +1121,9 @@ controls consume that same contract; this extraction does not disable or remove 
     This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
     never its private location or a process-local change counter, separately from failed-update backoff; old device
     presses still end on app restart rather than authorizing an install over unobserved sessions.
-    Local Restart to update waits on the same backoff, retaining its checked release, source and
-    accepted warning without a second press; every retry checks the package and machine again.
+    Local Restart to update releases the updater while waiting, pins its release and source, and
+    retries once after at most five minutes, checking the package and machine and asking for fresh
+    confirmation. Cancel restart in the banner ends that wait without stopping the host.
     A fresh signed Update now keeps its immediate/departure rules, without inheriting that backoff.
     Repeated delivery refusals keep that install queued; the delivery hold is logged when the
     refused release changes, not once per retry. An Update now whose host has already departed
