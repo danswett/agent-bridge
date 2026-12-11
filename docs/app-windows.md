@@ -1046,7 +1046,9 @@ controls consume that same contract; this extraction does not disable or remove 
     machine and signed-in account. A replacement PID/instance is reidentified through the
     same user-checked profile pipe, with fresh executable/start-time evidence, and held
     and stopped again before another file scan. An unrelated or unidentifiable host,
-    changed authority or a later Stop refuses apply. The normal next-app host start
+    changed authority or a later Stop refuses apply. A Stop after the transaction
+    is reserved also prevents recovery restart, even while the update is still
+    waiting for other profiles before its first host stop. The normal next-app host start
     clears the transaction; it never replays the install or grants an old press authority.
     Ownership reads use the bounded status-pipe recovery too: identity comes from the
     recovered connection's handshake and status, never the disconnected host's handshake.

@@ -13,7 +13,8 @@ public sealed partial class HostManager
     {
         [JsonIgnore] public (int Pid, DateTimeOffset? Started) Process => (Pid, Started);
     }
-    sealed record InstallOwnership(string Id, string User, string Installation, string ProfileFolder, InstallHost Host, bool Stopped = false);
+    sealed record InstallOwnership(string Id, string User, string Installation, string ProfileFolder, InstallHost Host,
+        bool Stopped = false, string? PriorStopMarker = null);
     InstallOwnership? stoppingInstall;
     string InstallOwnershipPath => Path.Combine(layout.ProfileFolder, "host.update.json");
     internal Func<int, string?> InstallHostImage { get; init; } =
@@ -57,10 +58,18 @@ public sealed partial class HostManager
 
     void RequireInstallOwnership(InstallOwnership owner, bool marker = false)
     {
-        if (ReadInstallOwnership() != owner || (marker || owner.Stopped) && ReadRecoveryMarker(StopMarker) != owner.Id)
+        if (ReadInstallOwnership() != owner || ReadInstallStopMarker() != (marker || owner.Stopped ? owner.Id : owner.PriorStopMarker))
         {
+            if (updateRecovery?.Ownership?.Id == owner.Id) { updateRecovery.Refused = true; }
             throw new OperationCanceledException("the installation ownership changed while updating");
         }
+    }
+
+    string? ReadInstallStopMarker()
+    {
+        try { return ReadRecoveryMarker(StopMarker); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
     }
 
     void WriteInstallOwnership(InstallOwnership owner)

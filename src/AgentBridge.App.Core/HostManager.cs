@@ -346,6 +346,7 @@ public sealed partial class HostManager
             await turn;
             try
             {
+                if (update?.Refused == true) { throw new OperationCanceledException("the installation host refused update recovery"); }
                 var recoveryMarker = update?.Stopped?.Marker;
                 if (update?.Stopped?.Host is { } h)
                 {
@@ -356,7 +357,7 @@ public sealed partial class HostManager
                     }
                     both.Token.ThrowIfCancellationRequested();
                 }
-                await StartNowAsync(both.Token, recoveryMarker);
+                await StartNowAsync(both.Token, recoveryMarker, update?.Ownership);
                 Interlocked.Exchange(ref startFailures, 0);
             }
             catch (Exception e) when (e is TimeoutException or InvalidOperationException) { Interlocked.Increment(ref startFailures); throw; }
@@ -380,10 +381,19 @@ public sealed partial class HostManager
     // Cancelled by each Stop, and replaced, so Starts under way or waiting give way to it.
     CancellationTokenSource startsCancel = new();
 
-    async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null)
+    async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null)
     {
         // Whatever starts it now, a stop asked for earlier is over (#106).
-        if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
+        if (ownership is { Stopped: false } reserved)
+        {
+            WithStopMarkerLock(() =>
+            {
+                if (ReadInstallStopMarker() != reserved.PriorStopMarker) { throw new OperationCanceledException(StoppedWhileStarting); }
+                ClearInstallOwnership(reserved.Id);
+                File.Delete(StopMarker);
+            });
+        }
+        else if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
         else { ClearStopped(); }
         if (await IsRunningAsync(ct)) { return; }
         if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
@@ -666,7 +676,11 @@ public sealed partial class HostManager
             WithStopMarkerLock(() =>
             {
                 if (File.Exists(InstallOwnershipPath)) { throw new UpdateUnderWayException(); }
-                if (recovery.Ownership is { } owner) { WriteInstallOwnership(owner); }
+                if (recovery.Ownership is { } owner)
+                {
+                    recovery.Ownership = owner with { PriorStopMarker = ReadInstallStopMarker() };
+                    WriteInstallOwnership(recovery.Ownership);
+                }
                 try { begin(); }
                 catch { if (recovery.Ownership is { } begun) { ClearInstallOwnership(begun.Id); } throw; }
             });

@@ -171,6 +171,44 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_later_stop_before_the_first_update_stop_preserves_its_marker_and_prevents_apply_or_recovery(bool priorStop, bool failBeforeOwnStop)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Marker)!);
+        if (priorStop) { File.WriteAllText(Marker, "an-earlier-stop"); }
+        processes.OnStart = () => host.Start();
+        var later = Manager(() => []);
+        string? laterMarker = null;
+        var manager = Manager(() =>
+        {
+            if (laterMarker is null)
+            {
+                Assert.True(File.Exists(Journal));
+                later.StopAsync().GetAwaiter().GetResult();
+                laterMarker = File.ReadAllText(Marker);
+            }
+            if (failBeforeOwnStop) { throw new HostBusyException("another profile could not be held"); }
+            return [];
+        });
+
+        var failure = await Record.ExceptionAsync(() => manager.StopAndApplyAsync(
+            () => { }, () => applies++, abandonUsageProbes: true));
+
+        Assert.Equal(0, applies);
+        Assert.NotNull(failure);
+        if (!failBeforeOwnStop) { Assert.IsAssignableFrom<OperationCanceledException>(failure); }
+        Assert.NotNull(laterMarker);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Started);
+        Assert.Empty(processes.Killed);
+        Assert.Equal(laterMarker, File.ReadAllText(Marker));
+        Assert.False(File.Exists(Journal));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_later_stop_fences_the_durable_install_before_apply_and_recovery(bool duringReplacement)
