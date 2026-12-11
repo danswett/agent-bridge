@@ -638,6 +638,13 @@ public sealed class HostManager
         }
     }
 
+    internal bool InstallationOwnsProbes()
+    {
+        var hosts = PackageHosts();
+        return hosts.Count > 0 && hosts.All(pid =>
+            InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, processes.StartedAt(pid), Log) is not null);
+    }
+
     // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
     public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false)
     {
