@@ -11,7 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: main-red
+  # A CI completion that wasn't a push (the daily whole ring, #2567) records nothing, so it has a group of its own and never
+  # displaces a push run's pending detection.
+  group: ${{ github.event.workflow_run.event == 'push' && 'main-red' || format('main-red-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:

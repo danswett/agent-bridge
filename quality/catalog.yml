@@ -684,6 +684,20 @@ suites:
     where: ci.yml light, full-red.yml report
     status: exists
 
+  - id: ring-drift-script
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The daily whole ring's alarm (#2567): a red scheduled main run is one comment on the ring-drift issue, naming each failed job and its
+    # runner image, and the schedule runs both Arm64 legs without releasing, on a stub gh. Nothing reaches GitHub.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    triggers: [tools/AgentBridge.Quality/RingDriftCommand.cs, tests/AgentBridge.Quality.Tests/RingDriftCommandTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RingDriftCommandTests"
+    where: ci.yml light, ci.yml ring-drift
+    status: exists
+
   - id: stale-pwa
     validation_plan: native
     kind: unit

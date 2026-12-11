@@ -1,0 +1,11 @@
+{
+  "Order": 100,
+  "Args": ["--help"],
+  "Code": 0,
+  "Text": "Comment once on the ring-drift issue",
+  "Usage": [
+    "  ring-drift --run-id N --attempt N --issue N [--repository OWNER/REPO]",
+    "      Comment once on the ring-drift issue, through gh, when a scheduled main CI run has a failed job:",
+    "      the run, each failed job and its runner image. Writes nothing when no job failed."
+  ]
+}
