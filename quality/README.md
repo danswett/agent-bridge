@@ -616,10 +616,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      owner and minimizes it only if both its window class and process identify Windows
      Terminal. It waits up to five seconds for minimization or exit and foreground release,
      resampling a changing desktop within that same budget; title changes are not identity changes.
-     without repeating the request or terminating any process. Refusal, a changed target
+     It never repeats the request or terminates a process. Refusal, a changed target
      before the request or exhaustion fails the step; unrelated windows stay untouched. This
      preflight does not replace the app's foreground and focused-child input checks.
-     It waits for `app-pack`, downloads that
+     The job waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,
      and refuses missing input or a different commit, runtime, version, run or release hash
      before starting Setup. It never repacks or fetches a release from another run. The job
