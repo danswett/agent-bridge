@@ -269,7 +269,31 @@ public sealed partial class FleetListTests
         else { Assert.Equal("refused: the credential is no longer live", (await Assert.ThrowsAsync<InvalidOperationException>(Find)).Message); }
         Assert.Equal(1, reads);
         Assert.Single(lookupDelays);
-        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+        Assert.Equal(["fleet.find outcome=" + (cancel ? "cancelled" : "unavailable")], lookupLines);
+    }
+
+    // #6877: a client that hangs up mid-backoff (its 15 s reply wait is shorter than the 1+2+4 s backoff plus reads) must not
+    // keep the host waiting out the remaining delays or reading the registry for nobody.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_client_that_hangs_up_during_backoff_ends_the_lookup_before_the_next_delay_elapses()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var reads = 0;
+        var op = new FleetList(store, new LookupRoster(() => { reads++; throw new IOException("registry down"); }), audit: new AgentAuditLog(root))
+        {
+            LookupRetryDelay = (delay, ct) => { lookupDelays.Add(delay); return Task.Delay(delay, clock, ct); },
+            LogLookup = lookupLines.Add,
+        };
+        var chan = Hello(AgentProtocol.ScopeRead);
+        var find = op.FindAsync(chan, Body($$"""{"sessionId":"{{Node}}"}"""));
+        Assert.Equal([TimeSpan.FromSeconds(1)], lookupDelays);
+        chan.Gone.SetResult();
+        // The fake clock never moves here, so only the hang-up can end the first backoff; the guard is for the red case only.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => find.WaitAsync(TimeSpan.FromSeconds(10)));
+        clock.Advance(TimeSpan.FromSeconds(7));
+        Assert.Equal(1, reads);
+        Assert.Equal([TimeSpan.FromSeconds(1)], lookupDelays);
+        Assert.Equal(["fleet.find outcome=cancelled"], lookupLines);
     }
 
     [WindowsFact("Lookup uses Windows credential attribution")]
