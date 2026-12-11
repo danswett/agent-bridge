@@ -184,6 +184,7 @@ public sealed record AppPreferences
     public DateTimeOffset? UpdateRetryAt { get; init; }
     // The release those failures were of: a different release pending is not held by them.
     public string? UpdateFailedRelease { get; init; }
+    public UpdateDownloadTarget? UpdateDownloadTarget { get; init; }
     // Delivery-busy is a safe deferral, not an install failure or permission to resume an old press.
     public UpdateDeliveryRetry? UpdateDeliveryRetry { get; init; }
     public UpdateResult? LastUpdate { get; init; }
