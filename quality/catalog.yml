@@ -649,7 +649,7 @@ suites:
     # the cancelled-run rule, on a fixed run list. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**, quality/red-minutes.ps1]
+    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RedMinutesCommandTests"
     where: ci.yml light
     status: exists

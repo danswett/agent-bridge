@@ -8,7 +8,7 @@
 # The merge gate is the jobs whose name matches -GatePattern: product and quality-gate until the fast lane is split out of
 # ci.yml (quality-gate needs every other job, so its end is the gate's end in practice); then give the fast lane's job names.
 # The summary line names the gate jobs it matched. A run is "red" when it ended failure, timed_out or startup_failure (the same
-# rule as red-minutes.ps1). Cancelled and skipped runs, and runs still going, are left out of every median and rate and counted
+# rule as native red-minutes). Cancelled and skipped runs, and runs still going, are left out of every median and rate and counted
 # apart; other conclusions (neutral, stale, action_required) are counted as "other". A median is the nearest-rank (lower) one.
 # A re-run keeps its first created_at but moves run_started_at, so its gate-from-created figure includes the earlier attempt,
 # and the first failed attempt is invisible to the red rate: re-runs are counted on the line and in the CSV (attempt).
