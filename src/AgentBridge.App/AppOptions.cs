@@ -140,6 +140,6 @@ sealed class QueueDispatcher(DispatcherQueue queue) : IUiDispatcher
             action();
             return true;
         }
-        return queue.TryEnqueue(() => action());
+        return queue.TryEnqueue(UiCallbacks.Guarded(action));
     }
 }
