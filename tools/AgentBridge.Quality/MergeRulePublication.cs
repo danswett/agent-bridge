@@ -2,7 +2,7 @@ namespace AgentBridge.Quality;
 
 internal static partial class MergeRuleCommand
 {
-    sealed record HeadPublication(List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged, MergeVerdict Combined,
+    internal sealed record HeadPublication(List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged, MergeVerdict Combined,
         bool Drained, bool MainChanged, int Problems, string Action, bool Cancelled = false);
 
     // A cut-short list may omit a held PR sharing this SHA: none of its verdicts can be success.

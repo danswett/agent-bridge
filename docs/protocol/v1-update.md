@@ -214,13 +214,14 @@ or prove self-repair.
 The host refuses a device that is not connected to the relay now, one that is not a person's,
 and a press with no app to carry it out. The app's refusals (another profile running, the host
 gone, a build folder) come back as `last` with `outcome: "refused"`, since the host has already
-answered `accepted` by then. A press the app has not taken within ten minutes lapses at the
+answered `accepted` by then. An ordinary Check or Install the app has not taken within ten minutes lapses at the
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
-`last` saying so, rather than carrying it out late.
+`last` saying so, rather than carrying it out late. A signed Update now accepted by the host
+does not lapse in this dispatch path (#6507); its durable identity is retried without a new press.
 
 An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
 Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
-installation, with rechecks while sessions are busy. Update now keeps its expiry; after an app
+installation, with rechecks while sessions are busy. Update now keeps its host departure checks; after an app
 restart, the interrupted press is refused, never replayed or reported successful.
 
 ## Update now (#1159)
@@ -339,7 +340,16 @@ the record survives the host's own restart. A command whose
 `request` is recorded is the same press: it gets that press's answer and is never acted on
 again, whether the first was handed to the app, was still being verified (refused `busy`, or
 `changed` once the host that was verifying it has restarted), or was taken by a host
-that has restarted since. An accepted press keeps its signed command there, so its departure
+that has restarted since. An accepted signed press also keeps whether its app acknowledged
+taking the dispatch. Until then, host restart restores the same request, re-verifying the signed
+command and arguments before handing it to a capable app. A disconnected or older app hides the
+dispatch without deleting it; a capable app reporting again wakes dispatch. Neither the ten-minute
+transport bound nor the fifteen-minute confirmation bound deletes accepted intent. Once the app
+acknowledges it, that acknowledgment is written through before the host removes the dispatch.
+A failed acknowledgment write leaves it queued and returns an explicit error. Becoming read-only
+cancels a pending dispatch durably. The restart-cap fallback remains an ordinary Install, without
+signed departure authority or durable signed dispatch; its existing ten-minute bound is unchanged.
+An accepted press keeps its signed command there, so its departure
 (step 3 of [Going](#going-the-lease-and-the-departure)) verifies the signature again, on this host
 or one that restarted meanwhile, and leaves only once. Each attempt to depart spends the press in
 the record first, written through and flushed before the lease is asked for; only a press sent
@@ -1068,7 +1078,9 @@ Before native handoff, a lost status response is reconciled on a fresh, same-pro
 pipe. Fresh-pipe handshake/status queries have at most three attempts within one probe-call
 deadline; explicit host or peer-policy refusals are not retried. The accepted press and its
 original expiry stay unchanged, and fresh read-only and process/start-time checks still gate
-the update. Probe holds, departure, Stop and apply are never replayed by this status retry.
+the update. A status reply already received when its request finishes does not override the
+shared read deadline or caller cancellation: both are checked before accepting that status.
+Probe holds, departure, Stop and apply are never replayed by this status retry.
 An exhausted read refuses the update through the existing rollback path, not a guessed stop.
 A recovered press waits for its main link to reconnect and be vetted again; an exited host
 still follows the existing no-host/process-fence path rather than looking like a busy host.
