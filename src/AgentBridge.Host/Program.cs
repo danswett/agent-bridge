@@ -299,11 +299,12 @@ switch (command)
             {
                 await using var local = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(Identity.DefaultRoot, profileName)));
                 await local.HelloAsync();
-                var renamed = await local.CallAsync(AgentBridge.Host.Fleet.FleetNames.Op, new { id = arguments[1], name = arguments[2] });
-                Console.WriteLine(renamed.GetRawText());
+                await FleetNameCommands.RenameAsync(arguments[1], arguments[2],
+                    () => local.CallAsync(AgentBridge.Host.Fleet.FleetNames.Op, new { id = arguments[1], name = arguments[2] }),
+                    Console.Out, Console.Error);
                 return 0;
             }
-            catch (Exception e) when (e is IOException or HostErrorException)
+            catch (Exception e) when (e is IOException or HostErrorException or InvalidDataException)
             {
                 Console.Error.WriteLine($"agent-bridge-host rename: {e.Message}");
                 return 1;
