@@ -259,6 +259,7 @@ public sealed class AutoUpdater
     // one it committed within it is carried out).
     string? departing;
     bool recovering;
+    DateTimeOffset recoverUntil;
 
     // How long an Update now waits for a Codex usage check on the host to end (#238, settled Q5):
     // HostManager.ProbeWait, the wait every install gives one.
@@ -268,6 +269,7 @@ public sealed class AutoUpdater
     public static readonly TimeSpan DepartWait = TimeSpan.FromMinutes(3);
 
     bool NowPress => installNow is not null && installRequest is not null;
+    bool HostReady => host.State == LinkState.Connected && host.Status is not null;
 
     // othersInPackage(this host's pid): another profile's app or host running from this
     // installation, which an update would stop; null when there is none. updater: the app's
@@ -325,6 +327,7 @@ public sealed class AutoUpdater
             checkRequest = pending.LastOrDefault(x => x.Kind == UpdateAskKind.Check)?.Request;
             checkNow = installRequest is not null || checkRequest is not null;
             recovering = checkNow;
+            recoverUntil = time.GetUtcNow() + DepartWait;
             try { Keep(); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
@@ -672,7 +675,11 @@ public sealed class AutoUpdater
         var journal = state.Phase == UpdatePhase.Idle || (state.Phase == UpdatePhase.Waiting && state.Request is null && fileWait is null) ? null
             : new UpdateJournal(state.Phase, state.Current, state.Available, state.Request);
         var p = prefs();
-        if (p.UpdateInProgress != journal) { save(p with { UpdateInProgress = journal }); }
+        try { if (p.UpdateInProgress != journal) { save(p with { UpdateInProgress = journal }); } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"update: phase bookkeeping could not be saved: {e.Message}");
+        }
         StateChanged?.Invoke();
     }
 
@@ -725,7 +732,7 @@ public sealed class AutoUpdater
         string? request;
         bool leaving;
         lock (asks) { (terms, request, leaving) = (installNow, installRequest, installRequest is not null && installRequest == departing); }
-        if (terms is null || request is null || leaving || time.GetUtcNow() < terms.Until) { return false; }
+        if (terms is null || request is null || leaving || (recovering && (HostReady || time.GetUtcNow() < recoverUntil)) || time.GetUtcNow() < terms.Until) { return false; }
         Finish(ref installRequest, request, UpdateOutcome.Refused, Expired, code: ManageReason.Expired);
         return true;
     }
@@ -1018,13 +1025,19 @@ public sealed class AutoUpdater
             // Restart to update and Settings own their install, including its flag and press.
             if (installing || manager.UpdateUnderWay || Volatile.Read(ref claimed) == 1) { return; }
             SourceMoved();
-            if (recovering)
+            if (recovering && !HostReady) { await ReattachAsync(); }
+            if (recovering && HostReady)
             {
-                if (host.State != LinkState.Connected || host.Status is null)
+                try
                 {
-                    await ReattachAsync();
-                    if (host.State != LinkState.Connected || host.Status is null) { return; }
+                    // An expired replay may finish only a departure this live host already committed.
+                    if (installNow is { } replay && time.GetUtcNow() >= replay.Until && Asked(UpdateAskKind.Install) is { } original)
+                    {
+                        var left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(original), timeout: DepartWait);
+                        if (left.Outcome == UpdateDepartOutcome.Committed) { lock (asks) { if (installRequest == original) { departing = original; } } }
+                    }
                 }
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { recovering = time.GetUtcNow() < recoverUntil; throw; }
                 recovering = false;
             }
             HoldOverIfCheckedSince();
@@ -1039,8 +1052,8 @@ public sealed class AutoUpdater
             string? install;
             lock (asks)
             {
-                install = installRequest is { } request && (installVetted != request || installNeedsRevet) ? request : null;
-                installVetted = installRequest;
+                install = !recovering && installRequest is { } request && (installVetted != request || installNeedsRevet) ? request : null;
+                installVetted = recovering ? null : installRequest;
             }
             if (install is not null)
             {
@@ -2039,8 +2052,8 @@ public sealed class AutoUpdater
         // its press, starts no backoff and goes at a later tick, so no device has to press again.
         catch (HostRefusedException e) when (!local && departed is null && e.Message == HostStopRequest.DeliveryBusy)
         {
-            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             installing = false;
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             lastProbe = DeliveryHold;
             if (deliveryHoldLoggedFor != to)
             {

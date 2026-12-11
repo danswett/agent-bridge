@@ -87,21 +87,28 @@ public sealed partial class AutoUpdaterTests
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
     [Trait("Category", "Network")]
-    public async Task Replay_keeps_an_Update_now_expiry_instead_of_turning_it_into_an_unbounded_install()
+    public async Task Replay_keeps_an_Update_now_expiry_instead_of_turning_it_into_an_unbounded_install(bool offline, bool fault)
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        host.On(HostOps.UpdateDepart, _ => new UpdateDepartResult(UpdateDepartOutcome.Waiting, UpdateWaitingCode.TurnRunning));
+        var replaying = false;
+        host.On(HostOps.UpdateDepart, _ => fault && replaying ? throw new IOException("fake reconcile failure") : new UpdateDepartResult(UpdateDepartOutcome.Waiting, UpdateWaitingCode.TurnRunning));
         var terms = new UpdateNowAsk("0.2.0", null, time.GetUtcNow().AddMinutes(15));
         await auto.Ask(UpdateAskKind.Install, Press, now: terms, by: "device");
         var durable = prefs;
+        replaying = true;
+        if (offline) { await host.StopAsync(); await Wait.UntilAsync(() => connection.State != LinkState.Connected, "fake host disconnected"); }
         time.Advance(TimeSpan.FromMinutes(16));
         prefs = durable;
 
         var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
         await restarted.TickAsync();
+        if (offline || fault) { Assert.Equal(Press, restarted.State.Request); time.Advance(AutoUpdater.DepartWait); await restarted.TickAsync(); await restarted.TickAsync(); }
 
         Assert.False(updater.Applied);
         Assert.Null(restarted.State.Request);
@@ -154,7 +161,9 @@ public sealed partial class AutoUpdaterTests
         await host.StopAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "fake host disconnected");
         var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        var checks = updater.Checks;
         await restarted.TickAsync();
+        Assert.Equal(checks + 1, updater.Checks);
         Assert.Equal(Press, restarted.State.Request);
         Assert.False(updater.Applied);
 
@@ -247,14 +256,17 @@ public sealed partial class AutoUpdaterTests
         Assert.Equal(2, updater.Checks);
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task An_unwritable_journal_during_install_does_not_leave_the_installing_flag_latched()
+    public async Task An_unwritable_journal_during_install_does_not_leave_the_installing_flag_latched(bool deliveryBusy)
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync();
-        var fail = true;
+        var fail = !deliveryBusy;
         var recording = false;
+        if (deliveryBusy) { host.On(HostOps.Stop, _ => { fail = true; throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }); }
         auto = new AutoUpdater(updater, connection, manager, () => prefs, p =>
         {
             recording |= p.UpdatedFrom is not null;
@@ -267,16 +279,18 @@ public sealed partial class AutoUpdaterTests
         Assert.False(updater.Applied);
         Assert.NotEqual(UpdatePhase.Installing, auto.State.Phase);
         Assert.Equal(Press, auto.State.Request);
+        Assert.Contains(log, l => l.Contains("fake persistent disk failure", StringComparison.Ordinal));
         fail = false;
+        host.StopsWhenAsked();
         await TwoIdleTicksAsync();
         Assert.True(updater.Applied);
     }
 
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Legacy_startup_save_failures_do_not_abort_the_updater_or_replay_legacy_presses(int failAt)
+    public async Task Legacy_startup_save_failures_do_not_abort_the_updater_or_replay_legacy_presses(bool unauthorized)
     {
         prefs = prefs with { AutoUpdate = false };
         updater.Found = null;
@@ -285,7 +299,7 @@ public sealed partial class AutoUpdaterTests
         var writes = 0;
         var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p =>
         {
-            if (++writes == failAt) { throw new IOException("fake startup disk failure"); }
+            if (++writes == 1) { throw unauthorized ? new UnauthorizedAccessException("fake startup disk failure") : new IOException("fake startup disk failure"); }
             prefs = p;
         }, log.Add, _ => null, time);
 
@@ -301,21 +315,25 @@ public sealed partial class AutoUpdaterTests
     [InlineData(true, true)]
     [InlineData(false, true)]
     [InlineData(true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
     [Trait("Category", "Network")]
-    public async Task Replay_reconciles_a_consumed_departure_only_when_that_host_actually_committed(bool beforeReply, bool commit)
+    public async Task Replay_reconciles_a_consumed_departure_only_when_that_host_actually_committed(bool beforeReply, bool commit, bool crossExpiry = false)
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         AppPreferences? durable = null;
         var consumed = false;
+        var replays = 0;
         var departures = 0;
         var applies = 0;
         updater.OnApply = () => applies++;
         UpdateDepartResult? committed = null;
         host.On(HostOps.UpdateDepart, _ =>
         {
-            if (consumed) { return committed ?? new(UpdateDepartOutcome.Refused, ManageReason.Changed); }
+            if (consumed) { if (crossExpiry && commit && ++replays == 1) { throw new IOException("fake transient reconcile fault"); } return committed ?? new(UpdateDepartOutcome.Refused, ManageReason.Changed); }
             consumed = true;
+            if (crossExpiry) { time.Advance(TimeSpan.FromMinutes(15) - TimeSpan.FromSeconds(1)); }
             if (commit) { departures++; committed = new(UpdateDepartOutcome.Committed, Transition: Guid.NewGuid().ToString()); }
             if (beforeReply)
             {
@@ -335,6 +353,7 @@ public sealed partial class AutoUpdaterTests
         }, log.Add, _ => null, time);
         await auto.Ask(UpdateAskKind.Install, Press, now: new UpdateNowAsk("0.2.0", null, time.GetUtcNow().AddMinutes(15)));
         Assert.False(updater.Applied);
+        if (crossExpiry) { time.Advance(TimeSpan.FromSeconds(2)); }
         prefs = Assert.IsType<AppPreferences>(durable);
         auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
         await auto.TickAsync();
@@ -343,7 +362,7 @@ public sealed partial class AutoUpdaterTests
         Assert.Equal(commit, updater.Applied);
         Assert.Equal(commit ? 1 : 0, applies);
         Assert.Equal(commit ? 1 : 0, departures);
-        Assert.Equal(2, host.Sent(HostOps.UpdateDepart).Count);
+        Assert.Equal(crossExpiry && commit ? 4 : 2, host.Sent(HostOps.UpdateDepart).Count);
         Assert.All(Departed(), request => Assert.Equal(Press, request));
         Assert.Single(prefs.UpdateTaken!);
         if (!commit) { Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate?.Outcome); }

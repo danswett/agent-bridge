@@ -367,18 +367,22 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Single(notices, n => n.Contains("was updated now to 0.5.0", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public async Task The_apps_departure_op_reanswers_its_committed_transition_without_another_departure_or_slot()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_apps_departure_op_reanswers_its_committed_transition_without_another_departure_or_slot(bool crossExpiry)
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
 
+        if (crossExpiry) { time.Advance(UpdateProtocol.NowLife - TimeSpan.FromSeconds(1)); }
         var left = await updates.DepartForAppAsync(RequestOf(press));
 
         Assert.Equal(UpdateDepartOutcome.Committed, left.Outcome);
         Assert.False(string.IsNullOrEmpty(left.Transition));
         var cap = File.ReadAllText(Path.Combine(folder, ManageService.FileName));
+        if (crossExpiry) { time.Advance(TimeSpan.FromSeconds(2)); }
         Assert.Equal(left, await updates.DepartForAppAsync(RequestOf(press)));
         Assert.Equal(cap, File.ReadAllText(Path.Combine(folder, ManageService.FileName)));
         Assert.Single(notices);

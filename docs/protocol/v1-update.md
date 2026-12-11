@@ -646,6 +646,8 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    departure or restart slot. This replaces the earlier second-call `changed` answer in that
    one case. The marker is lost on host restart; `Done` alone, an unknown outcome, a refused
    consumption or `Stuck` never authorizes installation. A watchdog or new host cannot reuse it.
+   Startup reconciles an expired accepted request before dropping it, so a timely commit may
+   finish after its original expiry; an expired request never authorizes a fresh departure.
 
    **Built (slice 2):** `host.update.depart` is wired minimally to `DepartAsync` until #870 lands
    the step (`HostControl`, `UpdateService.DepartForAppAsync`): `{ "request" }` in, `{ "outcome":
