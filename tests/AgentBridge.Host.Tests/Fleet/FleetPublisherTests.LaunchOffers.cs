@@ -89,7 +89,7 @@ public sealed partial class FleetPublisherTests
 
     [Theory]
     [InlineData(true, 64)]
-    [InlineData(false, 62)]
+    [InlineData(false, 52)]
     public async Task Invalid_offers_are_diagnosed_and_valid_offers_never_evict_session_routing(bool pages, int nameLength)
     {
         var logs = new List<string>();
@@ -102,7 +102,7 @@ public sealed partial class FleetPublisherTests
         await publisher.PublishAsync(Put, force: true, relaySupportsLaunchOffers: true);
         Assert.Single(logs);
         source.Sessions = Enumerable.Range(1, 64).Select(NewSession).ToList();
-        var crowded = new FleetPublisher(source, "machine", _ => new string('+', nameLength), time, launchOffers: LaunchOffer, log: logs.Add);
+        var crowded = new FleetPublisher(source, "machine", _ => new string(pages ? '+' : 'x', nameLength), time, launchOffers: LaunchOffer, log: logs.Add);
         sent.Clear();
         Assert.True(await crowded.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsLaunchOffers: true, relaySupportsPages: pages));
         Assert.All(sent, r => Assert.Equal(pages, r.TryGetProperty("launch", out _)));
@@ -110,7 +110,7 @@ public sealed partial class FleetPublisherTests
         Assert.Equal(64, sent.Sum(r => r.GetProperty("sessions").GetArrayLength()));
         var registry = new SessionRegistry(time);
         Assert.All(sent, r => Assert.Null(registry.Put("account", "machine", r)));
-        var baseline = new FleetPublisher(source, "machine", _ => new string('+', nameLength), time);
+        var baseline = new FleetPublisher(source, "machine", _ => new string(pages ? '+' : 'x', nameLength), time);
         sent.Clear();
         await baseline.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsPages: pages);
         Assert.Equal(64, sent.Sum(r => r.GetProperty("sessions").GetArrayLength()));

@@ -238,15 +238,13 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   rather than show one page. **Production page publication stays dark until relay/readers
   #6395, #6397 and #6398 land**, even when `registryPagesV1` is advertised. Production
   refuses inventories over 64 rows or the negotiated record budget with typed `too-large`
-  before any put, never truncates them, and retains normal retry backoff.
-  The unwired publisher retains all usable rows and fields, packs by actual UTF-8 bytes,
-  reserves signature/counter space, and signs finalized pages once. All pages share
-  `epoch,seq,at`; success is cached only after every put succeeds, and retries use a newer
-  revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
-  before any put. `truncated` means discovery holds, not eviction. Discovery has no fixed
-  250-session ceiling; unreadable-discovery holds and persisted legacy resume guards remain.
-  Field-group producers, reader assembly (#6129), unchanged-heartbeat optimization and
-  load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
+  before any put and never truncates them. The unwired publisher retains all usable rows and fields,
+  packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
+  All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
+  a newer revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
+  before any put. Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
+  legacy resume guards remain. Field-group producers, reader assembly (#6129), unchanged-heartbeat
+  optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
@@ -370,7 +368,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
   The publisher reserves signature room before signing once, retaining health inside
-  its 16 KiB record budget while truncating least-recent sessions if needed.
+  its 16 KiB record budget; oversize inventories are refused, never truncated.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
   observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished, startedAt`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
