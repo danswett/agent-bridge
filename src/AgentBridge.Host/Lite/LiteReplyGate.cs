@@ -72,13 +72,14 @@ public static class LiteComposition
         InboxReadOps? inbox = null;
         if (gate is not null)
         {
-            var recovery = RecoveryFence(source, targetFence, account);
+            Func<bool> trusted = () => modeOn() && fenceSettings().RemoteEnabled;
+            var recovery = RecoveryFence(source, targetFence, account, trusted);
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
             inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
-                recovery: recovery) { ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
+                recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
                     id => launcher.IsFleetWorker(id, source.ProcessOf(id))) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
@@ -186,14 +187,20 @@ public static class LiteComposition
     }
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
-        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account) => saved =>
+        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
             source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
-        bool Current() => account() == saved.Account && targetFence(saved.Target)() &&
+        // #5672: a relay item needs the kill and messaging trust switches, not launch records, and stays Copilot-only until the
+        // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting
+        // status a question sets), which defers typing.
+        var asking = admission && saved.Relay == true;
+        bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke() == true : targetFence(saved.Target)();
+        bool Current() => account() == saved.Account && Trusted() &&
             source.ProcessOf(saved.Target) == saved.Process &&
-            source.GetForDelivery(saved.Target) is { Question: null } live && SubmitGuard.Supports(live.Agent) &&
-            live.ProcessId == saved.Process.Id && live.Status is SessionStatus.Idle or SessionStatus.Working &&
+            source.GetForDelivery(saved.Target) is { } live && (asking || live.Question is null) &&
+            SubmitGuard.Supports(live.Agent) && (saved.Relay != true || live.Agent == AgentKind.Copilot) && live.ProcessId == saved.Process.Id &&
+            (live.Status is SessionStatus.Idle or SessionStatus.Working || asking && live.Status == SessionStatus.Waiting) &&
             (saved.Address == saved.Target || LiteDeliver.FromNodeId(source, saved.Address, out _) == saved.Target);
         return (Current, Revoked);
     };
