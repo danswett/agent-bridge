@@ -1117,7 +1117,8 @@ controls consume that same contract; this extraction does not disable or remove 
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
     is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
-    This delivery backoff survives app restarts, separately from failed-update backoff; old device
+    This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
+    never its private location or a process-local change counter, separately from failed-update backoff; old device
     presses still end on app restart rather than authorizing an install over unobserved sessions.
     Local Restart to update waits on the same backoff, retaining its checked release, source and
     accepted warning without a second press; every retry checks the package and machine again.

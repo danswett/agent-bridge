@@ -459,7 +459,7 @@ public sealed class AutoUpdater
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
         return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? NeedsYou(now) ?? lastWhyNot
-            ?? (Pending is { } to && DeliveryRetryAt(to, updater.Source, now) is { } retry ? $"{DeliveryHold}; retrying at {retry.ToLocalTime():t}" : null)
+            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{DeliveryHold}; retrying at {retry.ToLocalTime():t}" : null)
             ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
@@ -711,7 +711,7 @@ public sealed class AutoUpdater
             return null;
         }
         // A delivery-busy refusal (#6493) holds every install but Update now, admitted or not.
-        if (DeliveryRetryAt(Pending, updater.Source, now) is not null) { return null; }
+        if (DeliveryRetryAt(Pending, now) is not null) { return null; }
         // Once selected, session activity cannot revoke the install. A replacement snapshot still
         // has to be read in full, and current owner policy is checked below.
         if (admitted && (!host.Sessions.Complete || host.Sessions.Unsure)) { return null; }
@@ -730,10 +730,10 @@ public sealed class AutoUpdater
 
     bool InstallFailedLately(DateTimeOffset now) => FailedRetryAt(now) is not null;
 
-    DateTimeOffset? DeliveryRetryAt(string release, string source, DateTimeOffset now)
+    DateTimeOffset? DeliveryRetryAt(string release, DateTimeOffset now)
     {
         var retry = prefs().UpdateDeliveryRetry;
-        if (retry is null || retry.Release != release || retry.Source != source) { return null; }
+        if (retry is null || retry.Release != release || retry.Source != updater.SourceKey) { return null; }
         // A backwards clock change must not postpone this retry forever.
         if (retry.RetryAt > now.AddMinutes(5))
         {
@@ -1679,7 +1679,7 @@ public sealed class AutoUpdater
                 var result = await InstallAsync("the person chose Restart to update", confirm: confirm, consent: consent);
                 if (result != DeliveryHold) { return result; }
                 var now = time.GetUtcNow();
-                if (DeliveryRetryAt(to, consent.Source, now) is { } retryAt)
+                if (DeliveryRetryAt(to, now) is { } retryAt)
                 {
                     await Task.Delay(retryAt - now, time);
                 }
@@ -1844,6 +1844,7 @@ public sealed class AutoUpdater
     {
         var to = consent?.Release ?? Pending!;
         var source = consent?.Source ?? updater.Source;
+        var sourceKey = updater.SourceKey;
         var request = answers is { } pinned ? pinned.Request : Asked(UpdateAskKind.Install);
         var departed = answers is { Departed: true } ? request : null;
         var local = answers is null;
@@ -1953,7 +1954,7 @@ public sealed class AutoUpdater
         {
             var p = prefs();
             var previous = p.UpdateDeliveryRetry;
-            var attempts = previous?.Release == to && previous.Source == source ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
+            var attempts = previous?.Release == to && previous.Source == sourceKey ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
             save(p with
             {
                 UpdatedFrom = null,
@@ -1961,7 +1962,7 @@ public sealed class AutoUpdater
                 UpdateRequest = null,
                 UpdateWindowOpen = false,
                 UpdateHandedOver = false,
-                UpdateDeliveryRetry = new(to, source, attempts, time.GetUtcNow().AddMinutes(Math.Min(1 << (attempts - 1), 5))),
+                UpdateDeliveryRetry = new(to, sourceKey, attempts, time.GetUtcNow().AddMinutes(Math.Min(1 << (attempts - 1), 5))),
             });
             installing = false;
             lastProbe = DeliveryHold;

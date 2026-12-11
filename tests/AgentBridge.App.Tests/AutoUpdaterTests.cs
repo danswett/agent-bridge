@@ -5388,6 +5388,64 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_delivery_retry_saves_no_private_feed_location_in_preferences()
+    {
+        updater.Source = "https://updates.example.test/private-feed?key=private-marker|True";
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        Assert.NotNull(prefs.UpdateDeliveryRetry);
+
+        var path = Path.Combine(app, "preferences.json");
+        prefs.Save(path);
+        var json = File.ReadAllText(path);
+        Assert.DoesNotContain("updates.example.test", json);
+        Assert.DoesNotContain("private-feed", json);
+        Assert.DoesNotContain("private-marker", json);
+        Assert.Equal(prefs.UpdateDeliveryRetry, AppPreferences.Load(path).UpdateDeliveryRetry);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_saved_delivery_retry_survives_a_restart_but_does_not_hold_a_different_feed(bool changed)
+    {
+        updater.Source = "feed-a|True";
+        shared = new ObservedUpdater(updater, time);
+        shared.SourceChanged();
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        var retry = Assert.IsType<UpdateDeliveryRetry>(prefs.UpdateDeliveryRetry);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host");
+        var path = Path.Combine(app, "preferences.json");
+        prefs.Save(path);
+        prefs = AppPreferences.Load(path);
+        if (changed) { updater.Source = "feed-b|True"; }
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time, updaterUi);
+        host.StopsWhenAsked();
+
+        time.Advance(TimeSpan.FromSeconds(59));
+        await auto.TickAsync();
+        Assert.Equal(changed, updater.Applied);
+        Assert.Equal(changed ? 2 : 1, host.Sent(HostOps.Stop).Count);
+        if (changed) { return; }
+        Assert.Equal(retry, prefs.UpdateDeliveryRetry);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+        Assert.Null(prefs.UpdateDeliveryRetry);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task A_kept_delivery_backoff_caps_clock_rollback_and_repeat_waits_at_five_minutes()
     {
         updaterUi = new Recording([]);
@@ -5395,7 +5453,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         prefs = prefs with
         {
             WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns,
-            UpdateDeliveryRetry = new("0.2.0", shared.Source, int.MaxValue, time.GetUtcNow().AddDays(1))
+            UpdateDeliveryRetry = new("0.2.0", UpdateDownloadTarget.SourceKey(updater.Source), int.MaxValue, time.GetUtcNow().AddDays(1))
         };
         await StartAsync();
         host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
@@ -5499,7 +5557,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     public async Task A_new_signed_Update_now_does_not_inherit_an_earlier_delivery_backoff()
     {
         shared = new ObservedUpdater(updater, time);
-        prefs = prefs with { UpdateDeliveryRetry = new("0.2.0", shared.Source, 4, time.GetUtcNow().AddMinutes(5)) };
+        prefs = prefs with { UpdateDeliveryRetry = new("0.2.0", UpdateDownloadTarget.SourceKey(updater.Source), 4, time.GetUtcNow().AddMinutes(5)) };
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         Departs(Committed);
         await NowAsync(accept: OneTurn, life: TimeSpan.FromSeconds(30));
