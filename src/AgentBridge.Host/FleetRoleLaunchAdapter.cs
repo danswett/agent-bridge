@@ -8,7 +8,6 @@ namespace AgentBridge.Host;
 internal sealed record FleetRoleLaunchEvidence(FleetRoleCaller Caller, FleetRoleLaunchPolicy Policy,
     FleetRoleMachine? Machine, bool HostAllowed);
 
-// Dormant host-only composition: no ingress or Program registration until the remaining activation gates land.
 internal sealed class FleetRoleLaunchAdapter : IDisposable
 {
     const string Marker = "role";
@@ -27,7 +26,6 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         this.launcher = launcher; this.sessions = sessions; this.audit = audit; this.capture = capture;
         this.inspect = inspect ?? FleetGrantLaunch.Observe;
         accounting = new(audit, time);
-        launcher.RequestFailed += Failed;
         launcher.RequestNotStarted += NotStarted;
     }
 
@@ -134,15 +132,13 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         return null;
     }
 
-    void Failed(Guid id) => SettleFailure(id, started: true);
-    void NotStarted(Guid id) => SettleFailure(id, started: false);
-    void SettleFailure(Guid id, bool started)
+    void NotStarted(Guid id)
     {
         lock (admission)
         {
             if (accounting.Active() is not { } rows) { audit.Say("fleet role failure accounting unavailable"); return; }
             if (rows.Any(r => r.Request == id && r.State == "pending")
-                && (started ? accounting.Failed(id) : accounting.NoStart(id)).Problem != "none") { audit.Say("fleet role failure accounting unavailable"); }
+                && accounting.NoStart(id).Problem != "none") { audit.Say("fleet role failure accounting unavailable"); }
         }
     }
 
@@ -150,7 +146,6 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
     {
         "started" or "exited" => new(LaunchOutcome.Started) { Session = row.Target!.Session },
         "no-start" => new(LaunchOutcome.Refused, "no-start"),
-        "failed" => new(LaunchOutcome.Failed, "process-exited"),
         _ => new(LaunchOutcome.Unconfirmed),
     };
     LaunchResult Refused(string reason)
@@ -158,5 +153,5 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         audit.Say($"fleet role launch refused: {reason}");
         return new(LaunchOutcome.Refused, reason);
     }
-    public void Dispose() { launcher.RequestFailed -= Failed; launcher.RequestNotStarted -= NotStarted; }
+    public void Dispose() => launcher.RequestNotStarted -= NotStarted;
 }

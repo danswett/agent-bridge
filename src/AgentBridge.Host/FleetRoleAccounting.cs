@@ -81,8 +81,6 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
     // The trusted adapter must supply proven no-start or exact-process exit, never a caller's assertion.
     internal FleetRoleAccountingResult NoStart(Guid request) => Change(request, row =>
         row.State is "pending" or "no-start" && row.Target is null ? row with { State = "no-start" } : null);
-    internal FleetRoleAccountingResult Failed(Guid request) => Change(request, row =>
-        row.State is "pending" or "failed" && row.Target is null ? row with { State = "failed" } : null);
     internal FleetRoleAccountingResult Exited(Guid request, StopTarget target) => Change(request, row =>
         row.State is "started" or "exited" && row.Target == target ? row with { State = "exited" } : null);
 
@@ -197,7 +195,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
             && Digest(r.SubjectBinding) && Digest(r.Binding) && LaunchProtocol.IsRole(r.CallerRole)
             && r.Chain is { Length: <= AgentAuditLog.MaxChain } && r.Chain.All(c => c is not null && c.Length <= AgentAuditLog.MaxField)
             && r.Role is "builder" or "reviewer" && r.AdmittedAt != default && r.AdmittedAt <= state.ObservedAt
-            && (r.State is "pending" or "no-start" or "failed" ? r.Target is null : r.State is "started" or "exited" && Target(r.Target)))
+            && (r.State is "pending" or "no-start" ? r.Target is null : r.State is "started" or "exited" && Target(r.Target)))
         && rows.Where(r => r.Target is not null).Select(r => r.Target!.Session).Distinct().Count() == rows.Count(r => r.Target is not null)
         && rows.Where(r => r.Target is not null).Select(r => r.Target!.ProcessInstance).Distinct().Count() == rows.Count(r => r.Target is not null);
 }

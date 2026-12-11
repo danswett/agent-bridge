@@ -1,5 +1,4 @@
 using AgentBridge.Host;
-using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
@@ -84,21 +83,6 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
     }
 
     [Fact]
-    public async Task A_process_that_exits_before_registration_keeps_hourly_spend_but_releases_its_live_slot()
-    {
-        using var adapter = Adapter();
-        launcher.Fail = launcher.StartedThenFailed = true;
-        var request = Request();
-        Assert.Equal(LaunchOutcome.Failed, (await adapter.LaunchAsync(request)).Outcome);
-        using var restarted = Adapter();
-        Assert.Equal(LaunchOutcome.Failed, (await restarted.LaunchAsync(request)).Outcome);
-        launcher.Fail = false;
-        Assert.Equal("cap", (await restarted.LaunchAsync(Request())).Reason);
-        clock.Advance(TimeSpan.FromHours(1));
-        Assert.Equal(LaunchOutcome.Started, (await restarted.LaunchAsync(Request())).Outcome);
-    }
-
-    [Fact]
     public async Task An_audited_registration_recovers_after_settlement_lock_contention_without_redispatch()
     {
         using var adapter = Adapter();
@@ -180,11 +164,10 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         int registrations;
         internal StopTarget CurrentTarget = Target;
         internal Action<StopTarget>? RegisterSession;
-        internal bool Pending, Fail, StartedThenFailed;
+        internal bool Pending, Fail;
         internal Action? BeforeStart, BeforeDispatch, BeforeTerminal, RegisterLate;
         public bool Available => true;
         public LaunchConfig FleetConfig => LaunchConfig.Default with { Workspaces = [new("API", "unused", true)] };
-        public event Action<Guid>? RequestFailed;
         public event Action<Guid>? RequestNotStarted;
         public event Action<Guid, string?>? RequestFollowingEnded;
         internal void EndFollowing(Guid id) => RequestFollowingEnded?.Invoke(id, null);
@@ -202,8 +185,7 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
             Starts++;
             if (Fail)
             {
-                if (StartedThenFailed) { RequestFailed?.Invoke(Guid.Parse(request.Request)); }
-                else { RequestNotStarted?.Invoke(Guid.Parse(request.Request)); }
+                RequestNotStarted?.Invoke(Guid.Parse(request.Request));
                 return Task.FromResult(new LaunchResult(LaunchOutcome.Failed));
             }
             if (registrations++ != 0) { CurrentTarget = new(Guid.NewGuid().ToString("D"), new(43 + registrations, DateTimeOffset.UnixEpoch)); }
