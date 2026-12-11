@@ -1069,7 +1069,9 @@ Before native handoff, a lost status response is reconciled on a fresh, same-pro
 pipe. Fresh-pipe handshake/status queries have at most three attempts within one probe-call
 deadline; explicit host or peer-policy refusals are not retried. The accepted press and its
 original expiry stay unchanged, and fresh read-only and process/start-time checks still gate
-the update. Probe holds, departure, Stop and apply are never replayed by this status retry.
+the update. A status reply already received when its request finishes does not override the
+shared read deadline or caller cancellation: both are checked before accepting that status.
+Probe holds, departure, Stop and apply are never replayed by this status retry.
 An exhausted read refuses the update through the existing rollback path, not a guessed stop.
 A recovered press waits for its main link to reconnect and be vetted again; an exited host
 still follows the existing no-host/process-fence path rather than looking like a busy host.

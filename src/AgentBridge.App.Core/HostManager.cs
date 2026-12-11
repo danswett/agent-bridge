@@ -1077,6 +1077,8 @@ public sealed class HostManager
                 connected = true;
                 await channel.HelloAsync(linked.Token);
                 var status = await channel.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: linked.Token);
+                // An already-received reply can win CallAsync's cancellation race.
+                linked.Token.ThrowIfCancellationRequested();
                 keep = true;
                 return (channel, status);
             }
