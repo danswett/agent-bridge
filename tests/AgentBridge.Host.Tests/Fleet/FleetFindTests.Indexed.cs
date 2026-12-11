@@ -75,7 +75,8 @@ public sealed partial class FleetFindTests
         var replacement = System.Collections.Immutable.ImmutableList.Create(successor);
         var changed = new FleetMachineIndex(System.Collections.Immutable.ImmutableArray.Create(
             machine with { Sessions = replacement }));
-        Assert.Empty(changed.Find(Uuid, null));
+        Assert.Equal("notFound", JsonSerializer.SerializeToElement(FleetList.Find(new("account",
+            changed.Find(Uuid, null).ToArray()), Uuid, null), Web).GetProperty("result").GetString());
         Assert.Empty(FleetSessionIndex.Find(replacement, Uuid));
         Assert.Single(changed.Find(successor.Node, null));
         Assert.Equal(2, FleetSessionIndex.Find(rows, Uuid).Count());
@@ -126,7 +127,8 @@ public sealed partial class FleetFindTests
         reader.AttachRegistry(new IndexedConnection(stream));
         var mode = new AgentBridge.Host.Lite.LiteKill(root);
         IScopedFleetRoster lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account-a", new());
-        var op = new FleetList(store, reader, audit: new AgentAuditLog(root), messagingRoster: new LookupOnlyRoster(lite));
+        var op = new FleetList(store, reader, audit: new AgentAuditLog(root), messagingRoster: new LookupOnlyRoster(lite))
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         const string node = "agent_bridge_0000001d00000031";
         var channel = Hello(AgentProtocol.ScopeRead);
         var request = Body(new { sessionId = node });

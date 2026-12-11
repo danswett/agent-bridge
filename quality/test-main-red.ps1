@@ -508,7 +508,7 @@ foreach ($inputJob in @('plan', 'runner-pool', 'product', 'product (windows-late
     $rows = @(Get-RedClassification @((Job 'quality-gate' @() $false), (Job $inputJob @('A.B.C.Method'))) $issues $null)
     Assert ($rows[0].Verdict -ceq 'AGGREGATE') "quality-gate echoes a failed own input ($inputJob)"
 }
-foreach ($inputJob in @('app', 'app (win-x64)', 'app-installer', 'app-installer (win-x64)')) {
+foreach ($inputJob in @('app-pack', 'app-pack (win-x64)', 'app', 'app (win-x64)', 'app-installer', 'app-installer (win-x64)')) {
     $rows = @(Get-RedClassification @((Job 'app-gate' @() $false), (Job $inputJob @('A.B.C.Method'))) $issues $null)
     Assert ($rows.Count -eq 2 -and $rows[0].Verdict -ceq 'AGGREGATE' -and $rows[1].Verdict -ceq 'FLAKE') "app-gate echoes the failed $inputJob input even with an unreadable aggregate log"
 }

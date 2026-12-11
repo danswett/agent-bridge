@@ -57,7 +57,8 @@ public sealed partial class AgentAuditLog
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] GateAuditMetadata? Gate = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousTailIncomplete = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Coverage? Coverage = null);
 
     static readonly string Genesis = new('0', 64);
     readonly object gate = new();
@@ -106,9 +107,10 @@ public sealed partial class AgentAuditLog
 
     // text is only measured and hashed, never kept. Returns whether the line was written. A successful write also flushes any pending
     // unaudited-HA count, once. Keep it visible to evidence readers until the failure marker is durable.
-    public bool Append(AgentAuditEntry entry, string? text = null)
+    public bool Append(AgentAuditEntry entry, string? text = null) => Append(entry, retryableLock: false, text);
+    internal bool Append(AgentAuditEntry entry, bool retryableLock, string? text = null)
     {
-        var written = AppendCore(entry, text);
+        var written = AppendCore(entry, text, retryableLock);
         lock (gate)
         {
             var count = Volatile.Read(ref unauditedHa);
@@ -119,9 +121,10 @@ public sealed partial class AgentAuditLog
         return written;
     }
 
-    bool AppendCore(AgentAuditEntry entry, string? text = null)
+    bool AppendCore(AgentAuditEntry entry, string? text = null, bool retryableLock = false)
     {
         var now = time.GetUtcNow();
+        var acquiringLock = false;
         try
         {
             var bytes = text is null || entry.Gate is not null ? null : Encoding.UTF8.GetBytes(text);
@@ -133,7 +136,9 @@ public sealed partial class AgentAuditLog
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
+                acquiringLock = true;
                 using var folderLock = Lock(folder, timing: LockTiming);
+                acquiringLock = false;
                 Resume(folder);
                 // A first notice is evidence too, not a legacy prefix for the first answer to adopt.
                 var evidence = entry.Gate is not null || entry.Action is "push" or FleetEndBatch.Op or "fleet.role.accounting";
@@ -152,6 +157,11 @@ public sealed partial class AgentAuditLog
                     line = line with { Gate = metadata, Reason = metadata.ReasonCode, DataSha256 = null, TextLength = null };
                 }
                 var launch = entry.Action is "session.launch" or "fleet.role.accounting";
+                var required = JsonSerializer.SerializeToUtf8Bytes(line, Json).Length + 256L;
+                if (!launch && PayloadBytes(folder, false) > maxBytes - required)
+                { Retain(folder, now, ageOnly: true); }
+                if (!launch && PayloadBytes(folder, false) > maxBytes - required)
+                { Compact(folder, now, required); }
                 var anchored = evidence || HasHeads(folder);
                 var expected = ReadHead(folder, launch);
                 string[] faults = anchored ? new[] { Continuity(profile, false, log), Continuity(profile, true, log) } : [];
@@ -172,8 +182,13 @@ public sealed partial class AgentAuditLog
                 line = line with { PreviousSha256 = header.Length == 0 ? previous : Hash(Encoding.UTF8.GetBytes(header[..^1])) };
                 var data = Encoding.UTF8.GetBytes(header + JsonSerializer.Serialize(line, Json) + "\n");
                 // Include a separator after a torn line, and refuse before creating or changing any file.
-                var used = launch ? new DirectoryInfo(folder).EnumerateFiles("launches-*.jsonl").Sum(f => f.Length) : length;
+                var used = PayloadBytes(folder, launch);
                 var limit = launch ? MaxLaunchBytes : maxBytes;
+                if (!launch && !anchored && used > limit - data.Length - (torn ? 1 : 0))
+                {
+                    Retain(folder, now, incoming: data.Length + (torn ? 1 : 0));
+                    used = PayloadBytes(folder, false);
+                }
                 if (used > limit - data.Length - (torn ? 1 : 0)) { throw new IOException("the agent audit quota is full"); }
                 var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
                 if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
@@ -198,7 +213,10 @@ public sealed partial class AgentAuditLog
             }
             return true;
         }
-        // Nothing is thrown to the caller, who must refuse the action when this returns false (design/agent-launch-scope.md, #1401).
+        catch (IOException e) when (retryableLock && acquiringLock
+            && (OperatingSystem.IsWindows() ? (e.HResult & 0xffff) is 32 or 33 : e.HResult is 11 or 35))
+        { log("agent audit append deferred: lock contention before writing"); throw; }
+        // Other failures may follow a write: callers must refuse, never assume a safe retry.
         catch (Exception e)
         {
             lock (gate)
@@ -339,11 +357,13 @@ public sealed partial class AgentAuditLog
                 : Path.Combine(profile, FolderName);
             using (var folderLock = synchronize ? Lock(folder) : null)
             {
+                if (File.Exists(CompactionFile(folder))) { return (false, legacy); }
                 var gated = false;
                 string? previous = null;
                 var chained = false;
                 var index = 0;
                 var fragment = false;
+                string? rootHash = null;
                 var memoKey = Path.GetFullPath(folder);
                 var known = ImmutableDictionary<string, ChainMemo>.Empty;
                 if (chainOnly)
@@ -364,6 +384,12 @@ public sealed partial class AgentAuditLog
                     if (doc is null) { if (fragment) { return false; } fragment = true; return true; }
                     if (reader.Read() || reader.BytesConsumed != Encoding.UTF8.GetByteCount(raw)) { return false; }
                     var root = doc.RootElement;
+                    if (root.TryGetProperty("coverage", out var covered))
+                    {
+                        var proof = covered.Deserialize<Coverage>(Json);
+                        if (proof is null || rootHash is null || previous is null ||
+                            !chainOnly && (key is null || !CoverageValid(proof, previous, rootHash, key))) { return false; }
+                    }
                     // A genesis is only ever the stream's first record, and a full verify needs its signature.
                     if (root.TryGetProperty("rotation", out _) && (previous is not null
                         || !chainOnly && (key is null || GenesisOf(folder, launch, key, retired: true) is null))) { return false; }
@@ -383,6 +409,7 @@ public sealed partial class AgentAuditLog
                     }
                     fragment = false;
                     previous = Hash(Encoding.UTF8.GetBytes(raw));
+                    rootHash ??= previous;
                     index++;
                     return true;
                 }
@@ -421,6 +448,7 @@ public sealed partial class AgentAuditLog
                 {
                     index = 0;
                     fragment = false;
+                    rootHash ??= Hash(Encoding.UTF8.GetBytes(File.ReadLines(file).First()));
                     if (!(chainOnly ? Incremental(file) : Whole(file)) || index == 0 || fragment) { return (false, legacy); }
                 }
                 if (chainOnly)
@@ -812,7 +840,7 @@ public sealed partial class AgentAuditLog
         return new(active.Length, active.Count(r => now - newest[r] > AbandonedAfter), held);
     }
 
-    int Retain(string folder, DateTimeOffset now, bool archive = false)
+    int Retain(string folder, DateTimeOffset now, bool archive = false, long incoming = 0, bool ageOnly = false)
     {
         var expected = ReadHead(folder, false);
         if (expected is not null && (HeadFault(folder, false) == "coverage-break"
@@ -827,7 +855,7 @@ public sealed partial class AgentAuditLog
         }
         files.Sort((a, b) => a.Day.CompareTo(b.Day));
         // A future-dated file (clock stepped back) is never deleted, so it must not count or it would wipe every real day.
-        var total = files.Where(f => f.Day <= today).Sum(f => f.Info.Length);
+        var total = files.Where(f => f.Day <= today).Sum(f => f.Info.Length) + incoming;
         var earlier = files.Where(f => f.Day < today).Select(f => f.Day).DefaultIfEmpty(today).Max();
         var anchor = earlier.AddDays(1) < today ? earlier.AddDays(1) : today;
         var count = 0;
@@ -836,8 +864,13 @@ public sealed partial class AgentAuditLog
         foreach (var (day, info) in files)
         {
             if (day >= today) { break; }
-            if (day > anchor.AddDays(-KeepDays) && (archive || total <= maxBytes)) { break; }
+            if (day > anchor.AddDays(-KeepDays) && (ageOnly || archive || total <= maxBytes)) { break; }
             if (batchDays.Contains(info.Name)) { SayOnce($"agent audit retention kept {info.Name}: it holds batch replay evidence"); break; }
+            if (expected is not null && !archive && !ClassifiedDay(info.FullName))
+            {
+                SayOnce($"agent audit retention kept {info.Name}: it holds unknown or incomplete evidence");
+                break;
+            }
             // Active-run evidence never leaves the live files (#2971): not deleted and not archived. Stopping here keeps the oldest-first order.
             var runs = scanned ??= ScanRuns(folder, now);
             if (runs.Active > 0) { SayOnce($"agent audit: {runs.Active} active gate run(s), {runs.Abandoned} abandoned (no seal after {AbandonedAfter.TotalDays:0} days); none is expired"); }
@@ -852,7 +885,8 @@ public sealed partial class AgentAuditLog
             }
             if (expected is not null)
             {
-                var next = files.First(f => f.Day > day).Info;
+                var next = files.Where(f => f.Day > day).Select(f => f.Info).FirstOrDefault();
+                if (next is null) { break; }
                 var removed = LastGateSequence(folder, false, info.FullName);
                 var nextHash = Hash(Encoding.UTF8.GetBytes(File.ReadLines(next.FullName).First()));
                 expected = expected with { Root = next.Name, RootSha256 = nextHash,

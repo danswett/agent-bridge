@@ -11,7 +11,7 @@ using Xunit;
 // Installing and running the host: the logon task's definition and name, and starting,
 // stopping and restarting through the pipe, the task or the launcher. Task Scheduler and
 // processes are fakes: these tests never register anything on the machine they run on.
-public sealed class HostManagerTests : IAsyncLifetime
+public sealed partial class HostManagerTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly FakeTasks tasks = new();
@@ -93,12 +93,14 @@ public sealed class HostManagerTests : IAsyncLifetime
         }
     }
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_TPM_not_ready_host_is_alive_not_started_twice_and_never_reported_stopped(bool update)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_TPM_not_ready_host_is_alive_not_started_twice_and_never_reported_stopped(bool update, bool pathWarning)
     {
         var m = new HostManager(manager.Layout, tasks, processes,
-            _ => throw new HostErrorException("TPM not ready (0x80090030)"), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+            _ => throw new HostErrorException("TPM not ready (0x80090030)" + (pathWarning ? "; PATH overflow: process length 33000" : "")), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         { StopTimeout = TimeSpan.FromMilliseconds(50) };
         Hermetic(m);
         Assert.True(await m.IsRunningAsync());

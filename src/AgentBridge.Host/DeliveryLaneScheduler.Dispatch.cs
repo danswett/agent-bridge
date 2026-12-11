@@ -51,7 +51,7 @@ internal sealed partial class DeliveryLaneScheduler
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
-        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null)
+        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -106,7 +106,7 @@ internal sealed partial class DeliveryLaneScheduler
             // Sized with the shortest priority tag, so a refusal here never precedes one the handoff would not also make.
             // #5865: filed mail is never typed; only an agent's urgent request, which a grant may keep typed, stays bounded.
             // The one route decision: sizing and filing never see different proof.
-            var choice = durable is not null ? Mailbox?.Choose(durable) : null;
+            var choice = durable is { Owner: null } ? Mailbox?.Choose(durable) : null;
             var filed = (sender.Owner || priority?.Priority != "urgent") && choice?.Route == MessageRoute.Mailbox;
             if (choice is { Code: { } full }) { return Refuse("the shared store refuses this offer", full); }
             if (!filed && composerFit is { } fits && !fits(verifiedPrincipal is null
@@ -137,6 +137,7 @@ internal sealed partial class DeliveryLaneScheduler
             // #5865: decided once, before the typed route saves anything. A granted urgent agent item stays typed (as in migration).
             if (Mailbox is { } mail && choice is { } chosen && granted is null)
             {
+                if (chosen.Route == MessageRoute.Mailbox) { mailing?.Invoke(); }
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
                 try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code);
@@ -144,7 +145,7 @@ internal sealed partial class DeliveryLaneScheduler
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
             }
-            if (QueueStore is not null && durable is not null)
+            if (recoverTyped && QueueStore is not null && durable is not null)
             {
                 if (!QueueStore.Save(durable)) { return Refuse("queued UUID is unavailable or bound to another offer", "queueUnavailable"); }
                 recoverable.Add(request);

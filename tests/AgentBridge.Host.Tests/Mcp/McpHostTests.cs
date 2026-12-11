@@ -163,7 +163,9 @@ public sealed class McpHostTests : IDisposable
         Assert.Equal(inbox, names.Contains("get_launch_options"));
         Assert.Equal(inbox, names.Contains("list_fleet_sessions"));
         Assert.Equal(inbox, names.Contains("find_fleet_session"));
-        foreach (var name in new[] { "launch_agent_session", "end_agent_session", "read_launch_result", "resume_agent_session", "wait_for_launch" })
+        foreach (var name in new[] { "launch_agent_session", "read_launch_result" })
+        { Assert.Equal(inbox, names.Contains(name)); }
+        foreach (var name in new[] { "end_agent_session", "resume_agent_session", "wait_for_launch" })
         { Assert.Equal(launch, names.Contains(name)); }
         Assert.DoesNotContain("reply_to_agent_session", names);
         Assert.Equal(inbox ? ["hello", AgentProtocol.Hello, "inbox.register"] : ["hello", AgentProtocol.Hello], seen);
