@@ -1,10 +1,13 @@
+using System.ComponentModel;
 using AgentBridge.App.Core;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
+using Xunit.Abstractions;
 
 // What a session row says: docs/design/ui.md §2.2, one test (or more) per rule, named after it,
 // as pwa/test/unit/status.test.mjs has them.
-public sealed class SessionStatusTests
+public sealed class SessionStatusTests(ITestOutputHelper output)
 {
     static StatusLine Said(Session s) => StatusRules.For(s);
 
@@ -290,5 +293,114 @@ public sealed class SessionStatusTests
             Assert.Same(card.Line, card.Line);
         }
         finally { card.Detach(); }
+    }
+
+
+    // #6831 (done-when 3): the hang was the UI thread in GC on HostConnection.PostSessions ->
+    // MainViewModel.OnUpsert -> SessionCardViewModel.Update and each property a row binds. Rows,
+    // each with a working delegate (a third named as the main agent), are upserted 20 rounds over,
+    // a round a simulated second (300 rows: 6,000 updates at 300 a second), through the dispatcher
+    // and the main view model, each row reading what SessionRow binds whenever its card raises.
+    // Measured as bytes allocated per update, not by the clock: an update must cost about the same
+    // with 300 rows as with 30. Before the fix it was 71 KB at 30 rows and 627 KB at 300, as each
+    // update arranged every row again.
+    [Fact]
+    public async Task An_update_costs_the_UI_thread_no_more_with_300_rows_than_with_30_at_one_update_per_row_a_second()
+    {
+        var (few, _) = await PerUpdateAsync(30);
+        var (many, reads) = await PerUpdateAsync(300);
+        output.WriteLine($"30 rows x 20 rounds (600 updates, 30 a second): {few:N0} bytes per update");
+        output.WriteLine($"300 rows x 20 rounds (6,000 updates, 300 a second): {many:N0} bytes per update, {reads / 6000} bound reads per update");
+        Assert.True(reads >= 6000 * 16L, $"{reads} bound reads for 6,000 updates");
+        Assert.True(many < few * 2, $"{many:N0} bytes per update with 300 rows, {few:N0} with 30");
+    }
+
+    async Task<(long PerUpdate, long Reads)> PerUpdateAsync(int rows)
+    {
+        const int Rounds = 20;
+        var ui = new LockedDispatcher();
+        var clock = new FakeTimeProvider(Make.T0);
+        await using var local = new HostConnection(_ => Task.FromException<AgentBridge.Local.LocalChannel>(new InvalidOperationException("Offline test")), ui);
+        var machine = new Machine(Machine.LocalKey, local, new CardContext { Host = local, Deliveries = new Deliveries(local, ui), Folds = new FoldStore(null), Capabilities = () => local.Capabilities });
+        var main = new MainViewModel(machine, new UsageViewModel(clock), order: new SessionOrder(null, clock));
+
+        static Session Row(int i, int round) => Session(SessionStatus.Working, subagents:
+            [Delegate($"toolu-{i:D4}", SubagentKind.Task, name: (i % 3) switch { 0 => "Main agent", 1 => "main-agent", _ => $"Reviewer {i}" })]) with
+        {
+            Id = $"s{i:D4}",
+            Title = $"Session {i}",
+            UpdatedAt = Make.T0.AddSeconds(round),
+            Activity = new Activity { TurnCount = round + 1 },
+        };
+
+        ui.Post(() =>
+        {
+            local.Sessions.BeginSnapshot();
+            for (var i = 0; i < rows; i++) { local.Sessions.Upsert(Row(i, 0)); }
+            local.Sessions.EndSnapshot();
+        });
+        var cards = main.AllCards.ToList();
+        Assert.Equal(rows, cards.Count);
+
+        // What SessionRow.xaml binds (and its code-behind reads), read as x:Bind does when the card
+        // raises that property, or all of them when it raises "".
+        var reads = 0L;
+        void Read(SessionCardViewModel c, string? name)
+        {
+            var all = string.IsNullOrEmpty(name);
+            object?[] bound =
+            [
+                all || name == nameof(c.Title) ? c.Title : null,
+                // SessionRow.StatusFigures(Card.RowStatus)
+                all || name == nameof(c.RowStatus) ? c.RowStatus.Any(char.IsDigit) : null,
+                all || name == nameof(c.RowPlace) ? c.RowPlace : null,
+                all || name == nameof(c.Glyph) ? c.Glyph : null,
+                all || name == nameof(c.GlyphLabel) ? c.GlyphLabel : null,
+                all || name == nameof(c.StatusTone) ? c.StatusTone : null,
+                all || name == nameof(c.RowLabel) ? c.RowLabel : null,
+                all || name == nameof(c.AgeText) ? c.AgeText : null,
+                all || name == nameof(c.ShowAge) ? c.ShowAge : null,
+                all || name == nameof(c.Driven) ? c.Driven : null,
+                all || name == nameof(c.Unread) ? c.Unread : null,
+                all || name == nameof(c.GroupHeader) ? c.GroupHeader ?? "" : null,
+                all || name == nameof(c.HasGroupHeader) ? c.HasGroupHeader : null,
+                all || name == nameof(c.GroupHeaders) ? c.GroupHeaders : null,
+                all || name == nameof(c.HasGroupHeaders) ? c.HasGroupHeaders : null,
+                all || name == nameof(c.Queue) ? c.Queue.Badge : null,
+                all || name == nameof(c.Queue) ? c.Queue.BadgeLabel : null,
+                all || name == nameof(c.Queue) ? c.Queue.ShowBadge : null,
+            ];
+            reads += bound.Count(b => b is not null);
+        }
+        PropertyChangedEventHandler row = (sender, e) => Read((SessionCardViewModel)sender!, e.PropertyName);
+        foreach (var c in cards) { c.PropertyChanged += row; Read(c, null); }
+        try
+        {
+            // Once warm, as the app is after its first list: the first round is not measured.
+            ui.Post(() => { for (var i = 0; i < rows; i++) { local.Sessions.Upsert(Row(i, 0) with { UpdatedAt = Make.T0.AddMilliseconds(1) }); } });
+            reads = 0;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var round = 1; round <= Rounds; round++)
+            {
+                for (var i = 0; i < rows; i++)
+                {
+                    // Each posted as HostConnection.PostSessions posts it.
+                    var next = Row(i, round);
+                    ui.Post(() => local.Sessions.Upsert(next));
+                }
+            }
+            var perUpdate = (GC.GetAllocatedBytesForCurrentThread() - before) / (rows * Rounds);
+            // Each record's rules are worked out once: every read of a card's line is the same line.
+            foreach (var c in cards)
+            {
+                Assert.Same(c.Line, c.Line);
+                Assert.StartsWith("Working", c.Line.Text);
+            }
+            return (perUpdate, reads);
+        }
+        finally
+        {
+            foreach (var c in cards) { c.PropertyChanged -= row; }
+        }
     }
 }
