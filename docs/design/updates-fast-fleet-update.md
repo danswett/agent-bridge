@@ -65,6 +65,12 @@ Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice 
   (`ManageProtocol.MaxLifetime`, src/AgentBridge.Protocol/Manage.cs:42; SignedPress.cs:83-89). **What
   it confirmed covers the machine for 15 minutes** from the same signature (`NowLife`, Update.cs:33);
   after that the accepted press waits on for a quiet machine (#6507).
+- An accepted signed Update now also outlives the ten-minute host-to-app dispatch bound (#6507).
+  Its existing durable record restores an unacknowledged request after host restart; disconnecting
+  the app or reporting an older app hides, rather than drops, it. App acknowledgment is persisted
+  before removing the dispatch. Replay keeps the same request and cannot duplicate departure.
+  Acceptance still authenticates a fresh signature; departure still enforces the kill switch,
+  release/integrity checks and the confirmation's original fifteen-minute bound.
 - A press spends its device's `NowKind` budget before it is decided (UpdateService.cs:407-419), so a
   press answered `confirm` (busier than accepted, :465-468) has spent one.
 - A second Update now is refused `busy` only while one is queued, carried or departing (:478, `UnderWay`
