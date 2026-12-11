@@ -136,7 +136,7 @@ internal sealed class FencedSessionLog
         return bytes <= 2 * 1024 * 1024;
     }
 
-    static bool Valid(Operation operation) => operation is not null && operation.SchemaVersion == 1
+    internal static bool Valid(Operation operation) => operation is not null && operation.SchemaVersion == 1
         && operation.Producer.Membership > 0 && operation.Producer.Incarnation != Guid.Empty
         && Enum.IsDefined(operation.Class) && operation.Sequence > 0
         && operation.OperationId == Id(operation.Producer, operation.Class, operation.Sequence)
