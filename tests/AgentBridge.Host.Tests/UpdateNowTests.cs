@@ -853,9 +853,12 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Compose();
         updates.Report(app, new UpdateReport(Reported, null, true));
 
-        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
-        // Replayed, it does no work twice.
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+        var departure = await updates.DepartAsync(RequestOf(press));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(departure));
+        var cap = File.ReadAllText(Path.Combine(folder, ManageService.FileName));
+        Assert.Equal(departure, await updates.DepartAsync(RequestOf(press)));
+        Assert.Equal(cap, File.ReadAllText(Path.Combine(folder, ManageService.FileName)));
+        Assert.Single(notices);
     }
 
     [Fact]
