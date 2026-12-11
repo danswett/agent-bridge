@@ -18,7 +18,9 @@ public sealed record LiteAck(
     // Optional and informational (audit item 5): set when the receiver's host stopped lane delivery. Older senders ignore it.
     [property: JsonPropertyName("attention"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attention = null,
     [property: JsonPropertyName("at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null,
-    [property: JsonPropertyName("replyTo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ReplyTo = null);
+    [property: JsonPropertyName("replyTo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ReplyTo = null,
+    // Optional: true only on a queued answer whose protected payload and journal record this receiver flushed first. Older peers omit it.
+    [property: JsonPropertyName("durable"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Durable = null);
 
 // What the receiver needs to know about the channel a request came in on (read from the SecureChannel and the relay).
 public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerStatic, string Self, string Account, bool InPresence)
@@ -144,7 +146,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (!replay && !result.Typed && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         var attention = (deliver as ILiteAttention)?.Attention;
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
-        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo)); }
+        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo,
+            Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null)); }
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime(), ReplyTo: replyTo)
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };

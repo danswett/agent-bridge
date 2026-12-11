@@ -1,0 +1,161 @@
+using AgentBridge.Host;
+using AgentBridge.Host.Lite;
+using AgentBridge.Transport.Tests;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public partial class AgentLiteSenderTests
+{
+    [WindowsFact("sender custody uses DPAPI")]
+    public async Task A_lost_response_stays_in_custody_after_a_day_restart_and_unrelated_submit()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var rig = new Rig();
+            var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch.AddDays(1));
+            var outbox = new LiteSenderOutbox(profile, clock);
+            rig.Link.Reply = async (_, ct) => { await Task.Delay(Timeout.Infinite, ct); return null!; };
+            var sender = new AgentLiteSender(rig.Mode, new CustodialLiteLink(rig.Link, outbox, clock),
+                _ => true, () => rig.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+            var request = Guid.NewGuid();
+
+            var outcome = await sender.SendAsync(Caller,
+                new LiteSendInput(Other, "agent-b2", "retained work", Request: request.ToString("D")), default);
+
+            Assert.Equal(LiteKind.Unconfirmed, outcome.Kind);
+            var held = Assert.Single(outbox.ReadAll());
+            clock.Advance(TimeSpan.FromHours(24) + TimeSpan.FromTicks(1));
+            var restarted = new LiteSenderOutbox(profile, clock);
+            var unrelated = held with { Request = Guid.NewGuid(), Text = "unrelated", At = clock.GetUtcNow() };
+            Assert.True(restarted.Hold(unrelated));
+            Assert.Contains(held, new LiteSenderOutbox(profile, clock).ReadAll());
+            Assert.Equal(LiteSenderOutbox.Reused,
+                Assert.Throws<LiteCustodyException>(() => restarted.Hold(held with { Text = "rebound" })).Code);
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void Corrupt_retained_custody_still_consumes_a_count_slot_after_restart()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1",
+                "retained work", "normal", null, null, DateTimeOffset.UnixEpoch);
+            new LiteSenderOutbox(profile, maxItems: 1).Hold(item);
+            var file = Path.Combine(profile, "lite-outbox", item.Request.ToString("N") + ".bin");
+            File.WriteAllText(file, "corrupt");
+            var restarted = new LiteSenderOutbox(profile, maxItems: 1);
+
+            Assert.Equal(LiteSenderOutbox.Full,
+                Assert.Throws<LiteCustodyException>(() => restarted.Hold(item with { Request = Guid.NewGuid() })).Code);
+            Assert.Equal("corrupt", File.ReadAllText(file));
+            Assert.Empty(restarted.ReadAll());
+            Assert.Equal((1, new FileInfo(file).Length), restarted.ReadUsage());
+            var renamed = Path.Combine(profile, "lite-outbox", "unreadable.bin");
+            File.Move(file, renamed);
+            Assert.Equal((1, new FileInfo(renamed).Length), restarted.ReadUsage());
+            Assert.Equal(LiteSenderOutbox.Full,
+                Assert.Throws<LiteCustodyException>(() => restarted.Hold(item with { Request = Guid.NewGuid() })).Code);
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void Oversized_unreadable_custody_applies_byte_backpressure_without_deletion()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1",
+                "retained work", "normal", null, null, DateTimeOffset.UnixEpoch);
+            new LiteSenderOutbox(profile).Hold(item);
+            var file = Path.Combine(profile, "lite-outbox", item.Request.ToString("N") + ".bin");
+            using (var stream = new FileStream(file, FileMode.Open, FileAccess.Write)) { stream.SetLength(64L * 1024 * 1024); }
+            var restarted = new LiteSenderOutbox(profile);
+
+            Assert.Equal(LiteSenderOutbox.Full,
+                Assert.Throws<LiteCustodyException>(() => restarted.Hold(item with { Request = Guid.NewGuid() })).Code);
+            Assert.Equal(64L * 1024 * 1024, new FileInfo(file).Length);
+            Assert.Equal((1, new FileInfo(file).Length), restarted.ReadUsage());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [WindowsFact("sender custody uses DPAPI")]
+    public void Byte_capacity_allows_the_same_request_and_is_freed_only_by_explicit_release()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1",
+                "retained work", "normal", null, null, DateTimeOffset.UnixEpoch);
+            var original = new LiteSenderOutbox(profile);
+            original.Hold(item);
+            var bytes = original.ReadUsage().Bytes;
+            var capped = new LiteSenderOutbox(profile, maxBytes: bytes);
+            var next = item with { Request = Guid.NewGuid() };
+
+            Assert.False(capped.Hold(item));
+            Assert.Equal(LiteSenderOutbox.Full, Assert.Throws<LiteCustodyException>(() => capped.Hold(next)).Code);
+            Assert.Equal(item, Assert.Single(capped.ReadAll()));
+            capped.Release(item.Request);
+            Assert.True(capped.Hold(next));
+            Assert.Equal((1, bytes), capped.ReadUsage());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    // #6809: a person sees what the outbox holds, unreadable debt included, on host.status. Hold and Release refresh the cached counts.
+    [Fact]
+    public void Host_status_shows_held_and_unreadable_sender_custody()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var outbox = new LiteSenderOutbox(profile);
+            var control = new HostControl(new HostControlOptions
+            {
+                Profile = "test", Folder = profile, Version = "0.1.0", Machine = new("test", "Test", "windows", "0.1.0"),
+                Running = new(true), SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { },
+                Stop = () => { }, Restart = () => { }, SenderCustody = outbox.StatusLine,
+            });
+            Assert.Null(control.Status().SenderCustody);
+            outbox.ReadUsage();
+            File.WriteAllBytes(Path.Combine(profile, "lite-outbox", "damaged.bin"), new byte[1536 * 1024]);
+            const string Debt = "Sender outbox: 1 held (1.5 MB), 1 unreadable";
+            Assert.Equal(Debt, control.Status().SenderCustody);
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "held", "normal", null, null, DateTimeOffset.UnixEpoch);
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(outbox.Hold(item));
+                Assert.StartsWith("Sender outbox: 2 held (1.5 MB), 1 unreadable", control.Status().SenderCustody);
+                outbox.Release(item.Request);
+            }
+            else { Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => outbox.Hold(item)).Code); }
+            Assert.Equal(Debt, control.Status().SenderCustody);
+            Assert.Equal(Debt + "; full, cross-machine sends are refused", new LiteSenderOutbox(profile, maxItems: 1).StatusLine());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    // A crash mid-publish leaves a temp file: the next open reclaims it, and it never counts toward the caps.
+    [Fact]
+    public void An_orphan_temp_file_is_reclaimed_on_open_and_never_counts()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            new LiteSenderOutbox(profile).ReadUsage();
+            var orphan = Path.Combine(profile, "lite-outbox", Guid.NewGuid().ToString("N") + ".bin." + Guid.NewGuid().ToString("N") + ".tmp");
+            File.WriteAllBytes(orphan, new byte[1024]);
+            var restarted = new LiteSenderOutbox(profile, maxItems: 1, maxBytes: 1024);
+
+            Assert.Equal((0, 0L), restarted.ReadUsage());
+            Assert.False(File.Exists(orphan));
+            Assert.Null(restarted.StatusLine());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }}

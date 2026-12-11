@@ -492,7 +492,7 @@ public sealed class AgentLiteDeliveryTests
             var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
             using var lane = DurableComposition(f, folder);
             var first = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
-            Assert.Equal((LiteKind.Queued, "accepted; typing at next safe point"), (first.Outcome, first.Code));
+            Assert.Equal((LiteKind.Queued, "accepted; typing at next safe point", true), (first.Outcome, first.Code, first.Durable));
             f.Clock.Advance(TimeSpan.FromSeconds(31));
             var busySince = f.Clock.GetUtcNow();
             await lane.Screens.RefreshAsync(Target);
@@ -2205,7 +2205,9 @@ public sealed class AgentLiteDeliveryTests
     public async Task An_accepted_busy_claude_send_holds_the_slot_and_a_second_is_refused_queueHeld_with_no_keys_not_busy()
     {
         var f = BusyClaude(ReplyStage.Queued); var lite = f.Build();
-        Assert.Equal(LiteKind.Queued, (await SendNew(lite)).Outcome);
+        // Claude's own queue is memory only (no host journal), so the ack is not durable and the sender keeps its custody.
+        var accepted = await SendNew(lite);
+        Assert.Equal((LiteKind.Queued, false), (accepted.Outcome, accepted.Durable));
         var held = Assert.Single(f.Store.Records());
         Assert.Equal((BusyQueueStore.Queued, true), (held.State, held.Held));
         Assert.Equal(new LiteDelivery(false, "queueHeld"), await SendNew(lite));

@@ -121,6 +121,18 @@ public class LiteReceiverTests
         finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
     }
 
+    // A2 (#6809): only a lane queued (protected payload and journal record flushed) says durable, so the sender may release its custody.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_a_durable_queued_delivery_marks_its_acknowledgement_durable(bool durable)
+    {
+        using var r = new Rig(new LiteDelivery(false, null) { Outcome = LiteKind.Queued, Durable = durable });
+        var ack = await r.Send(r.Request());
+        Assert.Equal(("queued", durable ? true : (bool?)null), (ack.Status, ack.Durable));
+        Assert.Equal(durable, JsonSerializer.Serialize(ack).Contains("\"durable\":true", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData(LiteKind.Delivered, true)]
     [InlineData(LiteKind.Queued, false)]

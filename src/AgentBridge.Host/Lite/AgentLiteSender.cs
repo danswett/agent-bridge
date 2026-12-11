@@ -163,8 +163,8 @@ public sealed class AgentLiteSender(
     }
 
     // The host's own sender; credentials are judged by the store. Cross-machine sends go through the host's durable custody (#6399).
-    public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic) =>
-        new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, new LiteSenderOutbox(profileFolder)) : link,
+    public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic, LiteSenderOutbox? outbox = null) =>
+        new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, outbox ?? new LiteSenderOutbox(profileFolder)) : link,
             c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic);
 
     // The agent signing key is made on first use while the mode is on (no pin or setup step), then held.

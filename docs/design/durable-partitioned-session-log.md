@@ -217,10 +217,11 @@ incarnation, current approvals/kill-switch checks and immutable content binding.
 Owner messages keep their existing owner-authenticated route/class; this does not
 reclassify an agent as owner. Extend existing wire vectors for replay/rotation/limits,
 not a second sealing format; absent/changed keys refuse without resealing.
-Keep #6399's protected sender custody: a later admission prunes inactive items
-older than 24 hours, retaining in-flight requests. Local pruning is not proof of
-non-delivery or a new-ID retry. Later sender receipt/resend integration keeps the
-original ID and exposes unknown/expired-retention.
+Keep #6399's protected sender custody. It never expires by age (#6809): an item
+is released only by `delivered`, a durable receiver `queued`, or a send that never
+left or was refused before delivery; a full outbox (1,024 files or 64 MiB) refuses
+new sends `custodyFull`, and host status shows what is held. Later sender
+receipt/resend integration keeps the original ID and exposes unknown outcomes.
 
 Append a capsule to the destination machine's message stream. First offers to
 each target session follow committed offset order; concurrent senders have no prior

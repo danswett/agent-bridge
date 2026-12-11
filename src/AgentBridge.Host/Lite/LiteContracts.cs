@@ -20,6 +20,8 @@ public sealed record LiteDelivery(bool Typed, string? Code)
 {
     public LiteKind? Outcome { get; init; }
     public DateTimeOffset? At { get; init; }
+    // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
+    public bool Durable { get; init; }
 }
 internal interface ILiteReplayQuery
 {

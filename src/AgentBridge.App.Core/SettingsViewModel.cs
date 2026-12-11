@@ -151,7 +151,8 @@ public sealed partial class SettingsViewModel : Observable
     public string HostState => host.State switch
     {
         LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
-            + (Status?.PathWarning is { } warning ? $" - {warning}" : ""),
+            + (Status?.PathWarning is { } warning ? $" - {warning}" : "")
+            + (Status?.SenderCustody is { } custody ? $" - {custody}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
