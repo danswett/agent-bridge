@@ -15,8 +15,8 @@ namespace AgentBridge.App.Core;
 // * Install between turns (for a machine agents use): by itself, at the first moment no session
 //   here has a turn running or a question waiting, over a snapshot settled for SettleFor (not
 //   IdleFor's two minutes, which a machine of busy agents never reaches). A running turn does
-//   not hold the update (#6500): with no question waiting and a complete snapshot, it selects
-//   the install immediately. Once selected, new activity does not revoke the install (#6485).
+//   not hold the update (#6500), nor does a pending question (#6530): with a complete snapshot,
+//   it selects the install immediately. Once selected, new activity does not revoke the install (#6485).
 //   It says "Needs you" instead. All of it only inside the update window, 02:00-05:00 Pacific Time by default (#4468),
 //   as the host's heal (HealHostAsync); a person's press is never held by the window.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
@@ -26,7 +26,7 @@ namespace AgentBridge.App.Core;
 // here, its status unreadable) or downloaded and simply not restarted into, is told to the owner
 // as "Needs you" (#800), at most daily: a reminder, never an install. Set to Install between
 // turns, only what keeps it from installing is told so: the machine refusing, a download failing,
-// or a question waiting.
+//   or an unreadable session snapshot.
 //
 // Installing takes a person's press, unless When an update is ready is Install between turns
 // (above), by the same path every way: the host stopped over the pipe,
@@ -101,7 +101,7 @@ public sealed class AutoUpdater
     // question waiting, over a whole snapshot, before the update installs. Only for the snapshot
     // to settle (a reconnect's upserts arrive within seconds of its sessions.synced).
     public static readonly TimeSpan SettleFor = TimeSpan.FromSeconds(5);
-    // After the machine stops refusing, leave this grace before a question's "Needs you"
+    // After the machine stops refusing, leave this grace before a held update's "Needs you"
     // reminder. It never delays an install over a running turn (#6500).
     public static readonly TimeSpan ReturnGrace = TimeSpan.FromMinutes(20);
     // Set to Install between turns, an install that failed is not tried by itself again for a
@@ -458,18 +458,13 @@ public sealed class AutoUpdater
         var now = time.GetUtcNow();
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
-        return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? Skipping(now) ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
+        return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? NeedsYou(now) ?? lastWhyNot ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
-    // The reminder while an automatic install waits for a question: Creative's words on #719
-    // (6674096426), which the devices show as they are. The log says "Needs you" (Refused).
+    // Older hosts can still report this line; newer automatic installs carry the question through.
     public const string QuestionLine = "Update ready \u00b7 waiting for a question to be answered";
     // Unasked, an install holds while bad-release protection here is stale or unreadable (#3307).
     public const string PolicyHold = "bad-release protection could not be checked on this machine; it installs once it can be";
-
-    string? Skipping(DateTimeOffset now) =>
-        BetweenTurns && Asked(UpdateAskKind.Install) is null && Ready is not null && lastWhyNot is null && foundAt is not null
-            && now >= ReminderAt(now) && InUpdateWindow(now) && AutomaticSessionHold() == QuestionWaits ? QuestionLine : null;
 
     string Busyness()
     {
@@ -484,7 +479,7 @@ public sealed class AutoUpdater
         if (FailedRetryAt(now) is not null) { return "update failed; trying again soon, or at Restart to update"; }
         if (PolicyUnchecked) { return PolicyHold; }
         return Idle ? "it installs between turns, as soon as this machine's sessions are read and still idle"
-            : AutomaticSessionHold() ?? "it installs between turns without waiting for a running turn";
+            : AutomaticSessionHold() ?? "it installs between turns without waiting for a running turn or question";
     }
 
     // Set to Install between turns (Settings' "When an update is ready").
@@ -503,20 +498,11 @@ public sealed class AutoUpdater
         return returnedAt is { } back && back + ReturnGrace > at ? back + ReturnGrace : at;
     }
 
-    // Why an automatic install may not begin now, or null when it may: a question waiting, or not being
-    // able to tell whether one is (the snapshot not read in full, or a session in it not read).
-    // Installing stops the host (HostManager.StopAndApplyAsync), and the app cannot establish
-    // that a question waiting stays answerable from the person's other devices through that: its
-    // own warning says it may then have to be answered at the machine (RestartWarning). Product's
-    // rule on #719 (6674016765, 6674052423): an update never strands a waiting question, and
-    // can't-tell skips.
-    string? AutomaticSessionHold()
-    {
-        if (host.State != LinkState.Connected || !host.Sessions.Complete || host.Sessions.Unsure) { return CannotTellQuestions; }
-        return host.Sessions.All.Any(s => s.Question is not null || s.Status == SessionStatus.Waiting) ? QuestionWaits : null;
-    }
+    // An unread snapshot still holds admission. Pending questions rehydrate from the agents'
+    // unchanged transcripts after the host returns; installing neither answers nor ends them.
+    string? AutomaticSessionHold() =>
+        host.State != LinkState.Connected || !host.Sessions.Complete || host.Sessions.Unsure ? CannotTellQuestions : null;
 
-    public const string QuestionWaits = "a question is waiting on this machine, and installing stops its host, which could leave the question answerable only at the machine";
     public const string CannotTellQuestions = "whether a question is waiting on this machine cannot be told, and installing stops its host";
 
     // The person's own choice: anything else that refuses is the machine holding the update.
@@ -550,7 +536,7 @@ public sealed class AutoUpdater
             // A device's Install held past it by a usage probe on the host (#238) says so, not the
             // sessions it no longer waits for.
             if (Asked(UpdateAskKind.Install) is not null) { return lastProbe ?? Busyness(); }
-            // Questions (or not knowing) still hold an automatic install, never a running turn.
+            // An unread snapshot holds an automatic install, never a running turn or question.
             if (BetweenTurns) { return now >= ReminderAt(now) && InUpdateWindow(now) ? AutomaticSessionHold() : null; }
             return WaitsForRestart;
         }
@@ -707,7 +693,7 @@ public sealed class AutoUpdater
     // Why the update goes ahead now, or null while it waits: an Update now at once, or at the next
     // quiet moment once the host sent it back; an Install a device pressed, once the
     // host has been idle for IdleFor; or, unasked and set to Install between turns, a gap settled
-    // for SettleFor. A running turn never holds an automatic install; questions still do.
+    // for SettleFor. Neither a running turn nor a pending question holds an automatic install.
     string? GoAhead(bool asked, DateTimeOffset now, bool admitted = false)
     {
         if (Pending is null) { return null; }
@@ -733,7 +719,7 @@ public sealed class AutoUpdater
         if (!BetweenTurns || InstallFailedLately(now) || PolicyUnchecked || !InUpdateWindow(now)) { return null; }
         if (admitted) { return "it installs between turns and its install was already admitted"; }
         if (IdleSince(now, SettleFor)) { return "it installs between turns and no session here has a turn running or a question waiting"; }
-        if (!Idle && AutomaticSessionHold() is null) { return "it installs between turns without waiting for a running turn"; }
+        if (!Idle && AutomaticSessionHold() is null) { return "it installs between turns without waiting for a running turn or question"; }
         if (idleSince is not null) { Arm(now); }
         return null;
     }
@@ -1039,7 +1025,7 @@ public sealed class AutoUpdater
             if (Refused(why)) { idleSince = null; Changed(); return; }
             // Set to Restart to update nothing installs by itself (#516): only an Install a device
             // pressed goes ahead here, and Restart to update at this machine (RestartToUpdateAsync).
-            // Set to Install between turns, a gap does, or a running turn without a question (GoAhead).
+            // Set to Install between turns, a gap does, or a running turn or question (GoAhead).
             // No longer going ahead (a session busy again): what holds it is that, not a probe from
             // before (#238).
             var pressed = Asked(UpdateAskKind.Install);
