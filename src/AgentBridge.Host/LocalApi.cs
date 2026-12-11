@@ -265,7 +265,8 @@ public static class LocalApi
         if (op.StartsWith("host.", StringComparison.Ordinal))
         {
             if (!Reads.Contains(op) && callers.Classify(channel, fresh: true) is { Kind: not CallerKind.App } caller
-                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart))
+                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart)
+                && !(op == HostOps.UpdateReport && callers.IsUpdateReporter(channel)))
             {
                 throw Refuse(op, caller, op is HostOps.UpdateReport or HostOps.UpdateDepart
                     ? $"only the {Product.App} beside this host reports its updates, and takes other devices' presses of Install"
