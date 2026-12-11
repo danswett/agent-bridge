@@ -40,9 +40,11 @@ public sealed class RecentFleetActivityTests : IDisposable
         public void TurnOff(string why) => On = false;
         public void RaiseEpoch(long epoch) => On = false;
     }
-    sealed class Delivery : ILiteDeliver
+    sealed class Delivery : ILiteDeliver, ILiteReplayQuery
     {
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
+            Task.FromResult(new LiteDelivery(true, null));
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
             Task.FromResult(new LiteDelivery(true, null));
     }
     sealed class Channel : IProtocolChannel
@@ -102,9 +104,21 @@ public sealed class RecentFleetActivityTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         await Incoming();
         clock.Advance(TimeSpan.FromSeconds(119));
-        Assert.Equal("replay", (await receiver.ReceiveAsync(new(Peer, "host", PeerStatic, Self, Account, true), lastIncoming, default)).Code);
+        Assert.Equal("delivered", (await receiver.ReceiveAsync(new(Peer, "host", PeerStatic, Self, Account, true), lastIncoming, default)).Status);
         clock.Advance(TimeSpan.FromSeconds(781));
         Assert.Equal("notFound", (await Find()).GetProperty("result").GetString());
+    }
+
+    [Theory, InlineData(-1, "found"), InlineData(1, "notFound")]
+    public async Task A_newer_trusted_terminal_row_wins_but_an_older_one_cannot_hide_recent_activity(int endedAfter, string expected)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Incoming();
+        machines = [new(Peer, true, [new(Node, null, "ended", clock.GetUtcNow().AddSeconds(endedAfter), SessionId: Uuid)], HasRegistryRecord: true)];
+        clock.Advance(TimeSpan.FromSeconds(2));
+        var result = await Find();
+        Assert.Equal(expected, result.GetProperty("result").GetString());
+        if (expected == "notFound") { Assert.Equal("terminal", result.GetProperty("basis").GetString()); }
     }
 
     [Fact]

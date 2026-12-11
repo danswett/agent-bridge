@@ -71,7 +71,8 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
             if (snapshot.FleetScope != captured.Account) { throw Mismatch(captured.Account, snapshot.FleetScope, "its fleet registry answered for"); }
             // A current registry match keeps its exact execution metadata. Activity fills only a routing miss.
             if (id is not null && !machines.Any(m => m.Online && FleetSessionIndex.Find(m.Sessions, id).Any())
-                && activity?.Read(captured.Account, id, machine).Where(m => hosts.Contains(m.Id)).ToList() is { Count: > 0 } recent)
+                && activity?.Read(captured.Account, id, machine).Where(m => hosts.Contains(m.Id)
+                    && !machines.Any(current => HasNewerEnd(current, m, id))).ToList() is { Count: > 0 } recent)
             {
                 machines = machines.Where(m => !recent.Any(r => r.Id == m.Id)).Concat(recent).ToList();
             }
@@ -92,6 +93,11 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
             };
         }
     }
+
+    static bool HasNewerEnd(FleetMachine current, FleetMachine recent, string id) =>
+        current.Id == recent.Id && FleetLookupOutcome.Covers(current) && current.Sessions.Any(s =>
+            s.State is "ended" or "dead" && !FleetSessionMatch.IsStale(s) && FleetSessionMatch.MatchesId(s.Node, s.SessionId, id)
+            && recent.Sessions.All(a => s.Since > a.Since));
 
     // Current() is sampled before the identity read and, on the final check, again after it, so a switch between them cannot pass.
     // A missing or differing account claim always fails closed; only a same-account replacement may be read again, once.

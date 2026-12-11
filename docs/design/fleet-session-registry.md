@@ -594,6 +594,9 @@ gap. Such a `found` row says `state: "recentlyActive"` and `trust: "own-account"
 it does not assert an idle input box or roster verification. Exact machine pins,
 account and kill checks, fresh send rechecks and receiver delivery fences remain.
 A live registry match keeps its existing fields, including execution start time.
+On the same machine, a current trusted `ended`/`dead` row whose state timestamp
+is newer than the activity also wins; an older terminal row cannot hide a sender
+observed after it. Equal timestamps do not prove which event came later.
 Once the activity expires, normal typed `notFound`, `coverageUnknown`,
 `targetUnreachable` and `lookupUnavailable` rules apply; registry failure is never
 converted into proof of absence. Durable lookup-pending queue admission and its
