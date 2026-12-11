@@ -177,7 +177,7 @@ jobs:
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
+          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^src/AgentBridge\.App\.Core/SelfTestShard\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
@@ -1059,6 +1059,108 @@ jobs:
         if: always()
         run: dotnet build-server shutdown
 
+  app-shards:
+    name: app-shard (${{ matrix.runtime }}, ${{ matrix.shard }}/3)
+    timeout-minutes: 30
+    needs: [plan, app-pack]
+    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'"
+    # Shadow proof only: the unchanged whole app job still decides every release.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: ${{ fromJSON(github.event_name == 'pull_request' && '["win-x64"]' || '["win-x64","win-arm64"]') }}
+        shard: [1, 2, 3]
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+          '{"runtime":"win-x64","runner":"windows-latest","out":"out/app","artifact":"agent-bridge-windows"}',
+          github.event_name != 'pull_request' && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - &shadow-checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/arm64-foreground
+        id: foreground
+        continue-on-error: true
+        if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
+      - &shadow-sdk
+        id: sdk
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        continue-on-error: true
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build native self-test diagnostics tool
+        id: build
+        continue-on-error: true
+        run: dotnet build tools/AgentBridge.Quality -c Release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: package
+        continue-on-error: true
+        with:
+          name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}
+          path: ${{ matrix.out }}/publish
+      - name: Only prepared inputs may produce shadow evidence
+        id: prepared
+        if: "!cancelled() && !contains(steps.*.outcome, 'failure')"
+        continue-on-error: true
+        shell: pwsh
+        run: '"ready=true" | Add-Content $env:GITHUB_OUTPUT'
+      - name: The published app draws the demo's cards and answers one
+        id: selftest
+        if: steps.prepared.outputs.ready == 'true'
+        continue-on-error: true
+        shell: pwsh
+        run: ./build/app-self-test.ps1 -Exe '${{ matrix.out }}/publish/AgentBridge.exe' -Result "$env:RUNNER_TEMP/selftest/result.json" -TimeoutSeconds 720 -Shard '${{ matrix.shard }}/3'
+      - uses: ./.github/actions/arm64-foreground
+        id: retry-foreground
+        continue-on-error: true
+        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
+      - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
+        id: selftest-retry
+        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && steps.retry-foreground.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Write-Output "::warning title=app (win-arm64)::the self-test failed once; retrying it once (#2026)"
+          ./build/app-self-test.ps1 -Exe '${{ matrix.out }}/publish/AgentBridge.exe' -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -TimeoutSeconds 720 -Shard '${{ matrix.shard }}/3'
+      - name: The win-arm64 self-test passed on retry (flake notice, #2026)
+        continue-on-error: true
+        if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
+        shell: pwsh
+        run: Write-Output "::warning title=app (win-arm64) flake::the self-test failed once and passed on retry; flake record https://github.com/danswett/agent-bridge/issues/2026"
+      - name: The win-arm64 self-test failed twice (recorded after the package and SBOM are uploaded)
+        continue-on-error: true
+        if: steps.selftest-retry.outcome == 'failure'
+        shell: pwsh
+        run: |
+          Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); app-pack uploaded the package, installer input and SBOM"
+          exit 1
+      - name: Stage only validated shard coverage, never raw self-test fields
+        id: stage-shard
+        continue-on-error: true
+        if: "!cancelled() && (steps.selftest.outcome == 'success' || steps.selftest-retry.outcome == 'success')"
+        shell: pwsh
+        run: |
+          $result = if ('${{ steps.selftest-retry.outcome }}' -eq 'success') { "$env:RUNNER_TEMP/selftest-retry/result.json" } else { "$env:RUNNER_TEMP/selftest/result.json" }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results $result --stage-out "$env:RUNNER_TEMP/shard-${{ matrix.shard }}.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        if: steps.stage-shard.outcome == 'success'
+        with:
+          name: app-shard-${{ github.run_attempt }}-${{ matrix.runtime }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Stop shadow build servers
+        if: always()
+        continue-on-error: true
+        run: dotnet build-server shutdown
+
   app:
     name: app (${{ matrix.runtime }})
     needs: [plan, app-pack]
@@ -1102,6 +1204,23 @@ jobs:
         run: |
           Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); app-pack uploaded the package, installer input and SBOM"
           exit 1
+      - name: Stage the whole run for the nonblocking shard comparison
+        id: stage-whole
+        if: "!cancelled() && (steps.selftest.outcome == 'success' || steps.selftest-retry.outcome == 'success')"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $result = if ('${{ steps.selftest-retry.outcome }}' -eq 'success') { "$env:RUNNER_TEMP/selftest-retry/result.json" } else { "$env:RUNNER_TEMP/selftest/result.json" }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 1 --results $result --stage-out "$env:RUNNER_TEMP/whole.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.stage-whole.outcome == 'success'
+        continue-on-error: true
+        with:
+          name: app-whole-${{ github.run_attempt }}-${{ matrix.runtime }}
+          path: ${{ runner.temp }}/whole.json
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - name: Rebuild public self-test counts and exit status
         if: always()
         id: selftest-text
@@ -1116,6 +1235,52 @@ jobs:
           retention-days: 7
           overwrite: true
       - *app-stop-build-servers
+
+  app-shards-join:
+    name: app-shards comparison (${{ matrix.runtime }})
+    needs: [app, app-shards]
+    if: "!cancelled() && needs.app.result != 'skipped' && needs.app-shards.result != 'skipped'"
+    continue-on-error: true
+    strategy: *app-strategy
+    runs-on: ubuntu-latest
+    steps:
+      - *shadow-checkout
+      - *shadow-sdk
+      - name: Build native complete-stage join
+        id: build
+        continue-on-error: true
+        run: dotnet build tools/AgentBridge.Quality -c Release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: shards
+        continue-on-error: true
+        with:
+          pattern: app-shard-${{ github.run_attempt }}-${{ matrix.runtime }}-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: whole
+        continue-on-error: true
+        with:
+          name: app-whole-${{ github.run_attempt }}-${{ matrix.runtime }}
+          path: ${{ runner.temp }}/whole
+      - name: Every shard and the unchanged whole run must pass
+        id: compare
+        if: "!cancelled() && !contains(steps.*.outcome, 'failure')"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results "$env:RUNNER_TEMP/shards/shard-1.json" --results "$env:RUNNER_TEMP/shards/shard-2.json" --results "$env:RUNNER_TEMP/shards/shard-3.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 1 --results "$env:RUNNER_TEMP/whole/whole.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "All canonical stages passed both sharded and whole on this architecture and run. Shadow only; no speedup or promotion claimed." | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Record an incomplete shadow comparison
+        if: "!cancelled() && steps.compare.outcome != 'success'"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Write-Output "::warning::Shadow comparison incomplete; this run does not count toward promotion."
+          "Shadow comparison incomplete; this run does not count toward promotion." | Add-Content $env:GITHUB_STEP_SUMMARY
 
   app-installer:
     # Reuse app-pack's unsigned pack without waiting for the published self-test (#6369).
@@ -1638,19 +1803,19 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
       - name: .NET for the native Quality command callers
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.404'
       - name: Restore native Quality dependencies from main's product cache
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
           key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
           restore-keys: nuget-product-${{ runner.os }}-${{ runner.arch }}-
       - name: dotnet build tools/AgentBridge.Quality -c Release
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
         env:
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: dotnet build tools/AgentBridge.Quality -c Release
