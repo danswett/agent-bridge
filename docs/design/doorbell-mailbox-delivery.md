@@ -164,10 +164,26 @@ Rules:
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
   after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
   read resets the backoff. Each goes through the same fences, with the updated range. Waiting out
-  the backoff is not pending work: a wake or new mail inside it neither reads the console nor
-  retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+  the backoff is not pending work: a wake with unchanged unread state neither reads the console
+  nor retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+- **Settled-hint reconciliation (#6413)** keeps Q6 for unchanged unread state, while a fresh
+  unread sequence beyond the last hint's range wakes the lane immediately. A host restart
+  reconciles a recovered settled hint immediately; a reader that closes and proves itself
+  again wakes the pump and bypasses the settled backoff.
+  Production `inbox.register` adverts and last-pipe closure feed the same proof source as
+  successful inbox reads, so a same-incarnation MCP reconnect renews that proof.
+  Repeating an already-live reader advert does neither. These are attempts at the next eligible
+  safe point, not delivery deadlines: every authority, incarnation, composer and key fence stays.
+  The pump retains one timer for unchanged unread state, without refreshing the console before due.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
+
+This is the settled-hint slice of #6413, not the structured wake implementation proposed in
+[the runtime-neutral inbox contract](../protocol/inbox-contract.md). A notification never marks
+mail read; committed mailbox reads retain consumer deduplication. Reconnect and fresh mail
+never replay an uncertain pending ring or release typed work behind it. Unknown transcript
+evidence still exposes `doorbell-parked` (wire: `composer-unverified`) until positive settlement
+or retirement proof; safe progress without that proof needs the structured transport.
 
 ## 2. The mailbox store
 

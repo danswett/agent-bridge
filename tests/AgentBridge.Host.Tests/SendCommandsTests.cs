@@ -113,6 +113,47 @@ public sealed class SendCommandsTests
     const string FullId = "01234567-89ab-cdef-0123-456789abcdef";
 
     [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 2)]
+    public async Task Reply_to_reaches_the_host_and_requires_confirmation_that_it_was_understood(bool understood, int exit)
+    {
+        var marker = Guid.NewGuid();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--session-id", FullId, "--reply-to", marker.ToString("D"), "--text", "answer"],
+            "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == FleetList.FindOp) { return Task.FromResult(Found(sessionId: FullId)); }
+            if (op == LiteAgentSend.Op)
+            {
+                Assert.Equal(marker, JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("replyTo").GetGuid());
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                outcome = "delivered", request = Guid.NewGuid().ToString("D"), replyTo = understood ? marker : (Guid?)null,
+            }, ProtocolJson.Options));
+        }));
+        Assert.Equal(understood ? "acknowledged" : "unconfirmed", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task Reply_to_preserves_a_vouched_busy_refusal_without_retrying_a_consumed_marker()
+    {
+        var marker = Guid.NewGuid();
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync([.. Normal, "--reply-to", marker.ToString("D")], "unused", output, error, "fixture-only", (op, _) =>
+        {
+            if (op == LiteAgentSend.Op) { sends++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("refused", "busy", Guid.NewGuid().ToString("D"),
+                NothingSent: true, ReplyTo: marker), ProtocolJson.Options));
+        }, busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("a consumed reply marker must not be retried")));
+        Assert.Equal(1, sends);
+        Assert.Equal("busy", SingleReply(output).GetProperty("code").GetString());
+    }
+
+    [Theory]
     [InlineData("delivered", 0, true)]
     [InlineData("queued", 6, true)]
     [InlineData("refused", 2, false)]

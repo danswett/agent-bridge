@@ -119,6 +119,22 @@ R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metada
 like priority, checked against verified sender and persisted local AP1 PID/start;
 it is not signed data. S12a does not change the signed envelope or ship the flags.
 
+S12c (https://github.com/danswett/agent-bridge/issues/5659): `send --reply-to <correlation>`
+claims the asker's marker durably before receiver delivery. Only the recorded
+addressee/account/device, original target and persisted AP1 incarnation match.
+A repeat refuses `replyMarkerUsed`, even with the same request id after restart;
+only an authenticated in-memory replay may query its existing delivery without a new offer.
+An absent or already-reclaimed marker refuses `replyMarkerUnknown`; a retained
+expired marker refuses `replyMarkerExpired`, and a wrong binding refuses
+`replyMarkerBinding`. Claims survive restart and retain the outstanding marker;
+they never stand in for delivered plus attributable Working. Delivery/Working
+attribution remains unwired. Any admitted attempt keeps the claim, even a delivery
+refusal that typed nothing. `--reply-to` therefore never automatically retries busy;
+it preserves the first refusal instead of replacing it with `replyMarkerUsed`.
+This metadata uses the authenticated Lite channel, not the relay store-and-forward
+route, which has no reply metadata contract yet. An older host that ignores it
+cannot produce a confirmed successful CLI outcome.
+
 ## Ruling deadline planning (part of https://github.com/danswett/agent-bridge/issues/5316)
 
 `RulingDeadlines` is an unwired, side-effect-free 15-minute planner over an existing

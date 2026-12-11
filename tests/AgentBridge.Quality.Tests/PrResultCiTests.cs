@@ -29,14 +29,23 @@ public sealed class PrResultCiTests
                 })
         })!
     };
-    static PrResultReuseCommand.ResultRecord Collect(Dictionary<string, JsonNode> facts, bool differentPolicy = false)
+    static string PolicyTree(string blob, string path = ".github/workflows/ci.yml") =>
+        $"100644 blob {Head}\tquality/catalog.yml\0" + $"100644 blob {blob}\t{path}";
+    static PrResultReuseCommand.ResultRecord Collect(Dictionary<string, JsonNode> facts, bool differentPolicy = false, string policyPath = ".github/workflows/ci.yml")
         => PrResultCi.Collect(123, (tool, args) =>
         {
             if (tool == "gh") return facts[args[1].Replace($"repos/{Repo}/", "", StringComparison.Ordinal)].ToJsonString();
             if (args[0] == "rev-parse") return args[1].EndsWith("^{tree}", StringComparison.Ordinal) ? Tree : Head;
-            if (args[0] == "ls-tree") return $"100644 blob {(differentPolicy && args[2] == Head ? Tree : Head)}\t.github/workflows/ci.yml";
+            if (args[0] == "ls-tree") return PolicyTree(differentPolicy && args[2] == Head ? Tree : Head, policyPath);
             return "";
         });
+
+    [Fact]
+    public void A_changed_linked_stage_plan_cannot_reuse_an_old_policy_result()
+    {
+        Assert.Equal(Head, Collect(Facts(), policyPath: "src/AgentBridge.App.Core/SelfTestShard.cs").TestedCommit);
+        Assert.Throws<InvalidDataException>(() => Collect(Facts(), differentPolicy: true, "src/AgentBridge.App.Core/SelfTestShard.cs"));
+    }
 
     [Fact]
     public void The_protected_collector_binds_a_complete_first_attempt_to_the_actual_same_repo_head()
@@ -129,7 +138,7 @@ public sealed class PrResultCiTests
             }
             if (tool == "git" && args[0] == "rev-parse")
                 return args[1] == "HEAD" ? main : args[1] == "HEAD^{tree}" && fault == "different-tree" ? main : Tree;
-            if (tool == "git" && args[0] == "ls-tree") return $"100644 blob {Head}\t.github/workflows/ci.yml";
+            if (tool == "git" && args[0] == "ls-tree") return PolicyTree(Head);
             return "";
         }, name => settings.GetValueOrDefault(name));
         Assert.Equal(0, code);

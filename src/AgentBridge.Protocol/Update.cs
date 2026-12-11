@@ -24,6 +24,7 @@ public static class UpdateProtocol
     public const int RequestId = 64;
     // A press the machine's app has not taken this long after it was made lapses: the host lets
     // go of it, and an app that comes to it later (from a status it was slow to read) refuses it.
+    // Signed Update now acceptance is durable and does not lapse with its dispatch.
     public static readonly TimeSpan Lapses = TimeSpan.FromMinutes(10);
 
     // Update now (#1159): update.install carrying { now: SignedCommand } and nothing else. The
