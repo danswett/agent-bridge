@@ -91,6 +91,8 @@ using AgentBridge.Transport;
 // The dedicated console's bootstrap never opens a profile or starts a serving host.
 if (args is ["--session-console", var consolePipe] && OperatingSystem.IsWindows())
 { return WindowsAgentStarter.RunConsoleClient(consolePipe); }
+// Nor does a standalone Codex probe's custodian (#6729).
+if (args is ["--probe-custodian", ..]) { return ProbeCustodian.RunAsync(args[1..]).GetAwaiter().GetResult(); }
 
 // Device names carry characters outside the console's legacy code page ("iPhone · Agent Bridge"),
 // which a redirected log otherwise records as replacement characters.
@@ -299,11 +301,12 @@ switch (command)
             {
                 await using var local = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(Identity.DefaultRoot, profileName)));
                 await local.HelloAsync();
-                var renamed = await local.CallAsync(AgentBridge.Host.Fleet.FleetNames.Op, new { id = arguments[1], name = arguments[2] });
-                Console.WriteLine(renamed.GetRawText());
+                await FleetNameCommands.RenameAsync(arguments[1], arguments[2],
+                    () => local.CallAsync(AgentBridge.Host.Fleet.FleetNames.Op, new { id = arguments[1], name = arguments[2] }),
+                    Console.Out, Console.Error);
                 return 0;
             }
-            catch (Exception e) when (e is IOException or HostErrorException)
+            catch (Exception e) when (e is IOException or HostErrorException or InvalidDataException)
             {
                 Console.Error.WriteLine($"agent-bridge-host rename: {e.Message}");
                 return 1;
@@ -733,6 +736,7 @@ async Task<int> ServeAsync(HostHandover handover)
     launcher.StartScanning();
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
+    using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
     var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteKill.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
         options.CopilotHome, OperatingSystem.IsWindows() ? new TargetGuard() : null, processes);
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
@@ -925,7 +929,8 @@ async Task<int> ServeAsync(HostHandover handover)
         SignInDevices = self => PersonDevices.View(personRoster, rosterAccount(), self),
         Manage = manage,
         Diagnostics = diagnostics,
-        LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteKill, liteDeliver, log: Log),
+        LiteReceiver = new AgentBridge.Host.Lite.LiteReceiver(liteKill, liteDeliver, log: Log)
+        { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay) },
         LiteKill = liteKill,
     };
     Log(settings.LoadStatus);
@@ -1183,7 +1188,6 @@ async Task<int> ServeAsync(HostHandover handover)
             id => source.Get(id) is not null, restore.RecordedLaunch, (ask, ct) => launcher.ResumeFleetAsync(ask, ct));
     }
     await using var placementLifetime = service.FleetAutoLaunch;
-    using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, AgentBridge.Host.Lite.AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink, agentCredentials, identity.Key.Public), new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
@@ -1485,16 +1489,30 @@ UsageMonitor NewUsageMonitor(ISessionSource source, IUsageHttp http, Action<stri
 UsageProbes NewUsageProbes(string folder)
 {
     var locator = new AgentLocator();
+    string LeaseFile(string key) => Path.Combine(Identity.DefaultRoot, "usage-probes", key + ".lock");
+    if (OperatingSystem.IsWindows())
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            InstallationProbeOwnership.Register(Identity.DefaultRoot, AppContext.BaseDirectory, folder, process.Id, process.StartTime);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { Log($"usage: durable installation ownership unavailable ({e.GetType().Name}); updates retain probe holds"); }
+    }
     return new UsageProbes
     {
-        Launcher = new ProbeLauncher(),
+        // Refresh-capable Claude and Codex probes use copied-runtime custody on Windows:
+        // ending this host neither ends Codex's input nor releases either account's lease.
+        Launcher = OperatingSystem.IsWindows() ? ProbeLauncher.Custodied() : new ProbeLauncher(),
         Processes = new SystemProcessInspector(),
         Find = agent => Launchers.Find(agent.ToString().ToLowerInvariant()) is { } l ? locator.Find(l, settings.Launch.Agent(l.Id)) : null,
         WorkingDirectory = Path.Combine(folder, UsageProbes.FolderName),
         ClaudeAccountSeen = Path.Combine(folder, "usage-claude-account.json"),
         ClientVersion = HostVersion(),
         // Beside every profile, so hosts serving different bridge profiles share it (#238).
-        Lease = key => new FileKeepAwakeLock(Path.Combine(Identity.DefaultRoot, "usage-probes", key + ".lock")).TryTake(),
+        Lease = key => new FileKeepAwakeLock(LeaseFile(key)).TryTake(),
+        LeaseFile = LeaseFile,
     };
 }
 

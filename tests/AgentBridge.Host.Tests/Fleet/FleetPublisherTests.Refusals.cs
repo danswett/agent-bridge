@@ -12,6 +12,7 @@ public sealed partial class FleetPublisherTests
     [InlineData("bad-record", "bad-record")]
     [InlineData("stale", "stale")]
     [InlineData("conflict", "conflict")]
+    [InlineData("backpressure", "backpressure")]
     [InlineData("private prompt\npath token", "unknown")]
     [InlineData("bad-record\nprivate token", "unknown")]
     [InlineData("BAD-RECORD", "unknown")]

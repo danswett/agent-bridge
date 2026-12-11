@@ -127,11 +127,12 @@ public sealed class FoldStore
 
 // When an update is ready on this machine (owner decision on #689, 6674007815; Product's names,
 // 6674016765). Restart to update, for a machine a person uses: it waits for their press (#516).
-// Install between turns, for a machine agents use: it installs by itself at the first moment no
-// session there has a turn running or a question waiting (AutoUpdater).
+// Install between turns, for a machine agents use: running turns never hold it, but a question
+// waiting or an unread session still does (AutoUpdater, #6500).
 [UnknownAs(RestartToUpdate)]
 public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
+public sealed record UpdateDeliveryRetry(string Release, string Source, int Attempts, DateTimeOffset RetryAt);
 public sealed record UpdateJournal(UpdatePhase Phase, string? From, string? To, string? Request);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
@@ -183,6 +184,9 @@ public sealed record AppPreferences
     public DateTimeOffset? UpdateRetryAt { get; init; }
     // The release those failures were of: a different release pending is not held by them.
     public string? UpdateFailedRelease { get; init; }
+    public UpdateDownloadTarget? UpdateDownloadTarget { get; init; }
+    // Delivery-busy is a safe deferral, not an install failure or permission to resume an old press.
+    public UpdateDeliveryRetry? UpdateDeliveryRetry { get; init; }
     public UpdateResult? LastUpdate { get; init; }
     // Phase boundaries only, never live progress, feed locations or authority to replay a press.
     public UpdateJournal? UpdateInProgress { get; init; }

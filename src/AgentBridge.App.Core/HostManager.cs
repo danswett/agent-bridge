@@ -638,6 +638,13 @@ public sealed class HostManager
         }
     }
 
+    internal bool InstallationOwnsProbes()
+    {
+        var hosts = PackageHosts();
+        return hosts.Count > 0 && hosts.All(pid =>
+            InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, processes.StartedAt(pid), Log) is not null);
+    }
+
     // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
     public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false)
     {
@@ -661,7 +668,8 @@ public sealed class HostManager
             {
                 (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
                 await OthersDoneAsync(own, giveUp, abandonUsageProbes);
-                await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
+                var durable = own is { } h && InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, h.Pid, h.Started, Log) is not null;
+                await StopAsync(abandonUsageProbes || durable ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
                 // let a probe start while this host was waited for is waited for too.
                 return await OthersDoneAsync(own, giveUp, abandonUsageProbes);
@@ -883,9 +891,9 @@ public sealed class HostManager
         var reached = false;
         try
         {
-            await using var ch = await connect(ct);
-            await ch.HelloAsync(ct);
-            pid = (await ch.CallAsync<HostStatus>(HostOps.Status, ct: ct)).ProcessId;
+            var status = await ReadUpdateStatusAsync(await connect(ct), connect, ct);
+            await using var ch = status.Channel;
+            pid = status.Status.ProcessId;
             var stopping = (Pid: pid.Value, Started: processes.StartedAt(pid.Value));
             using (var holding = CancellationTokenSource.CreateLinkedTokenSource(ct, hold))
             {
@@ -1053,20 +1061,63 @@ public sealed class HostManager
     internal static HashSet<int> HostsFromApp(string appFolder, IEnumerable<NativeHostProcesses.Observed> running) =>
         NativeHostProcesses.Serving(appFolder, running).Select(p => p.Pid).ToHashSet();
 
+    internal async Task<HostStatus> ReadStatusForUpdateAsync()
+    {
+        var status = await ReadUpdateStatusAsync(await connect(CancellationToken.None), connect);
+        await using var ch = status.Channel;
+        return status.Status;
+    }
+
+    // Only the read-only handshake/status may be repeated. The returned pipe also owns any
+    // following probe hold or stop: never reconnect and replay an ambiguously accepted command.
+    async Task<(LocalChannel Channel, HostStatus Status)> ReadUpdateStatusAsync(
+        LocalChannel channel, Func<CancellationToken, Task<LocalChannel>> reconnect, CancellationToken ct = default)
+    {
+        using var limit = new CancellationTokenSource(ProbeCallTimeout, Time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+        for (var attempt = 0; ; attempt++)
+        {
+            var keep = false;
+            var connected = false;
+            try
+            {
+                if (attempt > 0) { channel = await reconnect(linked.Token); }
+                connected = true;
+                await channel.HelloAsync(linked.Token);
+                var status = await channel.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: linked.Token);
+                // An already-received reply can win CallAsync's cancellation race.
+                linked.Token.ThrowIfCancellationRequested();
+                keep = true;
+                return (channel, status);
+            }
+            catch (Exception e) when (connected && e is (IOException and not LocalRefusedException or TimeoutException))
+            {
+                if (attempt >= 2) { throw new HostBusyException("the host's status remained unreadable after reconnecting; nothing was stopped", e); }
+                Log($"update status: {e.GetType().Name}; reconnecting for read {attempt + 2}/3");
+            }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
+            {
+                throw new HostBusyException("the host's status could not be reconciled before the read deadline; nothing was stopped", e);
+            }
+            finally
+            {
+                if (!keep) { await channel.DisposeAsync(); }
+            }
+        }
+    }
+
     async Task<int?> OwnPidAsync()
     {
         try
         {
-            await using var ch = await connect(CancellationToken.None);
-            await ch.HelloAsync();
-            return (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout)).ProcessId;
+            return (await ReadStatusForUpdateAsync()).ProcessId;
         }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException) { return null; }
     }
 
     // Before an update (#238): Velopack ends every process in the package, the other profiles'
-    // hosts too, so their usage probes are held and waited for as this profile's are. One that
-    // cannot confirm stops the update. They are left running: the update ends them once this host
+    // hosts too. A matching durable owner keeps refresh-capable probes outside the package with
+    // their input and lease; older hosts still need live holds. They are left running: the update ends them once this host
     // has stopped. Every one is held again each round, so no hold lapses while another is waited
     // for, and the package is looked at again once they are done: a host started during the wait
     // was never held. own: this profile's host and its start time, which its own stop holds. The
@@ -1100,11 +1151,22 @@ public sealed class HostManager
     {
         var package = PackageHosts();
         var seen = new Dictionary<int, DateTimeOffset?>();
+        var durableProfiles = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        foreach (var pid in package.Where(p => p != own))
+        {
+            var started = processes.StartedAt(pid);
+            if (InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, started, Log) is not { } profile) { continue; }
+            // This profile still needs its delivery-fenced stop, even if its status was unreadable.
+            if (InstallationProbeOwnership.MatchesProfile(profile, layout.ProfileFolder)) { continue; }
+            seen[pid] = started;
+            durableProfiles.Add(profile);
+        }
         var reached = new List<(string Who, LocalChannel Channel)>();
         try
         {
             foreach (var folder in OtherProfiles())
             {
+                if (durableProfiles.Any(profile => InstallationProbeOwnership.MatchesProfile(profile, folder))) { continue; }
                 var who = $"profile {Path.GetFileName(folder)}'s host";
                 LocalChannel ch;
                 // Nothing answering there; whether a host of the package went unreached is asked below.
@@ -1113,8 +1175,9 @@ public sealed class HostManager
                 int pid;
                 try
                 {
-                    await ch.HelloAsync(ct);
-                    pid = (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: ct)).ProcessId;
+                    var status = await ReadUpdateStatusAsync(ch, token => ConnectTo(folder, token), ct);
+                    ch = status.Channel;
+                    pid = status.Status.ProcessId;
                 }
                 catch (Exception e) when (e is IOException or TimeoutException or HostErrorException)
                 {

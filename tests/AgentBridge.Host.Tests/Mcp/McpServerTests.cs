@@ -2,8 +2,10 @@ using System.IO.Pipelines;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host;
 using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -24,7 +26,7 @@ public sealed class McpServerTests
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             Ops.Add(op);
-            Data.Add(JsonSerializer.SerializeToNode(data));
+            Data.Add(JsonSerializer.SerializeToNode(data, ProtocolJson.Options));
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
@@ -124,7 +126,11 @@ public sealed class McpServerTests
     public async Task A_call_returns_the_result_as_text_and_structured_content_and_a_launch_is_readable_afterwards()
     {
         var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
-        var replies = await RunAsync(With(conn), Call(1, "list_agent_sessions"), Call(2, "launch_agent_session", """{"prompt":"go","request":"k1"}"""), Call(3, "read_launch_result", """{"request":"k1"}"""));
+        conn.Answer = op => op == "session.launch" ? JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)conn.Data.Last()!["request"]!), Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = "s9" }, "ask", true, null, null), ProtocolJson.Options)
+            : new JsonObject { ["sessions"] = new JsonArray() };
+        var replies = await RunAsync(With(conn), Call(1, "list_agent_sessions"), Call(2, "launch_agent_session", """{"prompt":"go","request":"k1","agent":"claude","workspace":"App"}"""), Call(3, "read_launch_result", """{"request":"k1"}"""));
         Assert.True(replies[0]["result"]?["structuredContent"]?["sessions"] is not null, replies[0].ToJsonString());
         Assert.Contains("sessions", (string?)replies[0]["result"]!["content"]![0]!["text"]);
         Assert.Equal("s9", (string?)replies[2]["result"]!["structuredContent"]!["session"]);
@@ -136,6 +142,8 @@ public sealed class McpServerTests
     [InlineData("read_agent_session", """{"session_id":"s","wait_seconds":"soon"}""")]
     [InlineData("launch_agent_session", """{"role":"  "}""")]
     [InlineData("launch_agent_session", """{"request":"has space"}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","role":"builder"}""")]
+    [InlineData("launch_agent_session", """{"agent":"claude","workspace":"App","resume":"old-session"}""")]
     [InlineData("read_launch_result", "{}")]
     [InlineData("read_agent_usage", """{"x":1}""")]
     [InlineData("end_agent_session", "{}")]

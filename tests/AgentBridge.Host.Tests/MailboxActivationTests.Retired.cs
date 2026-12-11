@@ -38,13 +38,15 @@ public sealed partial class MailboxActivationTests
     public async Task A_late_sighting_settles_only_its_retired_ring_even_without_pending_delivery(bool replacement)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        laneBox = (false, false);
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        // #6767: only a hint this ringer keyed waits for its reminder once settled, so the retired ring is rung here, not hand-written.
         await Send(lane, pump, "private words");
-        var old = journal!.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow()));
+        var keyed = console.Sent.Count; Assert.NotEqual(0, keyed);
+        laneBox = (false, false);
+        var old = Assert.Single(journal!.Rings(S));
         journal.CloseRing(S, old, "ring-retired", "lane-clear");
-        if (replacement) { journal.Ring(S, new(Guid.NewGuid().ToString("D"), 1, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow())); }
-        source.Activity = new() { UserMessage = Doorbell.Format(new(0, 1, 1, 1, S)), TurnCount = 1 };
+        if (replacement) { journal.Ring(S, new(Guid.NewGuid().ToString("D"), old.Tag + 1, 1, 1, 1, 0, 42, Started.UtcTicks, time.GetUtcNow())); }
+        source.Activity = new() { UserMessage = Doorbell.Format(new(old.Tag, old.N, old.First, old.Last, S)), TurnCount = 1 };
         source.Change(); await pump.WhenIdleAsync();
         var rings = journal.Rings(S);
         Assert.Equal("ring-settled", rings[0].State);
@@ -53,7 +55,7 @@ public sealed partial class MailboxActivationTests
         Assert.Equal(replacement ? 2 : 1, journal.Rings(S).Length);
         laneBox = (true, true); source.Change(); await pump.WhenIdleAsync();
         Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
-        Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
+        Assert.Empty(typed.Sent); Assert.Equal(keyed, console.Sent.Count);
     }
 
     [Theory, InlineData("old"), InlineData("unreadable"), InlineData("position"), InlineData("process"), InlineData("not-typed")]

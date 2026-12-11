@@ -80,7 +80,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 {
                     if (stopping || run.Uncertain) { return; }
                     if (!slots.TryGetValue(session, out var idle)) { slots[session] = idle = new(); }
-                    // A running flight re-reads the deadline as it ends; an armed look moves only earlier (a read resets the backoff).
+                    // A running flight re-reads the deadline as it ends; an armed reminder moves only earlier.
                     if (idle.Running) { idle.Dirty = true; }
                     else if (idle.Timer is null || idle.At > at) { Cancel(idle); Arm(session, idle, at); }
                 }

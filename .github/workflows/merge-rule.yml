@@ -101,7 +101,7 @@ concurrency:
 jobs:
   backstop:
     if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -113,11 +113,29 @@ jobs:
         with:
           ref: main
           persist-credentials: false
+      - name: Isolate reused main runner state
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        # Fixed settings and runner-owned temp paths only; no event or PR inputs.
+        run: | # zizmor: ignore[github-env]
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1", "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
+      - name: Main runner NuGet mirror
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        # Export only a generated runner-temp path after the strict bootstrap succeeds.
+        run: | # zizmor: ignore[github-env]
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
       - name: Build main's backstop command
-        run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
+        run: dotnet build tools/AgentBridge.Quality -c Release --disable-build-servers --nologo -v q
       - id: queue
         shell: bash
         env:
@@ -154,6 +172,8 @@ jobs:
       && (github.event_name != 'check_suite' || github.event.check_suite.head_branch != 'main' && github.event.check_suite.app.slug != 'github-actions')
       && (github.event_name != 'status' || github.event.context != 'merge-rule' && github.event.context != 'merge-rule-sweep' && github.event.context != 'merge-rule-generation' && (github.event.state != 'success' || github.event.context == 'independent-review'
       || github.event.context == 'independent-review-2' || startsWith(github.event.context, 'copilot') || startsWith(github.event.context, 'codeql')))
+    # Pool labels do not restrict PR workflow access to persistent runners. Keep the App key
+    # on a fresh hosted machine until trusted-workflow access or fresh-machine isolation is enforced.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # The merge-rule App's key lives in this environment, which only main may deploy from
@@ -210,7 +230,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: tools/AgentBridge.Quality/bin/Release/net10.0
-          key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'src/AgentBridge.Transport/ProfileFolders.cs', 'nuget.config', 'global.json') }}
+          key: merge-rule-evaluator-${{ runner.os }}-${{ hashFiles('tools/AgentBridge.Quality/**/*.cs', 'tools/AgentBridge.Quality/*.csproj', 'src/AgentBridge.Transport/ProfileFolders.cs', 'src/AgentBridge.App.Core/SelfTestShard.cs', 'nuget.config', 'global.json') }}
       - name: Build main's evaluator
         if: always() && !failure() && (vars.FLEET_MERGERULE == 'off' || steps.evaluator.outputs.cache-hit != 'true')
         run: dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
