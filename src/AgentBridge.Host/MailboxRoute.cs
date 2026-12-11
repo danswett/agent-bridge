@@ -66,6 +66,11 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
 
     internal DoorbellTarget? Incarnation(string session) => source.ProcessOf(session) is { Id: > 0, StartedAt: { } at } p ? new(session, p.Id, at.UtcTicks) : null; // #6191: no start, unknown
 
+    internal void Close(DoorbellTarget target)
+    {
+        if (read.TryRemove(new(target.Session, target))) { Closed?.Invoke(target); }
+    }
+
     // Only while the read's bound incarnation is still the session's: a replacement in between proves nothing.
     internal void Read(DoorbellTarget bound)
     {

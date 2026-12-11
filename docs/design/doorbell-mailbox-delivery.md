@@ -170,6 +170,8 @@ Rules:
   unread sequence beyond the last hint's range wakes the lane immediately. A host restart
   reconciles a recovered settled hint immediately; a reader that closes and proves itself
   again wakes the pump and bypasses the settled backoff.
+  Production `inbox.register` adverts and last-pipe closure feed the same proof source as
+  successful inbox reads, so a same-incarnation MCP reconnect renews that proof.
   Repeating an already-live reader advert does neither. These are attempts at the next eligible
   safe point, not delivery deadlines: every authority, incarnation, composer and key fence stays.
   The pump retains one timer for unchanged unread state, without refreshing the console before due.

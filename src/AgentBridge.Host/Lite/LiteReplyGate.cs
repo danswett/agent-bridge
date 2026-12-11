@@ -75,7 +75,7 @@ public static class LiteComposition
             var recovery = RecoveryFence(source, targetFence, account);
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
-            inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
+            inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
