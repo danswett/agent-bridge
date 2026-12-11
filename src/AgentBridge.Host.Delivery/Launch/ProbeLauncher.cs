@@ -16,9 +16,7 @@ public sealed class ProbeLauncher(Func<(string Program, IReadOnlyList<string> Ar
     // Enough for `claude auth status`; the probes' own output is not read for anything.
     const int MaxOutput = 16 * 1024;
 
-    // A probe in custody runs under this host's executable copied out of the package (#6729), as a
-    // session console does: Velopack ends every process in the package, and a copy is never locked
-    // into it. The startup lease is held only until it has started; its loaded image keeps it after.
+    // The loaded copy survives package removal and protects the runtime-lease handoff (#6729).
     public static ProbeLauncher Custodied() => new(() =>
     {
         var image = SessionConsoleImage.Prepare();
@@ -38,7 +36,7 @@ public sealed class ProbeLauncher(Func<(string Program, IReadOnlyList<string> Ar
     {
         (string Program, IReadOnlyList<string> Arguments, IDisposable? Hold) runtime;
         try { runtime = custodian(); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException or ArgumentException or NotSupportedException) { return null; }
         using (runtime.Hold)
         {
             var ceiling = ((long)custody.Ceiling.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
