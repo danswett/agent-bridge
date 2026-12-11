@@ -835,21 +835,49 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task An_Update_now_past_15_minutes_from_its_signature_is_dropped_expired_spending_no_cap_slot_and_cancelling_no_sign_in()
+    public async Task An_accepted_Update_now_outlives_its_15_minutes_and_a_host_restart_departing_once_without_a_new_press()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromHours(1));
+        Compose();
+        updates.Report(app, new UpdateReport(Reported, null, true));
+
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+        // Replayed, it does no work twice.
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+    }
+
+    [Fact]
+    public async Task An_accepted_Update_now_past_its_15_minutes_still_ends_on_the_owners_kill_switch()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
 
         time.Advance(UpdateProtocol.NowLife);
-        var departure = await updates.DepartAsync(RequestOf(press));
+        Compose(new HostSettings(true) { RemoteManage = false });
+        updates.Report(app, new UpdateReport(Reported, null, true));
 
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Expired), Outcome(departure));
-        // No lease was taken, so no sign-in was cut off, and no slot was spent.
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Disabled), Outcome(await updates.DepartAsync(RequestOf(press))));
         AssertServing();
-        Assert.True((await StateAsync(ch)).CanUpdateNow);
-        Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
-        Assert.Equal(UpdateDepartureOutcome.Committed, (await UpdateNowAndOutcomeAsync(phone, ch)).Outcome);
+        Assert.DoesNotContain(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_newer_accepted_press_replaces_the_one_waiting_so_only_one_departs()
+    {
+        var (phone, ch) = await OpenAsync();
+        var first = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, first)).Outcome);
+        updates.Report(app, new UpdateReport(Reported, [RequestOf(first)], true));
+        var second = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, second)).Outcome);
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(first))));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(second))));
     }
 
     async Task<UpdateDeparture> UpdateNowAndOutcomeAsync(Device phone, SecureChannel ch)
@@ -1089,18 +1117,43 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_press_whose_15_minutes_end_while_the_departures_conditions_are_read_commits_nothing()
+    public async Task A_press_whose_15_minutes_end_while_the_departures_conditions_are_read_no_longer_covers_what_was_confirmed()
     {
+        sessions.Set(S(Id(1), SessionStatus.Working));
         var (phone, ch) = await OpenAsync();
-        var press = Press(phone);
+        var press = Press(phone, (await StateAsync(ch)).Busy!);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
         composedOtherHosts = () => { time.Advance(UpdateProtocol.NowLife); return null; };
 
         var departure = await updates.DepartAsync(RequestOf(press));
 
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Expired), Outcome(departure));
+        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.TurnRunning), Outcome(departure));
         AssertServing();
         Assert.DoesNotContain(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+        // Kept, it goes at the next quiet moment.
+        composedOtherHosts = null;
+        sessions.Set(S(Id(1), SessionStatus.Idle));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+    }
+
+    [Fact]
+    public async Task A_replay_read_while_a_press_past_its_15_minutes_is_leaving_does_not_lose_it()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        time.Advance(UpdateProtocol.NowLife + ManageService.Skew + TimeSpan.FromMinutes(1));
+        composedOtherHosts = () =>
+        {
+            PressAsync(ch, press).GetAwaiter().GetResult();
+            sessions.Set(S(Id(1), SessionStatus.Working));
+            return null;
+        };
+
+        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.TurnRunning), Outcome(await updates.DepartAsync(RequestOf(press))));
+        composedOtherHosts = null;
+        sessions.Set(S(Id(1), SessionStatus.Idle));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
     }
 
     [Fact]

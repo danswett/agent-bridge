@@ -104,7 +104,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
         Remember(item.Request, current, revoked); // before filing, so live mail never looks recovered
-        code = store.Accept(item, MailboxSenderClass.Name(sender), priority) switch { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", _ => null };
+        try { code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && current()) switch
+            { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", MailboxAdmission.AuthorityChanged => "authorityChanged", _ => null }; }
+        catch when (!journal.Uncertain && !journal.MailboxOwns(item.Request))
+        { authority.TryRemove(item.Request, out _); throw; }
         if (code is null) { return MessageRoute.Mailbox; }
         authority.TryRemove(item.Request, out _);
         return MessageRoute.Refused;
@@ -129,6 +132,24 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var rest = journal.Mailbox(session).Where(e => e.State == "mailboxed").Select(e => e.Id).ToArray();
         return rest.All(judged.ContainsKey) && Eligible(rest.Select(id => judged[id]));
     }
+
+    // #6415: on the typed lane's positive end proof, unread mail is dropped as target-ended, so its sender learns targetEnded
+    // and reliable words never wait forever for a session that is gone; a served page or a message mid-parts keeps its own.
+    internal void End(string session)
+    {
+        lock (store.SessionLock(session)) { if (Ending(session) is { Length: > 0 } gone) { store.Commit(session, gone); } }
+    }
+    MailboxChange[] Ending(string session)
+    {
+        var pages = served(session);
+        lock (store.SessionLock(session))
+        {
+            return journal.Mailbox(session).Where(e => e.State == "mailboxed" && !e.Parts && !pages.Contains(e.Id) && !store.Held(session, e.Id))
+                .Select(e => new MailboxChange(e.Id, "dropped", "target-ended")).ToArray();
+        }
+    }
+    internal bool Endable(string session) => Ending(session).Length > 0;
+    internal IEnumerable<string> Endable() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(Endable).ToArray();
 
     static bool Eligible(IEnumerable<(Func<bool> Current, Func<bool> Revoked)?> authorities)
     {

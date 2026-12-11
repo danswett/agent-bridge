@@ -13,7 +13,7 @@ namespace AgentBridge.Host;
 
 // Explicit opt-in for machines with no legacy installation. Migration keeps its own
 // registrations and shared runtime; this path never writes anything under the legacy home.
-public sealed class StandaloneHooks(
+public sealed partial class StandaloneHooks(
     string profile, IntakeState.AgentHomes homes, string hookSource, string legacyHome,
     Func<string?> active, IAgentLocator locator, ICommandRunner codex, Func<string, string?>? processUsing = null)
 {
@@ -264,6 +264,7 @@ public sealed class StandaloneHooks(
         if (agent == "codex") { ManagedInstructions.CheckNotShadowed(Path.Combine(homes.Codex, "AGENTS.override.md")); }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: false);
         var mcp = agent == "copilot" && registerMcp ? McpPlan(true) : null;
+        var otherMcp = agent != "copilot" && registerMcp ? await PlanMcpAsync(agent, output, ct) : null;
         Preflight(agent, removing: false);
         output.WriteLine($"{(dryRun ? "Would register" : "Registering")} {agent} hooks for {profile}; runtime {Runtime}.");
         // Preflight let a leftover through only as unused; it is judged again here, just before it is renamed.
@@ -291,9 +292,10 @@ public sealed class StandaloneHooks(
         // outlive a repair that fails below; readiness reports this record as incomplete.
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, ownerBefore);
+        if (otherMcp != null) { await otherMcp(ct); }
         RefreshHook();
         mcp?.Apply(output);
-        McpRegistration = mcp?.Notice;
+        if (mcp != null) { McpRegistration = mcp.Notice; }
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
