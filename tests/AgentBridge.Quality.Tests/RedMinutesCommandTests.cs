@@ -40,6 +40,14 @@ public class RedMinutesCommandTests : IDisposable
     static double Number(string report, string name) => Number(JsonSerializer.Deserialize<JsonElement>(report), name);
 
     [Fact]
+    public void Dot_only_repository_segments_are_rejected_before_transport()
+    {
+        using var output = new StringWriter();
+        foreach (var repository in new[] { "../..", "./repo", "owner/.", "owner/.." })
+            Assert.Equal(2, RedMinutesCommand.Run(["--repository", repository], output, (_, _) => throw new Xunit.Sdk.XunitException("Invalid repository reached transport.")));
+    }
+
+    [Fact]
     public void Native_reporting_retires_the_legacy_sources_and_catalog_trigger()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
@@ -70,10 +78,9 @@ public class RedMinutesCommandTests : IDisposable
     {
         using var output = new StringWriter();
         Assert.Equal(expectedExit, RedMinutesCommand.Run([.. Args(now), .. options], output, read, clock, writeCache));
-        var text = output.ToString();
         if (expectedExit != 0)
-            Assert.DoesNotMatch("red_minutes|secret-invalid", text);
-        return text;
+            Assert.DoesNotMatch("red_minutes|secret-invalid", output.ToString());
+        return output.ToString();
     }
 
     [Fact]
@@ -211,7 +218,8 @@ public class RedMinutesCommandTests : IDisposable
                     total: matching.Length);
             }, clock: clock, options: ["--hours", "1"]), "red_minutes"));
         Assert.Equal(total, seen.Count);
-        Assert.True(File.Exists(cache));
+        using var cached = JsonDocument.Parse(File.ReadAllText(cache));
+        Assert.Equal(calls, cached.RootElement.EnumerateObject().Count());
     }
 
     [Theory]

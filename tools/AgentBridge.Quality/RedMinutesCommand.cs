@@ -57,7 +57,7 @@ static class RedMinutesCommand
             var online = options.TryGetValue("--repository", out var repository);
             if (online)
             {
-                if (options.ContainsKey("--runs-file") || !Regex.IsMatch(repository!, @"\A[\w.-]+/[\w.-]+\z"))
+                if (options.ContainsKey("--runs-file") || !Regex.IsMatch(repository!, @"\A(?!\.{1,2}/)[\w.-]+/(?!\.{1,2}\z)[\w.-]+\z"))
                     throw new ArgumentException("Use one run source and a valid repository.");
                 options.TryAdd("--now", DateTimeOffset.UtcNow.ToString("o", Inv));
                 options.TryAdd("--hours", "24");
@@ -230,18 +230,14 @@ static class RedMinutesCommand
                     !root.TryGetProperty("workflow_runs", out var items) || items.ValueKind != JsonValueKind.Array)
                     throw new FormatException("Run page requires total_count and workflow_runs.");
                 // Fixed, disjoint creation ranges exclude arriving runs without losing old reruns.
-                if (total >= 1000 && page == 1) { Split(range); break; }
                 expectedTotal ??= total;
                 var got = items.EnumerateArray().Select(r => JsonSerializer.SerializeToElement(
                     r.EnumerateObject().Where(p => p.Name is "conclusion" or "updated_at" or "head_sha" or "html_url" or "head_branch" or "event")
                         .ToDictionary(p => p.Name, p => p.Value))).ToArray();
                 if (got.Any(r => !r.TryGetProperty("head_branch", out _) || Text(r, "event") is null))
                     throw new FormatException("Run source fields are missing.");
-                fresh[path] = new(saved!.etag, JsonSerializer.Serialize(new
-                {
-                    total_count = total,
-                    workflow_runs = got
-                }));
+                fresh[path] = new(saved!.etag, JsonSerializer.Serialize(new { total_count = total, workflow_runs = got }));
+                if (total >= 1000 && page == 1) { Split(range); break; }
                 runs.AddRange(got);
                 collected += got.Length;
                 if (total != expectedTotal || got.Length > 100 || collected > total ||

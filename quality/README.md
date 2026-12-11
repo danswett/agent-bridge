@@ -2143,20 +2143,17 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   in the weekly report. A failure that went green on a re-run is invisible to it, so it undercounts.
   For an acquired run snapshot, the native offline command is
   `agent-bridge-quality red-minutes --runs-file runs.json --now 2026-11-09T08:00:00Z --hours 24`.
-  It emits JSON without GitHub reads or cache updates; add `--text` for Pacific spell details.
-  Repository defaults: UTC now, 24 hours, temporary-directory `red-minutes-cache.json`; override with `--now`, `--hours`, `--cache-file`.
-  Acquisition reads all retained main/push history, including old reruns, with a fixed `--now` creation cutoff excluding new arrivals.
-  Fixed bisection boundaries before UTC midnight reuse ETags across clocks; ranges at GitHub's 1,000-result cap split, never truncate.
-  Pages have at most 30 seconds within a 10-minute acquisition budget; incomplete history, low quota or failures produce no report/cache update or stale replay.
-  Only the six required run fields are retained in memory and cached for acquired leaf pages. Atomic delete-sharing replacement prunes stale keys; failed writes preserve the previous snapshot.
+  Offline JSON needs no GitHub/cache writes; `--text` adds Pacific details. Repository defaults: now, 24 hours, temp `red-minutes-cache.json`.
+  Acquisition reads all retained main/push history, including old reruns, before a fixed `--now` creation cutoff; `--hours` does not limit reads.
+  Stable creation ranges reuse ETags (including split pages); the 1,000-result cap splits ranges, never truncates. Override defaults with `--now`, `--hours`, `--cache-file`.
+  Pages get at most 30 seconds within 10 minutes overall; incomplete history, low quota or failures yield no report/cache update or stale replay. Only six run fields are retained; atomic delete-sharing cache replacement prunes stale keys and preserves the previous snapshot on failure.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the
   [legacy JSON report](../tests/fixtures/red-minutes/expected.json): 170 red minutes,
   p90 30, mean 7.1, longest spell 120 and three spells. Hourly totals clip the
   pre-window spell while its listed duration remains 90 minutes.
-  The revert script is retired and the revert command shares `RedMinutesCommand`'s spell calculator directly.
-  `quality/red-minutes.ps1` is retired; repository acquisition and offline reporting use the native command.
+  `quality/red-minutes.ps1` is retired; native revert shares `RedMinutesCommand`'s spell calculator.
 - **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
