@@ -52,9 +52,18 @@ public sealed partial class ReleaseDiscovery
         {
             using var held = await LockAsync(cancellationToken);
             var now = time.GetUtcNow();
-            var state = Sane(Read(), now);
+            var state = Sane(Read(out var unreadable), now);
             var policy = state.HaltPolicy ?? new(null, null, DateTimeOffset.MinValue, null);
             if (held is null) { log?.Invoke("update policy: shared lock unavailable; no policy request made"); return PolicyView(state); }
+            if (unreadable)
+            {
+                if (now < policy.NotBefore || state.NotBefore is { } wait && now < wait)
+                {
+                    log?.Invoke("update policy: shared state could not be read; existing policy and request budget retained");
+                    return PolicyView(state);
+                }
+                return PolicyIoFailure(state, policy, "shared state could not be read");
+            }
             if (policy.AttemptedAt > now || policy.NotBefore > now + PolicyInterval + BackoffJitter)
             {
                 policy = policy with { At = null, NotBefore = now + PolicyInterval, AttemptedAt = now, Attempt = NextAttempt(policy), Phase = HaltPolicyPhase.RetryPending };
@@ -68,8 +77,7 @@ public sealed partial class ReleaseDiscovery
             Write(state);
             if (unsaved)
             {
-                log?.Invoke("update policy: request budget could not be saved; no policy request made");
-                return PolicyView(state with { HaltPolicy = policy });
+                return PolicyIoFailure(state, policy, "request budget could not be saved; no policy request made");
             }
             var answer = await AskAsync(HaltPolicyList, policy.ETag, cancellationToken);
             state = ObservedQuota(state, answer);
@@ -135,18 +143,31 @@ public sealed partial class ReleaseDiscovery
                 log?.Invoke($"update policy: verification failed ({e.GetType().Name}); stored policy was not renewed");
             }
             if (policy.Verified == policy.Attempt) { policy = policy with { Phase = HaltPolicyPhase.Verified }; }
-            else
-            {
-                var failures = (int)Math.Clamp(policy.Attempt - policy.Verified - 1, 0, 6);
-                var delay = TimeSpan.FromTicks(Math.Min(FirstBackoff.Ticks * (1L << failures), LongestBackoff.Ticks));
-                var retry = time.GetUtcNow() + delay + BackoffJitter * random();
-                if (state.NotBefore is { } backoff && backoff > retry) { retry = backoff; }
-                policy = policy with { Phase = HaltPolicyPhase.RetryPending, NotBefore = retry };
-            }
+            else { policy = PolicyRetry(state, policy); }
             Write(state with { HaltPolicy = policy });
+            if (unsaved) { return PolicyIoFailure(state, policy, "renewal state could not be saved"); }
             return HaltPolicy;
         }
         finally { turn.Release(); }
+    }
+
+    HaltPolicyCache PolicyRetry(State state, HaltPolicyCache policy)
+    {
+        var failures = (int)Math.Clamp(policy.Attempt - policy.Verified - 1, 0, 6);
+        var delay = TimeSpan.FromTicks(Math.Min(FirstBackoff.Ticks * (1L << failures), LongestBackoff.Ticks));
+        var retry = time.GetUtcNow() + delay + BackoffJitter * random();
+        if (state.NotBefore is { } backoff && backoff > retry) { retry = backoff; }
+        return policy with { Phase = HaltPolicyPhase.RetryPending, NotBefore = retry };
+    }
+
+    HaltPolicySnapshot PolicyIoFailure(State state, HaltPolicyCache policy, string reason)
+    {
+        // Never overwrite unreadable state or turn a failed save into a completed hourly renewal.
+        memory = state with { HaltPolicy = policy.Phase == HaltPolicyPhase.RetryPending && policy.NotBefore > time.GetUtcNow()
+            ? policy : PolicyRetry(state, policy) };
+        unsaved = true;
+        log?.Invoke($"update policy: {reason}; renewal retry pending");
+        return HaltPolicy;
     }
 
     // The relay's list for the policy carrier: its own 200 for exactly this page, within the wait,
