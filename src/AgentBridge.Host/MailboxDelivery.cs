@@ -133,6 +133,24 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return rest.All(judged.ContainsKey) && Eligible(rest.Select(id => judged[id]));
     }
 
+    // #6415: on the typed lane's positive end proof, unread mail is dropped as target-ended, so its sender learns targetEnded
+    // and reliable words never wait forever for a session that is gone; a served page or a message mid-parts keeps its own.
+    internal void End(string session)
+    {
+        lock (store.SessionLock(session)) { if (Ending(session) is { Length: > 0 } gone) { store.Commit(session, gone); } }
+    }
+    MailboxChange[] Ending(string session)
+    {
+        var pages = served(session);
+        lock (store.SessionLock(session))
+        {
+            return journal.Mailbox(session).Where(e => e.State == "mailboxed" && !e.Parts && !pages.Contains(e.Id) && !store.Held(session, e.Id))
+                .Select(e => new MailboxChange(e.Id, "dropped", "target-ended")).ToArray();
+        }
+    }
+    internal bool Endable(string session) => Ending(session).Length > 0;
+    internal IEnumerable<string> Endable() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(Endable).ToArray();
+
     static bool Eligible(IEnumerable<(Func<bool> Current, Func<bool> Revoked)?> authorities)
     {
         var known = authorities.OfType<(Func<bool> Current, Func<bool> Revoked)>().ToArray();
