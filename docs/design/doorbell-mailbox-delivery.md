@@ -516,7 +516,7 @@ addresses that profile. Named profiles stay typed, even with a proven reader; al
 remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed.
 Fleet coverage uses launch provenance for the exact live process; missing provenance keeps the
 typed route and is logged once. Migration and fleet detection are wired (#6192), and fleet launch
-prompt text is supplied by #5942. `inbox.person` and other CLIs' composers remain separate work.
+prompt text is supplied by #5942. Other CLIs' composers remain separate work.
 
 ## 6. Person-only inbox commands
 
@@ -534,9 +534,11 @@ prompt text is supplied by #5942. `inbox.person` and other CLIs' composers remai
 All four are person-only: refused inside an agent session (the existing `Refused` check, design
 section 6.3 invariant 13), and never reachable through MCP or a message.
 
-The host owns the journal, so the CLI reaches it over the local pipe op `inbox.person`, behind the
-same person gate as `priority.issue` (host CLI, uncredentialed, person-invoked), refused until #5865
-activates the mailbox. `ring` skips only section 1's backoff; expiry runs first (else `expiry-deferred`).
+The host owns the journal, so the CLI reaches it over the local pipe op `inbox.person`.
+A person's normal terminal is accepted with complete non-agent ancestry and no connection credential;
+`priority.issue` keeps its stricter desktop-parent gate. The host opens the lane mailbox lazily
+and refuses disabled, read-only, uncertain or unavailable delivery as `unavailable`.
+`ring` skips only section 1's backoff; expiry runs first (else `expiry-deferred`).
 
 **Relay route (#5970).** The PWA's inbox view in Details sends the same `inbox.person` request over
 the relay channel to the machine. The host serves it only to a device with a current person pin at

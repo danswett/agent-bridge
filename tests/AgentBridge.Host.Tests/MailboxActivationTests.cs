@@ -291,7 +291,8 @@ public sealed partial class MailboxActivationTests : IDisposable
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
             new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,
             () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, replay, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
-                (_, _, _) => true, () => readOnly ? "read-only" : null, id => fleetProof?.Invoke(id) ?? fleet) };
+                (_, _, _) => true, () => readOnly ? "read-only" : null, id => fleetProof?.Invoke(id) ?? fleet,
+                personOpened: handler => inbox.Person = handler) };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); if (reader) { adverts.Read(First); }
         return (lane, new DeliveryDispatchPump(lane, source, logs.Add, startHeld: held));
     }
@@ -303,6 +304,38 @@ public sealed partial class MailboxActivationTests : IDisposable
         Assert.Equal(DeliveryOfferState.Queued,         lane.Offer(request, S, sender, words, () => true, durable: item,
                     priority: priority is null ? null : new(priority)).State); await pump.WhenIdleAsync();
         return request;
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task The_production_person_inbox_sweeps_expired_spills_at_open_and_on_the_lane_timer_unless_read_only(bool readOnly)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var spills = Path.Combine(folder, "inbox-spill"); Directory.CreateDirectory(spills);
+        var old = Path.Combine(spills, "expired.txt");
+        void WriteExpired() { File.WriteAllText(old, "old spill"); File.SetLastWriteTimeUtc(old, time.GetUtcNow().UtcDateTime.AddDays(-8)); }
+        WriteExpired();
+        var (lane, pump) = Open(reader: true, readOnly: readOnly); using var owned = lane; await using var pumping = pump;
+        Assert.Equal(readOnly, File.Exists(old));
+        WriteExpired(); time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(readOnly, File.Exists(old));
+    }
+
+    [Fact]
+    public async Task The_production_person_inbox_shows_mail_preserves_a_pending_ring_and_refuses_a_disabled_lane()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        InboxPersonReply Call(string verb) => Assert.IsType<InboxPersonReply>(inbox.Person(
+            System.Text.Json.JsonSerializer.SerializeToElement(new InboxPersonRequest(verb, S), ProtocolJson.Options)));
+        Assert.Contains("unread=1", Call("show").Text);
+        var keys = console.Sent.Count;
+        Assert.NotNull(Call("ring").Refused);
+        Assert.Equal(keys, console.Sent.Count);
+        laneOn = false;
+        Assert.Equal("unavailable", Call("show").Refused);
+        Assert.Equal("unavailable", Call("ring").Refused);
+        Assert.Equal(keys, console.Sent.Count);
     }
 
     [Fact]

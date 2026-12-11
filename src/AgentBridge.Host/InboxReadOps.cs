@@ -23,6 +23,7 @@ public sealed class InboxReadOps
     // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful CLI read proves the
     // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
     internal Action<DoorbellTarget>? ReadBy { get; init; }
+    internal Func<JsonElement, object> Person { get; set; } = _ => new InboxPersonReply(Refused: "unavailable");
 
     // The proven-reader evidence of design section 5 (#6156): what ProvenReaderGate listens to.
     internal InboxReaders Readers { get; } = new();

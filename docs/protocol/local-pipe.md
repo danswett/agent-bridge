@@ -27,6 +27,8 @@ It requires a fresh positively empty composer and the normal delivery fences;
 it never discards a draft or retries an unconfirmed message. Responses contain
 `text` or `refused`. These person doors refuse agent ancestry and credentialed
 callers, including a credential revoked on that connection.
+The host connects the person-inbox handler when its lane mailbox opens; before
+that, or while delivery is disabled, read-only or uncertain, it returns `unavailable`.
 
 Only when no host is listening do sessions/get/watch/usage retain their offline readers.
 Agent-home overrides apply only there; a running host owns its roots and usage refresh.
@@ -687,7 +689,7 @@ support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 ### `inbox.read` and `inbox.commit` (#5918)
 
 The host side of the mailbox read path ([design §3](../design/doorbell-mailbox-delivery.md#3-the-read-path)).
-The host does not wire a mailbox yet (activation is #5865), so every call is refused `unavailable`.
+The host opens the mailbox with the enabled lane; reads before it opens are refused `unavailable`.
 The `inbox read` command (#5919, [below](#the-inbox-read-command)) and MCP `read_inbox` (#5920) are the doors that use these ops.
 Pipe only. A script credential is refused, as it is for every op except `fleet.list`, `fleet.find`,
 `agent.send` and the fleet launch.

@@ -109,9 +109,9 @@ internal sealed partial class MailboxStore
 
     // Once a minute. A failed sweep (for example an uncertain journal) is logged and tried again next tick;
     // nothing escapes into the timer thread, where it would end the host.
-    internal ITimer StartSweep() => time.CreateTimer(_ =>
+    internal ITimer StartSweep(Action? sweepSpills = null) => time.CreateTimer(_ =>
     {
-        try { Sweep(); Trim(); }
+        try { sweepSpills?.Invoke(); Sweep(); Trim(); }
         catch (Exception x) when (x is not OutOfMemoryException)
         { log($"mailbox expiry sweep failed ({x.GetType().Name}); it runs again next minute"); }
         finally { Doubt(); }

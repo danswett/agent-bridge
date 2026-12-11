@@ -76,12 +76,13 @@ public static class LiteComposition
             var recovery = RecoveryFence(source, targetFence, account, trusted);
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
-            inbox = new InboxReadOps(() => reader, adverts);
+            var inboxOps = new InboxReadOps(() => reader, adverts);
+            inbox = inboxOps;
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
-                    id => launcher.IsFleetWorker(id, source.ProcessOf(id))) };
+                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), personOpened: handler => inboxOps.Person = handler) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
@@ -98,7 +99,7 @@ public static class LiteComposition
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
         InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null,
-        Func<string, bool>? fleetLaunched = null) => (journal, on) =>
+        Func<string, bool>? fleetLaunched = null, Action<Func<System.Text.Json.JsonElement, object>>? personOpened = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
         var defaultProfile = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default";
@@ -131,7 +132,24 @@ public static class LiteComposition
             };
             opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
-            delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
+            Action? sweepSpills = null;
+            if (personOpened is not null)
+            {
+                var commands = new MailboxPersonCommands(store, journal, queue.TryLoad, s => store.Served?.Invoke(s) ?? new HashSet<Guid>(), ringer,
+                    s => adverts.Incarnation(s) is { } target && source.Get(s) is { } live ? (target, Consumed(live)) : null,
+                    Path.Combine(folder, "inbox-spill"), () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, time, log);
+                sweepSpills = () =>
+                {
+                    if (!Writable()) { return; }
+                    try { commands.Sweep(); }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    { log($"inbox spill cleanup failed ({e.GetType().Name})"); }
+                };
+                sweepSpills();
+                personOpened(data => Writable() && on() && !journal.Uncertain && !journal.MailboxDamaged && !journal.RingsDamaged
+                    ? commands.Handle(data) : new InboxPersonReply(Refused: "unavailable"));
+            }
+            delivery.Sweep = store.StartSweep(sweepSpills); // the lane drains it before it closes the journal
             return delivery;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
