@@ -6,7 +6,7 @@ using Xunit;
 
 // #5865 (docs/design/doorbell-mailbox-delivery.md, sections 1 and 5): the route-once decision in live lane delivery
 // behind messageDelivery.mailbox, one doorbell per idle safe point for every unread message, and the re-ring.
-public sealed class MailboxDeliveryTests : IDisposable
+public sealed partial class MailboxDeliveryTests : IDisposable
 {
     const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-delivery-" + Guid.NewGuid().ToString("N"));
@@ -25,6 +25,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
+    readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -92,7 +93,8 @@ public sealed class MailboxDeliveryTests : IDisposable
         var gate = new DeliveryGate(time);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
-            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
+            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
+            _ => new HashSet<Guid>()) : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -522,7 +524,7 @@ public sealed class MailboxDeliveryTests : IDisposable
     }
 
     // #6417: one message whose authority is unknown after a restart (its payload cannot be loaded) is held alone and the doorbell
-    // still rings for the rest; a known message whose authority is not current (session-wide fences live there) still holds it all.
+    // still rings for the rest; with no known message current there is nothing to announce.
     [Theory, InlineData(false), InlineData(true)]
     public async Task One_unverifiable_message_is_held_alone_and_the_rest_rings_unless_known_authority_is_not_current(bool blocked)
     {
@@ -533,6 +535,22 @@ public sealed class MailboxDeliveryTests : IDisposable
         (current, _) = (!blocked, unknown.Add(bad));
         Assert.Equal(blocked ? LaneResult.Waiting : LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(blocked ? 0 : 1, composer.Typed.Count);
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+    }
+
+    // #6417: a known message whose own authority is not current is held alone too, and the rest still rings; stale or unknown
+    // authority never counts as allowed, so with nothing else current there is no ring.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_message_whose_own_authority_is_not_current_is_held_alone_and_the_rest_rings(bool rings)
+    {
+        var before = Open();
+        var (bad, good) = (Guid.NewGuid(), Guid.NewGuid());
+        (_, _) = (Offer(before, id: bad), Offer(before, id: good));
+        var rig = Open(from: before);
+        stale.Add(bad);
+        if (!rings) { unknown.Add(good); }
+        Assert.Equal(rings ? LaneResult.HandedOff : LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(rings ? 1 : 0, composer.Typed.Count);
         Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
     }
 

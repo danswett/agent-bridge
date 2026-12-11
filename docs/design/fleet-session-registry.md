@@ -43,8 +43,13 @@ The draft starts blank, never from session content. The existing `session.rename
 result supplies the visible duplicate warning only after success; missing or
 unrecognized status from an older host is explicitly unknown. Remote, read-only,
 unknown-agent and stale cards cannot save. No routing or caller authority changes.
-Host CLI completion is separate; the PWA half remains follow-up and requires its
-own approved enrollment authority, not a new remote rename path here.
+The host CLI's existing person-only `rename` command also shows the disclosure
+on stderr before submitting the label, then a saved/cleared result and duplicate
+notice only after the host confirms the requested session and label. Missing,
+unrecognized or non-string duplicate status means unknown. Stdout remains the
+host's JSON result for existing callers; a failed or mismatched save emits no
+saved result. The PWA half remains follow-up and requires its own approved
+enrollment authority, not a new remote rename path here.
 
 Source baseline for #2360: `d51108263f399fa1dc4bf81d38b30cf31ff2232e`.
 Runtime evidence follows; the PR #1422 plan is historical, not shipped reader/client behavior.

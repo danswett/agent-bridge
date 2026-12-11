@@ -786,20 +786,17 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_turn_started_after_the_press_sends_the_Update_now_back_to_waiting_with_its_download_when_the_host_acts()
+    public async Task A_turn_started_after_acceptance_does_not_send_the_Update_now_back_to_waiting()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
         sessions.Set(S(Id(1), SessionStatus.Working));
 
-        var waiting = await updates.DepartAsync(RequestOf(press));
+        var departure = await updates.DepartAsync(RequestOf(press));
 
-        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.TurnRunning), Outcome(waiting));
-        AssertServing();
-        // The press is kept: at the next quiet moment within its life it goes.
-        sessions.Set(S(Id(1), SessionStatus.Idle));
-        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(departure));
+        Assert.Equal(SessionStatus.Working, sessions.Get(Id(1))!.Status);
     }
 
     [Fact]
@@ -1236,7 +1233,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_turn_that_starts_while_the_departures_conditions_are_read_sends_it_back_to_waiting_spending_no_slot()
+    public async Task A_turn_that_starts_while_the_departures_conditions_are_read_does_not_undo_acceptance()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
@@ -1245,13 +1242,8 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         var departure = await updates.DepartAsync(RequestOf(press));
 
-        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.TurnRunning), Outcome(departure));
-        AssertServing();
-        Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
-        // Its own slot is still there for it at the next quiet moment.
-        composedOtherHosts = null;
-        sessions.Set(S(Id(1), SessionStatus.Idle));
-        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(departure));
+        Assert.Equal(SessionStatus.Working, sessions.Get(Id(1))!.Status);
         Compose();
         Assert.Equal(Shared, (await ManageStateAsync(ch)).Restarts.Left);
     }

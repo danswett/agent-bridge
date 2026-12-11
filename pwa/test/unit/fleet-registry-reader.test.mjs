@@ -93,6 +93,22 @@ test('lane parking errors are signed closed metadata, never prompt text or idle'
   assert.equal((await s.read(s.make({ sessions: [parked] })))[0].sessions[0].state, 'errored');
 });
 
+test('signed session health preserves known zero and positive counters and rejects invalid metadata', async () => {
+  const s = await setup();
+  const base = oracle.record.sessions[0];
+  for (const health of [{ compactions: -1 }, { compactions: 2147483648 }, { transcriptBytes: -1 },
+    { transcriptBytes: '1' }, { transcriptBytesUnavailable: 'private path' }, { effort: 'private text' },
+    { contextTier: 'x'.repeat(65) }, { transcriptBytes: 0, transcriptBytesUnavailable: 'not-found' }]) {
+    assert.deepEqual(await s.read(s.make({ sessions: [{ ...base, ...health }] })), []);
+  }
+  for (const [seq, health] of [[2, { compactions: 0, transcriptBytes: 0, effort: 'medium', contextTier: 'long' }],
+    [3, { compactions: 2147483647, transcriptBytes: 123456789 }],
+    [4, { transcriptBytesUnavailable: 'access-denied' }], [5, {}]]) {
+    const row = { ...base, ...health };
+    assert.deepEqual((await s.read(s.make({ seq, sessions: [row] })))[0]?.sessions, [row]);
+  }
+});
+
 test('tampering, missing signatures, wrong keys and malformed signed schemas are dropped', async () => {
   const s = await setup();
   const bad = s.make(); bad.record.sessions[0].node = 'agent_bridge_0000000000000002';
