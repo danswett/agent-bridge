@@ -155,6 +155,13 @@ public sealed class InjectorArchitectureTests
         var send = Assert.Single(exit.Sends);
         Assert.Equal("/exit", send.Text);
         Assert.Equal(SubmitKey.Enter, send.Submit);
+        foreach (var (field, text, submit) in new[] { ("PasteExit", "/exit", SubmitKey.None), ("SubmitExit", "", SubmitKey.Enter) })
+        {
+            var template = (KeySend)typeof(StopService).GetField(field, Declared)!.GetValue(null)!;
+            Assert.Equal((text, submit), (template.Text, template.Submit));
+            Assert.Null(template.Expect);
+            Assert.Null(template.Checks);
+        }
         var calls = TypesWithin(typeof(StopService)).SelectMany(InjectionCalls).ToArray();
         Assert.Single(calls);
         Assert.Equal("EndProcessAsync", calls[0].Method);
@@ -164,6 +171,7 @@ public sealed class InjectorArchitectureTests
 
     [Theory]
     [InlineData(typeof(FakeStopParameter)), InlineData(typeof(FakeStopArray)), InlineData(typeof(FakeStopCast))]
+    [InlineData(typeof(FakeStopSendCast))]
     public void Stop_cannot_receive_body_plans_through_another_source(Type offender) =>
         Assert.NotEmpty(PlanSources(TypesWithin(offender)));
 
@@ -195,17 +203,20 @@ public sealed class InjectorArchitectureTests
                         method.Name == nameof(IConsoleInjector.InjectAsync) && parameter.ParameterType == typeof(KeyPlan)))
                     { yield return $"{method}: incoming plan {parameter.Name}"; }
                 }
-                foreach (var (_, member) in Members(method))
+                foreach (var (offset, member) in Members(method))
                 {
                     var allowed = member switch
                     {
-                        Type referenced => !ContainsPlan(referenced),
+                        Type referenced => !ContainsPlan(referenced) || !trackingWrapper && referenced == typeof(KeySend) &&
+                            method.GetMethodBody()!.GetILAsByteArray()![offset] == OpCodes.Newarr.Value,
                         FieldInfo field when ContainsPlan(field.FieldType) =>
-                            !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name == "ExitKeys" ||
+                            !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name is "ExitKeys" or "PasteExit" or "SubmitExit" ||
                             field.FieldType == typeof(KeyPlan) && field.DeclaringType!.Name.StartsWith('<'),
                         MethodBase planMember when planMember.DeclaringType == typeof(KeyPlan) =>
-                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed",
-                        MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) => false,
+                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or "set_Final" or "set_Sends",
+                        // Fixed templates may gain screen constraints, never replacement text, submit keys or a constructor.
+                        MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) =>
+                            !trackingWrapper && keyMember.Name is "<Clone>$" or "set_Expect" or "set_Checks",
                         MethodInfo factory when ContainsPlan(factory.ReturnType) => false,
                         // A ref, out or in helper can swap the plan, and a by-value helper can edit the list behind Sends.
                         MethodBase consumer when consumer.GetParameters().Any(parameter =>
@@ -405,6 +416,7 @@ public sealed class InjectorArchitectureTests
     sealed class FakeStopArray
     { public static Result Type(IConsoleInjector injector) => injector.InjectAsync(1, Plans()[0]); static KeyPlan[] Plans() => throw Stub; }
     sealed class FakeStopCast { public static Result Type(IConsoleInjector injector, object body) => injector.InjectAsync(1, (KeyPlan)body); }
+    sealed class FakeStopSendCast { public static KeySend Cast(object body) => (KeySend)body; }
 
     // The plan arrives only through a local's address, so no field, return or parameter shows it.
     sealed class FakeOutHelperOffender

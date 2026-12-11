@@ -1462,7 +1462,8 @@ public sealed partial class FleetStopTests : IDisposable
     sealed class Control : IProcessControl
     {
         public bool Exited, GoneOnSecond, ExitOnTyping = true, ExitOnTermination = true;
-        public int Terminations, Trees, Opens, Captures;
+        public int Terminations, Trees, Opens, Captures, Disposals;
+        public TaskCompletionSource Released = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool TreeExited = true, TreeComplete = true, ProvesRootExit = true;
         public Action? Before, BeforeWait, BeforeTree;
         public string? TerminationFailure;
@@ -1492,7 +1493,7 @@ public sealed partial class FleetStopTests : IDisposable
                 if (owner.TerminationFailure is null && owner.ExitOnTermination) { owner.Exited = true; }
                 return owner.TerminationFailure;
             }
-            public void Dispose() { }
+            public void Dispose() { if (++owner.Disposals == 2) { owner.Released.TrySetResult(); } }
         }
     }
     sealed class Injector(Control control) : IConsoleInjector
@@ -1500,12 +1501,45 @@ public sealed partial class FleetStopTests : IDisposable
         public int Calls;
         public Exception? Failure;
         public Func<Task>? BeforeSlot;
+        public Action? BeforeFinal, BeforeRead;
+        public InjectionResult? Result;
+        public InjectionResult? SubmitResult;
+        public Exception? SubmitFailure;
+        public List<KeyPlan> Plans = [];
+        public IReadOnlyList<string>? Screen = ["╻▄▄▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"];
+        // What the screen shows once keys are typed without a submit.
+        public IReadOnlyList<string>? Typed = ["╻▄▄▄▄▄▄▄▄", "┃ /exit", "╹▀▀▀▀▀▀▀▀", " ← open sidebar · Interactive · Allow All · ? help"];
+        public int Reads;
+        // The read (by index) that waits for the injector's slot until the stop's deadline cancels it.
+        public int? StallRead;
+        // The stalled read gets the slot as the deadline cancels and still returns its rows, as WorkerInjector can.
+        public bool LateRows;
+        public Action? Stalled;
+        public async Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default)
+        {
+            BeforeRead?.Invoke();
+            if (Reads++ == StallRead)
+            {
+                Stalled?.Invoke();
+                try { await Task.Delay(Timeout.Infinite, cancellationToken); }
+                catch (OperationCanceledException) when (LateRows) { }
+            }
+            return new ConsoleScreen(Screen, Screen is null ? "fixture" : null);
+        }
         public async Task<InjectionResult> InjectAsync(int pid, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             if (BeforeSlot is not null) { await BeforeSlot(); }
             if (plan.Proceed?.Invoke() is { } stop) { return new(InjectionStatus.NothingTyped, stop); }
-            Calls++; control.Exited = control.ExitOnTyping;
+            BeforeFinal?.Invoke();
+            if (plan.Final?.Invoke() is { } final) { return new(InjectionStatus.NothingTyped, final); }
+            Plans.Add(plan);
+            if (Result is not null) { return Result; }
+            var submits = plan.Sends.Any(s => s.Submit != SubmitKey.None);
+            Calls++; control.Exited = control.ExitOnTyping && submits;
             if (Failure is not null) { throw Failure; }
+            if (!submits) { Screen = Typed; }
+            if (submits && SubmitFailure is not null) { throw SubmitFailure; }
+            if (submits && SubmitResult is not null) { return SubmitResult; }
             return new(InjectionStatus.Typed, "fixture");
         }
     }
