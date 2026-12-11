@@ -10,6 +10,18 @@ using Xunit;
 
 public sealed partial class FleetPublisherTests
 {
+    [Fact]
+    public void Production_keeps_page_publication_dark_even_if_the_relay_advertises_page_sets()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
+        publication = publication[..publication.IndexOf(")));", StringComparison.Ordinal)];
+        Assert.Contains("relaySupportsPages: false", publication);
+        Assert.DoesNotContain("RegistryStreamProtocol.PagesCapability", publication);
+    }
+
     [Theory]
     [InlineData(65, 98304)]
     [InlineData(64, 16384)]
@@ -18,14 +30,13 @@ public sealed partial class FleetPublisherTests
         source.Sessions = Enumerable.Range(1, count).Select(i => NewSession(i) with
         { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
         var publication = new FleetPublication(source, "machine", true, _ => new string('n', 64), time);
-        Assert.False(await publication.PollAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relayRecordMaxBytes: budget));
+        Assert.False(await publication.PollAsync(Put, relayRecordMaxBytes: budget));
         Assert.Empty(sent);
         Assert.Equal("refused:too-large", publication.Status.Failure);
         Assert.Equal(time.GetUtcNow().AddSeconds(2), publication.Status.NextRetry);
         time.Advance(TimeSpan.FromSeconds(2));
         var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var run = publication.RunAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, disconnected.Task,
-            relayRecordMaxBytes: budget, relaySupportsPages: true);
+        var run = publication.RunAsync(Put, disconnected.Task, relayRecordMaxBytes: budget, relaySupportsPages: true);
         try { Assert.Equal(count, sent.Sum(r => Published(r).Length)); }
         finally { disconnected.SetResult(); await run.WaitAsync(TimeSpan.FromSeconds(5)); }
     }
@@ -42,12 +53,9 @@ public sealed partial class FleetPublisherTests
         for (var host = 0; host < 8; host++)
         {
             var machine = $"machine-{host}";
-            var rows = new Source
-            {
-                Sessions = Enumerable.Range(host * 125 + 1, 125).Select(i => NewSession(i) with
-                { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList()
-            };
-            var publisher = new FleetPublisher(rows, machine, _ => new string('n', 64), time,
+            source.Sessions = Enumerable.Range(host * 125 + 1, 125).Select(i => NewSession(i) with
+            { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+            var publisher = new FleetPublisher(source, machine, _ => new string('n', 64), time,
                 sign: r => FleetRecordSigning.Sign(r, bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256,
                     DSASignatureFormat.IeeeP1363FixedFieldConcatenation))), launchOffers: LaunchOffer);
             Assert.True(await publisher.PublishAsync((record, _) =>
@@ -129,7 +137,7 @@ public sealed partial class FleetPublisherTests
         source.Sessions = Enumerable.Range(1, 125).Select(i => NewSession(i) with
         { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
         var publication = new FleetPublication(source, new string('m', 15 * 1024), true, _ => new string('n', 64), time);
-        Assert.False(await publication.PollAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relaySupportsPages: true));
+        Assert.False(await publication.PollAsync(Put, relaySupportsPages: true));
         Assert.Empty(sent);
         Assert.Equal("refused:backpressure", publication.Status.Failure);
         Assert.Equal(time.GetUtcNow().AddSeconds(2), publication.Status.NextRetry);

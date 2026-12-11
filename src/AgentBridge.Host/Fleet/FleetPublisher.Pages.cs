@@ -17,17 +17,7 @@ public sealed partial class FleetPublisher
         JsonElement Record(IEnumerable<object> rows, int? page = null, int? pages = null) =>
             JsonSerializer.SerializeToElement(new
             {
-                v = 1,
-                machine,
-                epoch,
-                seq,
-                at,
-                truncated,
-                sessions = rows,
-                launch,
-                health,
-                page,
-                pages,
+                v = 1, machine, epoch, seq, at, truncated, sessions = rows, launch, health, page, pages,
             }, ProtocolJson.Options);
         static int Bytes(JsonElement record) => Encoding.UTF8.GetByteCount(record.GetRawText());
         var signatureReserve = sign is null ? 0 : 105;

@@ -235,28 +235,18 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
   The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
   assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
-  rather than show one page; reader assembly remains #6129. The host publisher now
-  retains every usable discovered row and its supported fields, including old idle rows,
-  launch offers and health. It packs by actual UTF-8 bytes under this connection's
-  record budget, reserves signature/counter space, and signs each finalized page once.
-  All pages share `epoch,seq,at`; success is cached only after every put succeeds.
-  A retry uses a newer revision, leaving the previous committed set visible meanwhile.
-  An unrepresentable header or individual row is an explicit invalid-snapshot error;
-  exceeding the legacy 32-page set bound is explicit backpressure before any put,
-  never a trim-to-fit success. `truncated` now indicates discovery holds, not row eviction.
-  Discovery has no fixed 250-session ceiling; real unreadable-discovery holds remain.
-  Persisted legacy omitted entries remain process resume guards even without a birth
-  time; the removed ceiling no longer produces new omitted entries.
-  The host requires `registryPagesV1` for more than 64 rows or a multi-page set;
-  without it, an unrepresentable legacy snapshot reports typed `too-large` before
-  any put, never trims, and retains the normal retry backoff. Reconnects use their own advert.
-  This does not activate the cut-3 shard carrier or add field-group producers.
-  Rollout requires #6129 reader assembly before deploying this publisher with a
-  `registryPagesV1` relay if complete multi-page reads are required; until then those
-  reads return `update-needed`, not a partial roster. No deployment is claimed.
-  Every 20-second heartbeat republishes the complete set; at the maximum negotiated
-  budget that is up to 3 MiB per machine. Unchanged-content heartbeat optimization
-  and load measurement remain follow-up work, not claimed by this slice.
+  rather than show one page. **Production page publication stays dark until relay/readers
+  #6395, #6397 and #6398 land**, even when `registryPagesV1` is advertised. Production
+  refuses inventories over 64 rows or the negotiated record budget with typed `too-large`
+  before any put, never truncates them, and retains normal retry backoff.
+  The unwired publisher retains all usable rows and fields, packs by actual UTF-8 bytes,
+  reserves signature/counter space, and signs finalized pages once. All pages share
+  `epoch,seq,at`; success is cached only after every put succeeds, and retries use a newer
+  revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
+  before any put. `truncated` means discovery holds, not eviction. Discovery has no fixed
+  250-session ceiling; unreadable-discovery holds and persisted legacy resume guards remain.
+  Field-group producers, reader assembly (#6129), unchanged-heartbeat optimization and
+  load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
