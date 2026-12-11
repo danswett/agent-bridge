@@ -183,6 +183,7 @@ public sealed record AppPreferences
     public DateTimeOffset? UpdateRetryAt { get; init; }
     // The release those failures were of: a different release pending is not held by them.
     public string? UpdateFailedRelease { get; init; }
+    public UpdateDownloadTarget? UpdateDownloadTarget { get; init; }
     public UpdateResult? LastUpdate { get; init; }
     // Phase boundaries only, never live progress, feed locations or authority to replay a press.
     public UpdateJournal? UpdateInProgress { get; init; }
