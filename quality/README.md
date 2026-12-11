@@ -611,7 +611,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
-     distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
+     distribution-notice and installed-app self-test checks. Immediately before launching
+     the installed app on hosted Arm64, `app-self-test-foreground` logs the foreground
+     owner and minimizes it only if both its window class and process identify Windows
+     Terminal. It waits up to five seconds for actual minimization and foreground release,
+     without repeating the request or terminating any process. Refusal, changed ownership
+     or exhaustion fails the step; unrelated windows are logged and left alone. This
+     preflight does not replace the app's foreground and focused-child input checks.
+     It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,
      and refuses missing input or a different commit, runtime, version, run or release hash
      before starting Setup. It never repacks or fetches a release from another run. The job
