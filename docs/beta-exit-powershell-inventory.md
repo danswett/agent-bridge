@@ -168,7 +168,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/lab/test-release-verify.ps1` | Held gate and release binding cases | CI and Quality catalog | QL native release-verification tests | [4956][i4956] | not started |
 | `quality/lab/test-run.ps1` | Draft runner refuses effects | `test-scripts.ps1` | QL native nonexecution tests | [4956][i4956] | not started |
 | `quality/lab/test-scripts.ps1` | Aggregate offline lab fixtures | CI and Quality catalog | QL native test-suite entry point | [4956][i4956] | not started |
-| `quality/main-red.ps1` | Read CI failure evidence and maintain main-red issue | `main-red.yml`, fixtures, revert helper | Pure evaluator [PR 5188][p5188]; native read/publish/caller parity remains | [4956][i4956] | not started |
+| `quality/main-red.ps1` (retired) | Read CI failure evidence and maintain main-red issue | Native caller in `main-red.yml` | Pure evaluator [PR 5188][p5188]; native legacy parity pinned in [PR 6830](https://github.com/danswett/agent-bridge/pull/6830) | [4956][i4956] | source deleted ([5808](https://github.com/danswett/agent-bridge/issues/5808) slice 2); merged receipt pending |
 | `quality/merge-rule-backstop.ps1` (retired) | Detect stuck writer queue before judging | Native caller in `merge-rule.yml` | `merge-rule-backstop` [PR 5173][p5173]; workflow caller merged in [PR 6706](https://github.com/danswett/agent-bridge/pull/6706) | [4956][i4956] | source deleted in [5805](https://github.com/danswett/agent-bridge/issues/5805); merged receipt pending |
 | `quality/merge-rule-sweep.ps1` | Cancel only stuck merge-rule runs | `merge-rule-sweep.yml` | QA native sweep with same bounded cancellation policy | [4956][i4956] | not started |
 | `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | `ci.yml`, `quality/run.ps1` use the package-free native bootstrap; `ab-ci-smoke.yml` uses the signed exact-commit tool | `nuget-mirror-config` [PR 5010][p5010]; native output/policy and bootstrap byte-parity tests | [4956][i4956] | source deleted in [5811](https://github.com/danswett/agent-bridge/issues/5811); merged receipt pending |
@@ -179,7 +179,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/product-test-retry.ps1` | Classify TRX and select one bounded retry | CI/product shard executor | TRX primitive [PR 5112][p5112]; orchestration/fixture cutover remains | [4956][i4956] | not started |
 | `quality/product-test-shards.ps1` | Execute selected shard and record outcome | Product jobs in `ci.yml` | QA native shard executor; filter/command primitives are not whole parity | [4956][i4956] | not started |
 | `quality/red-minutes.ps1` | Fetch runs and calculate red spells | Revert helper, catalog, fixtures | `red-minutes` [PR 5004][p5004]; caller/removal remain | [4956][i4956] | not started |
-| `quality/rerun-known-flakes.ps1` | Rerun once only known-flake failures | `rerun-known-flakes.yml`, main-red helper | `rerun-known-flakes` [PR 5172][p5172]; wrappers remain | [4956][i4956] | not started |
+| `quality/rerun-known-flakes.ps1` | Rerun once only known-flake failures | `rerun-known-flakes.yml`, `test-product-shards.ps1` | `rerun-known-flakes` [PR 5172][p5172]; wrappers remain | [4956][i4956] | not started |
 | `quality/revert-culprit.ps1` | Open one guarded revert PR or issue | `revert-culprit.yml` | `revert-culprit` [PR 5169][p5169]; script/workflow cutover remains | [4956][i4956] | not started |
 | `quality/run.ps1` | Select and execute local ring suites | Contributor workflow, CI installer-input suite | QA native ring runner; preserve suite/platform safety | [4956][i4956] | not started |
 | `quality/stage-ci-diagnostics.ps1` | Rebuild public coverage/self-test artifacts | `ci.yml` | QA native allow-listed staging; linked predicates are preparatory only | [4956][i4956] | in flight ([PR 5264][p5264], predicates only) |
@@ -187,7 +187,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/test-ci-diagnostics.ps1` | Refuse unsafe coverage/self-test artifacts | `test-public-results.ps1` | QA native staging parity tests | [4956][i4956] | not started |
 | `quality/test-ci-speed.ps1` | Offline timing/queue fixtures | Quality catalog | Native evaluator cases [PR 5288][p5288]; fixture-source removal remains | [4956][i4956] | not started |
 | `quality/test-halts-upload.ps1` | Validate upload workflow and halt-list guard order | CI and Quality catalog | QB/QA native workflow/validator tests | [4956][i4956] | not started |
-| `quality/test-main-red.ps1` | Fake GitHub main-red cases | CI and Quality catalog | QA native gather/publish parity tests | [4956][i4956] | not started |
+| `quality/test-main-red.ps1` (retired) | Fake GitHub main-red cases | Native `MainRed*Tests`, including `MainRedParityTests` on the kept `quality/fixtures/main-red-2026-11-23.json` | Native legacy parity tests [PR 6830](https://github.com/danswett/agent-bridge/pull/6830) replace the script fixture | [4956][i4956] | source deleted ([5808](https://github.com/danswett/agent-bridge/issues/5808) slice 2); merged receipt pending |
 | `quality/test-merge-rule-backstop.ps1` (retired) | Offline queue/workflow contract cases | Native `MergeRuleBackstopCommandTests` and `MergeRuleBackstopTests` | Native fake-GitHub parity and fake-command workflow tests replace the script fixture | [4956][i4956] | source deleted in [5805](https://github.com/danswett/agent-bridge/issues/5805); merged receipt pending |
 | `quality/test-merge-rule-sweep.ps1` | Fake run-list cancellation cases | CI and Quality catalog | QA native cancellation regression tests | [4956][i4956] | not started |
 | `quality/test-pages-gate.ps1` | Gate/candidate/rollback decision fixtures | CI, catalog, workflow fixtures | Native gate tests [PR 5181][p5181]; candidate/rollback/workflow fixtures consolidated in `test-pages-workflow.ps1` | [4956][i4956] | source deleted in [PR 5998](https://github.com/danswett/agent-bridge/pull/5998); merged receipt pending |
@@ -317,15 +317,17 @@ After the pinned inventory cut, `rerun-known-flakes.yml` now builds and calls th
 native `rerun-known-flakes` command with bash, without a PowerShell wrapper.
 Its existing trigger, permissions, concurrency and workflow-token scope remain;
 build and command failures still fail the job. This is a caller-only cutover,
-not deletion of `quality/rerun-known-flakes.ps1`: the main-red helper and legacy
-fixtures still use it. The snapshot counts above and source-retirement rows
+not deletion of `quality/rerun-known-flakes.ps1`: its legacy test and
+`quality/test-product-shards.ps1` still use it. The snapshot counts above and source-retirement rows
 remain open until reconciled with merged-PR evidence.
 
 The `main-red.yml` caller now builds trusted main's Quality source and invokes
 native `main-red` with bash. Its triggers, permissions, concurrency and event
 environment are unchanged; build and command failures still fail the job.
-The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1` remain for
-separate removal. This source cutover changes no installed automation; the
+With native legacy parity pinned in [PR 6830](https://github.com/danswett/agent-bridge/pull/6830),
+the legacy `quality/main-red.ps1` and `quality/test-main-red.ps1` are deleted;
+`quality/fixtures/main-red-2026-11-23.json` stays for `MainRedParityTests`.
+This source cutover changes no installed automation; the
 pinned snapshot counts above remain historical.
 
 ### Weekly-report caller follow-on
