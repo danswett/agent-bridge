@@ -103,7 +103,8 @@ public sealed class GrantStore
                 ? new(GrantStoreProblem.Expired) : new(GrantStoreProblem.None, grant);
     }
 
-    internal GrantStoreResult Transaction(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew = true, bool readOnly = false, Guid? firstGrant = null)
+    internal GrantStoreResult Transaction(Func<State, (State? Next, GrantStoreResult Result)> change, bool allowNew = true, bool readOnly = false, Guid? firstGrant = null,
+        bool priorEffects = false)
     {
         using var transaction = FleetEndGates.EnterAsync(folder, "grant-transaction").GetAwaiter().GetResult();
         GrantStoreResult Failed(GrantStoreProblem problem, string? diagnostic)
@@ -121,9 +122,8 @@ public sealed class GrantStore
             using var held = AgentAuditLog.Lock(path, read: readOnly);
             if (failure != GrantStoreProblem.None) { return new(failure) { Diagnostic = failureDiagnostic }; }
             State state;
-            Step("audit-rotation-resume");
-            var rotated = !readOnly && audit.FinishRotation(key) && firstGrant is not null;
-            try { state = Load(allowNew, readOnly, Step); }
+            var rotated = false;
+            try { state = Load(allowNew, readOnly, Step, out var resumed); rotated = resumed && firstGrant is not null; }
             catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired && firstGrant is { } id)
             {
                 // Only a person-confirmed issue retires a pre-grant audit, as part of this issuance and only once it
@@ -133,15 +133,18 @@ public sealed class GrantStore
                 Step("audit-first-grant-rotation");
                 if (audit.RotateForFirstGrant(key, id) is { } reason)
                 { return new(GrantStoreProblem.RotationRequired) { Diagnostic = $"{step}: {reason}" }; }
-                (state, rotated) = (Load(allowNew, readOnly, Step), true);
+                (state, rotated) = (Load(allowNew, readOnly, Step, out _), true);
             }
             Step("grant-change");
             var (next, result) = change(state);
+            // HoldTree replaces this array even for an idempotent hold/release: provenance may already be durable.
+            priorEffects |= next is not null && next.Counters?.RecoveryTargets != state.Counters?.RecoveryTargets;
             result = result with { Rotated = rotated };
             if (next is null) { return result; }
             var body = JsonSerializer.SerializeToUtf8Bytes(next, Json);
             // Revoke must never be refused by the lifetime cap; each needs a live grant, so Load's 512 bounds them.
-            if (body.Length > maxBytes - 32 || next.Intents.Length > 256 && next.Intents[^1].Action != "grant.revoke") { return new(GrantStoreProblem.Oversize); }
+            if (body.Length > maxBytes - 32 || next.Intents.Length > 256 && next.Intents[^1].Action != "grant.revoke")
+            { return priorEffects ? Failed(GrantStoreProblem.WriteFailed, "grant-change: Oversize") : new(GrantStoreProblem.Oversize); }
             var intent = next.Intents[^1];
             var metadata = new GateAuditMetadata(1, intent.Operation, Guid.Empty, 0, "intent", "local",
                 "person-client", intent.Grant, "none", GrantBinding: Convert.ToHexString(SHA256.HashData(body)));
@@ -160,11 +163,12 @@ public sealed class GrantStore
         // A read must not create its missing lock, nor latch a first-use read failure into a later person issue.
         catch (Exception e) when (readOnly && step == "grant-lock" && e is FileNotFoundException or DirectoryNotFoundException)
         { return new(GrantStoreProblem.Missing) { Diagnostic = $"{step}: {e.GetType().Name}" }; }
-        // A verified lock collision precedes all reads/effects and can be retried; integrity faults still latch.
+        // A verified lock collision can be retried only before effects.
         catch (IOException e) when ((step is "grant-lock" or "audit-lock" or "audit-intent")
             && (OperatingSystem.IsWindows() ? (e.HResult & 0xffff) is 32 or 33 : e.HResult is 11 or 35))
-        { return new(GrantStoreProblem.Unreadable) { Diagnostic = $"{step}: LockContention" }; }
-        catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired) { return new(e.Problem) { Diagnostic = e.Diagnostic }; }
+        { return priorEffects ? Failed(GrantStoreProblem.WriteFailed, $"{step}: LockContention")
+            : new(GrantStoreProblem.Unreadable) { Diagnostic = $"{step}: LockContention" }; }
+        catch (StoreFault e) when (e.Problem == GrantStoreProblem.RotationRequired && !priorEffects) { return new(e.Problem) { Diagnostic = e.Diagnostic }; }
         catch (StoreFault e) { return Failed(e.Problem, e.Diagnostic ?? step); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         { return Failed(GrantStoreProblem.Unreadable, $"{step}: {e.GetType().Name}"); }
@@ -172,7 +176,7 @@ public sealed class GrantStore
         catch (JsonException e) { return Failed(GrantStoreProblem.Malformed, $"{step}: {e.GetType().Name}"); }
     }
 
-    State Load(bool allowNew, bool readOnly, Action<string> step)
+    State Load(bool allowNew, bool readOnly, Action<string> step, out bool resumed)
     {
         byte[]? body = null;
         State state;
@@ -201,6 +205,8 @@ public sealed class GrantStore
             { throw new StoreFault(GrantStoreProblem.Malformed); }
         }
         catch (FileNotFoundException) { state = new(1, 0, [], [], []); }
+        step("audit-rotation-resume");
+        resumed = !readOnly && audit.FinishRotation(key);
         // Grant-file authentication needs only the grant lock, not the shared audit lock.
         step("audit-lock");
         using var auditHeld = AgentAuditLog.Lock(readOnly ? Path.Combine(folder, "audit") :

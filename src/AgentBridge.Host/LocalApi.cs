@@ -315,17 +315,28 @@ public static class LocalApi
             { throw Refuse(op, resuming, "fleet resume needs a live agent session credential", log); }
             return await fleetResume.HandleAsync(coordinator, data);
         }
-        if (grantLaunch is not null && op == LaunchProtocol.Launch && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _)
+        if (grantLaunch is not null && op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _)
             && credentials is { } grantIssuer && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Agent } granted
             && grantIssuer.Of(channel) is { Kind: "session" } grantee)
         {
             if (!grantIssuer.IsLive(grantee)) { throw Refuse(op, granted, "the credential is no longer live", log); }
-            if (FleetGrantLaunch.TryParse(data) is { Target: "auto" } automatic && sessions.FleetAutoLaunch is { } placement)
+            if (op == FleetLaunchCommands.WatchOp && FleetGrantLaunch.TryParse(data)?.WatchUntil is null)
+            { throw new ArgumentException("fleet.launch.watch needs a grantless launch and watchUntil"); }
+            if (op == LaunchProtocol.Launch && FleetGrantLaunch.TryParse(data) is { Target: "auto" } automatic && sessions.FleetAutoLaunch is { } placement)
             { return await placement.RunAsync(grantee, automatic); }
             // G9c2: a target that is another host goes to the remote sender (one signed send, no HA); anything else stays local.
             if (remoteLaunch is not null && FleetGrantLaunch.TryParse(data) is { } named && remoteLaunch.IsRemote(named.Target))
-            { return await remoteLaunch.SendAsync(grantee, named, CancellationToken.None); }
-            return await grantLaunch.LaunchGrantedAsync(grantee, data);
+            {
+                using var stop = new CancellationTokenSource();
+                var sending = remoteLaunch.SendAsync(grantee, named, stop.Token);
+                if (named.WatchUntil is not null)
+                {
+                    await Task.WhenAny(sending, channel.Closed);
+                    if (channel.Closed.IsCompleted) { stop.Cancel(); }
+                }
+                return await sending;
+            }
+            return await grantLaunch.LaunchGrantedAsync(grantee, data, channel.Closed);
         }
         if (op is LaunchProtocol.Launch or LaunchProtocol.Options
             && callers.Classify(channel).Kind == CallerKind.Agent)
@@ -364,7 +375,7 @@ public static class LocalApi
             && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Agent } launching && launchIssuer.Of(channel) is { Kind: "session" } launcher)
         {
             if (!launchIssuer.IsLive(launcher)) { throw Refuse(op, launching, "the credential is no longer live", log); }
-            return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _) ? await agentLaunch.LaunchGrantedAsync(launcher, data)
+            return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _) ? await agentLaunch.LaunchGrantedAsync(launcher, data, channel.Closed)
                 : await agentLaunch.LaunchAsync(launcher, data);
         }
         if (Acts.Contains(op) && callers.Classify(channel, fresh: op == Ops.SessionReply) is { Kind: CallerKind.Agent } agent)
@@ -407,7 +418,7 @@ public static class LocalApi
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
-                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability } : [],
+                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },

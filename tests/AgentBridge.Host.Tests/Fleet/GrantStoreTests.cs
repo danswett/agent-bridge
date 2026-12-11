@@ -85,6 +85,8 @@ public sealed class GrantStoreTests : IDisposable
     {
         var grant = Issued();
         var store = Open();
+        var before = File.ReadAllBytes(PathName);
+        var rows = GateAuditProjection.Load(Folder).Rows.Count;
         FileStream? held = null;
         try
         {
@@ -96,6 +98,8 @@ public sealed class GrantStoreTests : IDisposable
             Assert.Equal(GrantStoreProblem.Unreadable, result.Problem);
         }
         finally { held?.Dispose(); }
+        Assert.Equal(before, File.ReadAllBytes(PathName));
+        Assert.Equal(rows, GateAuditProjection.Load(Folder).Rows.Count);
         Assert.True(store.TryGetUsable(grant.Id).Usable);
     }
 
@@ -104,8 +108,88 @@ public sealed class GrantStoreTests : IDisposable
     {
         var grant = Issued();
         var bytes = File.ReadAllBytes(PathName); bytes[^1] ^= 1; File.WriteAllBytes(PathName, bytes);
-        using var held = AgentAuditLog.Lock(Path.Combine(Folder, "audit"));
+        var auditLock = Path.Combine(Folder, "audit.lock");
+        File.Delete(auditLock);
         Assert.Equal(GrantStoreProblem.BadMac, Open().TryGetUsable(grant.Id).Problem);
+        Assert.False(File.Exists(auditLock));
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, true)]
+    public void Recovery_effects_latch_an_intent_lock_or_capacity_failure(bool pending, bool idempotent, bool full)
+    {
+        var grant = Issued();
+        var target = new StopTarget(Guid.NewGuid().ToString(), new(42, clock.GetUtcNow()));
+        var seed = Open();
+        Assert.True(seed.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target,
+            idempotent ? pending : !pending, clock.GetUtcNow()), grant.Id, "grant.update"), new(GrantStoreProblem.None))).Usable);
+        var store = new GrantStore(Folder, key, Audit, Scope, clock, null, full ? (int)new FileInfo(PathName).Length : GrantStore.MaxBytes);
+        FileStream? held = null;
+        GrantStoreResult result;
+        try
+        {
+            result = store.Transaction(state =>
+            {
+                var next = GrantStore.Next(GrantCounters.HoldTree(state, target, pending, clock.GetUtcNow()), grant.Id, "grant.update");
+                if (!full) { held = AgentAuditLog.Lock(Path.Combine(Folder, "audit")); }
+                return (next, new(GrantStoreProblem.None));
+            });
+        }
+        finally { held?.Dispose(); }
+        Assert.Equal(GrantStoreProblem.WriteFailed, result.Problem);
+        Assert.Equal(result, store.TryGetUsable(grant.Id));
+        Assert.True(Open().TryGetUsable(grant.Id).Usable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovery_release_latches_contention_before_the_transaction_callback(bool auditLock)
+    {
+        var grant = Issued();
+        var store = Open();
+        var called = false;
+        GrantStoreResult result;
+        using (AgentAuditLog.Lock(auditLock ? Path.Combine(Folder, "audit") : PathName))
+        {
+            result = store.Transaction(_ => { called = true; return (null, new(GrantStoreProblem.None)); }, priorEffects: true);
+        }
+        Assert.False(called);
+        Assert.Equal(GrantStoreProblem.WriteFailed, result.Problem);
+        Assert.Equal(result, store.TryGetUsable(grant.Id));
+    }
+
+    [Fact]
+    public void Rotation_recovery_finishes_before_the_audit_snapshot()
+    {
+        rotated = true;
+        var crashing = new AgentAuditLog(Folder, clock) { DeviceKey = key,
+            RotationStep = step => { if (step == 0) { throw new IOException("fixture crash"); } } };
+        var grant = Grant();
+        Assert.Equal(GrantStoreProblem.RotationRequired, new GrantStore(Folder, key, crashing, Scope, clock).Issue(grant).Problem);
+        Assert.True(File.Exists(Path.Combine(Folder, "audit", "rotation.pending")));
+        Assert.True(Open().Transaction(_ => (null, new(GrantStoreProblem.None))).Usable);
+        Assert.False(File.Exists(Path.Combine(Folder, "audit", "rotation.pending")));
+    }
+
+    [Fact]
+    public void Sharing_failures_after_the_audit_lock_are_not_retryable()
+    {
+        var grant = Issued();
+        var fail = true;
+        var audit = new AgentAuditLog(Folder, clock) { DeviceKey = key, OpenAppendStream = (file, options) =>
+            fail ? throw new IOException("fixture sharing failure", OperatingSystem.IsWindows() ? unchecked((int)0x80070020) : 11)
+                : new FileStream(file, options) };
+        var store = new GrantStore(Folder, key, audit, Scope, clock);
+        var result = store.Transaction(state => (GrantStore.Next(state, grant.Id, "grant.update"), new(GrantStoreProblem.None)));
+        Assert.Equal(GrantStoreProblem.WriteFailed, result.Problem);
+        fail = false;
+        Assert.Equal(result, store.TryGetUsable(grant.Id));
     }
 
     [Theory]

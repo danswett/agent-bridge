@@ -39,6 +39,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     public string? CheckSource => source is { } key && key.StartsWith('|') ? discovery.Source : null;
     public int? GitHubRemaining => source is { } key && key.StartsWith('|') ? discovery.GitHubRemaining : null;
     public DateTimeOffset? GitHubQuotaAt => source is { } key && key.StartsWith('|') ? discovery.GitHubQuotaAt : null;
+    public Task<ReleaseProbe?> ProbeAsync() => source is { } key && key.StartsWith('|') ? discovery.ProbeAsync(CancellationToken.None) : Task.FromResult<ReleaseProbe?>(null);
 
     public string? InstalledVersion
     {
