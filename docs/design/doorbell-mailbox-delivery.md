@@ -292,9 +292,11 @@ it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authorit
 `[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,
 after the sections; a page of only held messages starts with it, never with `No unread messages.`
 (#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
-holds only an unread message whose authority is unknown (its payload cannot be loaded): the rest still
-rings, and the reader never shows it. A known message whose authority is not current holds the whole
-ring, since session-wide fences (account, binding, question, status) live in that authority.
+holds alone an unread message whose authority is unknown (its payload cannot be loaded) or known and
+not current (its own sender's address, account or remote switch): the rest still rings when one known
+message is current, and the reader never shows the held one. Session-wide fences still hold every
+message, since each authority requires the session's status, agent and owner words need no question,
+and keys need nothing asking; a revoked message a page still holds keeps the whole ring until dropped.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any

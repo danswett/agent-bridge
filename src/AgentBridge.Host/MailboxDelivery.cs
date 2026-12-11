@@ -118,8 +118,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // True only while the unread messages may be announced. Revoked mail takes the typed route's drop unless the reader holds its
     // page, also mid-parts, then the rest is judged again; a failed drop rings nothing this round. A message whose authority is
-    // unknown (its payload cannot be loaded) is held alone: the reader never shows it, so the rest still rings (#6417). Any known
-    // message whose authority is not current holds the whole ring, since session-wide fences live in that authority.
+    // unknown (its payload cannot be loaded) or not current (its own sender's address, account or the remote switch) is held alone
+    // too: the reader never shows it, so the rest still rings when one known message is current (#6417). Session-wide fences hold
+    // every message: each authority requires the session's status, agent and owner words no question, and keys need no question.
     internal bool Authorized(string session)
     {
         var mail = journal.Mailbox(session);
@@ -154,10 +155,11 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal bool Endable(string session) => Ending(session).Length > 0;
     internal IEnumerable<string> Endable() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(Endable).ToArray();
 
+    // A revoked message a page still holds keeps the whole ring until it is dropped, as before.
     static bool Eligible(IEnumerable<(Func<bool> Current, Func<bool> Revoked)?> authorities)
     {
         var known = authorities.OfType<(Func<bool> Current, Func<bool> Revoked)>().ToArray();
-        return known.Length > 0 && known.All(a => !a.Revoked() && a.Current());
+        return known.All(a => !a.Revoked()) && known.Any(a => a.Current());
     }
 
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
