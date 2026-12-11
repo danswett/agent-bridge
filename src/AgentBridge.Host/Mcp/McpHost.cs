@@ -28,6 +28,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     readonly HashSet<string> capabilities;
     // The token this server sent, kept only to redact it from a later refusal (it is already this process's own AGENT_BRIDGE_TOKEN; nothing new is exposed).
     readonly string? sentToken;
+    McpReaderRegistration? registration;
 
     McpHost(LocalChannel channel, HelloResult hello, string? principal, string? scope, TimeSpan timeout, string? token)
     {
@@ -80,7 +81,11 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
                 scope = accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("scope", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
             }
             var host = new McpHost(channel, hello, principal, scope, wait, token);
-            if (McpInbox.SessionOf(principal) is { } session && host.Has(McpInbox.Capability)) { await McpInbox.RegisterAsync(host, session, ct); }
+            if (McpInbox.SessionOf(principal) is { } session && host.Has(McpInbox.Capability))
+            {
+                var registered = await McpInbox.RegisterAsync(host, session, ct);
+                host.registration = new(host, session, channel.Closed, registered);
+            }
             return host;
         }
         catch (LocalRefusedException e)
@@ -118,11 +123,23 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unreachable(); }
     }
 
-    public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default) =>
-        Guard(op, timeout ?? this.timeout, () => channel.CallAsync(op, data ?? new { },
+    public async Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        var reply = await Guard(op, timeout ?? this.timeout, () => channel.CallAsync(op, data ?? new { },
             op == LaunchWatch.Op && timeout is null ? null : timeout ?? this.timeout, ct), sentToken);
+        // A successful same-pipe read is a readiness signal, never CLI proof. Registration still checks live authority and ancestry.
+        if (op == InboxReadOps.Read && registration is { } reader && reply.ValueKind == JsonValueKind.Object
+            && reply.TryGetProperty("page", out var page) && page.ValueKind == JsonValueKind.String
+            && (!reply.TryGetProperty("refused", out var refused) || refused.ValueKind == JsonValueKind.Null))
+        { await reader.RefreshAsync(ct); }
+        return reply;
+    }
 
-    public ValueTask DisposeAsync() => channel.DisposeAsync();
+    public async ValueTask DisposeAsync()
+    {
+        try { if (registration is { } reader) { await reader.DisposeAsync(); } }
+        finally { await channel.DisposeAsync(); }
+    }
 
     // The host's words, made safe to hand to an agent: control characters flattened, the exact token this server sent and anything token-shaped (a
     // "abat1_" credential, or a run of 32 or more key characters with at least 10 different ones; a UUID is not a secret and stays) replaced by [redacted],
