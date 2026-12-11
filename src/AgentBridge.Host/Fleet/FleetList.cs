@@ -165,7 +165,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             var current = Volatile.Read(ref relay);
             var epoch = connectionEpoch;
             var view = Volatile.Read(ref published);
-            return current is null ? null : new(current.AccountId, view?.Presence.Presence ?? [],
+            return current is null ? null : new(current.AccountId, view?.Presence.Presence ?? current.Snapshot.Presence,
                 ct => ReadMeasuredAsync(current, view, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)),
                 (id, machine, ct) => ReadMeasuredAsync(current, view, ct, id, machine));
         }
@@ -520,7 +520,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
     // A row or coverage refusal may clear with the next publication, so it gets the same bounded backoff as an outage.
-    static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
+    internal static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
         || e is InvalidOperationException && (e.Message is "refused: " + FleetLookupOutcome.CoverageUnknown or "refused: " + FleetLookupOutcome.TargetUnreachable or PublicationPending
             || !e.Message.StartsWith("refused: local fleet registry unavailable: unsupported", StringComparison.Ordinal)
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
