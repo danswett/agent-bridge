@@ -12,8 +12,10 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
     private protected override bool UsesRelay => false;
     const string PrivateDetail = @"PRIVATE C:\secret\agent.exe prompt-text credential-value";
 
-    [Fact]
-    public async Task A_direct_starter_failure_refunds_role_capacity_without_a_failure_event_and_survives_restart()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_direct_starter_failure_refunds_only_proven_no_start_and_survives_restart(bool published)
     {
         Git(f.Root, "init", "-q", "-b", "main", app);
         Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "fixture");
@@ -24,7 +26,8 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
         var policy = new FleetRoleLaunchPolicy { Enabled = true, LivePerMachine = 1,
             LaunchesPerCallerPerHour = 1, LeadRoles = ["Engineering"] };
         var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true)] }),
-            agentWorktreeCheck: (_, _, _) => null);
+            agentWorktreeCheck: (_, _, _) => null,
+            starterOverride: published ? new FailingStarter(starter, new IOException(PrivateDetail), publish: true) : null);
         var sessions = new SessionService(source, new("machine", "fixture", "windows", "1"), launcher: launcher);
         FleetRoleLaunchAdapter Adapter() => new(launcher, sessions, audit, _ => new(caller, policy,
             new("123", new('a', 32), new HashSet<string>([new('a', 32)]), 0, 0), true), clock);
@@ -42,6 +45,12 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
         }
         using var restarted = Adapter();
         var replay = await restarted.LaunchAsync(request).WaitAsync(Patience);
+        if (published)
+        {
+            Assert.Equal(LaunchOutcome.Unconfirmed, replay.Outcome);
+            Assert.Equal("cap", (await restarted.LaunchAsync(request with { Request = Guid.NewGuid().ToString("D") })).Reason);
+            return;
+        }
         Assert.Equal((LaunchOutcome.Refused, "no-start"), (replay.Outcome, replay.Reason));
         starter.Throws = null;
         var next = await restarted.LaunchAsync(request with { Request = Guid.NewGuid().ToString("D") }).WaitAsync(Patience);

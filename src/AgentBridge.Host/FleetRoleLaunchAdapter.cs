@@ -18,7 +18,7 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
     readonly Func<LaunchRequest, FleetRoleLaunchEvidence> capture;
     readonly Func<int, GrantProcessObservation> inspect;
     readonly FleetRoleAccounting accounting;
-    readonly SemaphoreSlim admission = new(1);
+    readonly object admission = new();
 
     internal FleetRoleLaunchAdapter(ISessionLauncher launcher, SessionService sessions, AgentAuditLog audit,
         Func<LaunchRequest, FleetRoleLaunchEvidence> capture, TimeProvider? time = null,
@@ -28,6 +28,7 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         this.inspect = inspect ?? FleetGrantLaunch.Observe;
         accounting = new(audit, time);
         launcher.RequestFailed += Failed;
+        launcher.RequestNotStarted += NotStarted;
     }
 
     internal static FleetRoleLaunchAdapter Local(LaunchService launcher, SessionService sessions, AgentAuditLog audit,
@@ -57,20 +58,21 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         { return Refused("bad-argument"); }
         var asked = new FleetRoleRequest(id, LaunchProtocol.Launch, request.DisplayRole);
         FleetRoleLaunchEvidence admitted;
-        await admission.WaitAsync();
-        try
+        lock (admission)
         {
-            if (!audit.Bootstrap()) { return Refused("audit-unavailable"); }
-            admitted = capture(request);
-            var decision = Authorize(admitted, asked);
-            if (!decision.Allowed) { return Refused(decision.Reason); }
-            if (Reconcile() is { } problem) { return Refused(problem); }
-            var reserved = accounting.Reserve(admitted.Caller, asked, LaunchService.RequestBinding(request), admitted.Policy);
-            if (reserved.Problem == "duplicate") { return Recorded(reserved.Reservation!); }
-            if (reserved.Problem != "none") { return Refused(reserved.Problem); }
+            try
+            {
+                if (!audit.Bootstrap()) { return Refused("audit-unavailable"); }
+                admitted = capture(request);
+                var decision = Authorize(admitted, asked);
+                if (!decision.Allowed) { return Refused(decision.Reason); }
+                if (Reconcile() is { } problem) { return Refused(problem); }
+                var reserved = accounting.Reserve(admitted.Caller, asked, LaunchService.RequestBinding(request), admitted.Policy);
+                if (reserved.Problem == "duplicate") { return Recorded(reserved.Reservation!); }
+                if (reserved.Problem != "none") { return Refused(reserved.Problem); }
+            }
+            catch (FleetLaunchDenied e) { return Refused(e.Message); }
         }
-        catch (FleetLaunchDenied e) { return Refused(e.Message); }
-        finally { admission.Release(); }
 
         string? Check()
         {
@@ -93,15 +95,20 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         string? settlement = null;
         void Confirm(string session)
         {
-            var target = GateLaunchAudit.Started(audit.Profile, request.Request, principal, Marker, session);
-            settlement = target is null ? "audit-unavailable" : accounting.Confirm(id, target).Problem;
-            if (settlement != "none") { audit.Say($"fleet role registration retained: {settlement}"); }
+            lock (admission)
+            {
+                var target = GateLaunchAudit.Started(audit.Profile, request.Request, principal, Marker, session);
+                settlement = target is null ? "audit-unavailable" : accounting.Confirm(id, target).Problem;
+                if (settlement != "none") { audit.Say($"fleet role registration retained: {settlement}"); }
+            }
         }
         var result = await sessions.LaunchAgentAsync(request, principal, audit, Check, Marker, Confirm, admitted.Caller.Chain);
-        // Initial process-start failures return directly without RequestFailed.
-        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy or LaunchOutcome.Failed)
+        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy)
         {
-            if (accounting.NoStart(id).Problem != "none") { return new(LaunchOutcome.Unconfirmed, "accounting-unavailable"); }
+            lock (admission)
+            {
+                if (accounting.NoStart(id).Problem != "none") { return new(LaunchOutcome.Unconfirmed, "accounting-unavailable"); }
+            }
         }
         return result.Outcome == LaunchOutcome.Started && settlement != "none"
             ? new(LaunchOutcome.Unconfirmed, "accounting-unavailable") : result;
@@ -114,9 +121,11 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
     string? Reconcile()
     {
         if (accounting.Active() is not { } rows) { return "accounting-unavailable"; }
-        foreach (var row in rows.Where(r => r.Target is not null))
+        foreach (var row in rows)
         {
-            var target = row.Target!;
+            var target = row.Target ?? GateLaunchAudit.Started(audit.Profile, row.Request.ToString("D"), row.Principal, Marker, null);
+            if (target is null) { continue; }
+            if (row.Target is null && accounting.Confirm(row.Request, target).Problem != "none") { return "accounting-unavailable"; }
             var seen = inspect(target.ProcessInstance.Pid);
             if ((seen.Status == GrantProcessStatus.Exited || seen.Status == GrantProcessStatus.Live
                     && seen.Instance is not null && seen.Instance != target.ProcessInstance)
@@ -125,17 +134,23 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         return null;
     }
 
-    void Failed(Guid id)
+    void Failed(Guid id) => SettleFailure(id, started: true);
+    void NotStarted(Guid id) => SettleFailure(id, started: false);
+    void SettleFailure(Guid id, bool started)
     {
-        if (accounting.Active() is not { } rows) { audit.Say("fleet role no-start accounting unavailable"); return; }
-        if (rows.Any(r => r.Request == id && r.State == "pending")
-            && accounting.NoStart(id).Problem != "none") { audit.Say("fleet role no-start accounting unavailable"); }
+        lock (admission)
+        {
+            if (accounting.Active() is not { } rows) { audit.Say("fleet role failure accounting unavailable"); return; }
+            if (rows.Any(r => r.Request == id && r.State == "pending")
+                && (started ? accounting.Failed(id) : accounting.NoStart(id)).Problem != "none") { audit.Say("fleet role failure accounting unavailable"); }
+        }
     }
 
     static LaunchResult Recorded(FleetRoleReservation row) => row.State switch
     {
         "started" or "exited" => new(LaunchOutcome.Started) { Session = row.Target!.Session },
         "no-start" => new(LaunchOutcome.Refused, "no-start"),
+        "failed" => new(LaunchOutcome.Failed, "process-exited"),
         _ => new(LaunchOutcome.Unconfirmed),
     };
     LaunchResult Refused(string reason)
@@ -143,5 +158,5 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
         audit.Say($"fleet role launch refused: {reason}");
         return new(LaunchOutcome.Refused, reason);
     }
-    public void Dispose() { launcher.RequestFailed -= Failed; admission.Dispose(); }
+    public void Dispose() { launcher.RequestFailed -= Failed; launcher.RequestNotStarted -= NotStarted; }
 }

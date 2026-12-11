@@ -65,8 +65,9 @@ not registered with any ingress. Its local factory re-captures the live credenti
 and reads host policy on admission and dispatch; machine membership comes from a trusted host-side provider.
 It reserves before dispatch, returns recorded duplicates, keeps uncertain/follower-timeout reservations,
 confirms only process-bound terminal launch evidence, and reconciles exact exits without refunding hourly spend.
-Proven launcher failures (including direct startup failures without a callback) or pre-start refusals release pending
-reservations. Launch audit rows retain caller chains.
+Only explicit pre-process no-start evidence or pre-start refusals refund pending reservations; failures after a
+process ran release live capacity but retain hourly spend. Settlement shares the admission lock, and restart/replay
+recovers pending confirmations from exact audited process evidence. Launch audit rows retain caller chains.
 This dormant receiver-local adapter does not supply account-wide spend, account-policy ingress, rollback binding
 or compaction/replay horizons; all existing activation prerequisites above remain.
 
