@@ -95,27 +95,26 @@ public sealed partial class AutoUpdaterTests
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Feed_throttling_keeps_Update_now_but_never_extends_its_original_expiry()
+    public async Task Feed_throttling_keeps_an_accepted_Update_now_through_its_hold_under_the_current_lifetime_rules()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         var retry = time.GetUtcNow() + TimeSpan.FromHours(1);
         updater.CheckFails = Limited(retry);
+        Departs(Committed);
 
         await NowAsync();
 
         Assert.Equal(Press, prefs.UpdateInstallAsked);
         time.Advance(UpdateProtocol.NowLife);
         await auto.TickAsync();
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press),
-            (auto.State.Last!.Outcome, auto.State.Last.Code, auto.State.Last.Request));
-        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.Null(auto.State.Last);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
         Assert.Empty(Departed());
         Assert.Empty(host.Sent(HostOps.Stop));
         updater.CheckFails = null;
         time.Advance(retry - time.GetUtcNow());
         await auto.TickAsync();
-        Assert.Equal("0.2.0", auto.Pending);
-        Assert.Null(auto.State.Request);
-        Assert.False(updater.Applied);
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
     }
 }
