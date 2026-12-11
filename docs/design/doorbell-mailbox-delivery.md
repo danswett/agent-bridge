@@ -161,13 +161,23 @@ Rules:
 - After retirement the next ring is a new pointer: fresh text and the current unread range, typed
   through every fence. If the retired one was in fact consumed, the duplicate pointer is harmless:
   it carries no message, and a read of an already-read range finds nothing unread.
-- Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
-  after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
-  read resets the backoff. Each goes through the same fences, with the updated range. Waiting out
-  the backoff is not pending work: a wake or new mail inside it neither reads the console nor
-  retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+- **Settled-hint reconciliation (#6413)** replaces the old Q6 10/30/60-minute escalation.
+  A fresh unread sequence beyond the last hint's range wakes the lane immediately. Unchanged
+  unread state gets a reminder 60 s after settlement, without escalation or a partial read
+  restarting the delay. A host restart reconciles a recovered settled hint immediately; a
+  reader that closes and proves itself again wakes the pump and bypasses the settled delay.
+  Repeating an already-live reader advert does neither. These are attempts at the next eligible
+  safe point, not delivery deadlines: every authority, incarnation, composer and key fence stays.
+  The pump retains one timer for unchanged unread state, without refreshing the console before due.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
+
+This is the settled-hint slice of #6413, not the structured wake implementation proposed in
+[the runtime-neutral inbox contract](../protocol/inbox-contract.md). A notification never marks
+mail read; committed mailbox reads retain consumer deduplication. Reconnect and fresh mail
+never replay an uncertain pending ring or release typed work behind it. Unknown transcript
+evidence still exposes `doorbell-parked` (wire: `composer-unverified`) until positive settlement
+or retirement proof; safe progress without that proof needs the structured transport.
 
 ## 2. The mailbox store
 
@@ -485,7 +495,7 @@ section 6.3 invariant 13), and never reachable through MCP or a message.
 
 The host owns the journal, so the CLI reaches it over the local pipe op `inbox.person`, behind the
 same person gate as `priority.issue` (host CLI, uncredentialed, person-invoked), refused until #5865
-activates the mailbox. `ring` skips only section 1's backoff; expiry runs first (else `expiry-deferred`).
+activates the mailbox. `ring` skips only section 1's settled reminder delay; expiry runs first (else `expiry-deferred`).
 
 **Relay route (#5970).** The PWA's inbox view in Details sends the same `inbox.person` request over
 the relay channel to the machine. The host serves it only to a device with a current person pin at
@@ -576,5 +586,6 @@ Owner answers, about 17:55 PT via Chief S35:
 - **Q4** Expired messages show to the agent as a per-sender count only; a person sees bodies
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.
-- **Q6** Accepted: 64 MiB mailbox cap, 1 GiB free-disk floor, spill quotas, 10-minute re-ring.
+- **Q6** Accepted then: 64 MiB mailbox cap, 1 GiB free-disk floor, spill quotas, 10-minute re-ring.
+  The re-ring delay is superseded by section 1's #6413 settled-hint reconciliation.
 - **Q7** Phase 1 accepts no loss (at-least-once): an emit intent without durable post-flush confirmation may replay with the same id, flagged `replay=true` for recipient dedupe (#6400).
