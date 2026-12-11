@@ -43,6 +43,7 @@ public sealed partial class FleetPublisherTests
         Assert.True(await publication.PollAsync(Put, relayRecordMaxBytes: advertised));
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
         Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.Equal(budget >= 65536, Published(sent[^1]).Length == 64);
         Assert.True(await publication.PollAsync(Put, force: true));
         Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, 16384);
         Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
