@@ -85,6 +85,79 @@ public sealed class TypedDeliveryContractTests
         Assert.Empty(console.Box);
     }
 
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_aborted_update_or_restart_delivers_pending_words_once_without_resetting_a_typed_uncertain_outcome(bool restart)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        var (uncertainId, uncertainTranscript) = Session(fixture, AgentKind.Claude);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
+        var uncertainConsole = new ComposerConsole(AgentKind.Claude, uncertainTranscript, ComposerFault.UnreadableScreen);
+        var gate = new DeliveryGate(fixture.Time);
+        ReplyService Replier(ComposerConsole target) => new(gate, source, fixture.Processes, target, target, target, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true,
+            PreRead = true,
+            ConfirmTimeout = TimeSpan.FromSeconds(2),
+            PollInterval = TimeSpan.FromMilliseconds(25),
+            SubmitAfter = TimeSpan.FromMilliseconds(200),
+            Time = clock,
+        });
+        var replier = Replier(console);
+        var uncertainReplier = Replier(uncertainConsole);
+        var idle = true;
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true, gate, replier,
+            new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((idle, true)), fixture.Time)
+            { Adapter = target => target == id ? AgentKind.Copilot : AgentKind.Claude }, "unused", _ => { }, fixture.Time,
+            () => new(new byte[32], _ => { }, _ => { }, time: fixture.Time), () => new(new byte[32], _ => { }, _ => { }));
+        await using var pump = new DeliveryDispatchPump(lane, source, _ => { });
+        var sender = new DeliverySender("agent");
+        var uncertain = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(uncertain, uncertainId, sender, Body, () => true,
+            dispatch: (request, ct) => uncertainReplier.ReplyAsync(request, cancellationToken: ct)).State);
+        await pump.WhenIdleAsync();
+        var parked = lane.Status(uncertain, uncertainId, sender);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, parked!.State);
+        Assert.NotEmpty(uncertainConsole.HostTyped);
+        idle = false;
+        var pending = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(pending, id, sender, Body, () => true).State);
+        await pump.WhenIdleAsync();
+        Assert.Empty(console.HostTyped);
+        var stops = new PlannedStops(gate, TimeSpan.FromSeconds(5), _ => { })
+        { StopHeld = pump.BeginStop, StopAborted = pump.AbortStop };
+        if (restart)
+        {
+            Assert.Throws<IOException>(() => stops.TryCommitRestart(stops.RestartToken(),
+                () => { idle = true; throw new IOException("fake restart handover"); }));
+        }
+        else
+        {
+            using var lease = await stops.PrepareStopAsync();
+            Assert.NotNull(lease);
+            idle = true;
+        }
+        await pump.WhenIdleAsync();
+        var delivered = lane.Status(pending, id, sender);
+        Assert.Equal(DeliveryOfferState.Delivered, delivered!.State);
+        Assert.Equal(parked, lane.Status(uncertain, uncertainId, sender));
+        pump.BeginStop(); pump.AbortStop(); pump.AbortStop(); pump.Wake(id);
+        fixture.Time.Advance(TimeSpan.FromMinutes(1));
+        await pump.WhenIdleAsync();
+        Assert.Equal(delivered, lane.Offer(pending, id, sender, Body, () => true));
+        Assert.Equal(parked, lane.Offer(uncertain, uncertainId, sender, Body, () => true));
+        await pump.WhenIdleAsync();
+        Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+        Assert.Empty(console.Box);
+        Assert.Empty(uncertainConsole.Recorded);
+        Assert.Empty(uncertainConsole.Submits);
+    }
+
     sealed class DisabledMailbox : IReplyMailboxSubmit
     {
         public ReplyResult? Find(ReplyRequest request, string peer) => null;
