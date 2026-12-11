@@ -101,23 +101,12 @@ public class MergeRuleBackstopTests
         return ((YamlSequenceNode)((YamlMappingNode)jobs["backstop"])["steps"]).Children.Cast<YamlMappingNode>().ToList();
     }
 
-    [Fact]
-    [Trait("Category", "Process")]
-    public async Task Cron_yields_only_to_fresh_queued_scoped_evaluations_and_unreadable_state_runs()
+    [Theory]
+    [InlineData("merge-rule-backstop.ps1")]
+    [InlineData("test-merge-rule-backstop.ps1")]
+    public void The_native_backstop_needs_no_retired_scripts(string file)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
-        var start = new ProcessStartInfo("pwsh")
-        {
-            WorkingDirectory = root,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", Path.Combine(root, "quality", "test-merge-rule-backstop.ps1") })
-            start.ArgumentList.Add(arg);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
-        var output = process.StandardOutput.ReadToEndAsync();
-        var error = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        Assert.True(process.ExitCode == 0, (await output) + (await error));
+        Assert.False(File.Exists(Path.Combine(root, "quality", file)));
     }
 }
