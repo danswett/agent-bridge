@@ -300,12 +300,12 @@ live region named for its agent ("Copilot CLI: Setting up…") and raised again 
 once per status: a raise for a status the row has moved on from is skipped. A failure is in Danger. Successful changes refresh
 readiness evidence, and restart remains a separate person's action. No CLI sign-in, hook trust or workspace approval is implied.
 With messaging on, Copilot/Agency setup explicitly asks to register the packaged `slipgates`
-MCP server in the shared user-wide config, including cross-workspace read scope. Healthy
-non-migrated rows retain **Set up MCP** for explicit repair, independently of hook readiness. A prior config is backed up before changes;
+MCP server in the shared user-wide config, including cross-workspace read scope. Claude/Codex Set up/Repair asks the same consent for their user configs. Healthy
+non-migrated rows (also migrated Codex) retain **Set up MCP**, a separate Claude/Codex button, for explicit repair independently of hook readiness. A prior config is backed up before changes;
 structured results show the config/backup paths and any legacy-name migration, including
 partial setup failures after registration. Turning messaging on asks for the same consent;
-turning it off removes only an owned entry. Updates refresh existing consent only.
-An older host without `host.agents.setup.mcp` is never sent an MCP opt-in.
+turning it off removes only an owned Copilot entry. Updates refresh existing consent only. Removing a connection removes only owned Copilot MCP registration; Claude/Codex entries stay.
+MCP opt-in requires `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex.
 **Sign in / Switch account** separately confirms opening the supported CLI's own browser/
 terminal login flow. It preserves the same agent home and Claude configuration mode as
 future sessions; the refreshed child PATH also includes newly installed runtimes.
@@ -864,19 +864,17 @@ controls consume that same contract; this extraction does not disable or remove 
     to update, with a whole snapshot read in full. An idle snapshot settles for five seconds
     (`SettleFor`), with no two-minute wait: a session going idle sets a tick for then, rather
     than the next minute's.
-    **Running turns never hold an automatic install** (#6500): with a complete, readable snapshot
-    and no question waiting, it installs at once, including after a prior refusal clears.
+    **Running turns and pending questions never hold an automatic install** (#6500, #6530):
+    with a complete, readable snapshot, it installs at once, including after a prior refusal clears.
     `WaitAtMost` and `ReturnGrace` govern held-update reminders only, never installation.
-    **An update never strands a waiting question:** installing stops the host
-    (`HostManager.StopAndApplyAsync`), and the app can't establish that a question waiting stays
-    answerable from the person's other devices through that (its own restart warning says it may
-    then have to be answered at the machine), so while a question waits, or whether one does
-    can't be told (the host's link down, its sessions not read in full, or one read past a
-    field), automatic installation waits (question handover is tracked in #6530).
-    After six hours the update state's `waiting` reads exactly "Update ready ·
-    waiting for a question to be answered" (for the question; "Needs you: …" for not knowing), its
-    phase `waiting` and `automatic` true, and the log says "Needs you: …" at most daily. The PWA's
-    update line and the app's machine rows show that line as it is. An Install pressed on another
+    Installing stops only the host (`HostManager.StopAndApplyAsync`), not the agent sessions.
+    Transcript-backed questions retain their full session/question identities when the host
+    rereads the unchanged transcripts, and resume their previous answerability without dismissal.
+    Existing hook-only answer-at-machine restrictions are unchanged.
+    An unread snapshot still holds admission (the host's link down,
+    its sessions not read in full, or one read past a field); after six hours the log and update
+    state's `waiting` say "Needs you: …", at most daily in the log.
+    An Install pressed on another
     device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
     **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
@@ -917,7 +915,7 @@ controls consume that same contract; this extraction does not disable or remove 
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
     while an answer or reply is being typed. Once confirmed, turns, questions and approvals never
     hold the update, even if the snapshot changes (owner correction, 2026-11-30 in the protocol).
-    The press expires after 15 minutes from its signature. A press signed on that device within two minutes, `permissions.remoteManage` on, and
+    What was confirmed covers the machine for 15 minutes from its signature; after that the press is kept and installs only at a quiet moment (#6507). A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
     (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
     question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
