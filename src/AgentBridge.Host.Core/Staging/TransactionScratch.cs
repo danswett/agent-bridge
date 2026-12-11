@@ -1,16 +1,12 @@
 namespace AgentBridge.Host.Delivery.Staging;
-
 internal static class TransactionScratch
 {
     static readonly Lock Gate = new();
     const string Suffix = ".stage.tmp";
     const long HeldBudget = 64L << 20;
-
     internal static string HeldFolder(string folder) =>
         PrivateFolder.Ensure(Path.Combine(PrivateFolder.Ensure(Path.Combine(PrivateFolder.Ensure(folder), ".transactions")), "held"));
-
     internal static long HeldDebt(string folder) => Debt(HeldFolder(folder));
-
     internal static long Debt(string folder, string? target = null)
     {
         lock (Gate)
@@ -26,7 +22,6 @@ internal static class TransactionScratch
             return total;
         }
     }
-
     internal static void Write(string path, byte[] bytes, int budget, bool overwrite = true, bool sharedFolder = false)
     {
         lock (Gate)
@@ -50,7 +45,6 @@ internal static class TransactionScratch
             finally { if (created) { File.Delete(temp); } }
         }
     }
-
     // The caller supplies authority for the destination, never merely a missing file or a glob.
     internal static void Collect(string folder, Func<string, bool> unreferenced, Action<string> log,
         Func<string, string, bool>? heldCopy = null)
@@ -82,7 +76,6 @@ internal static class TransactionScratch
             { log("transaction scratch collection unavailable; debt stays charged"); }
         }
     }
-
     // Scratch seen without history stays a possible body: a later unrelated append recreates the journal, which then
     // cannot account for it (#6461 review). A held slot needs a verified durable duplicate before collection;
     // a mark written first keeps collection off until every rename has landed. True: protection is complete.
@@ -123,14 +116,12 @@ internal static class TransactionScratch
             return held;
         }
     }
-
     static FileStream Own(string folder)
     {
         var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
         return new FileStream(Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, ".transactions")), "lock"), options);
     }
-
     static string? HeldTarget(string name)
     {
         if (!name.EndsWith(".held.tmp", StringComparison.Ordinal)) { return null; }
@@ -138,7 +129,6 @@ internal static class TransactionScratch
         var original = Target(name[..^9] + ".tmp");
         return original is null ? null : Target(original + ".tmp");
     }
-
     static string? Target(string name)
     {
         if (name.EndsWith(Suffix, StringComparison.Ordinal)) { return name[..^Suffix.Length]; }

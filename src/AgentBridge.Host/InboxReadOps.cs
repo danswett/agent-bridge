@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -17,10 +18,9 @@ public sealed class InboxReadOps
     internal InboxReadOps(Func<MailboxReader?> reader, InboxReaderAdverts adverts) : this(reader)
     {
         ReadBy = adverts.Read;
-        Readers.Advertised += a => adverts.Read(a.Incarnation);
-        Readers.Closed += adverts.Close;
+        adverts.ObserveRegistrations(Readers);
     }
-    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful read proves the
+    // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful CLI read proves the
     // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
     internal Action<DoorbellTarget>? ReadBy { get; init; }
 
@@ -32,7 +32,9 @@ public sealed class InboxReadOps
     // incarnation's for as long as this pipe stays open. `attributed` is the session of the channel's live agent credential.
     internal static object HandleRegister(InboxReadOps? ops, IProtocolChannel channel, JsonElement data, string? attributed, Action<string>? log)
     {
-        if (ops?.reader() is not { } reader || channel is not LocalChannel local) { return Refuse("unavailable", Register, log); }
+        if (channel is not LocalChannel local) { return Refuse("unavailable", Register, log); }
+        ops?.Readers.RegistrationAttempted(local);
+        if (ops?.reader() is not { } reader) { return Refuse("unavailable", Register, log); }
         string? session, name; string?[] verbs;
         try
         {
@@ -74,9 +76,11 @@ public sealed class InboxReadOps
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
         if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
+        // Capture provenance before serving: the registered pipe may close and lose its entry during the read.
+        var cliRead = !ops.Readers.IsMcp(local) && local.IsOpen;
         // #6191: the advert names the binding the read served, never a second lookup that may resolve another incarnation.
         InboxSession? served = null;
-        if (reader.Read(session, caller, through, b => served = b) is var reply && served is { } bound)
+        if (reader.Read(session, caller, through, b => served = b) is var reply && served is { } bound && cliRead)
         { ops.ReadBy?.Invoke(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0)); }
         return reply;
     }
@@ -96,12 +100,18 @@ internal sealed class InboxReaders : IInboxReaderAdverts
 {
     readonly object gate = new();
     readonly Dictionary<LocalChannel, DoorbellTarget> open = [];
+    readonly ConditionalWeakTable<LocalChannel, object> mcp = new();
 
     public event Action<InboxReaderAdvert>? Advertised;
     public event Action<DoorbellTarget>? Closed;
 
+    // A refused registration is not reader proof, but its pipe's later reads are still MCP, not CLI.
+    internal void RegistrationAttempted(LocalChannel channel) => mcp.GetValue(channel, static _ => new());
+    internal bool IsMcp(LocalChannel channel) => mcp.TryGetValue(channel, out _);
+
     internal void Add(LocalChannel channel, InboxReaderAdvert advert)
     {
+        RegistrationAttempted(channel);
         lock (gate)
         {
             if (!channel.IsOpen || !open.TryAdd(channel, advert.Incarnation)) { return; }

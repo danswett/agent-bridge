@@ -6,7 +6,6 @@ using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Xunit;
-
 public sealed class ScratchRecoveryTests : IDisposable
 {
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-scratch-" + Guid.NewGuid().ToString("N"));
@@ -20,7 +19,18 @@ public sealed class ScratchRecoveryTests : IDisposable
         stream.SetLength(length);
         stream.Flush(true);
     }
-
+    static void RecreateHistory(Action<DeliveryJournal> start)
+    {
+        List<byte[]> lines = [];
+        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            start(lost);
+            var unrelated = Item();
+            lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated));
+        }
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
+        start(recreated);
+    }
     static DeliveryJournalRecord RecordOf(byte[] line) => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!;
     static List<DeliveryJournalRecord> LegacyHistory(DeliveryQueueItem? item = null)
     {
@@ -475,7 +485,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Equal(route == "different" && !orphanedHold, File.Exists(pending));
         Assert.Equal(route != "gone", queue.Exists(item.Request));
     }
-
     [Fact]
     public void Lane_restore_keeps_a_held_body_across_missing_history_and_its_later_recreation()
     {
@@ -491,13 +500,8 @@ public sealed class ScratchRecoveryTests : IDisposable
                 _ => { }, TimeProvider.System) { QueueStore = queue }.Restore(queue.ReadAll(Assert.Fail), _ => (() => true, () => false));
             Assert.True(queue.Exists(item.Request));
         }
-        List<byte[]> lines = [];
-        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
-        { Start(lost); var unrelated = Item(); lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated)); }
-        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
-        Start(recreated);
+        RecreateHistory(Start);
     }
-
     [Fact]
     public void Lane_restore_keeps_a_markerless_body_across_missing_history_and_its_later_recreation()
     {
@@ -512,17 +516,33 @@ public sealed class ScratchRecoveryTests : IDisposable
                 _ => { }, TimeProvider.System) { QueueStore = queue }.Restore(queue.ReadAll(Assert.Fail), _ => (() => true, () => false));
             Assert.Equal(item, queue.TryLoad(item.Request));
         }
-        List<byte[]> lines = [];
-        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
-        {
-            Start(lost);
-            var unrelated = Item();
-            lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated));
-        }
-        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
-        Start(recreated);
+        RecreateHistory(Start);
     }
-
+    [Fact]
+    public void Lane_restore_keeps_an_unreadable_markerless_body_after_unrelated_history_is_recreated()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item();
+        var queue = new DeliveryQueueStore(folder);
+        Assert.True(queue.Save(item));
+        void Start(DeliveryJournal journal, bool unreadable)
+        {
+            using var busy = unreadable ? new FileStream(Path.Combine(folder, "delivery-queue", $"{item.Request:N}.bin"),
+                FileMode.Open, FileAccess.Read, FileShare.None) : null;
+            _ = new MailboxStore(folder, journal, queue, Assert.Fail);
+            List<string> logs = [];
+            var payloads = queue.ReadAll(logs.Add, journal.PayloadUnavailable);
+            Assert.Equal(unreadable ? 0 : 1, payloads.Length);
+            Assert.Equal(unreadable ? 1 : 0, logs.Count);
+            var scheduler = new DeliveryLaneScheduler(journal, new AgentBridge.Host.Delivery.DeliveryGate(TimeProvider.System),
+                _ => (true, true), (_, _, _) => throw new InvalidOperationException("No delivery authorized"), _ => { }, TimeProvider.System)
+                { QueueStore = queue };
+            scheduler.Restore(payloads, _ => throw new InvalidOperationException("No recovery authorized"));
+            Assert.Empty(scheduler.PendingTargets());
+        }
+        RecreateHistory(journal => Start(journal, unreadable: !journal.ScratchHistoryAvailable));
+        Assert.Equal(item, queue.TryLoad(item.Request));
+    }
     [Fact]
     public void A_refused_retry_of_a_held_uuid_keeps_its_body_and_markers()
     {
@@ -539,7 +559,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.True(File.Exists(pending));
         Assert.True(File.Exists(Path.ChangeExtension(pending, ".held")));
     }
-
     [Fact]
     public void A_non_io_scratch_protection_failure_also_blocks_every_later_append()
     {
@@ -554,7 +573,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.True(journal.Uncertain);
         Assert.Empty(lines);
     }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -582,7 +600,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         if (matching) { Assert.Equal(0, queue.ScratchDebt); Assert.True(queue.Save(Item() with { Body = new string('x', 120 * 1024) })); }
         else { Assert.True(queue.ScratchDebt > 0); }
     }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -611,7 +628,6 @@ public sealed class ScratchRecoveryTests : IDisposable
             ? Assert.Single(Directory.EnumerateFiles(Path.GetDirectoryName(scratch)!, "*.held.tmp", SearchOption.AllDirectories)) : scratch));
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(scratch[..^10]));
     }
-
     [Fact]
     public void Uncollectable_index_scratch_is_charged_before_another_transaction_is_staged()
     {
@@ -625,7 +641,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Contains(logs, l => l.Contains("index write failed", StringComparison.Ordinal));
         Assert.Equal(1024 * 1024, new FileInfo(Path.Combine(index, "foreign.tmp")).Length);
     }
-
     [Fact]
     public void Staging_debt_blocks_growth_and_a_busy_or_foreign_slot_is_never_overwritten_or_collected()
     {
@@ -652,7 +667,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Throws<IOException>(() => TransactionScratch.Write(path, new byte[32], 16));
         Assert.Equal(new byte[] { 4 }, File.ReadAllBytes(path));
     }
-
     [Fact]
     public void Damaged_provenance_keeps_staging_and_never_promotes_it_to_authority()
     {
@@ -666,7 +680,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(scratch));
         Assert.Equal("damaged", File.ReadAllText(path));
     }
-
     [Fact]
     public void Retained_queue_scratch_counts_against_the_body_cap_even_without_journal_history()
     {
@@ -679,7 +692,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Empty(journal.Mailbox());
         Assert.False(queue.Exists(item.Request));
     }
-
     [Fact]
     public void Another_transaction_owner_blocks_both_writes_and_collection()
     {
@@ -694,7 +706,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Single(logs);
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path + ".stage.tmp"));
     }
-
     [Fact]
     public void The_first_provenance_commit_recovers_its_crash_slot_without_charging_other_profile_writers()
     {
