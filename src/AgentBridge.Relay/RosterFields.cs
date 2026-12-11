@@ -33,6 +33,8 @@ public static class RosterFields
     public const int FrameReserve = 1024;
     // A memory bound on one machine's page set (32 x 96 KiB), not a row ceiling: rows per page are bounded only by bytes.
     public const int MaxPages = 32;
+    // The same memory bound charged by bytes as pages arrive, so a shard set's page count is never a fixed ceiling.
+    public const long MaxMachineBytes = (long)MaxPages * MaxRecordBytes;
     public const int MaxNameLength = 64;
     // A host that has not published for this long is shown offline, whatever its socket says:
     // a half-open socket is the case this covers.
@@ -72,7 +74,7 @@ public static class RosterFields
         if (seen.Contains("page") != seen.Contains("pages")) { return "bad-record"; }
         if (seen.Contains("pages") && (!Int(record.GetProperty("page"), out var page) || !Int(record.GetProperty("pages"), out var pages)
             || page < 0 || page >= pages)) { return "bad-record"; }
-        if (PageOf(record).Pages > MaxPages) { return "too-large"; }
+        if (!shard && PageOf(record).Pages > MaxPages) { return "too-large"; }
         if (shard) { return RosterShardEnvelope.Check(record); }
         var sessions = record.GetProperty("sessions");
         if (sessions.ValueKind != JsonValueKind.Array) { return "bad-record"; }
@@ -147,8 +149,9 @@ public static class RosterFields
 public sealed class SessionRegistry(TimeProvider time)
 {
     sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string[] Pages, bool Truncated, bool Announced = false, bool Erased = false, bool Stale = false, RosterShardFence? Fence = null);
-    // A page set still arriving: never read, and abandoned for any newer revision.
-    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string?[] Pages, bool Truncated, bool Erased = false, RosterShardFence? Fence = null);
+    // A page set still arriving: never read, and abandoned for any newer revision. Pages are kept as they arrive and
+    // charged by bytes, never allocated by the advertised (untrusted) count.
+    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, int Count, SortedDictionary<int, string> Pages, bool Truncated, bool Erased = false, RosterShardFence? Fence = null, long Bytes = 0);
     static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
     readonly Dictionary<(string Account, string Machine), Staged> staged = new();
@@ -161,7 +164,7 @@ public sealed class SessionRegistry(TimeProvider time)
     {
         if (staged.TryGetValue(key, out var s) && !s.Erased && now - s.ReceivedAt > RosterFields.HeartbeatWindow)
         {
-            staged[key] = s with { Pages = new string?[s.Pages.Length], Erased = true };
+            staged[key] = s with { Pages = new(), Bytes = 0, Erased = true };
         }
     }
 
@@ -183,8 +186,9 @@ public sealed class SessionRegistry(TimeProvider time)
 
     public string? Put(string account, string machine, JsonElement record) => Put(account, machine, record, out _);
 
-    // Null when kept, else why not: too-large, bad-record, stale (not newer than what is held or arriving), or
-    // conflict (a page that disagrees with its revision's set). Committed is how many pages this put made
+    // Null when kept, else why not: too-large, bad-record, stale (not newer than what is held or arriving),
+    // conflict (a page that disagrees with its revision's set) or backpressure (the arriving set would pass the
+    // machine's byte cap). Committed is how many pages this put made
     // visible: 0 while a set is still arriving, so a reader never sees part of a set or two revisions mixed.
     public string? Put(string account, string machine, JsonElement record, out int committed)
     {
@@ -215,12 +219,16 @@ public sealed class SessionRegistry(TimeProvider time)
             if (pages > 1)
             {
                 var s = arriving is null || Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
-                    ? new Staged(epoch, seq, at, now, new string?[pages], false, Fence: fence) : arriving;
-                if (s.At != at || s.Pages.Length != pages || s.Fence != fence || s.Pages[page] is { } prior && prior != json) { return "conflict"; }
-                s.Pages[page] = json;
+                    ? new Staged(epoch, seq, at, now, pages, new(), false, Fence: fence) : arriving;
+                if (s.At != at || s.Count != pages || s.Fence != fence || s.Pages.TryGetValue(page, out var prior) && prior != json) { return "conflict"; }
+                var size = Encoding.UTF8.GetByteCount(json);
+                // Backpressure, not drop-to-fit: the pages already arrived stay, nothing is trimmed, and the host
+                // must publish a smaller revision. The committed set stays visible meanwhile.
+                if (prior is null && s.Bytes + size > RosterFields.MaxMachineBytes) { return "backpressure"; }
+                if (prior is null) { s.Pages[page] = json; s = s with { Bytes = s.Bytes + size }; }
                 staged[key] = s = s with { Truncated = s.Truncated || truncated };
-                if (s.Pages.Contains(null)) { return null; }
-                (set, truncated) = ([.. s.Pages.OfType<string>()], s.Truncated);
+                if (s.Pages.Count < s.Count) { return null; }
+                (set, truncated) = ([.. s.Pages.Values], s.Truncated);
             }
             // An arriving set at or below the committed revision can never become visible.
             if (staged.TryGetValue(key, out var pending) && !Newer(pending.Epoch, pending.Seq, pending.At, epoch, seq, at)) { staged.Remove(key); }
