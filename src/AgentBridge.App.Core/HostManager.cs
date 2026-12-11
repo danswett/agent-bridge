@@ -339,7 +339,11 @@ public sealed class HostManager
                 using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, stopped.Cancellation);
                 var retry = Task.Delay(TimeSpan.FromSeconds(3), Time, waiting.Token);
                 Log($"the host stopped for an update has not started again; recovery will retry: {e.Message}");
-                await retry;
+                try { await retry; }
+                catch (OperationCanceledException) when (stopped.Cancellation.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(StoppedWhileStarting);
+                }
             }
         }
     }

@@ -88,13 +88,21 @@ public sealed class RecoveryRestartTests : IAsyncLifetime
         Exception schedulerFailure = new InvalidOperationException("scheduler unavailable");
         for (var depth = 0; depth < 8; depth++) { schedulerFailure = new InvalidOperationException("restart failed", schedulerFailure); }
         var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failedAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var healthy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var allowStart = false;
         var attempts = 0;
+        var retries = 0;
         Logged = message =>
         {
-            if (message.Contains("retry", StringComparison.Ordinal)) { failed.TrySetResult(); }
+            if (message.Contains("retry", StringComparison.Ordinal))
+            {
+                failed.TrySetResult();
+                if (Interlocked.Increment(ref retries) == 2) { failedAgain.TrySetResult(); }
+            }
+            if (message.Contains("did not start again", StringComparison.Ordinal)) { ended.TrySetResult(message); }
         };
         tasks.OnRun = () =>
         {
@@ -124,6 +132,7 @@ public sealed class RecoveryRestartTests : IAsyncLifetime
             Assert.Equal("package damaged", Assert.IsType<IOException>(error.InnerException).Message);
             Assert.Contains("recovery is still waiting", error.Message);
             Assert.DoesNotContain("restart failed", error.Message);
+            await failedAgain.Task.WaitAsync(TimeSpan.FromSeconds(10));
 
             if (laterStop) { await manager.StopAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
             allowStart = true;
@@ -137,6 +146,7 @@ public sealed class RecoveryRestartTests : IAsyncLifetime
             }
             else
             {
+                Assert.Contains("a stop was asked for", await ended.Task.WaitAsync(TimeSpan.FromSeconds(10)));
                 Assert.False(healthy.Task.IsCompleted);
                 Assert.True(File.Exists(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker)));
             }
@@ -175,7 +185,7 @@ public sealed class RecoveryRestartTests : IAsyncLifetime
         try
         {
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.StopAndApplyAsync(
-                () => { }, () => throw new IOException("package damaged"), waitForFiles: false).WaitAsync(TimeSpan.FromSeconds(3)));
+                () => { }, () => throw new IOException("package damaged"), waitForFiles: false).WaitAsync(TimeSpan.FromSeconds(10)));
 
             Assert.Equal("package damaged", Assert.IsType<IOException>(error.InnerException).Message);
             Assert.Contains("the host did not start again", error.Message);
@@ -197,7 +207,8 @@ public sealed class RecoveryRestartTests : IAsyncLifetime
             : new InvalidOperationException("scheduler failed");
         tasks.OnRun = () => throw failure;
 
-        var error = await Record.ExceptionAsync(() => manager.StartAsync());
+        using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var error = await Record.ExceptionAsync(() => manager.StartAsync(bound.Token));
 
         Assert.Same(failure, error);
         Assert.Single(tasks.Ran);
