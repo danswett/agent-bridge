@@ -1,14 +1,77 @@
 using System.ComponentModel;
 using System.Text.Json;
+using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Fleet.Grants;
+using AgentBridge.Transport;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class LaunchStartFailureTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
     const string PrivateDetail = @"PRIVATE C:\secret\agent.exe prompt-text credential-value";
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    public async Task Starter_failure_refunds_only_proven_no_start_and_unproved_following_survives_restart(bool published, bool followed, bool live)
+    {
+        Git(f.Root, "init", "-q", "-b", "main", app);
+        Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "fixture");
+        using var key = P256KeyPair.Generate();
+        var accountingTime = new FakeTimeProvider(clock.GetUtcNow());
+        var audit = new AgentAuditLog(Path.Combine(f.Root, "role-profile"), accountingTime, logged.Enqueue) { DeviceKey = key };
+        var caller = new FleetRoleCaller(new("123", new('a', 32), "11111111-1111-4111-8111-111111111111",
+            "AAAAAAAAAAAAAAAAAAAAAA", new(42, DateTimeOffset.UnixEpoch)), [], "Engineering", "");
+        var policy = new FleetRoleLaunchPolicy { Enabled = true, LivePerMachine = 1,
+            LaunchesPerCallerPerHour = 1, LeadRoles = ["Engineering"] };
+        var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true)] }), wait: followed ? TimeSpan.FromMilliseconds(200) : null,
+            agentWorktreeCheck: (_, _, _) => null,
+            starterOverride: published ? new FailingStarter(starter, new IOException(PrivateDetail), publish: true, follow: followed) : null);
+        var sessions = new SessionService(source, new("machine", "fixture", "windows", "1"), launcher: launcher);
+        FleetRoleLaunchAdapter Adapter() => new(launcher, sessions, audit, _ => new(caller, policy,
+            new("123", new('a', 32), new HashSet<string>([new('a', 32)]), 0, 0), true), accountingTime,
+            pid => live ? new(GrantProcessStatus.Live, new(pid, accountingTime.GetUtcNow())) : new(GrantProcessStatus.Unknown));
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"),
+            Agent = "copilot", Workspace = "App", DisplayRole = "builder" };
+        var failures = 0;
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        launcher.RequestFailed += _ => { failures++; failed.TrySetResult(); };
+        if (followed) { starter.Registers = false; }
+        else { starter.Throws = new IOException(PrivateDetail); }
+        using (var adapter = Adapter())
+        {
+            var result = await adapter.LaunchAsync(request).WaitAsync(Patience);
+            if (followed)
+            {
+                await failed.Task.WaitAsync(Patience);
+                Assert.True(starter.Running(new(starter.Pids.Single(), accountingTime.GetUtcNow())));
+            }
+            Assert.True(result.Outcome == LaunchOutcome.Failed || followed && result.Outcome == LaunchOutcome.Unconfirmed, result.Reason);
+            Assert.Equal(followed ? null : "processStartFailed", result.Code);
+            Assert.Equal(followed ? 1 : 0, failures);
+        }
+        if (followed) { accountingTime.Advance(TimeSpan.FromHours(2)); }
+        using var restarted = Adapter();
+        var replay = await restarted.LaunchAsync(request).WaitAsync(Patience);
+        if (published)
+        {
+            Assert.Equal(LaunchOutcome.Unconfirmed, replay.Outcome);
+            Assert.Equal("cap", (await restarted.LaunchAsync(request with { Request = Guid.NewGuid().ToString("D") })).Reason);
+            if (followed) { Assert.Single(starter.Specs); }
+            return;
+        }
+        Assert.Equal((LaunchOutcome.Refused, "no-start"), (replay.Outcome, replay.Reason));
+        starter.Throws = null;
+        var next = await restarted.LaunchAsync(request with { Request = Guid.NewGuid().ToString("D") }).WaitAsync(Patience);
+        Assert.Equal((LaunchOutcome.Started, (string?)null), (next.Outcome, next.Reason));
+        Assert.Single(starter.Specs);
+    }
 
     [Theory]
     [InlineData(2, "executableNotFound", "the launch executable was not found")]
@@ -118,7 +181,7 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
-    sealed class FailingStarter(IAgentStarter planner, Exception failure, bool publish = false) : IAgentStarter
+    sealed class FailingStarter(IAgentStarter planner, Exception failure, bool publish = false, bool follow = false) : IAgentStarter
     {
         public int Attempts;
         public string? Unavailable() => null;
@@ -127,10 +190,11 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
         public Task<Started> StartAsync(StartSpec spec, Action<Started> register, SemaphoreSlim? creation = null)
         {
             Attempts++;
+            if (follow) { return planner.StartAsync(spec, register, creation); }
             if (publish) { register(new Started(4242, DateTimeOffset.UtcNow)); }
             return Task.FromException<Started>(failure);
         }
-        public bool Running(Started started) => publish;
+        public bool Running(Started started) => !follow && publish;
     }
 
     sealed class Credentials : ILaunchCredentials

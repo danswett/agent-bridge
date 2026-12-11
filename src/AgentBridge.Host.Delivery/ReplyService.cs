@@ -68,6 +68,8 @@ public sealed class ReplyOptions
 
     public TimeSpan RememberFor { get; init; } = TimeSpan.FromMinutes(15);
 
+    public IReplyHistory? History { get; init; }
+
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
     // Writes to transcripts as the session source's watcher hears them: confirmation looks again
@@ -156,6 +158,9 @@ public sealed partial class ReplyService : ISessionReplier
     // that Enter would answer. The resume's transcript already exists, so the no-transcript-yet
     // check below never catches it. Set once the launcher exists (LaunchService.HeldForReply).
     public Func<string, string?>? LaunchHeld { get; set; }
+
+    public IReplyHistory? History => options.History;
+
     // Urgent steers per session (#6154); the doorbell composer shares it through QueueSubmitPolicy.Choose.
     internal SteerBudget Steers { get; }
 
@@ -237,6 +242,7 @@ public sealed partial class ReplyService : ISessionReplier
             return Refused("request must be a UUID");
         }
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
+        if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
         if (authority is not null && !authority.Current()) return Refused(Revoked);
@@ -247,18 +253,29 @@ public sealed partial class ReplyService : ISessionReplier
             request.ClearConfirmation is null || authority is not null ? null : request.IntentSource,
             request.ClearConfirmation is null ? ReplyIntent.Unknown : request.Intent, request.HandoffText,
             // The caller class: a refusal that shows a person the box is never replayed from the cache to anyone else (#804).
-            person,
+            person, person && !ReplyMailboxRouter.Internal(request) ? options.History?.Binding(request, peer ?? "") : null,
             Mailbox is not null && person && !ReplyMailboxRouter.Internal(request) ? ((string?, bool, bool)?)(request.Text, request.Attachments is { Count: > 0 }, request.Clear is not null) : null);
         var scope = request.ClaimGeneration is null ? null : source.Get(request.Id)?.Id ?? request.Id;
         (ReplyResult Value, bool Cache)? Historical()
         {
-            try { return Mailbox?.Find(request, person, peer ?? "") is { } receipt ? (receipt, receipt.Outcome != AnswerOutcome.Refused) : null; }
+            var store = "mailbox";
+            try
+            {
+                if (Mailbox?.Find(request, person, peer ?? "") is { } mailboxReceipt)
+                { return (mailboxReceipt, mailboxReceipt.Outcome != AnswerOutcome.Refused); }
+                store = "durable reply";
+                var receipt = ReplyMailboxRouter.Internal(request) ? null : options.History?.Find(request, peer ?? "", person);
+                return receipt is null ? null : (receipt, receipt.Outcome == AnswerOutcome.Delivered);
+            }
             catch (Exception e)
             {
-                return (new(AnswerOutcome.Unconfirmed, $"mailbox history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
+                return (new(AnswerOutcome.Unconfirmed, $"{store} history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
             }
         }
-        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t, person), settled =>
+        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log),
+            t => options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
+                ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
+                : DeliverAsync(request, key, peer ?? "", t, person), settled =>
             log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
             recheck: prior => Task.FromResult(prior is { Outcome: AnswerOutcome.Unconfirmed, KeyDisposition: ReplyKeyDisposition.NoKeysSent } &&
                 Mailbox?.Find(request, person, peer ?? "") is { Outcome: AnswerOutcome.Delivered } delivered ? delivered : null),
@@ -1101,7 +1118,7 @@ public sealed partial class ReplyService : ISessionReplier
         {
             var screen = await injector.ReadScreenAsync(pid);
             if (screen.Rows is { } rows && Find(agent, rows, handoff ? rows.Count : null, handoff ? shows : null) is { } box && box.Holds(shows)
-                && (!handoff || box.Rows[0].Row == firstRow))
+                && (!handoff || box.Rows[0].Row == firstRow && box.HoldsExactly(agent, shows)))
             { return handoff ? box.ForHandoff(agent, rows, requireIdle) : box; }
             if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return null; }
             await Task.Delay(options.PollInterval, options.Time);

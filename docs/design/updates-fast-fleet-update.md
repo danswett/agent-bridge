@@ -26,6 +26,15 @@ records retain the older live-hold refusal. Ordinary Stop still drains probes, a
 delivery fences, own-account, owner kill switch and package validation remain unchanged.
 This is local installation state on whichever machine runs that installation, not a fleet service.
 
+**Allowance probes (#6482).** App installs (automatic, device, signed Update now and manual)
+and host-owned Home Assistant installs never await probes with verified installation ownership.
+At handoff they detach only the probe shutdown wait, preserving the last usage snapshot without
+killing the probe or changing credentials. No owner, missing/stale records or mixed verified and
+unverified hosts retain the live hold; an unreadable hold refuses apply and Stop. The legacy
+11-minute signed Update now usage-check hold remains for those unverified owners. Ordinary Stop,
+session/confirmation, authority, other-profile, delivery-fence, package-source, integrity and file
+checks remain unchanged. The separate 15-minute confirmation window is unchanged (#6507).
+
 **Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:72),
 every 5 after a host failed an update (:75). Every check on a machine, app's and host's
 (src/AgentBridge.Host/HostUpdates.cs:27), goes through one cache, `ReleaseDiscovery`

@@ -503,8 +503,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   restarted is still starting: Stop writes a marker (`host.stopped` in the profile's folder)
   that the launcher checks after every host exit and every wait before starting the host again.
   It is written just before the host is asked to stop (or when no host answers). Ordinary
-  Stop and Restart first wait for the host's usage probes; local Restart to update skips that
-  app-side wait. A host that crashes during a probe wait, or while the app quits during it,
+  Stop and Restart first wait for the host's usage probes; installs, including local Restart to
+  update, skip that app-side wait only with verified installation ownership (#6482).
+  A host that crashes during a probe wait, or while the app quits during it,
   is still started again; the Stop then says the host ended unexpectedly
   rather than that nothing was stopped, but only when its process has gone and nothing answers
   on its pipe (a host whose process is still there but no longer answers is reported as not
@@ -1116,15 +1117,17 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
+  * **Usage probes hold ordinary Stop, Restart and unverified-owner installs** (#238, #6482): before those,
     the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
     Codex's allowance is still answering or in its grace: cutting an app-server's input mid-refresh
     can sign Codex out, which its custodian guards against when the host goes first (#6729). A host
     that cannot say, or is still busy
     after 11 minutes, is neither stopped nor ended; the stop fails and says why.
-    Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
-    skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
+    Installs, including local Restart to update, skip these app-side waits and other profiles'
+    holds only with verified installation ownership; no owner, missing/stale records or mixed
+    verified/unverified hosts retain the live hold and refuse an unreadable one.
+    New hosts can skip their shutdown probe drain for a verified install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
@@ -1227,7 +1230,11 @@ controls consume that same contract; this extraction does not disable or remove 
     however recently a press was answered. A check from Settings that succeeds meanwhile ends the
     hold (#934), unless its answer is a copy older than the refusal (the machine's shared one, or
     the CDN's, #927), and a change of source (Include pre-releases, `feed.txt`) drops it. A press from a
-    device in the meantime is answered with the refusal and retry time without asking the feed.
+    device to Check in the meantime is answered with the refusal and retry time without asking
+    the feed. A queued Install stays queued through the hold and resumes at its end without
+    another press. An already-downloaded package may still install under the ordinary guards
+    without asking the feed again; cache/CDN fallback keeps discovery's existing validation,
+    freshness and service-limit rules.
     A known-current machine with nothing newer pending or found keeps that knowledge across
     consecutive refused presses, including a fresh process loaded from persisted `Current`
     before any check succeeds: those presses report `refused`, not `failed`. A real failed
@@ -1239,9 +1246,9 @@ controls consume that same contract; this extraction does not disable or remove 
     durable retry deadline too, not a second 30-minute schedule. A queued Install and its
     downloaded target stay queued while discovery retries; nothing installs on the strength
     of the failed recheck. A successful fresh check resumes the ordinary download and install
-    guards, and a source change drops the old source's hold. Update now keeps its original
-    expiry, and an app restart still refuses an unfinished press rather than replaying it.
-    Rate-limit refusals still answer a device's press immediately, as above. Discovery's
+    guards, and a source change drops the old source's hold. An accepted Update now stays queued
+    past its 15 minutes; an app restart still refuses an unfinished press rather than replaying it.
+    Rate-limit refusals still answer a device's Check immediately, as above. Discovery's
     existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
     downloaded is applied (`IUpdater.Ready`), checked again immediately before the host stops: a
@@ -1273,6 +1280,14 @@ controls consume that same contract; this extraction does not disable or remove 
     that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
     Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
     not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
+    A logon task that races Start and reports an already-running instance is re-observed, then
+    its host must answer before recovery succeeds. A transient startup failure after the update's
+    Stop is logged and retried every three seconds while the app runs, including after the
+    reporting deadline; it never reapplies the update or nests another recovery operation.
+    Retry waits release the lifecycle turn so an ordinary Start can still report its own result.
+    Permission, elevation and host refusals remain terminal rather than being retried.
+    A refused Stop that discards its marker grants no recovery retries, even if the host stops
+    answering; its original refusal is still reported.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo

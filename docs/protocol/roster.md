@@ -235,7 +235,16 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
   The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
   assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
-  rather than show one page; the host publisher and reader assembly are #6129.
+  rather than show one page. **Production page publication stays dark pending reader
+  assembly**, even when `registryPagesV1` is advertised. Production keeps publishing
+  the newest fitting subset, at most 64 rows, with `truncated`/`total`; over-cap inventories
+  do not refuse or stop heartbeats. The unwired publisher retains all usable rows and fields,
+  packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
+  All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
+  a newer revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
+  before any put. Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
+  legacy resume guards remain. Field-group producers, reader assembly, unchanged-heartbeat
+  optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
@@ -445,7 +454,7 @@ A discovery hold still publishes and heartbeats: held agents' rows are omitted a
 marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
-On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
+On legacy truncation, `total` counts usable IDs; it stays absent during a discovery hold. Skipped-invalid-ID counts remain separate in host status.
 Registry reads use relaxed JSON escaping to keep 64 maximum-length plus names within the
 128 KiB registry-frame budget (legacy readers: see below). Other control messages and the put encoding are unchanged.
 Records remain unsigned display hints; `fleet.find` remains fail-closed.

@@ -32,6 +32,42 @@ internal sealed class DeliveryQueueStore
 
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
+    // Both recovery paths keep missing-history holds in the sibling mailbox index folder.
+    internal bool Held(Guid request) =>
+        File.Exists(Path.Combine(Path.GetDirectoryName(folder)!, "mailbox", request.ToString("N") + ".held"));
+    internal void Hold(Guid request)
+    {
+        var index = PrivateFolder.Ensure(Path.Combine(Path.GetDirectoryName(folder)!, "mailbox"));
+        using var held = new FileStream(Path.Combine(index, request.ToString("N") + ".held"),
+            FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        held.Flush(true);
+    }
+    internal long ScratchDebt => checked(TransactionScratch.Debt(folder) + TransactionScratch.HeldDebt(folder));
+    internal void ProtectLegacyScratch(Action<string> log)
+    {
+        if (!TransactionScratch.Quarantine(folder, OwnsScratch, log, historyMissing: true))
+        { throw new IOException("Legacy scratch protection is incomplete; no upgrade epoch is written."); }
+    }
+    internal void CollectScratch(DeliveryJournal journal, Action<string> log) => journal.ProtectScratch(() =>
+    {
+        foreach (var file in journal.ScratchHistoryAvailable ? [] : Directory.EnumerateFiles(folder, "*.bin"))
+        { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out var id)) { Hold(id); } }
+        if (!TransactionScratch.Quarantine(folder, OwnsScratch, log, !journal.ScratchHistoryAvailable) ||
+            !journal.ScratchHistoryAvailable || journal.Uncertain || !journal.VerifyScratchHistory(TryLoad)) { return; }
+        TransactionScratch.Collect(folder, target => OwnsScratch(target) &&
+            !journal.Routed(Guid.ParseExact(target[..^4], "N")), log);
+        TransactionScratch.Collect(TransactionScratch.HeldFolder(folder), _ => false, log, (file, target) =>
+        {
+            if (!OwnsScratch(target)) { return false; }
+            var id = Guid.ParseExact(target[..^4], "N");
+            var item = TryLoad(id);
+            return item is not null && journal.AuthenticatesStoredBody(item) && TryRead(file, id) == item;
+        });
+    });
+
+    static bool OwnsScratch(string target) => target.EndsWith(".bin", StringComparison.Ordinal) &&
+        Guid.TryParseExact(target[..^4], "N", out _);
+
     internal bool Save(DeliveryQueueItem item)
     {
         Validate(item);
@@ -46,18 +82,8 @@ internal sealed class DeliveryQueueStore
         {
             if (plain.Length > MaxItemBytes) { throw new InvalidDataException("Queued payload exceeds the message byte limit."); }
             var bytes = Protect(plain, unprotect: false);
-            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                using (var stream = PrivateFolder.CreateNew(temp))
-                {
-                    stream.Write(bytes);
-                    stream.Flush(true);
-                }
-                File.Move(temp, path);
-                return true;
-            }
-            finally { if (File.Exists(temp)) { File.Delete(temp); } }
+            TransactionScratch.Write(path, bytes, MaxItemBytes + 8192, overwrite: false);
+            return true;
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
     }
@@ -87,12 +113,13 @@ internal sealed class DeliveryQueueStore
     }
 
     // Null when the payload is gone or unreadable: the reader holds that message rather than guessing.
-    internal DeliveryQueueItem? TryLoad(Guid request) { try { return Read(FileOf(request)); } catch (Exception e) when (Unavailable(e)) { return null; } }
+    internal DeliveryQueueItem? TryLoad(Guid request) => TryRead(FileOf(request));
+    DeliveryQueueItem? TryRead(string path, Guid? request = null) { try { return Read(path, request); } catch (Exception e) when (Unavailable(e)) { return null; } }
 
     static bool Unavailable(Exception e) =>
         e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException or JsonException or ArgumentException;
 
-    DeliveryQueueItem Read(string path)
+    DeliveryQueueItem Read(string path, Guid? request = null)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length is < 1 or > MaxItemBytes + 4096) { throw new InvalidDataException("Invalid queued payload size."); }
@@ -104,7 +131,7 @@ internal sealed class DeliveryQueueStore
             var item = JsonSerializer.Deserialize<DeliveryQueueItem>(plain, PayloadJson)
                 ?? throw new InvalidDataException("Invalid queued payload.");
             Validate(item);
-            if (Path.GetFileName(path) != item.Request.ToString("N") + ".bin")
+            if (request is { } expected ? item.Request != expected : Path.GetFileName(path) != item.Request.ToString("N") + ".bin")
             { throw new InvalidDataException("Queued payload filename does not match its UUID."); }
             return item;
         }

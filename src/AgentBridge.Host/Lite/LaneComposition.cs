@@ -173,6 +173,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 priorityJournal = openPriority();
                 priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null && OwnerRecovery is null ? null : openQueue();
+                queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
                 { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
@@ -369,6 +370,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     // Loads this run's lane journal even with lane delivery off, so a person reply's history outlives a restart into an off lane.
     internal bool Recall()
     { lock (sync) { try { return !disposed && refusal is null && (journal ??= open()) is not null; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } } }
+
+    internal DeliveryTerminalOutcome? Terminal(Guid request, string target, DeliverySender sender) =>
+        Recall() && Known() is { Uncertain: false } known ? known.Terminal(request, target, sender) : null;
 
     // Whether this run's lane journal knows the UUID, under any sender or route.
     internal bool Holds(Guid request) => Known() is { } known && (known.MailboxOwns(request) || known.Find(request) is not null);

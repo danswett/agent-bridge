@@ -6,6 +6,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Core.Usage;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -588,11 +589,89 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
+    void OwnInstallationProbes()
+    {
+        manager = Manager(packageNow: () => host.Sent(HostOps.Stop).Count == 0 ? [4242] : []);
+        InstallationProbeOwnership.Register(manager.Layout.DataRoot, app, manager.Layout.ProfileFolder, 4242, Make.T0);
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+    }
+
+    [Theory]
+    [InlineData("device")]
+    [InlineData("between-turns")]
+    [InlineData("now")]
+    [Trait("Category", "Network")]
+    public async Task A_verified_install_detaches_its_probe_wait_even_when_the_allowance_server_never_answers(string mode)
+    {
+        if (mode == "between-turns") { InstallBetweenTurns(); }
+        await StartAsync();
+        OwnInstallationProbes();
+        var never = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HostOps.ProbeHold, _ => never.Task);
+        Departs(Committed);
+
+        var install = mode == "now" ? NowAsync() : mode == "device" ? PressAsync() : auto.TickAsync();
+        try
+        {
+            await install.WaitAsync(FakeHost.Patience);
+            if (mode != "now") { time.Advance(AutoUpdater.IdleFor); }
+            await auto.TickAsync().WaitAsync(FakeHost.Patience);
+            await Wait.UntilAsync(() => updater.Applied, "the verified install without a probe answer", FakeHost.Patience);
+            Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());
+            Assert.Empty(host.Sent(HostOps.ProbeHold));
+            Assert.Empty(processes.Killed);
+            Assert.Null(prefs.LastUpdate);
+            Assert.Equal(mode == "between-turns" ? null : Press, prefs.UpdateRequest);
+        }
+        finally { never.TrySetResult(new ProbeHoldResult(true, "still answering")); }
+    }
+
+    [Theory]
+    [InlineData("none", false)]
+    [InlineData("missing", false)]
+    [InlineData("stale", false)]
+    [InlineData("mixed", false)]
+    [InlineData("none", true)]
+    [Trait("Category", "Network")]
+    public async Task A_manual_restart_with_unverified_ownership_refuses_an_unreadable_probe_hold(string owner, bool disconnected)
+    {
+        var linkDown = false;
+        if (disconnected)
+        {
+            linkConnect = ct => linkDown ? new TaskCompletionSource<LocalChannel>().Task.WaitAsync(ct)
+                : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }
+        await StartAsync();
+        int[] package = owner switch { "none" => [], "mixed" => [4242, 4343], _ => [4242] };
+        manager = Manager(package: package);
+        if (owner is "stale" or "mixed")
+        {
+            InstallationProbeOwnership.Register(manager.Layout.DataRoot, app, manager.Layout.ProfileFolder, 4242,
+                owner == "stale" ? Make.T0.AddSeconds(-1) : Make.T0);
+        }
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        await auto.TickAsync();
+        if (disconnected)
+        {
+            linkDown = true;
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the disconnected app link");
+        }
+        host.On(HostOps.ProbeHold, _ => throw new IOException("quota-hold RPC pipe died before hold"));
+
+        Assert.NotNull(await auto.RestartToUpdateAsync(_ => Task.FromResult(true)));
+        Assert.False(updater.Applied);
+        Assert.NotEmpty(host.Sent(HostOps.ProbeHold));
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_manual_restart_abandons_a_usage_probe_that_stays_busy()
     {
         await StartAsync();
+        OwnInstallationProbes();
         await auto.TickAsync();
         host.On(HostOps.ProbeHold, _ =>
         {
@@ -604,7 +683,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.True(updater.Applied);
         Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());
-        Assert.Contains("auto-update: abandoning usage probes for the manual install", log);
+        Assert.Contains("auto-update: detaching verified usage probe waits for the install", log);
     }
 
     [Theory]
@@ -4617,9 +4696,19 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         foreach (var kind in new[] { UpdateAskKind.Check, UpdateAskKind.Install, UpdateAskKind.Check })
         {
             var request = Guid.NewGuid().ToString();
+            var previous = auto.State.Last;
             await AskedAsync(kind, request);
-            Assert.Equal((!newer && outcome == UpdateOutcome.Current ? UpdateOutcome.Refused : UpdateOutcome.Failed, request), (auto.State.Last!.Outcome, auto.State.Last.Request));
-            Assert.Equal(HeldCheckReason, auto.State.Last.Reason);
+            if (kind == UpdateAskKind.Install)
+            {
+                Assert.Equal(request, auto.State.Request);
+                Assert.Equal(request, prefs.UpdateInstallAsked);
+                Assert.Equal(previous, auto.State.Last);
+            }
+            else
+            {
+                Assert.Equal((!newer && outcome == UpdateOutcome.Current ? UpdateOutcome.Refused : UpdateOutcome.Failed, request), (auto.State.Last!.Outcome, auto.State.Last.Request));
+                Assert.Equal(HeldCheckReason, auto.State.Last.Reason);
+            }
             Assert.Equal(newer ? "0.2.0" : null, auto.State.Available);
         }
         Assert.Equal(newer ? 3 : 2, updater.Checks);

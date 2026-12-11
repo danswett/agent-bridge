@@ -1451,13 +1451,16 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   describes what runs.
 * **Pages waits for FULL** (owner decision B, R8b on #4104: a Pages deploy is a release, so it never goes out on the FAST run alone. It deploys **when the
   PWA jobs passed in that commit's FULL run**; the rest of FULL being green is the app release's gate, the train's, not Pages'). `pwa-ui` (six legs) and
-  `pwa-e2e` are in `full.yml` (piece 5), and `quality/pages-candidate.ps1` takes them from either lane: a main commit deploys when `plan`,
+  `pwa-e2e` are in `full.yml` (piece 5), and native `pages-candidate` takes them from either lane: a main commit deploys when `plan`,
   all four `product (ubuntu-latest, N/4)` shards and every job in `pages-jobs.json` passed (historical runs may instead have the exact unsharded Linux job), each in the FAST run or in the same commit's FULL run, found by `head_sha`
   with the native shared `release-full-run` command (a push, a `workflow_run` or a run by hand, on `main` exactly, at that head_sha; the repository scoping comes from the API path, which lists this repository's `full.yml` runs, so no caller passes a repository column). A `workflow_run` run reports main's tip as its head_sha, so an older commit's FULL run is a **by-hand run of `full.yml` on `main`**: `gh workflow run full.yml --ref main` (it tests main's tip, so run it while that is the commit to deploy). Only people who can run workflows on this repository (write access: Quality, Engineering, the owner) can dispatch it, and a dispatch on a **branch never counts** for Pages or the train (a test proves it): no one deploys a branch's PWA by dispatching FULL on it. A FAST run that lacks the PWA jobs, with no FULL run yet,
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
-  elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` passes the lookup (`-GetFull`) and watches `Full` as well as `CI`.
+  elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` gathers only requested FULL evidence and watches `Full` as well as `CI`.
   Pages builds `tools/AgentBridge.Quality` in Release with a NuGet cache before calling its DLL.
-  The offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command is the workflow's deploy/skip evaluator, preserving its ordered two-line verdicts. `PagesGateCommandTests` retains the gate cases; `quality/test-pages-workflow.ps1` retains candidate, FULL-lane, rollback and workflow fixtures and propagates failures through CI. The legacy gate and duplicate test scripts are removed; `pages-candidate.ps1` remains.
+  The offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command is the workflow's deploy/skip evaluator, preserving its ordered two-line verdicts. `PagesGateCommandTests` retains the gate cases; `quality/test-pages-workflow.ps1` retains candidate, FULL-lane, rollback and workflow fixtures and propagates failures through CI. The legacy gate and duplicate test scripts are removed; `pages-candidate.ps1` remains only as the legacy fixture oracle, not a workflow caller.
+  `pages-candidate --input FILE --manifest quality/pages-jobs.json` reads `{runs:[...],full:{SHA:run-or-null}}` offline.
+  Its JSON `lookup` requests only the next missing FULL run; add that run with its jobs (or null if absent) and evaluate again.
+  Final JSON preserves `sha`, `jobs`, and `reason`; malformed input exits 2 and the workflow fails before emitting deployment outputs.
   `release-full-run --repository OWNER/REPO --sha SHA` prints the bounded, head-scoped API path;
   adding `--rows JSON` selects from a JSON array of TSV rows (id, conclusion, head_sha, event,
   head_branch, optional repository) and prints `{ "Id": "...", "Conclusion": "..." }` or `null`.
@@ -2078,7 +2081,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
-  `main-red.yml` handles completed CI push runs on main using main's trusted script, with no polling.
+  `main-red.yml` builds main's trusted Quality source and invokes
+  `agent-bridge-quality main-red --run-id N --repository OWNER/REPO` from bash, with no polling.
   Failure, timeout and startup failure open or update one bot-authored `main-red` issue; success
   closes it, including reruns. Every detector applies the newest decisive (red or green) attempt across
   main's recent push runs and all their attempts, whichever event started it: cancelled, skipped and
@@ -2110,7 +2114,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   B3b: when two entries in a row (no green between) name the same single test, and every failed job in
   each, excluding only explained gate echoes, is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
   line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
-  command. `main-red.ps1` then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
+  command. The native detector then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
   only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078
   lands, the request is only recorded). The generator keeps its own fences: the repository variable rechecked
   before each write, and only attempt 2 of one failed run; a refusal is a warning, never a failed detection.
@@ -2127,7 +2131,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   recovery, that entry's evaluation fails before its own write or any generator call rather than guess (a
   retained earlier entry published by the same detection is independent evidence and may already be recorded).
   Nothing here posts a status, check or label, so no merge verdict reads it.
-  Offline test: `quality/test-main-red.ps1` (catalog suite `main-red`).
+  Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests` and
+  `MainRedWorkflowTests`. The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1`
+  (catalog suite `main-red`) remain for separate removal.
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
   `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
   (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no

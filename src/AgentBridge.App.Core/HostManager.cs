@@ -331,6 +331,40 @@ public sealed class HostManager
 
     async Task StartAsync(UpdateRecovery? update, CancellationToken ct = default)
     {
+        while (true)
+        {
+            try { await StartOnceAsync(update, ct); return; }
+            catch (Exception e) when (update?.Stopped is { Marker: not null } stopped && RetryableStartFailure(e))
+            {
+                using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, stopped.Cancellation);
+                var retry = Task.Delay(TimeSpan.FromSeconds(3), Time, waiting.Token);
+                Log($"the host stopped for an update has not started again; recovery will retry: {e.Message}");
+                try { await retry; }
+                catch (OperationCanceledException) when (stopped.Cancellation.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(StoppedWhileStarting);
+                }
+            }
+        }
+    }
+
+    bool RetryableStartFailure(Exception e)
+    {
+        for (Exception? failure = e; failure is not null; failure = failure.InnerException)
+        {
+            if (failure is UnauthorizedAccessException or HostRefusedException
+                || failure is System.ComponentModel.Win32Exception { NativeErrorCode: 5 or 740 or 1314 }
+                || failure.HResult is unchecked((int)0x80070005) or unchecked((int)0x800702E4) or unchecked((int)0x80070522))
+            {
+                return false;
+            }
+        }
+        return HostInstalled && (!Elevated() || tasks.Exists(TaskName))
+            && e is IOException or TimeoutException or COMException or System.ComponentModel.Win32Exception or InvalidOperationException;
+    }
+
+    async Task StartOnceAsync(UpdateRecovery? update, CancellationToken ct)
+    {
         CancellationToken stop;
         CancellationTokenSource both;
         Task turn;
@@ -359,7 +393,8 @@ public sealed class HostManager
                 await StartNowAsync(both.Token, recoveryMarker);
                 Interlocked.Exchange(ref startFailures, 0);
             }
-            catch (Exception e) when (e is TimeoutException or InvalidOperationException) { Interlocked.Increment(ref startFailures); throw; }
+            catch (Exception e) when (e is TimeoutException or InvalidOperationException or IOException or COMException or System.ComponentModel.Win32Exception)
+            { Interlocked.Increment(ref startFailures); throw; }
             finally { lifecycle.Release(); }
         }
         // Whatever the cancelled wait ended with: a look at the pipe cancelled mid-way can end in
@@ -531,6 +566,8 @@ public sealed class HostManager
 
     void ClearStopped()
     {
+        // A discarded Stop marker must not authorize recovery retries after a refused stop.
+        stoppedMarker = null;
         try { File.Delete(StopMarker); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
@@ -556,9 +593,15 @@ public sealed class HostManager
                 // Stop since this Start cleared it, and the task's run is not started past it. The
                 // launcher the run starts comes later, by Task Scheduler, so a Stop just after this
                 // can still be cleared by it as older (#478 review: accepted).
-                UnlessStopped(() => tasks.Run(TaskName));
+                var reconciled = false;
+                try { UnlessStopped(() => tasks.Run(TaskName)); }
+                catch (COMException e) when (e.HResult == unchecked((int)0x8004131F) && tasks.ObserveRunning(TaskName))
+                {
+                    reconciled = true;
+                }
                 ran = true;
                 deadline = Time.GetUtcNow() + StartTimeout;
+                if (reconciled) { Log("the host's logon task is already running; waiting for its host to answer"); }
             }
             if (await IsRunningAsync(ct)) { return; }
             if (Time.GetUtcNow() > deadline)

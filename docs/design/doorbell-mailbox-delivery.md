@@ -258,6 +258,36 @@ never promoted (existing rule). A re-offer of a known UUID changes nothing.
 - Read and expired blobs are kept 7 days for page replay and `show`, then deleted; journal
   metadata stays.
 
+**Transaction scratch (#6434).** Queue, index, reply-marker and launch-provenance writes use
+private deterministic `*.stage.tmp` slots, flushed before rename under exclusive per-folder ownership.
+All queue/index/marker scratch, including foreign files, is debt: bytes plus 4 KiB per artifact,
+charged before staging. Budgets: queue 136 KiB, index 1 MiB, marker/provenance 4 MiB plus 4 KiB;
+shared-root provenance charges only its recognized slots. Queue/index debt also counts against
+mailbox admission. Oversized indexes are not staged; logged failure leaves the journal authoritative.
+Startup collects only recognized legacy UUID-suffixed or owned scratch, never final payloads,
+unrelated files, links or active transactions. Queue collection needs present, replayed, certain
+history proving the UUID unreferenced. Typed `scratchHmac` is domain-separated metadata proof,
+not delivery authority; it verifies UUIDs after body removal. Legacy records need available bodies.
+A one-time authenticated upgrade boundary binds the ordered prefix only after every existing
+pending body and recognized queue scratch is durably held, independently of unverifiable UUIDs.
+It attests protection, not legacy truth or authority. New/zero-body signature damage, damage after
+upgraded records and invalid/repeated boundaries cannot re-baseline. Later crash scratch/pending
+bodies can be collected without removed legacy bodies; terminal successors never prove earlier UUIDs.
+Missing history holds queue scratch (`*.held.tmp`, collection off until every rename lands) and
+pending markers. Startup flushes a per-UUID `*.held` for every recognized body, even if unreadable.
+These holds exempt renewed UUIDs and survive journal recreation; only a gone body or authenticated
+matching route releases a hold. Uncertain history keeps payloads.
+Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
+but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
+charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary
+orphan bodies stay held; later sweeping resumes. Failed boundary appends or missing-history
+protection refuse every later journal append, including typed fallback, until reopen.
+Quarantined scratch needs a decrypted match to an authenticated durable final copy before reclaim;
+opaque/different bodies stay held and charged. Quarantine/collection share queue ownership checks:
+neither renames links or foreign scratch. Disposable marker/provenance caches need a successful
+canonical-state read (including absent uncommitted metadata on first write). Failed cleanup stays
+charged and can refuse another transaction instead of silently growing disk usage.
+
 **Damaged history (#5895).** A journal record that fails its MAC or batch check may have named any
 UUID, session or terminal, so after replay every unread entry admitted before it is held, and an
 `agent` or `system` offer is refused `mailbox-damaged` (not `storeFull`), as is any offer reusing a
@@ -314,9 +344,13 @@ holds alone an unread message whose authority is unknown (its payload cannot be 
 not current (its own sender's address, account or remote switch): the rest still rings when one known
 message is current, and the reader never shows the held one. The pointer's `n` and `seq` range then
 name only the messages the reader would show, so held mail alone rings nothing (`nothing-readable`), and a
-held message newer than a settled ring does not bring the next reminder forward (#6813). Session-wide fences still hold every
-message, since each authority requires the session's status, agent and owner words need no question,
-and keys need nothing asking; a revoked message a page still holds keeps the whole ring until dropped.
+held message newer than a settled ring does not bring the next reminder forward (#6813). Each authority requires the session's
+status. Agent mail and queued owner replies require no pending question; a filed person reply's
+retained authority does not, but every doorbell key still requires a transcript with nothing asking.
+For mail with retained live authority, remote messaging off holds agent and system mail, not owner
+words or filed person replies; a ring for those words never makes held mail readable. After a
+restart, recovered mail of every class uses the remote-gated recovery authority. A revoked message
+a page still holds keeps the whole ring until dropped.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
@@ -466,6 +500,9 @@ CLI read. Reads through a registered MCP pipe stay connection-scoped; they never
 read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
 CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
 kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
+registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
+to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
 Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
 proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 
