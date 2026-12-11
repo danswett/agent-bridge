@@ -130,7 +130,7 @@ public static partial class FleetListCommands
             {
                 var id = SessionsFindCommands.Text(machine, "machine");
                 ValidateMachine(machine);
-                machines.TryAdd(id, machine.Clone());
+                machines[id] = machine.Clone();
             }
             foreach (var row in reply.GetProperty("sessions").EnumerateArray())
             {

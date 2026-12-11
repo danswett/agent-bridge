@@ -58,6 +58,14 @@ public class RelayMessageIngressTests
     { Assert.Null(reply.GetProperty("state").GetString()); Assert.Equal(code, reply.GetProperty("error").GetString()); }
 
     [Fact]
+    public async Task App_update_publication_waits_for_a_reader_compatible_relay_release()
+    {
+        await using var app = await App(new Store());
+        await using var socket = await Socket.Open(app);
+        Assert.DoesNotContain(AgentBridge.Protocol.RosterAppUpdate.RelayCapability, RelayClient.ReadCapabilities(socket.Ready));
+    }
+
+    [Fact]
     public async Task Socket_accept_waits_for_commit_and_restart_preserves_dedup_binding_and_session_order()
     {
         var store = new Store(); var first = Guid.NewGuid(); var second = Guid.NewGuid(); var put = Put(first);
@@ -525,6 +533,7 @@ public class RelayMessageIngressTests
         readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly CancellationTokenSource lifetime = new();
         Task run = Task.CompletedTask;
+        public JsonElement Ready { get; private set; }
         public static async Task<Socket> Open(WebApplication app, string device = "H", string kind = "host")
         {
             var socket = new Socket(Key(device));
@@ -555,7 +564,7 @@ public class RelayMessageIngressTests
                     break;
                 case "ready":
                     Assert.DoesNotContain("agentStoreForwardV1", m.GetProperty("capabilities").EnumerateArray().Select(c => c.GetString()));
-                    ready.TrySetResult(); break;
+                    Ready = m.Clone(); ready.TrySetResult(); break;
                 case "message-result" when LoseReply:
                     Abort(); Lost.TrySetResult(m);
                     throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely);

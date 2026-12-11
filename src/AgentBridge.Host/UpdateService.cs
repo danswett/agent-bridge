@@ -68,6 +68,8 @@ public sealed class UpdateService
     Func<IReadOnlyList<PresenceEntry>>? presence;
     IProtocolChannel? app;
     UpdateState? reported;
+    RosterAppUpdate? appUpdate;
+    public event Action? RosterChanged;
     // Whether the app reporting says it carries Update now (UpdateReport.CarriesUpdateNow).
     bool carries;
     long version;
@@ -103,7 +105,7 @@ public sealed class UpdateService
                 : state.Available is not null ? "pending"
                 : state.CheckedAt is not null || state.Last?.Outcome is UpdateOutcome.Current or UpdateOutcome.Updated ? "current" : null;
             return new(MachineHealth.IsVersion(HostVersion) ? new(HostVersion, observedAt) : null,
-                update is not null ? new(update, observedAt) : null);
+                update is not null ? new(update, observedAt) : null, AppUpdate: appUpdate);
         }
     }
     // Why this machine acts on nothing from another device now, or null: hello's readOnly.
@@ -289,6 +291,7 @@ public sealed class UpdateService
     public object Report(IProtocolChannel channel, UpdateReport report)
     {
         var took = false;
+        var rosterChanged = false;
         lock (gate)
         {
             if (app != channel)
@@ -320,6 +323,17 @@ public sealed class UpdateService
             {
                 reported = reported with { Back = null };
             }
+            var staged = reported.Downloaded == true && reported.Available is { } available && MachineHealth.IsVersion(available) ? available : null;
+            var active = reported.Phase is UpdatePhase.Checking or UpdatePhase.Downloading;
+            var state = reported.Phase == UpdatePhase.Installing ? "installing"
+                : !active && reported.Last?.Outcome is UpdateOutcome.Failed or UpdateOutcome.Refused ? "failed"
+                : staged is not null ? "staged"
+                : !active && reported.Last?.Outcome == UpdateOutcome.Updated ? "updated" : "idle";
+            var next = new RosterAppUpdate(reported.Current is { } current && MachineHealth.IsVersion(current) ? current : null,
+                staged, state, time.GetUtcNow(), state == "failed" ? reported.Last?.Code ?? "unknown" : null,
+                state == "failed" ? reported.Last?.Step ?? "unknown" : null);
+            rosterChanged = appUpdate != (next with { At = appUpdate?.At });
+            if (rosterChanged) { appUpdate = next; }
             took = !carries && report.CarriesUpdateNow && asks.Any(a => a.Now is not null);
             Volatile.Write(ref carries, report.CarriesUpdateNow);
             foreach (var request in report.Taken ?? [])
@@ -336,6 +350,7 @@ public sealed class UpdateService
             version++;
         }
         if (took) { AsksChanged?.Invoke(); }
+        if (rosterChanged) { RosterChanged?.Invoke(); }
         Push();
         return new { ok = true };
     }

@@ -369,6 +369,20 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   It refreshes on the existing heartbeat and uses the same signature/age checks. `fleet.list`
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
+  With `rosterAppUpdateV1`, signed health may contain `appUpdate: {version?, stagedVersion?, state, at, code?, step?}`.
+  Dormant: the relay does not advertise this yet; [#6219](https://github.com/danswett/agent-bridge/issues/6219) retains reader-first activation and mixed-version health-preservation tests, since older readers reject all health.
+  Versions use the bounded syntax above; `version` is app-reported, not `hostVersion`; `stagedVersion` requires a confirmed download, not an offer.
+  States are `idle`, `staged`, `installing`, `failed` or `updated`. Installing wins; checking/downloading
+  ignore historical outcomes; otherwise failed/refused wins over staged, then updated.
+  Failed requires lowercase/hyphen `code` and `step`, each at most 32 characters, or `unknown` if unavailable.
+  No prose, paths or release notes; unknown/duplicate/invalid members reject health.
+  `at` is the first observation of changed facts in this host process, not `Last.At`; progress/heartbeats preserve it, but a host restart can retimestamp held outcomes. Changed facts wake publication;
+  legacy health keeps its cadence. Reconnect forces a signed record; no report means absent facts.
+  `fleet.list` and `fleet list --json` expose per-machine `appUpdate`, or `{state:"unknown"}` for old/unverified rows.
+  App disconnect/offline retains last-known facts with `lastSeen` for the 24-hour in-memory cache;
+  reconnect/account changes clear it. Every read rechecks signing key/machine/membership; timestamps
+  over 60 seconds ahead are omitted. Held pages enforce the monotonic deadline and may downgrade, never
+  expand, facts; CLI keeps the latest summary. Disconnect may retain `installing` as last-known, not proof the app is running or finished.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

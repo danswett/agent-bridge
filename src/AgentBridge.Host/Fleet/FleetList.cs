@@ -351,6 +351,7 @@ public sealed record FleetListMachine(string Machine, string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MachineHealth? Health = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, int>? SessionsByState = null)
 {
+    public RosterAppUpdate AppUpdate { get; init; } = RosterAppUpdate.Unknown;
     // Audit item 5: the host-level attention item while that host has stopped lane delivery; gone once it resumes or goes stale.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Attention => (Health?.LaneDelivery?.Attention, Health?.DevBoxKeepAwake) switch
     {
@@ -633,8 +634,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         ProjectMachines(machines, now));
 
     static List<FleetListMachine> ProjectMachines(IReadOnlyList<FleetMachine> machines, DateTimeOffset now, DateTimeOffset? decisionAt = null) =>
-        machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
+        (from m in machines.OrderBy(m => m.Id, StringComparer.Ordinal)
+         let health = m.Health
+         let liveHealth = health is null ? null : (health with { AppUpdate = null }).Fresh(now)
+         select new FleetListMachine(
             m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated,
             m.Online && m.HasRegistryRecord && m.Order is { } order && (order.At - now).Duration() <= MachineHealth.LiveWindow
-                ? m.Health?.Fresh(now) : null, DecisionCounts(m, now, decisionAt))).ToList();
+                ? liveHealth : null, DecisionCounts(m, now, decisionAt))
+         { AppUpdate = health?.AppUpdate?.Known(now) ?? RosterAppUpdate.Unknown }).ToList();
 }
