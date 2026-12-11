@@ -5,6 +5,7 @@ using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -729,14 +730,22 @@ public sealed partial class FleetStopTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, batch ? "fleet.end.batch" : FleetStopCommands.Op, body));
         Assert.Equal(0, injector.Calls);
     }
-    Func<string, object?, Task<JsonElement>> Pipe(AgentCredential? who = null)
+    Func<string, object?, Task<JsonElement>> Pipe(AgentCredential? who = null, IScopedFleetRoster? roster = null, bool missingRoster = false)
     {
         var channel = new Chan();
         credentials.Accept(channel, who ?? caller);
         var handle = LocalApi.Handler(sessions, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
-            credentials: credentials, fleetStop: Open());
+            credentials: credentials, fleetStop: Open(), audit: new(Folder), fleet: missingRoster ? null : new FleetList(credentials, roster ?? new EndRoster(id))
+            { LookupRetryDelay = (_, _) => Task.CompletedTask });
         return async (op, data) => op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
             : JsonSerializer.SerializeToElement(await handle(channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
+    }
+    sealed class EndRoster(string id) : IScopedFleetRoster
+    {
+        public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => Task.FromResult(new FleetRosterSnapshot("123",
+            [new FleetMachine(Device, true, [new("agent_bridge_" + id.Replace("-", "")[..16], null, "idle", DateTimeOffset.UtcNow, SessionId: id)])
+                { MessagingTrust = LiteFleetRoster.Trust }]));
+        public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await ReadScopedAsync(ct)).Machines;
     }
     async Task<(int Exit, JsonElement Json)> Cli(Func<string, object?, Task<JsonElement>> exchange, Guid? grantId = null)
     {
