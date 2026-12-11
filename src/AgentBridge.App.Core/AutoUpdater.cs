@@ -558,8 +558,8 @@ public sealed class AutoUpdater
     // A press from another device (UpdateReporter): Check, or Install now. A newer press of the
     // same kind takes over from an older one, whose device then sees another request under way.
     // The tick it starts, which is already done if one was running (that one runs again for it).
-    // at: when the device pressed it, as the host says; one older than UpdateProtocol.Lapses has
-    // lapsed at the host, and is refused rather than carried out late.
+    // at: ordinary asks lapse after UpdateProtocol.Lapses. A signed Update now was already
+    // accepted durably; its age is checked by the host at departure, not by dispatch.
     // now: an Update now (#1159), with its terms; by: the device that pressed it, for the log.
     public Task Ask(UpdateAskKind kind, string request, DateTimeOffset? at = null, UpdateNowAsk? now = null, string? by = null)
     {
@@ -569,7 +569,7 @@ public sealed class AutoUpdater
         var taken = prefs().UpdateTaken ?? [];
         if (taken.Contains(request)) { return Task.CompletedTask; }
         save(prefs() with { UpdateTaken = [.. taken.Append(request).TakeLast(TakenKept)] });
-        if (at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
+        if (now is null && at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
         {
             log("update: a press that had lapsed was not carried out");
             Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired);
@@ -1190,7 +1190,7 @@ public sealed class AutoUpdater
         // The presses this check answers; any that come while it runs get a check of their own.
         var check = Asked(UpdateAskKind.Check);
         var install = Asked(UpdateAskKind.Install);
-        var waitingForDiscovery = false;
+        var waitingForFeed = false;
         string? found;
         try
         {
@@ -1205,7 +1205,7 @@ public sealed class AutoUpdater
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at))
                 {
-                    waitingForDiscovery = discoveryHeld;
+                    waitingForFeed = checksHeldUntil is { } held && now < held;
                     throw new InvalidOperationException(failed);
                 }
                 found = updater.Found;
@@ -1215,7 +1215,7 @@ public sealed class AutoUpdater
                 // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
                 if (!relayChanged && checksHeldUntil is { } until && now < until)
                 {
-                    waitingForDiscovery = discoveryHeld;
+                    waitingForFeed = true;
                     throw new InvalidOperationException(checksHeld);
                 }
                 var from = updater.Source;
@@ -1231,7 +1231,7 @@ public sealed class AutoUpdater
                     if (CheckHeld(e, out var retryAt, out var limited))
                     {
                         relayChanged = false;
-                        waitingForDiscovery = !limited;
+                        waitingForFeed = true;
                         var held = HoldChecks(now, retryAt, e.Message, limited);
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);
@@ -1251,7 +1251,7 @@ public sealed class AutoUpdater
         {
             var outcome = checksHeldUntil is { } until && now < until && KnownCurrent(prefs().LastUpdate) ? UpdateOutcome.Refused : UpdateOutcome.Failed;
             Finish(ref checkRequest, check, outcome, e.Message);
-            if (!waitingForDiscovery) { Finish(ref installRequest, install, outcome, e.Message); }
+            if (!waitingForFeed) { Finish(ref installRequest, install, outcome, e.Message); }
             throw;
         }
         if (found is not null) { Downloaded(found); }
@@ -1283,11 +1283,11 @@ public sealed class AutoUpdater
         }
     }
 
-    // Why the host may not be stopped for the install yet, or null. Only an older host's "unknown
-    // op" counts as nothing to wait for: it runs no such probe. A refusal, or a host that does not
-    // answer, is waited for, not stopped under it.
+    // Durable owners keep probes alive without this RPC. Legacy hosts still need a hold; only an
+    // older host's "unknown op" counts as nothing to wait for because it runs no such probe.
     async Task<string?> ProbeBusyAsync()
     {
+        if (manager.InstallationOwnsProbes()) { return null; }
         try
         {
             var held = await host.CallAsync<ProbeHoldResult>(HostOps.ProbeHold, timeout: TimeSpan.FromSeconds(10));
@@ -1889,7 +1889,8 @@ public sealed class AutoUpdater
             {
                 fileBudget ??= await WaitForFilesAsync();
                 var nonFileWork = time.GetTimestamp();
-                if (!local && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return NotNow; }
+                // Manual recovery may have no app link; HostManager still holds any live host it finds.
+                if ((!local || host.State == LinkState.Connected) && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return local ? probe : NotNow; }
                 lastProbe = null;
                 var vetted = await VetAsync(asked, local);
                 if (vetted.Why is { } why) { throw new InstallRefusedException(why, vetted.Code); }
@@ -1912,7 +1913,8 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
-            if (local) { log("auto-update: abandoning usage probes for the manual install"); }
+            var abandonProbes = manager.InstallationOwnsProbes();
+            if (abandonProbes) { log("auto-update: detaching verified usage probe waits for the install"); }
             // The same budget, so the entry check reuses the clear scan just made; the last scan
             // runs after the stop's waits, right before the handoff (#2884 review).
             await manager.StopAndApplyAsync(() =>
@@ -1931,7 +1933,7 @@ public sealed class AutoUpdater
                 beforeHandoff?.Invoke();
                 save(prefs() with { UpdateDeliveryRetry = null });
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What

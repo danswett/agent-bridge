@@ -8,7 +8,9 @@ import { isUtc } from './roster/entry.js';
 import { instant, instantOfMs, compareInstants } from './roster/commands.js';
 
 const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'page', 'pages', 'sig'];
-const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt', 'error', 'model', 'contextUse'];
+const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt', 'error', 'model', 'contextUse', 'compactions', 'transcriptBytes', 'transcriptBytesUnavailable', 'effort', 'contextTier'];
+const optionId = (v) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/.test(v);
+const unavailable = (v) => ['path-unavailable', 'not-a-file', 'not-found', 'access-denied', 'io-error', 'invalid-path'].includes(v);
 const laneError = (v) => members(v, ['kind', 'code', 'reason']) && Object.keys(v).length === 3
   && v.kind === 'not-responding' && v.code === 'lane-parked' && ['composer-unverified', 'foreign-draft'].includes(v.reason);
 const hex16 = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
@@ -40,6 +42,10 @@ function schema(r, machine) {
       && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending', 'errored'].includes(s.state)
       && (s.error === undefined || laneError(s.error))
       && (s.model === undefined || (typeof s.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/.test(s.model)))
+      && (s.compactions === undefined || (Number.isInteger(s.compactions) && s.compactions >= 0 && s.compactions <= 2147483647))
+      && (s.transcriptBytes === undefined || (Number.isInteger(s.transcriptBytes) && s.transcriptBytes >= 0))
+      && (s.transcriptBytesUnavailable === undefined || (s.transcriptBytes === undefined && unavailable(s.transcriptBytesUnavailable)))
+      && (s.effort === undefined || optionId(s.effort)) && (s.contextTier === undefined || optionId(s.contextTier))
       && (s.contextUse === undefined || contextUse(s.contextUse))
       && typeof s.since === 'string' && isUtc(s.since)
       && (!Object.hasOwn(s, 'startedAt') || (typeof s.startedAt === 'string' && s.startedAt.length === 20 && isUtc(s.startedAt)))

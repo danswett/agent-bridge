@@ -60,6 +60,8 @@ public interface ISessionLauncher
     event Action<Guid, string>? RequestObserved { add { } remove { } }
     // Only a proven failure, including after an initial unconfirmed answer.
     event Action<Guid>? RequestFailed { add { } remove { } }
+    // The starter failed before publishing any process identity; unlike RequestFailed, nothing ran.
+    event Action<Guid>? RequestNotStarted { add { } remove { } }
     // Following ended; the session, if observed, may still be live without a ready window.
     event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
 
@@ -223,6 +225,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public event Action<Guid, string>? RequestRegistered;
     public event Action<Guid, string>? RequestObserved;
     public event Action<Guid>? RequestFailed;
+    public event Action<Guid>? RequestNotStarted;
     public event Action<Guid, string?>? RequestFollowingEnded;
     // Signal-only handlers: durable provenance commits notify under its gate.
     public event Action? RegistryMetadataCommitted;
@@ -1566,6 +1569,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     _ => ("processStartFailed", ""),
                 };
                 log($"launch {Short(key)}: {plan.Launcher.Label} could not be started: code={code}");
+                if (preparing is null) { RequestNotStarted?.Invoke(key); }
                 return new LaunchResult(LaunchOutcome.Failed, $"{plan.Launcher.Label} couldn't be started{detail}") { Code = code, Launched = launched };
             }
             if (credentialIssued) { credentials!.Bind(launchId, started.ProcessId, started.StartedAt); }

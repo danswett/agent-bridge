@@ -365,12 +365,14 @@ E4). So the host never kills a probe:
   older copy only after both leases and its loaded image are gone. The host's own close of its input is
   passed on at once; a host ended first (an update, a crash) leaves its input open until the
   10-minute ceiling from its start, then closed. Elsewhere its input goes with the
-  host. Before ordinary Stop, Restart and nonlocal updates, the app asks the host to hold its probes
+  host. Before ordinary Stop, Restart and updates without verified installation ownership,
+  the app asks the host to hold its probes
   (`host.probes.hold`, [local-pipe.md](local-pipe.md)): no
   standalone probe starts for the next 15 minutes, and the app waits until any running one has
   had its answers and its grace, at most 11 minutes, before it stops the host; a host that cannot
-  say, or is still busy then, is not stopped (nor ended) at all. Local Restart to update skips these
-  app-side holds, including other profiles' holds. Other updates still wait. A host restarting
+  say, or is still busy then, is not stopped (nor ended) at all. Installs, including local Restart
+  to update, skip these app-side holds and other profiles' holds only with verified installation
+  ownership (#6482); missing, stale or mixed ownership still waits. A host restarting
   itself (`host.restart`, or `manage.restart` from a person's device) waits the same way, at most
   90 s, before it starts its replacement; stopped meanwhile (Ctrl+C, the OS, the app's Stop), it
   just stops, and starts none (#886). A
@@ -384,7 +386,8 @@ E4). So the host never kills a probe:
   the update began but not when asked to stop and is still running (the same process, by its start
   time): nothing is ended, and it is started again or left running. Quitting the app gives up those waits (never a
   probe) and starts a host already stopped for the update again. Home Assistant's Install, run by the host itself,
-  holds and waits for this host's probes and refuses while another profile's host runs from the
+  holds and waits for this host's probes unless its installation ownership verifies, and refuses
+  while another profile's host runs from the
   package, whose probes it cannot hold, asked both before and after the wait. Giving up that wait
   (the host stopping) leaves the probe running. Velopack's own update and uninstall hooks wait
   only a few seconds, within the 15 s Velopack gives the update hook and the 30 s it gives the

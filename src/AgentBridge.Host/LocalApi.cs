@@ -265,7 +265,8 @@ public static class LocalApi
         if (op.StartsWith("host.", StringComparison.Ordinal))
         {
             if (!Reads.Contains(op) && callers.Classify(channel, fresh: true) is { Kind: not CallerKind.App } caller
-                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart))
+                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart)
+                && !(op == HostOps.UpdateReport && callers.IsUpdateReporter(channel)))
             {
                 throw Refuse(op, caller, op is HostOps.UpdateReport or HostOps.UpdateDepart
                     ? $"only the {Product.App} beside this host reports its updates, and takes other devices' presses of Install"
@@ -296,14 +297,17 @@ public static class LocalApi
             var ending = callers.Classify(channel, fresh: true);
             if (fleetStop is null || credentials is null || ending.Kind != CallerKind.Agent || credentials.Of(channel) is not { Kind: "session" } ender)
             { throw Refuse(op, ending, "fleet end needs a live agent session credential", log); }
-            if (op == FleetStopCommands.Op) { return await fleetStop.HandleAsync(ender, data); }
+            Task<FleetEndCommands.TargetRead> ReadTarget(string session, string machine) => FleetEndCommands.ReadTargetAsync(session, machine,
+                async (_, query) => fleet is null ? throw new HostErrorException("roster unavailable")
+                    : JsonSerializer.SerializeToElement(await fleet.FindAsync(channel, JsonSerializer.SerializeToElement(query, ProtocolJson.Options), auditLog: audit), ProtocolJson.Options));
+            if (op == FleetStopCommands.Op) { return await fleetStop.HandleAsync(ender, data, ReadTarget); }
             try
             {
                 if (ProtocolJson.ByteCount(data) > 16384) { throw new JsonException("batch too large"); }
                 FleetEndCommands.BatchObject(data, "request", "grant", "sessions", "target");
                 var batch = data.Deserialize<FleetEndBatchRequest>(FleetEndCommands.BatchJson) ?? throw new JsonException("missing batch");
                 var targets = AgentBridge.Protocol.FleetEndBatchRequest.Create(batch.Sessions);
-                return await fleetStop.HandleBatchAsync(ender, batch with { Sessions = targets.Sessions });
+                return await fleetStop.HandleBatchAsync(ender, batch with { Sessions = targets.Sessions }, ReadTarget);
             }
             catch (JsonException) { throw Refuse(op, ending, "fleet end batch needs a valid bounded request", log); }
         }

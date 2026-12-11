@@ -122,6 +122,11 @@ public class CopilotInputBoxTests
     const string Idle = " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help";
     const string WithText = " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues";
 
+    [Theory] // #6176 review: proven in display cells and whole graphemes, so a person's newline never looks like a forced wrap.
+    [InlineData("\u00E9\u00E9\u00E9 abc", "\u00E9\u00E9\u00E9\nabc", false)][InlineData("\u00E9\u00E9\u00E9\u00E9\u00E9 abcde", "\u00E9\u00E9\u00E9\u00E9\u00E9\nabcde", true)][InlineData("aaaaaaaa\U0001F44D\U0001F3FD", "aaaaaaaa\U0001F44D\n\U0001F3FD", false)]
+    public void A_soft_wrap_is_measured_in_display_cells(string words, string rows, bool wrapped) => Assert.Equal(wrapped, AgentBridge.Host.Delivery.ReplyService.SoftWrapped(CopilotInputBoxReader.Read(
+        ["\u257B" + new string('\u2584', 13), .. rows.Split('\n').Select(w => "\u2503 " + w), "\u2579" + new string('\u2580', 13), WithText]).State!, words));
+
     [Fact]
     public void A_draft_is_described_whole_its_lines_counted_and_its_rows_given_though_the_reply_is_refused()
     {
