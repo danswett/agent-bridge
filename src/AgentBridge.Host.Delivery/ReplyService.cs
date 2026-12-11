@@ -708,7 +708,7 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is not null && result.Status == InjectionStatus.Interrupted)
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; the interrupted lane will verify the composer at safe points")
                     with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect ?? (_ => "recovery authority unavailable"), () => Recorded(),
-                        clearOnly: sent == SubmitKey.Queue) }, null, KeysWent: true);
+                        clearOnly: sent == SubmitKey.Queue, submitted: key => sent = key) }, null, KeysWent: true);
             if (stillCurrent is null && result.Status == InjectionStatus.Interrupted
                 && !result.Detail.Contains("console closed", StringComparison.Ordinal))
             {
