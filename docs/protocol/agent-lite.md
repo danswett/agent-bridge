@@ -346,6 +346,28 @@ also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merg
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
 journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
 
+### Durable request claim (cut 3, #5724)
+
+A direct (non-lane) Lite delivery claims its request id, keyed by the canonical local target session, in the host's durable reply claim ledger before any
+delivery gate, so the claim outlives the 150 s replay memory and a restart. A claimed id types at most once. A resend of
+an id that was `delivered` answers `delivered` and types nothing; one still in flight or ended uncertain answers
+`unconfirmed` (code `deliveryUnconfirmed`) and types nothing. The same id with other text is refused `requestReused`; an
+unready ledger refuses `claimUnavailable`, both before any gate. The claim is bound to the verified sender (its principal
+is part of the claimed text digest), so another sender reusing the id, even with the same text, is refused
+`requestReused` and is never told the first sender's outcome. A refusal that sent no keys (`NoKeysSent`) releases the
+claim so a corrected resend can deliver; a refusal that may have sent keys settles the claim `unconfirmed` and is
+acknowledged `unconfirmed`, never `refused`. A delivered reply the ledger cannot record is acknowledged `unconfirmed`. A
+delivery that throws after keys may have gone also settles the claim `unconfirmed`, but keeps the receiver's existing
+`deliveryFailed` acknowledgement. Within the 150 s replay memory a same-id resend is still refused `replay` before the
+ledger, as above; the ledger answers resends after it. Lane deliveries and Home Assistant do not claim yet (cut 4).
+
+The ledger journal is bounded (8 MiB). At compaction pressure, when superseded history can be reclaimed, the host rewrites only
+live claims (not released or expired, and under 24 hours old) behind an authenticated snapshot frame that links to the
+prior chain tip and commits to its live-claim count, verifies the replacement, then atomically replaces the journal. A restored older journal still
+fails the high-water marker, a snapshot missing any committed claim is refused, and
+the ledger holds (`claimUnavailable`) if an append cannot fit within the bound. Binaries from before compaction
+cannot read a compacted journal and hold rather than reuse claims.
+
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
