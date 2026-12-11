@@ -466,7 +466,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (authority.Principal is { } principal && Summary(session, principal, item, handedOff.Select(m => m.Item), geometry) is { } built)
                 { (summary, counted) = built; }
                 return string.Join("  ", handedOff.Select(member => authority.Principal is null
-                    ? DeliveryEnvelope.Format(member.Header, member.Item.Body) : member.Item.Body));
+                    ? Text(member.Header, member.Item) : member.Item.Body));
             }
         }
         try

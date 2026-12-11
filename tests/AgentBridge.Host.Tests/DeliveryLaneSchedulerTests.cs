@@ -76,13 +76,19 @@ public sealed partial class DeliveryLaneSchedulerTests
                         if (request.LimitHandoff?.Invoke(ComposerFit ?? (ComposerBudget > 0 ? t => System.Text.Encoding.UTF8.GetByteCount(t) <= ComposerBudget : null)) == false) { return new(AnswerOutcome.Refused); }
                         if (request.StillCurrent?.Invoke() != true) { return new(AnswerOutcome.Refused); }
                         LastSender = request.Sender; LastRequireIdle = request.RequireIdle;
+                        var written = Disk.Count;
                         var frame = request.HandoffText!();
                         // As the replier: KeysGoing runs once before the first key, and a throw stops every key.
                         try { request.KeysGoing?.Invoke(); } catch (InvalidOperationException) { return new(AnswerOutcome.Unconfirmed); }
                         Frames.Add(frame);
                         Dispatches++; LastFrame = frame; LastSummary = request.HandoffSummary?.Invoke(); StillCurrent = request.StillCurrent;
-                        Sent.AddRange(DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
-                            .Where(e => e.Header is not null).Select(e => e.Header!));
+                        // A person's reply and a Lite batch are typed as written; every other member carries a verified frame.
+                        var handed = Records.Skip(written).Where(r => r.State == "handoff").Select(r => r.Header).ToArray();
+                        var framed = DeliveryEnvelope.Parse(request.Id, frame, Journal.VerifyHandoff)
+                            .Where(e => e.Header is not null).Select(e => e.Header!.Id).ToArray();
+                        Assert.Equal(framed.Length == 0 && !frame.Contains("[ab:", StringComparison.Ordinal) ? [] :
+                            handed.Where(h => !h.From.StartsWith("owner:", StringComparison.Ordinal)).Select(h => h.Id), framed);
+                        Sent.AddRange(handed.Where(h => h.From.StartsWith("owner:", StringComparison.Ordinal) || framed.Contains(h.Id)));
                         await Sending();
                         return DispatchResult;
                     }
@@ -673,7 +679,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_late_owner_reorders_an_urgent_batch_even_when_its_head_does_not_change()
+    public async Task A_late_owner_reply_is_its_own_turn_typed_as_written_ahead_of_queued_agents()
     {
         using var f = new Fake(dispatch: true, batch: true); f.Grant();
         var first = Guid.NewGuid(); var agent = Guid.NewGuid(); var late = Guid.NewGuid();
@@ -683,10 +689,12 @@ public sealed partial class DeliveryLaneSchedulerTests
         var waiting = f.Next();
         f.Scheduler.Offer(late, "target", Person, "late owner", () => true);
         f.Gate.DoneTyping();
-        Assert.Equal(LaneResult.Waiting, await waiting); Assert.Empty(f.Sent);
-        Assert.DoesNotContain(f.Records, r => r.State == "handoff");
+        Assert.Equal(LaneResult.HandedOff, await waiting);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal(LaneResult.HandedOff, await f.Next());
         Assert.Equal([first.ToString(), late.ToString(), agent.ToString()], f.Sent.Select(h => h.Id));
+        Assert.Equal(["first", "late owner"], f.Frames.Take(2));
+        Assert.StartsWith("[ab:", f.Frames[2], StringComparison.Ordinal);
     }
 
     [Fact]

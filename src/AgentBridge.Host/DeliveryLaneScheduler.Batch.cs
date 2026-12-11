@@ -18,8 +18,13 @@ internal sealed partial class DeliveryLaneScheduler
     bool PrefixCurrent(string session, Item[] batch) =>
         ReferenceEquals(Head(session), batch[0]) && OrderedLane(session, batch[0]).Take(batch.Length).SequenceEqual(batch);
 
-    // The text an item is typed as, sized with the longest sequence stamp.
-    static string Framed(Item item) => DeliveryEnvelope.Format(item.Header with { Seq = "q9223372036854775807" }, item.Body);
+    // The text an item is typed as. A person's own reply is typed as written, as the direct path types it: the audit
+    // envelope would otherwise land in their transcript and view as their words.
+    static string Text(DeliveryHeader header, Item item) =>
+        item.Sender == DeliveryClass.Owner ? DeliveryEnvelope.NormalizeBody(item.Body) : DeliveryEnvelope.Format(header, item.Body);
+
+    // Sized with the longest sequence stamp.
+    static string Framed(Item item) => Text(item.Header with { Seq = "q9223372036854775807" }, item);
 
     // A batch as Handoff types it: the composer holds wrapped lines, not bytes, so a fit reads the text itself (#6110).
     static string Typed(AgentPrincipal? principal, Item head, IEnumerable<Item> batch) => principal is null
@@ -36,6 +41,8 @@ internal sealed partial class DeliveryLaneScheduler
         {
             // Reserve room for the longest sequence stamp, not only today's counter.
             var size = Encoding.UTF8.GetByteCount(principal is null ? Framed(item) : item.Body) + (batch.Count == 0 ? 0 : 2);
+            // An unframed reply has no boundary inside a batch, so each of the person's replies is its own turn.
+            if (batch.Count > 0 && (head.Sender == DeliveryClass.Owner || item.Sender == DeliveryClass.Owner)) { break; }
             if (batch.Count > 0 && (bytes + size > Limits.ReplyText || fits?.Invoke(Typed(principal, head, [.. batch, item])) == false)
                 || checkAuthority && (!ItemCurrent(session, item) ||
                 fences[(session, item.Header.Id)].Principal != principal ||
