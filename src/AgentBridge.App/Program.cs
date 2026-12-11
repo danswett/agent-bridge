@@ -4,6 +4,7 @@ using AgentBridge.Host.Core.Usage;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Velopack;
+using Velopack.Locators;
 
 namespace AgentBridge.App;
 
@@ -34,12 +35,14 @@ public static class Program
         // exe, a second start that only shows the window included, stopping every process in the
         // package (this profile's running app and host, and every other profile's) without a word.
         // A release downloaded waits for Restart to update (AutoUpdater).
-        // No after-update callback (#497, #1167): the host it started was ended by Velopack as soon
+        // No host start in the after-update callback (#497, #1167): it was ended by Velopack as soon
         // as the hook exited (1.2.161's run_hook force-stops the package after every hook), and the
         // hook, waiting up to 10 s for that host, took 4-15 s in Velopack's log on one machine (11
         // of 49 killed at its 15 s limit). The restarted app starts the host, once (App.StartHostAsync).
         VelopackApp.Build()
             .SetAutoApplyOnStartup(false)
+            .OnAfterInstallFastCallback(_ => Lifecycle.RegisterHostPath())
+            .OnAfterUpdateFastCallback(_ => Lifecycle.RegisterHostPath())
             .OnBeforeUpdateFastCallback(_ => Lifecycle.BeforeUpdate())
             .OnBeforeUninstallFastCallback(_ => Lifecycle.BeforeUninstall())
             .Run();
@@ -73,6 +76,7 @@ public static class Program
         var installed = !options.Demo && options.IsDefaultProfile && Lifecycle.Installed;
         if (installed)
         {
+            Lifecycle.RegisterHostPath();
             _ = ToastActivator.SetCurrentProcessExplicitAppUserModelID(ToastActivator.Aumid);
             ToastActivator.Start();
         }
@@ -173,6 +177,30 @@ static class Lifecycle
         return true;
     }
 
+    public static void RegisterHostPath()
+    {
+        if (Refused("PATH registration")) { return; }
+        SetHostPath(true);
+    }
+
+    static void SetHostPath(bool installed)
+    {
+        try
+        {
+            if (!VelopackLocator.IsCurrentSet || VelopackLocator.Current.RootAppDir is not { Length: > 0 } root)
+            {
+                throw new InvalidOperationException("The installation root is unavailable.");
+            }
+            InstalledHostPath.SetForUser(Path.Combine(root, "current"), installed, VelopackLocator.Current.IsPortable);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
+            or ArgumentException or System.Security.SecurityException or System.ComponentModel.Win32Exception
+            or DllNotFoundException or EntryPointNotFoundException)
+        {
+            AppLog.Write($"PATH {(installed ? "registration" : "removal")} failed: {e.GetType().Name}: {e.Message}");
+        }
+    }
+
     // Velopack gives each update hook 15 s, and kills one still running then, going on with the
     // update whatever it was doing (https://docs.velopack.io/integrating/hooks). The waits here were 25 s,
     // so a slow stop was killed part-way. Now the hook waits at most HookWait, which leaves the app's
@@ -207,6 +235,7 @@ static class Lifecycle
     public static void BeforeUninstall()
     {
         if (Refused("uninstall")) { return; }
+        SetHostPath(false);
         var manager = Manager();
         // Velopack terminates this callback after 30 seconds; reserve time for registration cleanup.
         // The stop waits for a busy usage probe (#238) only within those 12 s: past them it is not

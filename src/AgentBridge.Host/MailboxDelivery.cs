@@ -43,7 +43,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // A ring whose keys are unconfirmed fences every typed handoff into that composer until it settles.
     internal bool Ringing(string session) => journal.Rings(session).Any(r => r.Pending);
-    internal (string Id, DateTimeOffset Since)? ParkedRing(string session) => ringer.ParkedRing(session);
+    internal (string Id, DateTimeOffset Since, string Blocker)? ParkedRing(string session)
+    {
+        if (ringer.ParkedRing(session) is not { } ring) { parkedBlockers.TryRemove(session, out _); return null; }
+        var blocker = journal.Uncertain ? "journal-uncertain" : journal.RingsDamaged ? "journal-damaged" :
+            parkedBlockers.TryGetValue(session, out var observed) && observed.Ring == ring.Id ? observed.Reason : "handoff-unconfirmed";
+        return (ring.Id, ring.Since, blocker);
+    }
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session, Owed(session) is { } target &&
         readers.Version(target) is { } version && Reconcile(target, version));
     bool Reconcile(DoorbellTarget target, long version) => !ringer.RecordedFor(target, version);
@@ -59,6 +65,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal Func<string, DoorbellTarget?>? Current { get; init; }
     internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, (string Ring, string Reason)> parkedBlockers = new(StringComparer.Ordinal);
 
     // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
     // True defers this pass after a TTL batch; the move must wait for another journal millisecond. The store's own
@@ -78,15 +85,17 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal string Settle(string session, bool ended, bool? idle, bool? empty, Func<bool>? enter = null)
     {
         foreach (var gone in clearSince.Keys.Except(journal.RingingSessions())) { clearSince.TryRemove(gone, out _); }
-        if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring) { return "clear"; }
+        if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring) { parkedBlockers.TryRemove(session, out _); return "clear"; }
+        string Parked(string reason) { parkedBlockers[session] = (ring.Id, reason); return "doorbell-parked"; }
         var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
         var current = Current is null ? rung : Current(session);
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
         if (current is not null && current != rung)
-        { clearSince.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
-        if (current is null && !ended) { clearSince.TryRemove(session, out _); return "doorbell-parked"; } // #6191: unknown breaks the window
+        { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
+        if (current is null && !ended) { clearSince.TryRemove(session, out _); return Parked("binding-unknown"); } // #6191: unknown breaks the window
         var (target, seen) = (rung, Seen?.Invoke(rung));
-        if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
+        if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position))
+        { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return "ring-settled"; }
         var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
         // #6191: a prompt consumed after the ring ends its episode (the box may hold a recall), so recovery ownership is given up for good.
         bool Owned((string? Text, long Position)? s) { if (s?.Position > ring.Position) { ringer.Relinquish(ring.Id); return false; } return true; }
@@ -97,7 +106,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (!clear) { clearSince.TryRemove(session, out _); }
         var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target)
             && (Seen is null || Seen(target) is { Text: { } fresh } again && fresh != rang && Owned(again))); // #6191: and its transcript, read again, shows it not taken
-        if (result != "doorbell-parked") { clearSince.TryRemove(session, out _); }
+        if (result == "doorbell-parked")
+        {
+            return Parked(idle is null ? "idle-unknown" : idle != true ? "not-idle" :
+                empty is null ? "composer-unknown" : empty != true ? "composer-not-empty" :
+                unconsumed is null ? "transcript-unknown" : unconsumed != true ? "sighting-unconfirmed" : "clear-window");
+        }
+        clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _);
         return result;
     }
 
