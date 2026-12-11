@@ -9,6 +9,9 @@ public static class Program
 {
     public static int Main(string[] args)
     {
+        // A fake Codex app-server and a host that exits holding its probe (ProbeCustodianTests).
+        if (args is ["fake-app-server", var state]) { return global::ProbeCustodianTests.FakeAppServer(state); }
+        if (args is ["probe-owner-child", var lease, var owned, var ceiling]) { return global::ProbeCustodianTests.OwnerChild(lease, owned, ceiling); }
         if (args is ["fleet-start-child", var home, var pid])
         {
             return global::FleetStartedAtTests.PublishChildAsync(home, int.Parse(pid, System.Globalization.CultureInfo.InvariantCulture)).GetAwaiter().GetResult();
