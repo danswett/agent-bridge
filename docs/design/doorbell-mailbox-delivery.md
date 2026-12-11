@@ -164,10 +164,26 @@ Rules:
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
   after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
   read resets the backoff. Each goes through the same fences, with the updated range. Waiting out
-  the backoff is not pending work: a wake or new mail inside it neither reads the console nor
-  retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+  the backoff is not pending work: a wake with unchanged unread state neither reads the console
+  nor retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+- **Settled-hint reconciliation (#6413)** keeps Q6 for unchanged unread state, while a fresh
+  unread sequence beyond the last hint's range wakes the lane immediately. A host restart
+  reconciles a recovered settled hint immediately; a reader that closes and proves itself
+  again wakes the pump and bypasses the settled backoff.
+  Production `inbox.register` adverts and last-pipe closure feed the same proof source as
+  successful inbox reads, so a same-incarnation MCP reconnect renews that proof.
+  Repeating an already-live reader advert does neither. These are attempts at the next eligible
+  safe point, not delivery deadlines: every authority, incarnation, composer and key fence stays.
+  The pump retains one timer for unchanged unread state, without refreshing the console before due.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
+
+This is the settled-hint slice of #6413, not the structured wake implementation proposed in
+[the runtime-neutral inbox contract](../protocol/inbox-contract.md). A notification never marks
+mail read; committed mailbox reads retain consumer deduplication. Reconnect and fresh mail
+never replay an uncertain pending ring or release typed work behind it. Unknown transcript
+evidence still exposes `doorbell-parked` (wire: `composer-unverified`) until positive settlement
+or retirement proof; safe progress without that proof needs the structured transport.
 
 ## 2. The mailbox store
 
@@ -276,9 +292,11 @@ it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authorit
 `[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,
 after the sections; a page of only held messages starts with it, never with `No unread messages.`
 (#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
-holds only an unread message whose authority is unknown (its payload cannot be loaded): the rest still
-rings, and the reader never shows it. A known message whose authority is not current holds the whole
-ring, since session-wide fences (account, binding, question, status) live in that authority.
+holds alone an unread message whose authority is unknown (its payload cannot be loaded) or known and
+not current (its own sender's address, account or remote switch): the rest still rings when one known
+message is current, and the reader never shows the held one. Session-wide fences still hold every
+message, since each authority requires the session's status, agent and owner words need no question,
+and keys need nothing asking; a revoked message a page still holds keeps the whole ring until dropped.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
@@ -421,6 +439,15 @@ so a restored incarnation proves its reader only through MCP or an `inbox read` 
 Evidence ends with the
 incarnation or when the registered MCP connection closes; already-mailboxed messages stay. No
 evidence: typed route.
+
+The live lane combines successful CLI reads with `inbox.register` evidence. Multiple registered
+pipes keep an incarnation proven until the last closes; closing MCP does not revoke a successful
+CLI read. Reads through a registered MCP pipe stay connection-scoped; they never become CLI
+read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
+CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
+kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
+proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 
 **Route once.** Each UUID's route is chosen at acceptance and journaled, for every sender class.
 The typed route is chosen
