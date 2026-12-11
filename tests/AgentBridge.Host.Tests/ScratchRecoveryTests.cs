@@ -21,15 +21,15 @@ public sealed class ScratchRecoveryTests : IDisposable
         stream.Flush(true);
     }
 
-    static List<DeliveryJournalRecord> LegacyHistory()
+    static DeliveryJournalRecord RecordOf(byte[] line) => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!;
+    static List<DeliveryJournalRecord> LegacyHistory(DeliveryQueueItem? item = null)
     {
         List<byte[]> lines = [];
-        var item = Item();
+        item ??= Item();
         using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
         { original.Write(item.Target, new(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0), item.Body, DeliveryState.Enqueued); }
-        return lines.Select(b => JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)! with { ScratchHmac = null }).ToList();
+        return lines.Select(b => RecordOf(b) with { ScratchHmac = null }).ToList();
     }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -39,12 +39,11 @@ public sealed class ScratchRecoveryTests : IDisposable
         List<byte[]> lines = [];
         using (var journal = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
         { journal.Write(item.Target, new(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0), item.Body, DeliveryState.Enqueued); }
-        var record = JsonSerializer.Deserialize<DeliveryJournalRecord>(Assert.Single(lines), ProtocolJson.Options)!;
+        var record = RecordOf(Assert.Single(lines));
         var swapped = bodyMac ? record with { Hmac = record.ScratchHmac! } : record with { ScratchHmac = record.Hmac };
         using var replay = new DeliveryJournal(new byte[32], _ => { }, _ => { }, [swapped]);
         Assert.False(bodyMac ? replay.RecoverPending(item.Target, item.Request, item.Body, out _) : replay.VerifyScratchHistory());
     }
-
     [Theory]
     [InlineData("legacy")]
     [InlineData("current")]
@@ -75,8 +74,7 @@ public sealed class ScratchRecoveryTests : IDisposable
         }).ToList();
         if (history == "legacy-completed")
         {
-            using var upgrade = new DeliveryJournal(new byte[32], b => records.Add(
-                JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!), _ => { }, records);
+            using var upgrade = new DeliveryJournal(new byte[32], b => records.Add(RecordOf(b)), _ => { }, records);
             _ = new MailboxStore(folder, upgrade, queue, _ => { });
         }
         var index = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"));
@@ -108,16 +106,12 @@ public sealed class ScratchRecoveryTests : IDisposable
         }
         Assert.True(File.Exists(foreign));
     }
-
     [Fact]
     public void Legacy_upgrade_holds_existing_bodies_without_stranding_staging_and_later_crashes_are_collected()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        List<byte[]> lines = [];
         var old = Item();
-        using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
-        { original.Write(old.Target, new(old.Sender.From, old.Request.ToString("D"), null, old.At, "normal", 0), old.Body, DeliveryState.Enqueued); }
-        var records = lines.Select(b => JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)! with { ScratchHmac = null }).ToList();
+        var records = LegacyHistory(old);
         var queue = new DeliveryQueueStore(folder);
         var queueFolder = Path.Combine(folder, "delivery-queue");
         Crash(Path.Combine(queueFolder, $"{old.Request:N}.bin.stage.tmp"), 100 * 1024);
@@ -126,8 +120,7 @@ public sealed class ScratchRecoveryTests : IDisposable
         var pending = Path.Combine(PrivateFolder.Ensure(Path.Combine(folder, "mailbox")), $"{old.Request:N}.pending");
         Crash(pending);
         var offer = Item();
-        using (var upgrade = new DeliveryJournal(new byte[32], b => records.Add(
-            JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!), _ => { }, records))
+        using (var upgrade = new DeliveryJournal(new byte[32], b => records.Add(RecordOf(b)), _ => { }, records))
         {
             var store = new MailboxStore(folder, upgrade, queue, _ => { },
                 caps: new(MailboxStore.Charge(offer) + 100 * 1024 + 4096 - 1, 0, 0));
@@ -150,15 +143,11 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.False(File.Exists(scratch)); Assert.False(File.Exists(orphan)); Assert.False(File.Exists(marker));
         Assert.True(File.Exists(held)); Assert.True(File.Exists(body));
     }
-
     [Fact]
     public void A_failed_legacy_upgrade_append_refuses_every_later_write()
     {
-        List<byte[]> lines = [];
         var item = Item();
-        using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
-        { original.Write(item.Target, new(item.Sender.From, item.Request.ToString("D"), null, item.At, "normal", 0), item.Body, DeliveryState.Enqueued); }
-        var records = lines.Select(b => JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)! with { ScratchHmac = null });
+        var records = LegacyHistory(item);
         var queue = new DeliveryQueueStore(folder);
         using var journal = new DeliveryJournal(new byte[32], _ => throw new IOException("fake epoch append failure"), _ => { }, records);
         Assert.Throws<IOException>(() => new MailboxStore(folder, journal, queue, _ => { }));
@@ -166,7 +155,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Throws<IOException>(() => journal.Write(item.Target, new(item.Sender.From, Guid.NewGuid().ToString("D"),
             null, item.At, "normal", 0), item.Body, DeliveryState.Enqueued));
     }
-
     [Theory]
     [InlineData("prefix")]
     [InlineData("moved")]
@@ -176,8 +164,7 @@ public sealed class ScratchRecoveryTests : IDisposable
     {
         var records = LegacyHistory();
         var queue = new DeliveryQueueStore(folder);
-        using (var upgrade = new DeliveryJournal(new byte[32], b => records.Add(
-            JsonSerializer.Deserialize<DeliveryJournalRecord>(b, ProtocolJson.Options)!), _ => { }, records))
+        using (var upgrade = new DeliveryJournal(new byte[32], b => records.Add(RecordOf(b)), _ => { }, records))
         { _ = new MailboxStore(folder, upgrade, queue, _ => { }); }
         Assert.Equal(2, records.Count);
         if (fault == "prefix") { records[0] = records[0] with { Header = records[0].Header with { Id = Guid.NewGuid().ToString("D") } }; }
@@ -198,7 +185,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(scratch[..^10]));
         Assert.True(File.Exists(pending));
     }
-
     [Theory]
     [InlineData("capacity")]
     [InlineData("busy")]
@@ -239,7 +225,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         }
         finally { if (link is not null) { Directory.Delete(link); } }
     }
-
     [Fact]
     public void A_terminal_successor_does_not_make_a_grafted_legacy_uuid_safe_to_collect()
     {
@@ -253,7 +238,7 @@ public sealed class ScratchRecoveryTests : IDisposable
             original.Write(item.Target, header, item.Body, DeliveryState.Enqueued);
             original.Write(item.Target, header, item.Body, DeliveryState.Dropped);
         }
-        var completed = JsonSerializer.Deserialize<DeliveryJournalRecord>(terminal[^1], ProtocolJson.Options)! with { ScratchHmac = null };
+        var completed = RecordOf(terminal[^1]) with { ScratchHmac = null };
         records[0] = records[0] with { Header = completed.Header };
         records.Add(completed);
         var queue = new DeliveryQueueStore(folder);
@@ -266,7 +251,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Equal(unreferenced, queue.TryLoad(unreferenced.Request));
         Assert.True(File.Exists(Path.ChangeExtension(pending, ".held")));
     }
-
     [Theory]
     [InlineData("enqueued")]
     [InlineData("priority")]
@@ -275,7 +259,7 @@ public sealed class ScratchRecoveryTests : IDisposable
         List<byte[]> lines = [];
         using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
         { original.DecidePriority(Guid.NewGuid(), "s1", new("sender"), "words", new(), null, DateTimeOffset.UnixEpoch, _ => true); }
-        var fact = JsonSerializer.Deserialize<DeliveryJournalRecord>(Assert.Single(lines), ProtocolJson.Options)!;
+        var fact = RecordOf(Assert.Single(lines));
         var bad = fact with
         {
             State = state,
@@ -298,7 +282,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.True(File.Exists(pending));
         Assert.False(journal.VerifyScratchHistory());
     }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -325,7 +308,6 @@ public sealed class ScratchRecoveryTests : IDisposable
             { if (new FileInfo(link).LinkTarget is not null) { File.Delete(link); } }
         }
     }
-
     [Theory]
     [InlineData("missing")]
     [InlineData("uncertain")]
@@ -338,7 +320,7 @@ public sealed class ScratchRecoveryTests : IDisposable
         List<byte[]> lines = [];
         using (var original = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
         { original.Mailboxed(item, "agent", "normal", MailboxStore.Charge(item)); }
-        var record = JsonSerializer.Deserialize<DeliveryJournalRecord>(lines[0], ProtocolJson.Options)!;
+        var record = RecordOf(lines[0]);
         using var journal = new DeliveryJournal(new byte[32], _ => throw new IOException("fake append failure"), _ => { },
             history == "missing" ? null : history == "referenced" ? [record] : history == "damaged" ? [record with { Hmac = "bad" }] : []);
         if (history == "uncertain")
@@ -353,7 +335,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(body));
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(history == "missing" ? Assert.Single(Directory.EnumerateFiles(Path.GetDirectoryName(scratch)!, "*.held.tmp", SearchOption.AllDirectories)) : scratch));
     }
-
     [Fact]
     public void Artifacts_seen_without_history_survive_a_later_restart_after_an_unrelated_append_recreates_the_journal()
     {
@@ -373,14 +354,12 @@ public sealed class ScratchRecoveryTests : IDisposable
             var unrelated = Item();
             lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated));
         }
-        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
-            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
         _ = new MailboxStore(folder, recreated, queue, _ => { });
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(body));
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(Assert.Single(Directory.EnumerateFiles(Path.GetDirectoryName(body)!, "*.held.tmp", SearchOption.AllDirectories))));
         Assert.True(queue.ScratchDebt > 0);
     }
-
     [Theory]
     [InlineData("queue-lock", false)]
     [InlineData("queue-mark", false)]
@@ -430,13 +409,11 @@ public sealed class ScratchRecoveryTests : IDisposable
             var unrelated = Item();
             retry.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated));
         }
-        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
-            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
         _ = new MailboxStore(folder, recreated, queue, Assert.Fail);
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(body));
         Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(Assert.Single(Directory.EnumerateFiles(queueFolder, "*.held.tmp", SearchOption.AllDirectories))));
     }
-
     [Fact]
     public void Missing_history_quarantine_does_not_rename_recognized_foreign_destinations()
     {
@@ -449,7 +426,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         queue.CollectScratch(journal, Assert.Fail);
         foreach (var path in paths) { Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(path)); }
     }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -466,7 +442,6 @@ public sealed class ScratchRecoveryTests : IDisposable
         if (present) { Assert.Null(refused); Assert.Single(lines); Assert.False(journal.Uncertain); }
         else { Assert.IsType<IOException>(refused); Assert.Empty(lines); Assert.True(journal.Uncertain); }
     }
-
     [Theory]
     [InlineData("gone", false)]
     [InlineData("gone", true)]
@@ -494,8 +469,7 @@ public sealed class ScratchRecoveryTests : IDisposable
             else { queue.Remove(item.Request); }
         }
         if (orphanedHold) { File.Delete(pending); }
-        using var restored = new DeliveryJournal(new byte[32], _ => { }, _ => { },
-            lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!));
+        using var restored = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
         _ = new MailboxStore(folder, restored, queue, _ => { });
         Assert.Equal(route == "different", File.Exists(Path.ChangeExtension(pending, ".held")));
         Assert.Equal(route == "different" && !orphanedHold, File.Exists(pending));
@@ -520,8 +494,32 @@ public sealed class ScratchRecoveryTests : IDisposable
         List<byte[]> lines = [];
         using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
         { Start(lost); var unrelated = Item(); lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated)); }
-        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
-            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!));
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
+        Start(recreated);
+    }
+
+    [Fact]
+    public void Lane_restore_keeps_a_markerless_body_across_missing_history_and_its_later_recreation()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var item = Item();
+        var queue = new DeliveryQueueStore(folder);
+        Assert.True(queue.Save(item));
+        void Start(DeliveryJournal journal)
+        {
+            _ = new MailboxStore(folder, journal, queue, Assert.Fail);
+            new DeliveryLaneScheduler(journal, new AgentBridge.Host.Delivery.DeliveryGate(TimeProvider.System), _ => (true, true), (_, _, _) => Task.CompletedTask,
+                _ => { }, TimeProvider.System) { QueueStore = queue }.Restore(queue.ReadAll(Assert.Fail), _ => (() => true, () => false));
+            Assert.Equal(item, queue.TryLoad(item.Request));
+        }
+        List<byte[]> lines = [];
+        using (var lost = new DeliveryJournal(new byte[32], lines.Add, _ => { }))
+        {
+            Start(lost);
+            var unrelated = Item();
+            lost.Mailboxed(unrelated, "agent", "normal", MailboxStore.Charge(unrelated));
+        }
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
         Start(recreated);
     }
 
@@ -577,8 +575,7 @@ public sealed class ScratchRecoveryTests : IDisposable
             _ = new MailboxStore(folder, lost, queue, _ => { });
             lost.Mailboxed(item, "agent", "normal", MailboxStore.Charge(item));
         }
-        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { },
-            lines.Select(line => JsonSerializer.Deserialize<DeliveryJournalRecord>(line, ProtocolJson.Options)!));
+        using var recreated = new DeliveryJournal(new byte[32], _ => { }, _ => { }, lines.Select(RecordOf));
         _ = new MailboxStore(folder, recreated, queue, _ => { });
         Assert.Equal(!matching, Directory.EnumerateFiles(queueFolder, "*.held.tmp", SearchOption.AllDirectories).Any());
         Assert.Equal(item, queue.TryLoad(item.Request));
@@ -599,7 +596,7 @@ public sealed class ScratchRecoveryTests : IDisposable
             original.Write("s1", new("agent:sender", item.Request.ToString("D"), null, DateTimeOffset.UnixEpoch, "normal", 0),
                 "private words", DeliveryState.Enqueued);
         }
-        var record = JsonSerializer.Deserialize<DeliveryJournalRecord>(lines[0], ProtocolJson.Options)!;
+        var record = RecordOf(lines[0]);
         if (legacy) { record = record with { ScratchHmac = null }; }
         Assert.True(record.Header.N > 0);
         // Neither the metadata proof nor the unavailable body can authenticate a damaged UUID.

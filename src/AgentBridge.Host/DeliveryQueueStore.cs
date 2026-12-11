@@ -30,9 +30,17 @@ internal sealed class DeliveryQueueStore
 
     string FileOf(Guid request) => Path.Combine(folder, request.ToString("N") + ".bin");
 
-    // MailboxStore keeps its missing-history holds in the sibling mailbox index folder.
+    // Both recovery paths keep missing-history holds in the sibling mailbox index folder.
     internal bool Held(Guid request) =>
         File.Exists(Path.Combine(Path.GetDirectoryName(folder)!, "mailbox", request.ToString("N") + ".held"));
+
+    internal void Hold(Guid request)
+    {
+        var index = PrivateFolder.Ensure(Path.Combine(Path.GetDirectoryName(folder)!, "mailbox"));
+        using var held = new FileStream(Path.Combine(index, request.ToString("N") + ".held"),
+            FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+        held.Flush(true);
+    }
 
     internal long ScratchDebt => checked(TransactionScratch.Debt(folder) + TransactionScratch.HeldDebt(folder));
     internal void ProtectLegacyScratch(Action<string> log)

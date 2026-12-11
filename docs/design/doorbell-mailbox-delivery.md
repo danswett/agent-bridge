@@ -225,46 +225,34 @@ never promoted (existing rule). A re-offer of a known UUID changes nothing.
   metadata stays.
 
 **Transaction scratch (#6434).** Queue, index, reply-marker and launch-provenance writes use
-deterministic private `*.stage.tmp` slots, flushed before rename, with exclusive per-folder
-transaction ownership. Existing scratch in the dedicated queue/index/marker folders
-(including unrecognized files) is cleanup debt:
-logical bytes plus 4 KiB per artifact, counted before any new staging. Queue staging has a
-136 KiB budget, index staging 1 MiB, marker/provenance staging their existing 4 MiB limit
-plus 4 KiB. In the shared profile root, provenance charges only its own recognized slots.
-Queue and index debt also counts against mailbox admission. An oversized index
-is not staged; its logged failure leaves the journal authoritative.
-Startup collects only recognized legacy UUID-suffixed or new owned scratch, never final
-payloads, unrelated files, links or active transactions. Queue collection additionally needs
-present, replayed, certain journal history proving the UUID is unreferenced. Typed records
-carry a domain-separated metadata-only `scratchHmac`, not delivery authority, so their UUIDs remain
-verifiable after their bodies are removed. Legacy body-bound records are verified against
-available queued bodies. Before a one-time legacy upgrade boundary is appended, startup
-durably holds every existing pending body and recognized queue scratch independently of
-unverifiable legacy UUIDs. The authenticated boundary binds the ordered journal prefix;
-it attests protection, not legacy truth or delivery authority. New or zero-body signature
-damage, damage after upgraded records, and invalid or repeated boundaries cannot re-baseline.
-Subsequent crash scratch and pending bodies can be collected without re-verifying payloads
-that were removed before the upgrade. A terminal successor alone is not proof of an earlier
-record: a grafted UUID must not hide an existing possible body.
-Missing history durably holds queue scratch (`*.held.tmp`; a mark keeps
-collection off until every rename lands) and pending markers (a flushed `*.held` exempts the
-UUID, even when renewed). A pending hold is removed only after the body is gone or matches
-an authenticated route.
-Held scratch lives in the private `.transactions/held` folder, outside the queue staging
-budget but still charged to mailbox admission. It is bounded to 64 MiB including overhead
-and 1024 files; exhausting either limit leaves staging charged and refuses a required upgrade
-boundary without disabling existing-history typed fallback. A failed boundary append still
-refuses every later journal write until reopen. Pre-boundary orphan bodies stay held; later
-orphan sweeping resumes. Missing-history
-holds from prior builds are moved into that same bounded area. Links are never renamed.
-Quarantined scratch is reclaimed only when its decrypted item matches an authenticated
-durable final copy; opaque or different possible bodies remain held and charged.
-Any failure to establish protection refuses every journal append, including typed fallback,
-until reopen. Quarantine and collection share queue ownership checks, so neither renames
-foreign scratch. Uncertain history keeps payloads. Metadata caches are disposable;
-marker/provenance collection follows a successful canonical-state read (including absent
-uncommitted metadata on a first write). Failed cleanup remains
-charged and can refuse another transaction, rather than silently growing disk usage.
+private deterministic `*.stage.tmp` slots, flushed before rename under exclusive per-folder ownership.
+All queue/index/marker scratch, including foreign files, is debt: bytes plus 4 KiB per artifact,
+charged before staging. Budgets: queue 136 KiB, index 1 MiB, marker/provenance 4 MiB plus 4 KiB;
+shared-root provenance charges only its recognized slots. Queue/index debt also counts against
+mailbox admission. Oversized indexes are not staged; logged failure leaves the journal authoritative.
+Startup collects only recognized legacy UUID-suffixed or owned scratch, never final payloads,
+unrelated files, links or active transactions. Queue collection needs present, replayed, certain
+history proving the UUID unreferenced. Typed `scratchHmac` is domain-separated metadata proof,
+not delivery authority; it verifies UUIDs after body removal. Legacy records need available bodies.
+A one-time authenticated upgrade boundary binds the ordered prefix only after every existing
+pending body and recognized queue scratch is durably held, independently of unverifiable UUIDs.
+It attests protection, not legacy truth or authority. New/zero-body signature damage, damage after
+upgraded records and invalid/repeated boundaries cannot re-baseline. Later crash scratch/pending
+bodies can be collected without removed legacy bodies; terminal successors never prove earlier UUIDs.
+Missing history holds queue scratch (`*.held.tmp`, collection off until every rename lands) and
+pending markers. Typed Restore also flushes a per-UUID `*.held` before skipping a markerless body.
+These holds exempt renewed UUIDs and survive journal recreation; only a gone body or authenticated
+matching route releases a hold. Uncertain history keeps payloads.
+Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
+but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
+charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary
+orphan bodies stay held; later sweeping resumes. Failed boundary appends or missing-history
+protection refuse every later journal append, including typed fallback, until reopen.
+Quarantined scratch needs a decrypted match to an authenticated durable final copy before reclaim;
+opaque/different bodies stay held and charged. Quarantine/collection share queue ownership checks:
+neither renames links or foreign scratch. Disposable marker/provenance caches need a successful
+canonical-state read (including absent uncommitted metadata on first write). Failed cleanup stays
+charged and can refuse another transaction instead of silently growing disk usage.
 
 **Damaged history (#5895).** A journal record that fails its MAC or batch check may have named any
 UUID, session or terminal, so after replay every unread entry admitted before it is held, and an
