@@ -20,7 +20,8 @@ internal sealed class ReplyExpectations : IDisposable
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         AllowDuplicateProperties = false,
     };
-    sealed record Entry(ReplyMarker Marker, Guid[] Delivered);
+    sealed record Entry(ReplyMarker Marker, Guid[] Delivered,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? Claim = null);
     sealed record Snapshot(int Version, Entry[] Entries);
     readonly Lock gate = new();
     readonly string path;
@@ -81,6 +82,28 @@ internal sealed class ReplyExpectations : IDisposable
         lock (gate) { Ready(); return [.. entries.Values.Select(e => e.Marker)]; }
     }
 
+    internal string? Claim(Guid correlation, Guid request, string account, string fromMachine, string fromSession,
+        string target, Func<string, SessionProcess?> process, bool replay = false)
+    {
+        lock (gate)
+        {
+            Ready();
+            if (!entries.TryGetValue(correlation, out var entry)) { return "replyMarkerUnknown"; }
+            var marker = entry.Marker;
+            if (marker.Account != account || marker.AddresseeMachine != fromMachine || marker.Addressee != fromSession ||
+                FleetSessionId.ForNode(marker.Sender, target) is null || process(marker.Sender) != marker.Incarnation)
+            { return "replyMarkerBinding"; }
+            if (time.GetUtcNow() - marker.At >= ttl) { return "replyMarkerExpired"; }
+            if (entry.Claim is { } held) { return held == request && replay ? null : "replyMarkerUsed"; }
+            if (request == Guid.Empty || replay ||
+                entries.Any(e => e.Key != correlation && e.Value.Claim == request) ||
+                entry.Delivered.Length != 0)
+            { return "replyMarkerUsed"; }
+            Commit(new(entries) { [correlation] = entry with { Claim = request } });
+            return null;
+        }
+    }
+
     internal bool? HasOutstanding(string account, string sender, SessionProcess incarnation)
     {
         lock (gate)
@@ -98,7 +121,7 @@ internal sealed class ReplyExpectations : IDisposable
         lock (gate)
         {
             Ready();
-            if (Match(correlation, evidence) is not { } entry) { return false; }
+            if (Match(correlation, evidence) is not { } entry || entry.Claim is { } claim && claim != evidence.Request) { return false; }
             if (entry.Delivered.Contains(evidence.Request)) { return true; }
             var next = new Dictionary<Guid, Entry>(entries)
                 { [correlation] = entry with { Delivered = [.. entry.Delivered, evidence.Request] } };
@@ -130,7 +153,7 @@ internal sealed class ReplyExpectations : IDisposable
         lock (gate)
         {
             Ready();
-            if (!entries.TryGetValue(correlation, out var entry) || entry.Delivered.Length != 0) { return false; }
+            if (!entries.TryGetValue(correlation, out var entry) || entry.Delivered.Length != 0 || entry.Claim is not null) { return false; }
             var next = new Dictionary<Guid, Entry>(entries);
             next.Remove(correlation);
             Commit(next);
@@ -175,9 +198,13 @@ internal sealed class ReplyExpectations : IDisposable
         {
             if (stream.Length is < 1 or > MaxBytes) { throw new InvalidDataException("Reply marker state exceeds its size bound."); }
             var snapshot = JsonSerializer.Deserialize<Snapshot>(stream, Json);
-            if (snapshot is not { Version: 1, Entries: not null } || snapshot.Entries.Any(e =>
+            if (snapshot is not { Version: 1 or 2, Entries: not null } || snapshot.Entries.Any(e =>
                 e is null || !Valid(e.Marker) || e.Delivered is null || e.Delivered.Contains(Guid.Empty) ||
+                e.Claim == Guid.Empty || snapshot.Version == 1 && e.Claim is not null ||
+                e.Claim is { } claim && e.Delivered.Any(request => request != claim) ||
                 e.Delivered.Distinct().Count() != e.Delivered.Length) ||
+                snapshot.Version == 2 && snapshot.Entries.All(e => e.Claim is null) ||
+                snapshot.Entries.Where(e => e.Claim is not null).Select(e => e.Claim).Distinct().Count() != snapshot.Entries.Count(e => e.Claim is not null) ||
                 snapshot.Entries.Select(e => e.Marker.Correlation).Distinct().Count() != snapshot.Entries.Length)
             { throw new InvalidDataException("Reply marker state is damaged; no markers are accepted or cleared."); }
             return snapshot.Entries.ToDictionary(e => e.Marker.Correlation);
@@ -186,7 +213,7 @@ internal sealed class ReplyExpectations : IDisposable
 
     void Commit(Dictionary<Guid, Entry> next)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Snapshot(1, [.. next.Values]), Json);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Snapshot(next.Values.Any(e => e.Claim is not null) ? 2 : 1, [.. next.Values]), Json);
         if (bytes.Length > maxBytes) { throw new IOException("Reply marker state is full; existing markers are retained."); }
         TransactionScratch.Write(path, bytes, maxBytes + 4096);
         entries = next;
