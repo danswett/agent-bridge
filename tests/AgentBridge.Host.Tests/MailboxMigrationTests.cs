@@ -43,12 +43,12 @@ public sealed class MailboxMigrationTests : IDisposable
 
     // As the typed route holds it: a journaled enqueue in the lane under its class, and the shared payload blob.
     // A host notice is typed from "system", as the lane's notices are.
-    DeliveryQueueItem Typed(DeliverySender sender, string body, DeliveryClass? cls = null, string? from = null)
+    DeliveryQueueItem Typed(DeliverySender sender, string body, DeliveryClass? cls = null, string? from = null, string priority = "normal")
     {
         var item = Item(sender, body);
         blobs[item.Request] = item;
         from ??= cls == DeliveryClass.System ? "system" : sender.From;
-        Assert.True(lane.Enqueue(S, new(from, item.Request.ToString("D"), null, time.GetUtcNow(), "normal", 0), body,
+        Assert.True(lane.Enqueue(S, new(from, item.Request.ToString("D"), null, time.GetUtcNow(), priority, 0), body,
             cls ?? MailboxSenderClass.Of(sender)));
         time.Advance(TimeSpan.FromSeconds(1));
         return item;
@@ -64,7 +64,7 @@ public sealed class MailboxMigrationTests : IDisposable
         var store = Store();
         time.Advance(TimeSpan.FromMilliseconds(750));
         var start = time.GetUtcNow();
-        var agent = Typed(new("peer"), "agent words");
+        var agent = Typed(new("peer"), "agent words", priority: "fyi");
         // The framing header holds whole seconds only; the lane's demotion re-records the item later still.
         var typed = journal.PendingRecords(S).Single();
         Assert.NotEqual(start, typed.Header.At);
@@ -90,10 +90,10 @@ public sealed class MailboxMigrationTests : IDisposable
             Assert.Empty(replayed.PendingRecords());
             Assert.Empty(Restored(replayed).PendingTargets());
         }
-        // Owner words keep never-expire after migration; agent and system rows expire at the TTL.
+        // #6415: owner and system words keep never-expire after migration; only the agent's fyi notice expires at its TTL.
         time.Advance(TimeSpan.FromMinutes(61));
-        Assert.Equal(2, store.Sweep());
-        Assert.Equal(["mailboxed", "dropped", "dropped"], journal.Mailbox(S).Select(e => e.State));
+        Assert.Equal(1, store.Sweep());
+        Assert.Equal(["mailboxed", "mailboxed", "dropped"], journal.Mailbox(S).Select(e => e.State));
         Assert.All(logs.Concat(lines.Select(Encoding.UTF8.GetString)), l => Assert.DoesNotContain("words", l));
     }
 
@@ -144,12 +144,12 @@ public sealed class MailboxMigrationTests : IDisposable
     }
 
     [Fact]
-    public void Overdue_mail_expires_first_and_overdue_agent_and_system_items_then_expire_in_the_migration_batch_itself_while_owner_words_stay()
+    public void Overdue_mail_expires_first_and_overdue_fyi_notices_then_expire_in_the_migration_batch_itself_while_reliable_words_stay()
     {
         var store = Store();
-        var filed = Typed(new("peer"), "filed words");
+        var filed = Typed(new("peer"), "filed words", priority: "fyi");
         Assert.Equal(1, Migrate(store));
-        Typed(new("peer"), "agent words");
+        Typed(new("peer"), "agent words", priority: "fyi");
         Typed(new("host"), "system words", DeliveryClass.System);
         Typed(new("me", Owner: true), "owner words");
         time.Advance(TimeSpan.FromMinutes(61));
@@ -163,8 +163,8 @@ public sealed class MailboxMigrationTests : IDisposable
         Assert.Single(lines.Skip(before).Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!.Mailbox?.Batch).Distinct());
         using var replayed = Replayed();
         foreach (var j in new[] { journal, replayed })
-        { Assert.Equal([("dropped", "ttl"), ("mailboxed", null), ("dropped", "ttl"), ("dropped", "ttl")], j.Mailbox(S).Select(e => (e.State, e.Reason))); }
-        Assert.Equal([("host", 1), ("peer", 2)], store.ExpiredSummary(S).Senders.OrderBy(s => s.Sender));
+        { Assert.Equal([("dropped", "ttl"), ("mailboxed", null), ("mailboxed", null), ("dropped", "ttl")], j.Mailbox(S).Select(e => (e.State, e.Reason))); }
+        Assert.Equal([("peer", 2)], store.ExpiredSummary(S).Senders);
         Assert.Equal(0, store.Expire(S));
     }
 
@@ -173,8 +173,8 @@ public sealed class MailboxMigrationTests : IDisposable
     {
         var store = Store();
         var first = Item(new("peer"), "first"); var held = Item(new("peer"), "held");
-        store.Accept(first, "agent", "normal"); store.Accept(held, "agent", "normal");
-        Typed(new("peer"), "typed");
+        store.Accept(first, "agent", "fyi"); store.Accept(held, "agent", "fyi");
+        Typed(new("peer"), "typed", priority: "fyi");
         time.Advance(TimeSpan.FromMinutes(61));
         store.Served = _ => new HashSet<Guid> { held.Request };
         Assert.Equal(1, store.Expire(S));
@@ -244,7 +244,7 @@ public sealed class MailboxMigrationTests : IDisposable
     [Fact]
     public void A_migrated_uuid_answers_from_the_mailbox_and_an_unchanged_retry_writes_nothing_live_or_after_restart()
     {
-        var sent = new[] { Typed(new("me", Owner: true), "owner words"), Typed(new("peer"), "read words"), Typed(new("peer"), "late words") };
+        var sent = new[] { Typed(new("me", Owner: true), "owner words"), Typed(new("peer"), "read words"), Typed(new("peer"), "late words", priority: "fyi") };
         // A system lane item typed from an agent is not provably a host notice: it stays typed.
         var posing = Typed(new("host"), "posing words", DeliveryClass.System, new DeliverySender("host").From);
         var store = Store();

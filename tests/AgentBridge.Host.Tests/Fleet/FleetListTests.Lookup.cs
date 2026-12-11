@@ -221,6 +221,40 @@ public sealed partial class FleetListTests
         Assert.Equal(["fleet.find outcome=" + outcome], lookupLines);
     }
 
+    // A relay blip or a registry stream that is not ready yet can clear within the backoff: each retry reads the current
+    // publication, one that answers on the last attempt is used, and only exhaustion becomes lookupUnavailable.
+    [Theory]
+    [InlineData("refused: local fleet registry unavailable: not-ready", true)]
+    [InlineData("refused: local fleet registry unavailable: not-ready", false)]
+    [InlineData("timeout", true)]
+    [InlineData("io", false)]
+    public async Task A_transient_lookup_failure_recovers_on_the_last_retry_or_exhausts_as_lookupUnavailable(string failure, bool recover)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reads = 0;
+        var source = new LookupRoster(() =>
+        {
+            Assert.True(RegistryReads.FreshRequested);
+            if (++reads <= 3 || !recover)
+            {
+                throw failure switch
+                {
+                    "timeout" => new TimeoutException("private-detail"),
+                    "io" => new IOException("private-detail"),
+                    _ => new InvalidOperationException(failure),
+                };
+            }
+            return Task.FromResult(new FleetRosterSnapshot("account", [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)]));
+        });
+        var find = Lookup(source).FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}"}"""));
+        if (recover) { Assert.Equal("found", JsonSerializer.SerializeToElement(await find, Web).GetProperty("result").GetString()); }
+        else { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => find)).Message); }
+        Assert.Equal(4, reads);
+        Assert.Equal(new[] { 1, 2, 4 }.Select(s => TimeSpan.FromSeconds(s)), lookupDelays);
+        Assert.Equal(["fleet.find outcome=" + (recover ? "found" : "unavailable")], lookupLines);
+        Assert.False(RegistryReads.FreshRequested);
+    }
+
     [Theory, InlineData(false), InlineData(true)]
     public async Task Revocation_or_cancellation_during_backoff_stops_before_another_read(bool cancel)
     {

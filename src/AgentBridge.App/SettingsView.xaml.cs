@@ -65,7 +65,7 @@ public sealed partial class SettingsView : UserControl
     void AnnounceOffers()
     {
         if (viewModel is null) { return; }
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
         {
             OfferList.UpdateLayout();
             var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
@@ -82,7 +82,7 @@ public sealed partial class SettingsView : UserControl
                     OffersAnnounced.Add(peer.GetName());
                 }
             }
-        });
+        }));
     }
 
     internal ItemsControl Offers => OfferList;
@@ -93,12 +93,12 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { } v || sender is not Button { Tag: string id }) { return; }
         v.DismissAgentOffer(id);
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
         {
             OfferList.UpdateLayout();
             var next = Descendants(OfferList).OfType<Button>().FirstOrDefault(b => AutomationProperties.GetAutomationId(b).StartsWith("AgentOfferSetUp_", StringComparison.Ordinal));
             (next ?? CheckAgentsButton).Focus(FocusState.Programmatic);
-        });
+        }));
     }
 
     public static string HaNote(string? why) => $"{why}. {Product.Name} only watches while it runs: answering, replying and ending sessions stay with agent-ha-bridge until you move over.";
@@ -193,16 +193,17 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { CanManageAgents: true } v || sender is not Button { Tag: string id }
             || v.Agents.FirstOrDefault(a => a.Id == id) is not { } row) { return; }
-        var mcpConsent = !remove && AgentReadinessRow.HooksOf(id) == "copilot" && v.AgentMessagingSamePerson;
+        var mcpConsent = !remove && row.SupportsMcpSetup;
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
+            Title = remove ? row.RemoveQuestion : row.ShowSetUpMcp ? $"{row.SetUpMcpName}?" : row.SetUpQuestion,
             Content = remove
-                ? "Remove only this installation's hooks, owned MCP registration and guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
+                ? "Remove only this installation's hooks and guidance blocks, and its owned Copilot MCP registration. Claude and Codex MCP registrations remain. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
                 : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically."
-                    + (mcpConsent ? " " + AgentWords.McpConsent : ""),
-            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
+                    + (!mcpConsent ? "" : AgentReadinessRow.HooksOf(id) == "copilot" ? " " + AgentWords.McpConsent
+                        : " Register the packaged slipgates MCP server in this CLI's user-wide config. Any session of this CLI can read local titles, latest answers, folders and questions across your workspaces without a token. Prior config is backed up; exact or owned agent-bridge entries migrate to slipgates."),
+            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up MCP",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };
@@ -222,7 +223,7 @@ public sealed partial class SettingsView : UserControl
     // the TextBlock that says it is new and Narrator would not hear a change: the change is raised
     // on it once it is drawn, for "Setting up…" and again for the result, unless the row has moved
     // on from what it said when the raise was queued (AgentAnnouncements).
-    internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+    internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
     {
         AgentList.UpdateLayout();
         if (AgentStatusOf(id) is { } status && announcements.Take(id, expected, status.Text)
@@ -231,7 +232,7 @@ public sealed partial class SettingsView : UserControl
             peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             Announced.Add((id, peer.GetName()));
         }
-    });
+    }));
 
     // What was raised for Narrator, by agent, as Narrator names it, for the self-test to see.
     internal List<(string Id, string Text)> Announced { get; } = [];
