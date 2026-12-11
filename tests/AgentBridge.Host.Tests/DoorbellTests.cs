@@ -135,26 +135,31 @@ public sealed class DoorbellTests : IDisposable
     }
 
     [Fact]
-    public void Unchanged_unread_mail_gets_a_bounded_reminder_without_escalating_or_resetting_on_a_partial_read()
+    public void An_unanswered_doorbell_re_rings_after_10_30_60_minutes_then_hourly_and_any_committed_read_resets_it()
     {
         using var journal = Journal(); var (store, ringer) = Open(journal);
         var first = Item(); var second = Item(); store.Accept(first, "agent", "normal"); store.Accept(second, "agent", "normal");
-        void ReRings()
+        var third = Item(); store.Accept(third, "agent", "normal");
+        void ReRings(params int[] minutes)
         {
-            time.Advance(TimeSpan.FromSeconds(59)); Assert.Equal("doorbell-waiting", RingAndSettle(ringer));
-            time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal("rung", RingAndSettle(ringer));
+            foreach (var m in minutes)
+            {
+                time.Advance(TimeSpan.FromMinutes(m) - TimeSpan.FromSeconds(1)); Assert.Equal("doorbell-waiting", RingAndSettle(ringer));
+                time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal("rung", RingAndSettle(ringer));
+            }
         }
         Assert.Equal("rung", RingAndSettle(ringer));
-        ReRings(); ReRings(); ReRings();
-        time.Advance(TimeSpan.FromSeconds(30));
-        store.Commit(S, [new(first.Request, "read")]);
-        time.Advance(TimeSpan.FromSeconds(30));
-        Assert.Equal("rung", RingAndSettle(ringer));
-        store.Commit(S, [new(second.Request, "read")]);
+        ReRings(10, 30, 60, 60);
+        time.Advance(TimeSpan.FromMinutes(60)); Assert.Equal("rung", ringer.Ring(target, ++position)); time.Advance(TimeSpan.FromMinutes(5));
+        store.Commit(S, [new(first.Request, "read")]); time.Advance(TimeSpan.FromMinutes(5));
+        Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position)); ReRings(5);
+        store.Commit(S, [new(second.Request, "dropped", "purged")]);
+        ReRings(30);
+        store.Commit(S, [new(third.Request, "read")]);
         Assert.Equal("nothing-unread", RingAndSettle(ringer));
         store.Accept(Item(), "agent", "normal");
         Assert.Equal("rung", RingAndSettle(ringer));
-        Assert.Equal(6, composer.Typed.Count);
+        Assert.Equal(9, composer.Typed.Count);
     }
 
     [Fact]

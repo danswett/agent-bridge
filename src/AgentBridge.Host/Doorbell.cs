@@ -42,7 +42,8 @@ internal sealed record DoorbellLane(bool? Ended, bool? Idle, bool? ComposerEmpty
 internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal, IDoorbellComposer composer, TimeProvider time,
     Action<string> log, DeliveryGate gate, Func<DoorbellTarget, long?>? readerVersion = null)
 {
-    static readonly TimeSpan Reminder = TimeSpan.FromMinutes(1);
+    // Owner, Dec 5 20:04 PT: an unanswered settled doorbell re-rings after 10, 30 and 60 minutes, then hourly.
+    static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(60)];
     static readonly TimeSpan ClearWindow = TimeSpan.FromSeconds(120), LateSighting = TimeSpan.FromHours(24), SubmitProof = TimeSpan.FromSeconds(10);
     readonly ConcurrentDictionary<string, DateTimeOffset> lastKey = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, byte> unsure = new(StringComparer.Ordinal);
@@ -185,7 +186,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         due = default;
         return rings.LastOrDefault() is { State: "ring-settled" } last && lastKey.ContainsKey(last.Id) &&
             journal.Mailbox(session).Where(e => e.State == "mailboxed").ToArray() is { Length: > 0 } unread &&
-            unread.All(e => e.M <= last.Last) && time.GetUtcNow() < (due = last.Closed!.Value + Reminder);
+            unread.All(e => e.M <= last.Last) && !Answered(session, last) && time.GetUtcNow() < (due = Due(session, rings, last));
     }
 
     // #5979 F4: when the pump must look again though no event will say so: a Submitted ring's proof window closing (it parks
@@ -202,6 +203,26 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             }
             return !reconcile && Waiting(session, rings, out var due) ? due : null;
         }
+    }
+
+    // Answered: a read committed after the ring and nothing unread remains in or before its range.
+    bool Answered(string session, DoorbellRing ring)
+    {
+        var entries = journal.Mailbox(session);
+        return entries.Any(e => e.State == "read" && e.Closed >= ring.At) && !entries.Any(e => e.State == "mailboxed" && e.M <= ring.Last);
+    }
+
+    // Any committed read restarts the 10, 30, 60, hourly sequence from its own time. A partial read counts as the first
+    // notice of the still-unanswered range; after a fully answered one, the next settled ring is the first notice.
+    DateTimeOffset Due(string session, DoorbellRing[] rings, DoorbellRing last)
+    {
+        var entries = journal.Mailbox(session);
+        var read = entries.Where(e => e.State == "read").Select(e => e.Closed!.Value).DefaultIfEmpty().Max();
+        // Partial as of the read's commit: entries closed later (read, dropped or expired) were still unread then.
+        var partial = rings.LastOrDefault(r => r.At <= read) is { } before &&
+            entries.Any(e => e.State != "held" && e.M <= before.Last && !(e.Closed <= read));
+        var index = rings.Count(r => r.At > read && r.State == "ring-settled") - (partial ? 0 : 1);
+        return (last.At > read ? last.Closed!.Value : read) + Backoff[Math.Clamp(index, 0, Backoff.Length - 1)];
     }
 
     // Next value mod 100 not held by a ring retired unsighted in the last 24 hours, so a late sighting stays unambiguous.

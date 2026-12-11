@@ -212,6 +212,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
         Assert.True(rig.Ringer.Sighted(target, composer.Typed[^1], ++position));
         doors.Close(target);
+        time.Advance(TimeSpan.FromHours(2));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(2, composer.Typed.Count);
         Assert.False(rig.Lane.HasPending(S));
@@ -241,7 +242,7 @@ public sealed class MailboxDeliveryTests : IDisposable
         }
         Assert.True(rig.Ringer.Sighted(target, Assert.Single(composer.Typed), ++position));
         Assert.False(rig.Lane.HasPending(S));
-        Assert.Equal(time.GetUtcNow().AddMinutes(1), rig.Mail!.WakeAt(S));
+        Assert.Equal(time.GetUtcNow().AddMinutes(10), rig.Mail!.WakeAt(S));
         Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(composer.Typed);
     }
@@ -380,7 +381,7 @@ public sealed class MailboxDeliveryTests : IDisposable
             time.Advance(TimeSpan.FromSeconds(2)); await pump.WhenIdleAsync();
             seen = reads;
             await Replace();
-            time.Advance(TimeSpan.FromSeconds(57)); await pump.WhenIdleAsync();
+            time.Advance(TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(3)); await pump.WhenIdleAsync();
             Assert.Equal(seen, reads);
             Assert.Single(composer.Typed);
             time.Advance(TimeSpan.FromSeconds(1)); await pump.WhenIdleAsync();
