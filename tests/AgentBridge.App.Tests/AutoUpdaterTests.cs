@@ -614,6 +614,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         try
         {
             await install.WaitAsync(FakeHost.Patience);
+            if (mode == "between-turns") { time.Advance(AutoUpdater.SettleFor); }
             await auto.TickAsync().WaitAsync(FakeHost.Patience);
             await Wait.UntilAsync(() => updater.Applied, "the verified install without a probe answer", FakeHost.Patience);
             Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());

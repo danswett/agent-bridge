@@ -73,8 +73,12 @@ public sealed partial class AutoUpdaterTests
     public async Task Feed_throttling_keeps_Install_and_uses_its_downloaded_package_without_another_feed_request(HttpStatusCode status)
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        // A device's Install goes at once over turns (#6504, #6496); only sessions not yet read in
+        // full hold it, which keeps it here across the throttled check.
+        connection.Sessions.BeginSnapshot();
         await AskedAsync(UpdateAskKind.Install);
         Assert.Equal(("0.2.0", Press), (auto.Pending, auto.State.Request));
+        Assert.Equal((1, false), (updater.Checks, updater.Applied));
         time.Advance(AutoUpdater.CheckEvery);
         updater.CheckFails = new HttpRequestException("feed rate limit exceeded", null, status);
 
@@ -83,7 +87,8 @@ public sealed partial class AutoUpdaterTests
         Assert.Equal(Press, auto.State.Request);
         Assert.Equal(Press, prefs.UpdateInstallAsked);
         Assert.Equal("0.2.0", auto.Pending);
-        connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Idle));
+        Assert.Equal((2, false), (updater.Checks, updater.Applied));
+        connection.Sessions.EndSnapshot();
         await auto.TickAsync();
         await auto.TickAsync();
 
