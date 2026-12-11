@@ -87,9 +87,9 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
     // fence that must still hold when the key lands goes here too (#5993). The worker types only on the host's "go".
     public Func<string?>? Final { get; init; }
 
-    // The same keys, each typed only while the whole visible window still reads exactly as rows, nothing below them.
-    public KeyPlan Pinned(IReadOnlyList<string> rows) => this with { Sends = [.. Sends.Select(s => s with
-        { Expect = rows.Select((text, row) => new ScreenRow(row, text)).ToArray(), Checks = [new(rows.Count, ScreenCheck.BlankFrom, [])] })] };
+    // Hold the recognized composer and its safety checks, not unrelated output or animated footer text.
+    public KeyPlan Pinned(AgentReplies.Composer box) => this with
+        { Sends = [.. Sends.Select(s => s with { Expect = box.Rows, Checks = box.Checks })] };
 
     public const string Up = "\u001b[A";
     public const string Down = "\u001b[B";

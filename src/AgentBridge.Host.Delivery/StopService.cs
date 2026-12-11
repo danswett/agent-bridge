@@ -347,7 +347,7 @@ public sealed class StopService : ISessionStopper
                     ConsoleScreen screen;
                     try { screen = await injector.ReadScreenAsync(pid, deadline.Token); }
                     catch (Exception e) { log($"end of {Short(session.Id)} could not verify its input box: {e.GetType().Name}"); return Void(); }
-                    if (screen.Rows is not { } rows || SubmitGuard.Read(now, rows).Empty != true) { return Void(); }
+                    if (screen.Rows is not { } rows || SubmitGuard.ForStop(now.Agent, rows) is not { } box) { return Void(); }
                     string? Proceed()
                     {
                         fenceRefusal = CheckAgent();
@@ -357,7 +357,7 @@ public sealed class StopService : ISessionStopper
                         return fenceRefusal is null ? null : "agent-stop-refused";
                     }
                     // Screen reads share the injector's slot, so the earlier check can be stale.
-                    var plan = personConfirmation ? ExitKeys.Pinned(rows) : ExitKeys.Pinned(rows) with { Proceed = Proceed };
+                    var plan = ExitKeys.Pinned(box) with { Proceed = personConfirmation ? null : Proceed };
                     try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
                     catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
                     { typing = new InjectionResult(InjectionStatus.Interrupted, e.Message); }
