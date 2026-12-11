@@ -79,6 +79,7 @@ global_triggers:
   - tools/AgentBridge.Quality/**
   - tools/AgentBridge.QualityBootstrap/**
   - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
+  - src/AgentBridge.App.Core/SelfTestShard.cs # linked self-test stage plan; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
 no_test_paths:
@@ -820,7 +821,7 @@ suites:
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/notices/**, LICENSE, design/**]
     command: see ci.yml app-pack, app and app-installer jobs; app-full.yml is an uncalled additive definition
-    where: ci.yml app-pack, app, app-installer; app-full.yml verify, app, app-installer
+    where: ci.yml app-pack, app, app-installer, app-shards, app-shards-join; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
