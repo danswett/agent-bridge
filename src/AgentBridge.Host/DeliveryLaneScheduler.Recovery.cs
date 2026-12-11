@@ -7,7 +7,8 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id) || Watching(id)).Union(Mailbox?.Owing() ?? [])
-                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? []).ToArray();
+                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? [])
+                .Union((Mailbox?.Endable() ?? []).Where(id => TargetFailure?.Invoke(id) is not null)).ToArray();
         }
     }
 

@@ -17,7 +17,8 @@ public sealed record LiteAck(
     [property: JsonPropertyName("killEpoch")] long KillEpoch,
     // Optional and informational (audit item 5): set when the receiver's host stopped lane delivery. Older senders ignore it.
     [property: JsonPropertyName("attention"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attention = null,
-    [property: JsonPropertyName("at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null)
+    [property: JsonPropertyName("at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null,
+    [property: JsonPropertyName("replyTo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ReplyTo = null)
 {
     [JsonPropertyName("dataSha256"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? DataSha256 { get; init; }
@@ -48,6 +49,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
     public RateCap Rates { get; } = new(time ?? TimeProvider.System);
     readonly RateCap receiptRates = new(time ?? TimeProvider.System);
+    internal Func<VerifiedEnvelope, Guid, bool, string?>? ClaimReply { get; init; }
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
@@ -58,6 +60,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     public async Task<LiteAck> ReceiveAsync(LiteChannel channel, JsonElement data, CancellationToken ct)
     {
         string? target = null;
+        Guid? replyTo = null;
         if (channel.Untrusted is { } untrusted) { return Refuse(untrusted); }
         var staticKey = channel.PeerStatic!;
         // L6: the sender's kill epoch rides unsigned, believed only from this authenticated present host, and only turns off.
@@ -115,6 +118,12 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         try { priority = DeliveryPriorityRequest.Read(data); }
         catch (ArgumentException) { return Refuse(Malformed, body.Request); }
         verified = verified with { RequestedPriority = priority.Priority, PriorityReason = priority.Reason, Topic = priority.Topic };
+        if (data.TryGetProperty("replyTo", out var reply))
+        {
+            if (reply.ValueKind != JsonValueKind.String || !AgentLiteSender.ValidRequest(reply.GetString()))
+            { return Refuse("badReplyTo", body.Request); }
+            replyTo = Guid.Parse(reply.GetString()!);
+        }
         var query = deliver as ILiteReplayQuery;
         var replay = false;
         switch (Replays.Add(key, out var generation, owner, body.DataSha256))
@@ -127,10 +136,14 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             case ReplayStore.Result.Full: return Stopped(Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull));
         }
         long rateToken = 0;
-        // Before reading durable history, a refusal cannot certify that an earlier attempt never typed.
-        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken))
-        { Replays.Record(key, generation, "unconfirmed", Rate); return Stopped(Refuse(Rate, body.Request)); }
-        LiteDelivery result; try { result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct); }
+        // Before reading durable history, a refusal (rate, or a reply marker used before a restart) cannot certify that an earlier attempt never typed.
+        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { Replays.Record(key, generation, "unconfirmed", Rate); return Stopped(Refuse(Rate, body.Request)); }
+        LiteDelivery result; try
+        {
+            if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
+            { if (!replay) { Replays.Record(key, generation, "unconfirmed", refused); } return Refuse(refused, body.Request); }
+            result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct);
+        }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }
         catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
@@ -139,12 +152,11 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         var attention = (deliver as ILiteAttention)?.Attention;
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
-        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention)); }
+        { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo)); }
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
-            ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime())
+            ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime(), ReplyTo: replyTo)
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
-        // History-capable delivery returns an explicit Outcome for history; a plain refusal (including legacy busy/queueHeld)
-        // proves only this attempt typed nothing, not that a forgotten first attempt did. Its rate refund still stands.
+        // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
         if (!replay && (result.MayHaveTyped || query is not null && result.Outcome is null) && ack.Status == "refused") { Replays.Record(key, generation, "unconfirmed", ack.Code); return ack; }
         return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);
 
@@ -153,7 +165,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         LiteAck Refuse(string code, string request = "", LiteRefusalCause? cause = null)
         {
             LiteRefusals.Log(log, target, request, cause ?? LiteRefusals.Cause(code));
-            return new("refused", code, request, mode.KillEpoch);
+            return new("refused", code, request, mode.KillEpoch, ReplyTo: replyTo);
         }
     }
 

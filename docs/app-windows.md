@@ -300,12 +300,12 @@ live region named for its agent ("Copilot CLI: Setting up…") and raised again 
 once per status: a raise for a status the row has moved on from is skipped. A failure is in Danger. Successful changes refresh
 readiness evidence, and restart remains a separate person's action. No CLI sign-in, hook trust or workspace approval is implied.
 With messaging on, Copilot/Agency setup explicitly asks to register the packaged `slipgates`
-MCP server in the shared user-wide config, including cross-workspace read scope. Healthy
-non-migrated rows retain **Set up MCP** for explicit repair, independently of hook readiness. A prior config is backed up before changes;
+MCP server in the shared user-wide config, including cross-workspace read scope. Claude/Codex Set up/Repair asks the same consent for their user configs. Healthy
+non-migrated rows (also migrated Codex) retain **Set up MCP**, a separate Claude/Codex button, for explicit repair independently of hook readiness. A prior config is backed up before changes;
 structured results show the config/backup paths and any legacy-name migration, including
 partial setup failures after registration. Turning messaging on asks for the same consent;
-turning it off removes only an owned entry. Updates refresh existing consent only.
-An older host without `host.agents.setup.mcp` is never sent an MCP opt-in.
+turning it off removes only an owned Copilot entry. Updates refresh existing consent only. Removing a connection removes only owned Copilot MCP registration; Claude/Codex entries stay.
+MCP opt-in requires `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex.
 **Sign in / Switch account** separately confirms opening the supported CLI's own browser/
 terminal login flow. It preserves the same agent home and Claude configuration mode as
 future sessions; the refreshed child PATH also includes newly installed runtimes.
@@ -1108,18 +1108,26 @@ controls consume that same contract; this extraction does not disable or remove 
   * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
     the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
-    Codex's allowance is still answering or in its grace: the app-server's input goes with the
-    host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
+    Codex's allowance is still answering or in its grace: cutting an app-server's input mid-refresh
+    can sign Codex out, which its custodian guards against when the host goes first (#6729). A host
+    that cannot say, or is still busy
     after 11 minutes, is neither stopped nor ended; the stop fails and says why.
     Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
     skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
-    is cut; an install going ahead by itself keeps its press and starts no backoff for it (#6493),
-    and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
-    logged when the refused release changes, not once per retry. Local Restart to update and
-    an Update now whose host has already departed still report stop failures. An install going
+    is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
+    This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
+    never its private location or a process-local change counter, separately from failed-update backoff; old device
+    presses still end on app restart rather than authorizing an install over unobserved sessions.
+    Local Restart to update releases the updater while waiting, pins its release and source, and
+    retries once after at most five minutes, checking the package and machine and asking for fresh
+    confirmation. Cancel restart in the banner ends that wait without stopping the host.
+    A fresh signed Update now keeps its immediate/departure rules, without inheriting that backoff.
+    Repeated delivery refusals keep that install queued; the delivery hold is logged when the
+    refused release changes, not once per retry. An Update now whose host has already departed
+    and unrelated stop failures still report failure. An install going
     ahead by itself (a device's Install, or Install between turns)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
@@ -1136,6 +1144,10 @@ controls consume that same contract; this extraction does not disable or remove 
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
     probe. Quit's bounded recovery attempt can time out before the host returns (see below).
+    Delivery needs no new updater journal: accepted queued payloads are already flushed to the
+    protected delivery queue before acceptance. The stop fence waits for active typing's durable
+    result before stopping the pump; the next host restores only authenticated pending IDs under
+    fresh account/process authority. Completed or ambiguous sends are never replayed.
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for

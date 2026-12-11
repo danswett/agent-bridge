@@ -213,6 +213,13 @@ host also asks *which* process each request comes from, op by op:
 The `host.agents.fleetRoleLaunch` read exception above also applies to a live
 session read credential; it never permits an agent to change settings.
 
+`host.update.report` has a reporter-only exception: the canonical `AgentBridge.exe`
+beside this host may report over its own local connection even with agent ancestors
+or an incomplete parent chain. The pipe's same-user and same-elevation checks still
+apply, and the connecting process's own full executable path must be known and match; an app
+somewhere above another executable does not qualify. This never changes the caller's
+person classification or permits `host.update.depart`, management or Install presses.
+
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
 in the request. These records share the bounded refusal-audit window; if the audit
@@ -816,7 +823,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `host.status` | none | `HostStatus` |
 | `host.subscribe` | none | `HostStatus`, then a `host.status` event with the whole status whenever it changes |
 | `host.agents.refresh` | none | `AgentReadinessReport` (below). Advertised as `host.agents` in the app's local hello only. Requests a fresh, read-only scan; overlapping requests share a scan. App-only despite not saving settings: version checks can start CLI processes |
-| `host.agents.setup` | `{ "agent": "copilot" \| "agency" \| "claude" \| "codex", "action": "install" \| "remove" }` | `{ "completed": bool, "detail": string, "restartRequired": bool }`. Advertised as `host.agents.setup` only to the local App on Windows when available. `install` also repairs; Agency shares Copilot hooks. Uses the owned standalone backend, refuses read-only/legacy/migrated/foreign configuration, and serializes operations with a three-minute deadline and host-shutdown cancellation. Unknown agents/actions are rejected without writes. Expected setup failures return `completed: false` with explicit incomplete-work details, not readiness. Cancellation and unexpected failures are protocol errors. Never restarts, accepts trust, installs a CLI, or signs in |
+| `host.agents.setup` | `{ "agent": "copilot" \| "agency" \| "claude" \| "codex", "action": "install" \| "remove", "registerMcp"?: bool }` | `{ "completed": bool, "detail": string, "restartRequired": bool, "mcpRegistration"?: { "configPath": string, "backupPath": string \| null, "migrated": bool } }`. Advertised as `host.agents.setup` only to the local App on Windows when available; MCP opt-in requires `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex. `registerMcp` defaults false (legacy/remote hooks-only repair stays hooks-only); on install, person-confirmed Settings sends true after disclosing user-wide local reads, private backup and migration. Older hosts must not receive unsupported opt-ins. The structured notice identifies an actual registration/migration, not parsed log text; no-op repair returns no notice. `install` also repairs; Agency shares Copilot hooks and MCP config. Uses the owned standalone backend, refuses read-only/legacy/migrated/foreign configuration, and serializes operations with a three-minute deadline and host-shutdown cancellation. Unknown agents/actions are rejected without writes. Expected setup failures return `completed: false` with explicit incomplete-work details, not readiness. Cancellation and unexpected failures are protocol errors. Never restarts, accepts trust, installs a CLI, or signs in |
 | `host.agents.install` | `{ "agent": "copilot" \| "claude" \| "codex", "acceptAgreements": true }` | `AgentInstallResult`: `{ "completed": bool, "detail": string, "executable"?: string }`. Windows local App only, advertised as `host.agents.install`; fresh caller classification is required. Uses fixed WinGet package IDs/sources, explicit source/package/runtime consent, a ten-minute deadline and host-shutdown cancellation. Reuses existing executables without upgrades; missing configured paths and read-only/ownership/legacy conflicts are refused. Checks fresh executable discovery before success, never implies sign-in or readiness, never returns installer output. Settings allows eleven minutes for the operation plus a separate one-minute readiness refresh |
 | `host.agents.install.cancel` | none | `{ "cancellationRequested": bool }`. Same App-only authorization; requests cancellation without ending serialization until the installer has stopped. Cancellation/deadline returns `completed: false`; external installers may already have changed the machine, so no rollback or automatic uninstall is promised. Shutdown cancellation is a protocol error |
 | `host.agents.verify` | `{ "request": UUID, "agent": "copilot" \| "agency" \| "claude" \| "codex", "workspace": approved label, "confirmed": true, "profile"?: Agency profile }` | Starts a new explicitly consented test and returns `AgentVerificationReport` immediately; subsequent progress is in `host.status`. Advertised as `host.agents.verify` to the Windows local App only. Requires current launch configuration, active intake and complete discovery. Repeating the same UUID and selections returns the same run (retained for 25 minutes); a different selection needs a new UUID. One test runs at a time |
@@ -1017,7 +1024,7 @@ capability instead of presenting its agents as not installed.
 
 ## Copilot MCP registration
 
-The local app alone receives `host.agents.setup.mcp` when the setup backend is available.
+The local app alone receives `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex when the setup backend is available.
 `host.agents.setup` accepts optional `registerMcp` (default false); remote hooks-only repair
 and older apps never implicitly opt in. `host.settings` accepts the same explicit consent
 when messaging is on. Messaging off removes only this profile's owned Copilot MCP entry.
