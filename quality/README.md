@@ -614,15 +614,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
-     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
-     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners consume the same
+     run's publish folder, each on its own desktop, on win-x64 only.
      `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
      `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
      and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
      Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
      either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
      do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
-     Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Quality must record three main-run comparisons for both architectures before a separate promotion. Arm64 has met
+     it: the win-arm64 compare step passed on six consecutive main commits (8d0749f2f, a320792cc, 16337cb96, d6b4a5462,
+     c8ff97b9b, c8227e7bc; read Dec 11, 2026), so its three shard legs and its comparison were removed to free Arm64
+     runners for `app-installer (win-arm64)`, which they starved. The gating `app (win-arm64)` job still runs the whole Arm64
+     self-test whenever the plan selects the app (and in every whole-ring run); the x64 shadow and comparison continue unchanged.
      Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
      Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
      this first-stage join validates both complete stage sets independently, not check-count equality.
