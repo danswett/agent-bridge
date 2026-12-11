@@ -18,6 +18,7 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [property: JsonIgnore] (string Epoch, long Seq, DateTimeOffset At)? Order = null)
 {
     [JsonIgnore] internal string? MessagingTrust { get; init; }
+    [JsonIgnore] internal bool ConnectionUnavailable { get; init; }
     [JsonIgnore] internal bool Rehydrated { get; init; }
     JsonElement? launch;
     [JsonIgnore] public JsonElement? Launch { get => Online && HasRegistryRecord ? launch : null; init => launch = value; }
@@ -54,6 +55,7 @@ public sealed record FleetRosterSnapshot(string FleetScope, IReadOnlyList<FleetM
 public interface IScopedFleetRoster : IFleetRoster
 {
     Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct);
+    Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct) => ReadScopedAsync(ct);
     Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(ct);
 }
 
@@ -74,7 +76,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
     readonly Dictionary<string, (FleetMachine Machine, long Seen)> cache = new(StringComparer.Ordinal);
 
     public RelayFleetRoster(Func<RosterVerifier?>? verifiedRoster = null, TimeProvider? time = null, object? accountGate = null, Func<string?>? currentAccount = null,
-        Func<RosterVerifier?>? verifiedHealth = null, Action<string>? log = null)
+        Func<RosterVerifier?>? verifiedHealth = null, Action<string>? log = null, string? checkpointPath = null)
     {
         signedRoster = verifiedRoster;
         healthRoster = verifiedHealth ?? verifiedRoster;
@@ -82,6 +84,9 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         clock = time ?? TimeProvider.System;
         this.accountGate = accountGate ?? new();
         ReadMetrics = new(log ?? HostLog.Write);
+        this.checkpointPath = checkpointPath;
+        retentionLog = log ?? HostLog.Write;
+        RestoreCheckpoint();
     }
 
     // design/fleet-session-registry.md "Offline machines and the cache": a machine's last accepted
@@ -131,7 +136,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         }
     }
 
-    // A new connection may be another account's, so nothing cached carries over.
+    // Only the same authenticated account may retain display history across connections.
     public void Attach(RelayClient? connection)
     {
         connection?.StartRegistryStream();
@@ -144,7 +149,10 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         lock (cache)
         {
             if (relay is { } previous) { previous.RegistryChanged -= Refresh; previous.PresenceChanged -= PresenceUpdated; }
-            cache.Clear(); removed.Clear(); reduced = new(StringComparer.Ordinal); previousRegistry = null; publicationError = null; Volatile.Write(ref published, null); connectionEpoch++;
+            var account = connection?.AccountId ?? currentAccount?.Invoke();
+            if (string.IsNullOrWhiteSpace(account) || account != Volatile.Read(ref retained)?.View.Account)
+            { cache.Clear(); previousRegistry = null; Volatile.Write(ref retained, null); }
+            removed.Clear(); reduced = new(StringComparer.Ordinal); publicationError = null; Volatile.Write(ref published, null); connectionEpoch++;
             Volatile.Write(ref relay, connection);
             if (connection is not null) { connection.RegistryChanged += Refresh; connection.PresenceChanged += PresenceUpdated; }
         }
@@ -353,6 +361,7 @@ public sealed record FleetListMachine(string Machine, string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MachineHealth? Health = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, int>? SessionsByState = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? ConnectionUnavailable { get; init; }
     // Audit item 5: the host-level attention item while that host has stopped lane delivery; gone once it resumes or goes stale.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Attention => (Health?.LaneDelivery?.Attention, Health?.DevBoxKeepAwake) switch
     {
@@ -597,7 +606,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     object Complete(AgentCredential caller, object result) { credentials!.CompleteFleetRead(caller, result); return result; }
 
-    async Task<FleetRosterSnapshot> ReadAsync(CancellationToken ct) => RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadScopedAsync(ct)
+    async Task<FleetRosterSnapshot> ReadAsync(CancellationToken ct) => RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadDisplayAsync(ct)
         : new FleetRosterSnapshot("", await RoutingRoster!.ReadAsync(ct));
 
     async Task<object> ListAsync(bool withNames, AgentCredential caller, Laps laps, CancellationToken ct)
@@ -638,5 +647,6 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
             m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated,
             m.Online && m.HasRegistryRecord && m.Order is { } order && (order.At - now).Duration() <= MachineHealth.LiveWindow
-                ? m.Health?.Fresh(now) : null, DecisionCounts(m, now, decisionAt))).ToList();
+                ? m.Health?.Fresh(now) : null, DecisionCounts(m, now, decisionAt))
+            { ConnectionUnavailable = m.ConnectionUnavailable ? true : null }).ToList();
 }

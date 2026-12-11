@@ -289,7 +289,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     {
         this.ws = ws; DeviceId = deviceId; Relay = relay;
         registryStream = new(ct => SendTextAsync(new { t = "registry-subscribe" }, ct),
-            ct => RegistryGetAsync(includeKnown: true, ct: ct), _ => ws.Abort());
+            ct => RegistryGetAsync(includeKnown: true, ct: ct), _ => RegistryChanged?.Invoke(), retryOnFailure: true);
         registryStream.Changed += () => RegistryChanged?.Invoke();
     }
 
