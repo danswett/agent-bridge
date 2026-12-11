@@ -184,6 +184,11 @@ mail read; committed mailbox reads retain consumer deduplication. Reconnect and 
 never replay an uncertain pending ring or release typed work behind it. Unknown transcript
 evidence still exposes `doorbell-parked` (wire: `composer-unverified`) until positive settlement
 or retirement proof; safe progress without that proof needs the structured transport.
+The host session's `queueDeferral.blocker` names the first missing proof from its latest
+settlement check: binding, idle, composer, transcript, or the positive clear window.
+It refreshes without restarting the parked episode. Before an observation it says
+`handoff-unconfirmed`; an unopened mailbox says `mailbox-unavailable`, and journal doubt
+or damage takes precedence. These diagnostics confer no authority to retry keys or retire a ring.
 
 ## 2. The mailbox store
 
