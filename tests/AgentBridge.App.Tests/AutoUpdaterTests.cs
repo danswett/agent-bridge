@@ -612,8 +612,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData(true, true, "files")]
     [InlineData(false, true, "vet")]
     [InlineData(true, true, "vet")]
-    [InlineData(false, true, "probe")]
-    [InlineData(true, true, "probe")]
+    [InlineData(false, true, "status")]
+    [InlineData(true, true, "status")]
     [Trait("Category", "Network")]
     public async Task An_admitted_install_keeps_its_request_and_full_session_ids_when_activity_changes(bool automatic, bool question, string stage)
     {
@@ -637,22 +637,23 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             { Question = question ? Make.Approval() with { Id = questionId } : null });
         }
         var vetCalls = 0;
-        var probeCalls = 0;
-        var changedBeforeProbe = false;
+        var stopStatusCalls = 0;
+        var changedBeforeStopStatus = false;
         othersProbe = () =>
         {
             if (stage == "begin" && auto.State.Phase == UpdatePhase.Installing) { ChangeActivity(); }
             if (stage == "vet" && Interlocked.Increment(ref vetCalls) == (automatic ? 1 : 2))
             {
-                changedBeforeProbe = Volatile.Read(ref probeCalls) == 0;
+                changedBeforeStopStatus = Volatile.Read(ref stopStatusCalls) == 0;
                 ChangeActivity();
             }
             return null;
         };
-        host.On(HostOps.ProbeHold, _ =>
+        host.On(HostOps.Status, _ =>
         {
-            if (Interlocked.Increment(ref probeCalls) == 1 && stage == "probe") { ChangeActivity(); }
-            return new ProbeHoldResult(false);
+            if (auto.State.Phase == UpdatePhase.Installing
+                && Interlocked.Increment(ref stopStatusCalls) == 1 && stage == "status") { ChangeActivity(); }
+            return host.Status;
         });
         preflight = () => { if (stage == "files") { ChangeActivity(); } return null; };
         (string? Request, string? Asked, string? From, string[] Sessions, string? Question) handoff = (null, null, null, [], null);
@@ -668,7 +669,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience);
 
         Assert.True(changed);
-        if (stage == "vet") { Assert.True(changedBeforeProbe); }
+        if (stage == "vet") { Assert.True(changedBeforeStopStatus); }
         Assert.Equal(request, savedRequestAtChange);
         Assert.Equal(request, handoff.Request);
         Assert.Equal(request, handoff.Asked);
@@ -677,6 +678,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(question ? questionId : null, handoff.Question);
         Assert.True(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.DoesNotContain(log, l => l.Contains("reason=not-quiet", StringComparison.Ordinal));
     }
 
@@ -710,15 +712,16 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         const string replacement = "a61dbdce-4202-492b-a9c5-723b7103ee04";
         var replaced = false;
         var queued = Task.CompletedTask;
-        host.On(HostOps.ProbeHold, _ =>
+        var statusCalls = 0;
+        host.On(HostOps.Status, _ =>
         {
-            if (!replaced)
+            if (Interlocked.Increment(ref statusCalls) == 2)
             {
                 replaced = true;
                 connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
                 queued = auto.Ask(UpdateAskKind.Install, replacement, time.GetUtcNow());
             }
-            return new ProbeHoldResult(false);
+            return host.Status;
         });
 
         await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow());

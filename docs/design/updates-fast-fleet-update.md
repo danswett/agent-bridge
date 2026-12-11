@@ -21,7 +21,8 @@ Home Assistant installs never await an allowance probe. At handoff they detach o
 probe shutdown wait, preserving the last usage snapshot without killing the probe or changing
 credentials. Ordinary Stop still drains probes. Session/confirmation, authority, other-profile,
 delivery-fence, package-source, integrity and file checks remain unchanged. This supersedes
-the historical 11-minute Update now usage-check hold, not the press's 15-minute expiry.
+the historical 11-minute Update now usage-check hold, not the 15-minute confirmation window:
+the host keeps an accepted press for its next quiet moment after that window (#6507).
 
 **Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:72),
 every 5 after a host failed an update (:75). Every check on a machine, app's and host's
