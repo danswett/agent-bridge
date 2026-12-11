@@ -1270,6 +1270,8 @@ controls consume that same contract; this extraction does not disable or remove 
     reporting deadline; it never reapplies the update or nests another recovery operation.
     Retry waits release the lifecycle turn so an ordinary Start can still report its own result.
     Permission, elevation and host refusals remain terminal rather than being retried.
+    A refused Stop that discards its marker grants no recovery retries, even if the host stops
+    answering; its original refusal is still reported.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo

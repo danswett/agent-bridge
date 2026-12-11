@@ -566,6 +566,8 @@ public sealed class HostManager
 
     void ClearStopped()
     {
+        // A discarded Stop marker must not authorize recovery retries after a refused stop.
+        stoppedMarker = null;
         try { File.Delete(StopMarker); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
