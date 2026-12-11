@@ -77,7 +77,7 @@ public sealed partial class DeliveryJournal
     }
 
     // Flushed at acceptance, after the payload blob and before `queued` is answered.
-    internal void Mailboxed(DeliveryQueueItem item, string senderClass, string priority, long size)
+    internal bool Mailboxed(DeliveryQueueItem item, string senderClass, string priority, long size, Func<bool>? current = null)
     {
         lock (gate)
         {
@@ -88,7 +88,9 @@ public sealed partial class DeliveryJournal
             var record = Sealed(item.Target, header, "mailboxed", body, new("mailbox", m, senderClass, item.Sender.Id,
                 item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Damage: mailboxDamaged ? damage : null));
             if (!Applies(record)) { throw new InvalidOperationException("Mailbox acceptance lacks durable evidence."); }
+            if (current?.Invoke() == false) { return false; }
             Apply(AppendMailbox(record));
+            return true;
         }
     }
 

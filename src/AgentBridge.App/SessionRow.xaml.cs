@@ -195,7 +195,7 @@ public sealed partial class SessionRow : UserControl
     void TakeFocus()
     {
         if (parked || !attached || Card is not { WantsRowFocus: true } c) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueue(UiCallbacks.Guarded(() =>
         {
             if (parked || !attached || !c.WantsRowFocus || Card != c || !IsLoaded || ListOf(this) is not { } list) { return; }
             list.UpdateLayout();
@@ -204,7 +204,7 @@ public sealed partial class SessionRow : UserControl
             if (!ReferenceEquals(item.Content, c) || !item.Focus(FocusState.Keyboard)) { return; }
             c.WantsRowFocus = false;
             item.StartBringIntoView();
-        });
+        }));
     }
 
     static ListViewBase? ListOf(DependencyObject node)
