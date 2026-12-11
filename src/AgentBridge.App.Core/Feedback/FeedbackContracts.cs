@@ -71,6 +71,7 @@ public enum FeedbackRefusalReason
     BundleTooLarge,
     // The session source failed (as opposed to the session not existing); appended so existing values keep their order.
     SessionUnavailable,
+    RecoveryUnavailable,
 }
 
 // A source that cannot be read leaves its item out and the bundle says "unavailable", so gathering
@@ -99,6 +100,7 @@ public enum FeedbackFailureReason
     UploadRejected,
     KeyUnavailable,
     Cancelled,
+    Unconfirmed,
 }
 
 public enum FeedbackRetry { Now, AfterDelay, WhenOnline, Never }

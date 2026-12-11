@@ -62,6 +62,7 @@ public static class Program
             {
                 Marker = RunMarker.Start(Path.Combine(Paths.AppData, "runs", options.Demo ? "demo" : options.Profile), version);
                 foreach (var warning in Marker.RecoveryWarnings) { AppLog.Write(warning); }
+                Marker.Reports.Report = outcome => AppLog.Write($"recovery report: {outcome}");
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not started: {e.GetType().Name}"); }
             AppLog.Write($"app started: {version}");

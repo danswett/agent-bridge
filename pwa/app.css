@@ -1461,7 +1461,7 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
   border: 1px solid currentColor; border-radius: 999px; background: Canvas; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
 }
 .question-waiting[hidden] { display: none; }
-.jump-row { position: relative; flex: none; height: 0; z-index: 3; }
+.jump-row { --jump-covered: 0px; position: relative; flex: none; height: 0; z-index: 3; }
 .jump-latest {
   position: absolute; left: 0; right: 0; bottom: var(--ab-space-2); margin-inline: auto; width: fit-content;
   min-height: var(--tap); max-width: calc(100% - 2 * var(--ab-space-4)); padding: 0 var(--ab-space-4);

@@ -22,9 +22,11 @@ test('browser WebCrypto verifies the roster-authorized host before exposing a re
     const record = { at: '2026-11-12T18:00:00Z', epoch: '0123456789abcdef',
       health: { hostVersion: { observedAt: '2026-11-12T18:00:00Z', value: '0.1.123' } },
       machine: scenario.devices.H, page: 0, pages: 1, seq: 1, sessions: [{
+        compactions: 0, contextTier: 'long',
         contextUse: { coverage: 'partial', percent: 25.5, usedTokens: 51000, windowTokens: 200000 },
+        effort: 'medium',
         id: '0000000000000001', model: 'gpt-6.1-sol', node: 'agent_bridge_0000000000000001',
-        since: '2026-11-12T18:00:00Z', state: 'working',
+        since: '2026-11-12T18:00:00Z', state: 'working', transcriptBytes: 123456789,
       }], truncated: false, v: 1 };
     const signed = frame(utf8('agent-bridge fleet registry v1'), utf8(JSON.stringify(record)));
     record.sig = base64Url(fromRaw(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, signed))));
@@ -33,7 +35,10 @@ test('browser WebCrypto verifies the roster-authorized host before exposing a re
     const accepted = await read();
     record.sessions[0].contextUse.percent = 25.6;
     return { verified: accepted[0]?.verified, model: accepted[0]?.sessions[0].model,
+      compactions: accepted[0]?.sessions[0].compactions, transcriptBytes: accepted[0]?.sessions[0].transcriptBytes,
+      effort: accepted[0]?.sessions[0].effort, contextTier: accepted[0]?.sessions[0].contextTier,
       percent: accepted[0]?.sessions[0].contextUse.percent, tampered: (await read()).length };
   }, { account: vectors.account, generation: vectors.generation, scenario });
-  expect(result).toEqual({ verified: true, model: 'gpt-6.1-sol', percent: 25.5, tampered: 0 });
+  expect(result).toEqual({ verified: true, model: 'gpt-6.1-sol', percent: 25.5, tampered: 0,
+    compactions: 0, transcriptBytes: 123456789, effort: 'medium', contextTier: 'long' });
 });

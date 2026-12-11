@@ -119,6 +119,7 @@ public sealed class FeedbackSendViewModel : Observable
         }
         var text = reason switch
         {
+            FeedbackRefusalReason.RecoveryUnavailable => "No unsent recovery report is available. Unconfirmed uploads are retained and are not sent again automatically.",
             FeedbackRefusalReason.NoteTooLong => $"Your note is over {FeedbackLimits.MaxNoteChars} characters. Shorten it.",
             FeedbackRefusalReason.ScreenshotTooLarge or FeedbackRefusalReason.ScreenshotNotPng => "The screenshot can't be attached. Remove it and try again.",
             _ => "That session's turns couldn't be read. Turn them off and try again.",
@@ -226,7 +227,9 @@ public sealed class FeedbackSendViewModel : Observable
                 Apply(FeedbackSendState.Ready, "", Tone.None, null, null, null, false);
                 break;
             case FeedbackSendResult.Failed f:
-                Apply(FeedbackSendState.Failed, FailedText, Tone.Bad, f.Retry, f.Reason, f.After is { } after ? now() + after : null, true);
+                Apply(FeedbackSendState.Failed, f.Reason == FeedbackFailureReason.Unconfirmed
+                    ? "The upload could not be confirmed. The report is retained and will not be sent again automatically." : FailedText,
+                    Tone.Bad, f.Retry, f.Reason, f.After is { } after ? now() + after : null, true);
                 break;
             case FeedbackSendResult.TooLarge t:
                 Apply(FeedbackSendState.TooLarge, $"Not sent: the report is {Words.Size(t.Bytes)}, over the {Words.Size(t.Max)} limit. Turn off the screenshot or the session turns and send again.", Tone.Bad, null, null, null, true);

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Host.Fleet;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -87,6 +88,27 @@ public static class FleetEndCommands
         }
         else { output.WriteLine($"fleet end: {view.Outcome}:{view.Reason}"); }
         return exit;
+    }
+
+    internal sealed record TargetRead(string? Session = null, string? Problem = null);
+
+    internal static async Task<TargetRead> ReadTargetAsync(string session, string machine, Func<string, object?, Task<JsonElement>> exchange)
+    {
+        try
+        {
+            var reply = await exchange(FleetList.FindOp, new { sessionId = session, machine, fresh = true });
+            SessionsFindCommands.Text(reply, "fleetScope");
+            var result = SessionsFindCommands.Text(reply, "result");
+            if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified") { return new(Problem: "scope"); }
+            if (result != "found") { throw new JsonException("invalid fleet.find result"); }
+            var row = reply.GetProperty("session");
+            var match = SessionsFindCommands.ReadRoutingMatch(row, session, machine);
+            var full = FleetSessionId.ForNode(SessionsFindCommands.Text(row, "sessionId"), match.Node);
+            return row.TryGetProperty("stale", out var stale) && stale.ValueKind != JsonValueKind.False || full is null
+                ? new(Problem: "scope") : new(Session: full);
+        }
+        catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException)
+        { return new(Problem: "unavailable"); }
     }
 
     static (FleetStopInput Input, string Profile, IReadOnlyList<string>? Sessions) Parse(IReadOnlyList<string> args)
