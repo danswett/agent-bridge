@@ -1,3 +1,4 @@
+using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
@@ -103,6 +104,39 @@ public partial class AgentLiteSenderTests
             capped.Release(item.Request);
             Assert.True(capped.Hold(next));
             Assert.Equal((1, bytes), capped.ReadUsage());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    // #6809: a person sees what the outbox holds, unreadable debt included, on host.status. Hold and Release refresh the cached counts.
+    [Fact]
+    public void Host_status_shows_held_and_unreadable_sender_custody()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var outbox = new LiteSenderOutbox(profile);
+            var control = new HostControl(new HostControlOptions
+            {
+                Profile = "test", Folder = profile, Version = "0.1.0", Machine = new("test", "Test", "windows", "0.1.0"),
+                Running = new(true), SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { },
+                Stop = () => { }, Restart = () => { }, SenderCustody = outbox.StatusLine,
+            });
+            Assert.Null(control.Status().SenderCustody);
+            outbox.ReadUsage();
+            File.WriteAllBytes(Path.Combine(profile, "lite-outbox", "damaged.bin"), new byte[1536 * 1024]);
+            const string Debt = "Sender outbox: 1 held (1.5 MB), 1 unreadable";
+            Assert.Equal(Debt, control.Status().SenderCustody);
+            var item = new LiteCustodyItem(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "held", "normal", null, null, DateTimeOffset.UnixEpoch);
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.True(outbox.Hold(item));
+                Assert.StartsWith("Sender outbox: 2 held (1.5 MB), 1 unreadable", control.Status().SenderCustody);
+                outbox.Release(item.Request);
+            }
+            else { Assert.Equal(LiteSenderOutbox.Unwritable, Assert.Throws<LiteCustodyException>(() => outbox.Hold(item)).Code); }
+            Assert.Equal(Debt, control.Status().SenderCustody);
+            Assert.Equal(Debt + "; full, cross-machine sends are refused", new LiteSenderOutbox(profile, maxItems: 1).StatusLine());
         }
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
     }

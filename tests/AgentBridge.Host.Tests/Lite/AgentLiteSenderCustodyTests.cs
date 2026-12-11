@@ -99,6 +99,8 @@ public partial class AgentLiteSenderTests
     [InlineData("refused-rate", false)]
     [InlineData("off", false)]
     [InlineData("queued", true)]
+    [InlineData("queued-durable", false)]
+    [InlineData("lost", true)]
     [InlineData("pending", true)]
     [InlineData("unconfirmed", true)]
     [InlineData("other-request", true)]
@@ -113,6 +115,10 @@ public partial class AgentLiteSenderTests
             return answer switch
             {
                 "offline" => throw new LitePeerOfflineException("gone"),
+                // A transport failure after the offer left is a lost acknowledgement: the receiver may have typed or queued it.
+                "lost" => throw new IOException("channel lost"),
+                // Only the receiver's journaled queue (A2) takes custody over; Claude's own memory-only queue answers queued without it.
+                "queued-durable" => Task.FromResult(new LiteAck("queued", null, id, 0, Durable: true)),
                 "other-request" => Task.FromResult(new LiteAck("delivered", null, Guid.NewGuid().ToString("D"), 0)),
                 // A busy refusal may follow typed keys (MayHaveBeenSent); a rate refusal and an off receiver come before any delivery.
                 "refused" => Task.FromResult(new LiteAck("refused", "busy", id, 0)),
@@ -125,7 +131,7 @@ public partial class AgentLiteSenderTests
         var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
 
         Assert.Equal(held, custody.Held.ContainsKey(Guid.Parse(outcome.Request)));
-        Assert.Equal(answer switch { "offline" => LiteKind.Undeliverable, "other-request" => LiteKind.Unconfirmed, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
+        Assert.Equal(answer switch { "offline" => LiteKind.Undeliverable, "other-request" or "lost" => LiteKind.Unconfirmed, "queued-durable" => LiteKind.Queued, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
     }
 
     sealed class Faulting : ILiteDeliver

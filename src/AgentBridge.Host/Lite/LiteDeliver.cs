@@ -351,6 +351,7 @@ public sealed class LiteDeliver(
             _ => LiteKind.Refused,
         },
         At = status.State == DeliveryOfferState.Delivered ? status.At?.ToUniversalTime() : null,
+        Durable = status.State == DeliveryOfferState.Queued,
     };
 
     // Any gate allowing is enough (forced-ask OR allowlisted); one that throws allows nothing.

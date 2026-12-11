@@ -46,6 +46,8 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
     readonly Action<string> sync;
     readonly object gate = new();
     string? folder, ancestor;
+    // StatusLine's counts, dropped by Hold and Release: telling readable from unreadable decrypts every file.
+    (int Count, long Bytes, int Unreadable)? counted;
 
     // Keep the clock argument for existing callers; retention no longer depends on a clock.
     public LiteSenderOutbox(string profileFolder, TimeProvider? time = null, int maxItems = MaxItems, Action<string>? sync = null, long maxBytes = MaxBytes)
@@ -97,7 +99,7 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
                     }
                     finally { if (File.Exists(temp)) { File.Delete(temp); } }
                 }
-                finally { CryptographicOperations.ZeroMemory(plain); }
+                finally { CryptographicOperations.ZeroMemory(plain); counted = null; }
                 return true;
             }
             catch (Exception e) when (Unavailable(e)) { throw new LiteCustodyException(Unwritable); }
@@ -111,6 +113,24 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
         {
             try { File.Delete(FileOf(request)); }
             catch (Exception e) when (Unavailable(e)) { }
+            finally { counted = null; }
+        }
+    }
+
+    // For a person (host status, Settings): what the outbox holds, including unreadable debt nothing releases. Null when empty.
+    public string? StatusLine()
+    {
+        lock (gate)
+        {
+            if (folder is null && !Directory.Exists(Path.Combine(profileFolder, "lite-outbox"))) { return null; }
+            try
+            {
+                if (counted is null) { var (count, bytes) = ReadUsage(); counted = (count, bytes, count - ReadAll().Length); }
+                var (n, b, bad) = counted.Value;
+                return n == 0 ? null : $"Sender outbox: {n} held ({(b / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} MB), {bad} unreadable"
+                    + (n >= maxItems || b >= maxBytes ? "; full, cross-machine sends are refused" : "");
+            }
+            catch (Exception e) when (Unavailable(e)) { return "Sender outbox: cannot be read"; }
         }
     }
 
@@ -212,14 +232,15 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         catch (Exception e) when (e is LitePeerOfflineException or LitePeerNotTrustedException) { left = false; throw; }
         finally
         {
-            // Delivered settles the request id whichever attempt it answers. A send that never left, or a refusal made before delivery
+            // Delivered, or a durable queued (the receiver flushed the payload and its journal record first, so it now holds the message),
+            // settles the request id whichever attempt it answers. A send that never left, or a refusal made before delivery
             // (an off receiver refuses with no request id), releases only custody this flight took, once its last attempt ends and
             // none of its attempts may have left: overlapping attempts that all never left must not pin the outbox indefinitely.
-            // Pending, queued, unconfirmed, any other refusal, an answer for another request and a lost answer keep the item.
+            // Pending, a memory-only queued, unconfirmed, any other refusal, an answer for another request and a lost answer keep the item.
             // Under the lock, so no new attempt can join between the check and the release.
             lock (flights)
             {
-                if (ack is { Status: "delivered" } && ack.Request == id) { flight.Settled = true; }
+                if (ack is { Status: "delivered" } or { Status: "queued", Durable: true } && ack.Request == id) { flight.Settled = true; }
                 else if (left && !(ack is { Status: "refused" } &&
                     ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off })))
                 { flight.Left = true; }

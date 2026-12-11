@@ -404,14 +404,17 @@ options to `<profile>/lite-outbox`, one DPAPI-protected file per request, before
 the relay link sends. A request id is bound to its first text: holding it again
 with different content refuses as `requestReused`. Custody is released only when the
 last attempt with that request id ends, so the id stays bound to its text while any
-attempt may still answer. It is released by a `delivered` answer for that request, or, only when no earlier or concurrent attempt
+attempt may still answer. It is released by a `delivered` answer for that request, by a
+durable `queued` answer for it (`durable: true`: the receiver flushed the protected payload and its
+journal record first, so it now holds the message; see "No silent drops" below), or, only when no earlier or concurrent attempt
 with that request id may have left, by a send that never left (`peerOffline`,
 untrusted peer) or a refusal the receiver makes before any delivery attempt (`off`,
 including its kill switch, `rate`, `malformed`, `lite-sender`, `lite-add`,
 `lite-target`). Any other refusal (`busy`, `notReplyTarget`, `deliveryFailed`, a
 refused reoffer) may follow typed keys, so it keeps the item, as does a lost or
-ambiguous acknowledgement (`unconfirmed`, `queued`, pending, a reply for another
-request), so the text survives a restart.
+ambiguous acknowledgement (`unconfirmed`, memory-only `pending`, a `queued` without
+`durable`, such as busy Claude's own queue or an older receiver, a reply for another
+request, a transport failure after the send left), so the text survives a restart.
 Custody never expires by age, including after 24 hours, a restart or an unrelated
 send (#6809). No current sender-custody item opts into disposable-notice expiry.
 Only the explicit release conditions above remove an item; unresolved work and
@@ -426,10 +429,13 @@ caller-supplied request id instead of an empty one.
 including corrupt, unreadable, oversized and unrecognizable-name debt.
 `ReadAll` returns readable payloads only; skipped payloads still consume capacity.
 Admission rechecks disk usage and never deletes retained custody to make room.
+`host.status` `senderCustody`, shown on the app's Settings host line, tells a person
+what is held: `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine
+sends are refused` once full; absent when the outbox is empty.
 
 Not in this slice: resending held items with the same request id, upgrading a
-held lost acknowledgement to `queued`, and sender-bound receipt lookup from the
-outbox. No relay, grant, pin or policy gate is added.
+held lost acknowledgement to `queued`, sender-bound receipt lookup from the
+outbox, and a way for a person to clear held or unreadable items. No relay, grant, pin or policy gate is added.
 
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 
@@ -810,7 +816,8 @@ Authenticated terminal outcomes keep their existing idempotent first-outcome beh
    notice. A notice is not recovery. **Durability** (6870556195): the ack says `queued` (accepted) only once
    the protected payload is recoverable from this host's queue store by the same id, kept until verified `delivered`
    or a proven removal (`queued`, `pending`, timeout or unknown never permit disposal); this does not promise cross-node recovery. Else `pending`,
-   promising nothing. Sender retention is not accepted. A same-id re-offer dedupes, no keys. Tests: no store
+   promising nothing. Sender retention is not accepted; a cross-machine `queued` says `durable: true`, so the
+   sending host releases its own custody (#6809). A same-id re-offer dedupes, no keys. Tests: no store
    gives `pending`; a re-offer types once.
 4. **At-least-once where provable, never duplicated.** Retry (at most twice, same id) only if the exact id is
    absent from the transcript, the session is confirmed idle, and positive proof shows nothing was submitted

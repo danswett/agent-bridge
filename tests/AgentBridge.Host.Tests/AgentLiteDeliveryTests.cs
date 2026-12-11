@@ -489,7 +489,7 @@ public sealed class AgentLiteDeliveryTests
             var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
             using var lane = DurableComposition(f, folder);
             var first = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
-            Assert.Equal((LiteKind.Queued, "accepted; typing at next safe point"), (first.Outcome, first.Code));
+            Assert.Equal((LiteKind.Queued, "accepted; typing at next safe point", true), (first.Outcome, first.Code, first.Durable));
             f.Clock.Advance(TimeSpan.FromSeconds(31));
             var busySince = f.Clock.GetUtcNow();
             await lane.Screens.RefreshAsync(Target);
