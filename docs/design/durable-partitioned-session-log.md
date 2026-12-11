@@ -3,14 +3,25 @@
 Part of https://github.com/danswett/agent-bridge/issues/6406.
 Part of https://github.com/danswett/agent-bridge/issues/6362.
 
-**Design only, Dec 9, 2026 PT.** The owner selected #6406's **Option A**:
+**Target design, Dec 9, 2026 PT.** The owner selected #6406's **Option A**:
 a durable partitioned lifecycle/field log and current-state checkpoints behind
 replicated serving relays. A host-held outbox with volatile relay rows is NOT
 equivalent: it cannot recover an offline host's rows after all relay memory dies.
 This is not Option A (sticky routing) in [relay scale-out](relay-scale-out.md).
-No product code, resource, setting, replica count or deployment changes here.
+No ingress, resource, setting, replica count or deployment changes here.
 Until the implementation and rollout gates below land, the relay stays
 single-replica. Phase 1 adds no grants, pins or new approval dependency.
+
+**Slice 1 foundation:** `AgentBridge.Relay/FencedSessionLog.cs` provides an internal,
+dark append core and atomic store-transition contract, exercised only by fake-store
+tests. It checks writer/producer fences, ordered sequences, immutable retries and
+separate bounded lifecycle/field results with atomic rejection-floor retirement.
+Retirement uses an adapter-sized transaction budget; `pending` commits only bounded
+retirement, not the requested append. Pending/unknown retries keep the same operation
+identity, including cancellation or exceptions after transaction submission.
+No durable adapter or ingress invokes it. Authentication, event allow-list/signature
+validation, lease acquisition, backend feasibility and all later slices remain
+required; the fake store proves no replicated durability or deployed recovery.
 
 ## 1. Scope and existing boundaries
 
