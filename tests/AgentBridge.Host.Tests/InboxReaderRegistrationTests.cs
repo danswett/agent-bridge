@@ -68,12 +68,13 @@ public sealed class InboxReaderRegistrationTests : IDisposable
             InboxReadOps.Register => InboxReadOps.HandleRegister(cold, pipe, data, S, logs.Add),
             _ => InboxReadOps.Handle(cold, pipe, op, data, logs.Add),
         }));
-        await using var host = await McpHost.OpenAsync(server.Endpoint, "fixture-credential");
+        await using var host = await McpHost.OpenAsync(server.Endpoint, "fixture-credential", time: time);
         var request = new { session = S };
         Assert.Equal("unavailable", (await host.CallAsync(InboxReadOps.Read, request)).GetProperty("refused").GetString());
         ready = reader;
         Assert.False((await host.CallAsync(InboxReadOps.Read, request)).TryGetProperty("refused", out var refused) && refused.ValueKind == JsonValueKind.String);
-        Assert.True(proof.Proven(new(S, 42, started.UtcTicks)));
+        Assert.Equal(MessageRoute.Mailbox, MailboxRouting.Decide(MessageDeliverySettings.All, AgentKind.Copilot, true,
+            MailboxHealth.Healthy, proof, new(S, 42, started.UtcTicks), new(0, 1, 1, 1, S)).Route);
         Assert.Empty(cli);
         await pipe.DisposeAsync();
         Assert.True(SpinWait.SpinUntil(() => !proof.Proven(new(S, 42, started.UtcTicks)), TimeSpan.FromSeconds(5)));

@@ -61,7 +61,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
 
     // Connects, says hello, and with a token proves which session this is. A host that is not listening, or refuses this process or the
     // token, fails the open; the token is never part of a message.
-    public static async Task<McpHost> OpenAsync(LocalEndpoint endpoint, string? token, TimeSpan? timeout = null, CancellationToken ct = default)
+    public static async Task<McpHost> OpenAsync(LocalEndpoint endpoint, string? token, TimeSpan? timeout = null, CancellationToken ct = default, TimeProvider? time = null)
     {
         var wait = timeout ?? RequestTimeout;
         if (!OperatingSystem.IsWindows() && endpoint.Folder.Length == 0) { RefuseSharedSocket(endpoint.Address); }
@@ -84,7 +84,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
             if (McpInbox.SessionOf(principal) is { } session && host.Has(McpInbox.Capability))
             {
                 var registered = await McpInbox.RegisterAsync(host, session, ct);
-                host.registration = new(host, session, channel.Closed, registered);
+                host.registration = new(host, session, channel.Closed, registered, time);
             }
             return host;
         }

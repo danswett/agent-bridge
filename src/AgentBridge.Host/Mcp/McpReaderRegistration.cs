@@ -22,9 +22,13 @@ internal sealed class McpReaderRegistration : IAsyncDisposable
     internal async Task<bool> RefreshAsync(CancellationToken ct = default)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token);
-        await gate.WaitAsync(limit.Token);
-        try { return await McpInbox.RegisterAsync(host, session, limit.Token); }
-        finally { gate.Release(); }
+        try
+        {
+            await gate.WaitAsync(limit.Token);
+            try { return await McpInbox.RegisterAsync(host, session, limit.Token); }
+            finally { gate.Release(); }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && stop.IsCancellationRequested) { return false; }
     }
 
     async Task RunAsync(bool registered)

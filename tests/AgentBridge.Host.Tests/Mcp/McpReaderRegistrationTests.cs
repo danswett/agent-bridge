@@ -12,11 +12,12 @@ public sealed class McpReaderRegistrationTests
     {
         internal int Calls;
         internal string Reply = """{"refused":"unavailable"}""";
+        internal Func<CancellationToken, Task<JsonElement>>? Pending;
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             Assert.Equal("inbox.register", op);
             Interlocked.Increment(ref Calls);
-            return Task.FromResult(JsonSerializer.Deserialize<JsonElement>(Reply));
+            return Pending?.Invoke(ct) ?? Task.FromResult(JsonSerializer.Deserialize<JsonElement>(Reply));
         }
     }
 
@@ -45,6 +46,21 @@ public sealed class McpReaderRegistrationTests
     [InlineData("null", false)]
     public async Task Only_an_explicit_success_acknowledgement_completes_registration(string reply, bool success) =>
         Assert.Equal(success, await McpInbox.RegisterAsync(new Host { Reply = reply }, "s"));
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Closing_the_connection_cancels_its_registration_not_the_read_but_caller_cancellation_propagates(bool callerCancels)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var host = new Host { Pending = async ct => { entered.SetResult(); await Task.Delay(Timeout.Infinite, ct); return default; } };
+        await using var registration = new McpReaderRegistration(host, "s", closed.Task, registered: true, new Clock());
+        using var caller = new CancellationTokenSource();
+        var refresh = registration.RefreshAsync(caller.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (callerCancels) { caller.Cancel(); } else { closed.SetResult(); }
+        if (callerCancels) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refresh); }
+        else { Assert.False(await refresh.WaitAsync(TimeSpan.FromSeconds(5))); }
+    }
 
     [Fact]
     public async Task A_cold_connection_retries_with_capped_backoff_and_renews_success_until_it_closes()
