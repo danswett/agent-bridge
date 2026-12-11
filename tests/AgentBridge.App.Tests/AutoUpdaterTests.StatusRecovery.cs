@@ -51,8 +51,15 @@ public sealed partial class AutoUpdaterTests
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Status_pipe_recovery_does_not_extend_an_Update_now_deadline()
+    public async Task Status_pipe_recovery_keeps_an_accepted_Update_now_past_its_confirmation_window()
     {
+        var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connects = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Increment(ref connects) > 1) { await reconnect.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
         await StartAsync();
         Departs(Committed);
         var reads = 0;
@@ -65,18 +72,32 @@ public sealed partial class AutoUpdaterTests
                     await channel.DisposeAsync();
                 }
             }
-            else { time.Advance(UpdateProtocol.NowLife); }
+            else if (reads == 2) { time.Advance(UpdateProtocol.NowLife); }
             return host.Status;
         });
 
+        var until = time.GetUtcNow() + UpdateProtocol.NowLife;
         await NowAsync();
         await auto.TickAsync();
 
+        Assert.True(time.GetUtcNow() >= until);
         Assert.False(updater.Applied);
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press),
-            (auto.State.Last!.Outcome, auto.State.Last.Code, auto.State.Last.Request));
+        Assert.Null(auto.State.Last);
+        Assert.Equal((Press, true), (auto.State.Request, auto.State.RequestNow));
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
         Assert.Empty(Departed());
         Assert.Empty(host.Sent(HostOps.Stop));
+
+        reconnect.TrySetResult();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the reconnected fake host");
+        await TwoIdleTicksAsync();
+        await auto.TickAsync();
+
+        Assert.True(updater.Applied);
+        Assert.Equal(Press, prefs.UpdateRequest);
+        Assert.Null(prefs.UpdateRetryAt);
+        Assert.Equal([Press], Departed());
+        Assert.Single(host.Sent(HostOps.Stop));
     }
 
     [Theory]
