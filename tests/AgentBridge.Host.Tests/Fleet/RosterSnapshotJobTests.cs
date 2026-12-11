@@ -39,6 +39,19 @@ public sealed class RosterSnapshotJobTests : IDisposable
         Assert.Equal(JsonValueKind.Null, row.GetProperty("idle_minutes").ValueKind);
     }
 
+    [Theory, InlineData("claude-opus-5.5", "claude-opus-5.5"), InlineData("not a model!", null)]
+    public async Task Model_and_compactions_reach_the_snapshot_as_fleet_list_shows_them(string model, string? expected)
+    {
+        var session = Roster.Machine.Sessions[0] with { Model = model };
+        roster.Machines = [Roster.Machine with { Sessions = [session with { HealthData = new(3, null, null, null, null) }] }];
+        await using var job = Job();
+        await job.CycleAsync();
+        using var json = JsonDocument.Parse(File.ReadAllText(Target));
+        var row = Assert.Single(json.RootElement.GetProperty("rows").EnumerateArray());
+        Assert.Equal(expected, row.GetProperty("model").GetString());
+        Assert.Equal(3, row.GetProperty("compactions").GetInt32());
+    }
+
     [Fact]
     public async Task Publishes_only_the_legacy_allow_list_and_redacts_unrecognized_names()
     {
