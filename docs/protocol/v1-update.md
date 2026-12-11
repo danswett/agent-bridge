@@ -225,7 +225,8 @@ host, and an app that comes to it later (from a status it was slow to read) refu
 `last` saying so, rather than carrying it out late. A signed Update now accepted by the host
 does not lapse in this dispatch path (#6507); its durable identity is retried without a new press.
 
-An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
+An accepted Install stays pending through `TPM not ready (0x80090030)`, optionally followed by
+the startup `; PATH ` diagnostic, and its trusted retry only.
 Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
 installation, with rechecks while sessions are busy. Update now keeps its host departure checks; after an app
 restart, the interrupted press is refused, never replayed or reported successful.
