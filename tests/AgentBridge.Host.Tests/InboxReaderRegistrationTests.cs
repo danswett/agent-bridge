@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -17,14 +18,17 @@ public sealed class InboxReaderRegistrationTests : IDisposable
     readonly List<string> logs = [];
     readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
     readonly DateTimeOffset started; readonly DeliveryJournal journal; readonly InboxReadOps ops; readonly ProvenReaderGate readers;
+    readonly MailboxReader reader;
+    InboxSession[] live;
 
     public InboxReaderRegistrationTests()
     {
         started = time.GetUtcNow().AddHours(-1);
         journal = new(new byte[32], _ => { }, _ => { }, null, time: time);
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time);
-        InboxSession[] live = [new(S, new(42, started), "account"), new(Other, new(43, started), "account")];
-        ops = new(new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => live, logs.Add));
+        live = [new(S, new(42, started), "account"), new(Other, new(43, started), "account")];
+        reader = new(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => live, logs.Add);
+        ops = new(reader);
         readers = new(ops.Readers);
     }
 
@@ -48,6 +52,56 @@ public sealed class InboxReaderRegistrationTests : IDisposable
 
     // The proof ends on the pipe's Closed task, whose continuations run asynchronously.
     bool TypedSoon() => SpinWait.SpinUntil(() => Route() == MessageRoute.Typed, TimeSpan.FromSeconds(5));
+
+    [Fact]
+    public async Task A_cold_reader_is_registered_after_a_successful_read_on_the_same_MCP_pipe_without_CLI_proof()
+    {
+        MailboxReader? ready = null;
+        List<DoorbellTarget> cli = [];
+        var cold = new InboxReadOps(() => ready) { ReadBy = cli.Add };
+        var proof = new ProvenReaderGate(cold.Readers);
+        await using var pipe = Pipe(Under(42));
+        await using var server = LocalServer.Start(LocalEndpoint.For(folder), (_, op, data) => Task.FromResult<object?>(op switch
+        {
+            "hello" => new { protocol = 1, machine = new { id = "m", name = "test", os = "windows", hostVersion = "0.0.0" }, capabilities = new[] { "inbox.read" } },
+            "agent.hello" => new { principal = $"agent:m/{S}", scope = "read" },
+            InboxReadOps.Register => InboxReadOps.HandleRegister(cold, pipe, data, S, logs.Add),
+            _ => InboxReadOps.Handle(cold, pipe, op, data, logs.Add),
+        }));
+        await using var host = await McpHost.OpenAsync(server.Endpoint, "fixture-credential", time: time);
+        var request = new { session = S };
+        Assert.Equal("unavailable", (await host.CallAsync(InboxReadOps.Read, request)).GetProperty("refused").GetString());
+        ready = reader;
+        Assert.False((await host.CallAsync(InboxReadOps.Read, request)).TryGetProperty("refused", out var refused) && refused.ValueKind == JsonValueKind.String);
+        Assert.Equal(MessageRoute.Mailbox, MailboxRouting.Decide(MessageDeliverySettings.All, AgentKind.Copilot, true,
+            MailboxHealth.Healthy, proof, new(S, 42, started.UtcTicks), new(0, 1, 1, 1, S)).Route);
+        Assert.Empty(cli);
+        await pipe.DisposeAsync();
+        Assert.True(SpinWait.SpinUntil(() => !proof.Proven(new(S, 42, started.UtcTicks)), TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task Re_registering_a_live_pipe_moves_its_proof_to_the_new_bound_incarnation()
+    {
+        await using var pipe = Pipe(Under(42));
+        Register(pipe);
+        var next = started.AddMinutes(1);
+        live = [new(S, new(42, next), "account")];
+        typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(pipe,
+            new PipePeer(int.MaxValue, "fixture", false, "agent") { Ancestry = new([new PeerProcess(42, next, "node.exe")], true) });
+        Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(Register(pipe)));
+        Assert.False(readers.Proven(new(S, 42, started.UtcTicks)));
+        Assert.True(readers.Proven(new(S, 42, next.UtcTicks)));
+    }
+
+    [Fact]
+    public async Task A_closed_pipe_is_never_acknowledged_as_registered()
+    {
+        var pipe = Pipe(Under(42));
+        await pipe.DisposeAsync();
+        Assert.Equal(new InboxReply(Refused: "unavailable"), Register(pipe));
+        Assert.Equal(MessageRoute.Typed, Route());
+    }
 
     [Fact]
     public async Task A_registered_reader_routes_to_the_mailbox_and_new_messages_go_typed_once_its_pipe_closes()

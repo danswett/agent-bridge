@@ -7,17 +7,16 @@ using AgentBridge.Protocol;
 // DimSuggestion is a Claude session this host started, AdoptedDimSuggestion one it did not (adopted or manual), whose
 // suggestions follow the person's own settings. StaleIdleTurn is a transcript that already reads idle while the screen
 // still shows the turn's interrupt footer (#5922).
-public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn }
+public enum ComposerFault { None, EnterSwallowed, PickerOpen, ScreenChangePartway, DimSuggestion, AdoptedDimSuggestion, ForeignParagraph, UnreadableScreen, StaleIdleTurn, SameRowEdit, SpaceEdit, BlankRow, IndentedContinuation }
 
 // A composer that behaves like the agent's: typed text shows in its box, an Enter it takes clears the box and the agent
 // records the prompt, and a send whose fence no longer reads types nothing, as the worker does. The fault fires once, at
 // the moment it does live; Settle() is the next safe point, when transient screens (a turn, a picker, a lost console) clear.
 // environment is what the agent was started with: null for a session the host did not start.
-sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault fault, IReadOnlyDictionary<string, string?>? environment = null)
+sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault fault, IReadOnlyDictionary<string, string?>? environment = null, int width = 100)
     : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
 {
     public const string Foreign = "a paragraph the person typed";
-    const int Width = 100;
     static readonly string Rule = new('─', 60);
 
     public string Box { get; private set; } = "";
@@ -32,6 +31,8 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
     int second = 20, lagging, undrawn;
 
     public void Settle() => working = picker = unreadable = turn = false;
+
+    public void Draft(string words) => Box = words;
 
     // A Copilot turn running until the next safe point: the transcript starts it and the footer shows it (#6154).
     public void Work()
@@ -61,7 +62,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         if (agent == AgentKind.Claude)
         {
             var first = Box.Length > 0 ? "> " + lines[0] : Suggests ? "> Try \"fix lint errors\"" : ">";
-            return ["> plan it", "", "● Planned.", "", Rule, first, .. lines.Skip(1), Rule,
+            return ["> plan it", "", "● Planned.", "", Rule, first, .. lines.Skip(1).Select(line => "  " + line), Rule,
                 working ? "  ✻ Thinking… (esc to interrupt)" : "  ⏵⏵ auto mode on (shift+tab to cycle)"];
         }
         if (agent == AgentKind.Codex)
@@ -70,10 +71,11 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
                 "  GPT-6.1-Sol default · ~\\repo · Fix it", working ? "  • Working (1s • esc to interrupt)" : Box.Length == 0
                     ? "  ? for shortcuts                                1 warning · f2 to view" : "                                                1 warning · f2 to view"];
         }
-        var columns = Width - 4;
+        var columns = width - 4;
         var wrapped = lines.SelectMany(line => Wrap(line + " ", columns)).ToList();
-        string[] rows = [.. Enumerable.Repeat("", 8), "\u257B" + new string('\u2584', Width - 1), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select(s => "\u2503 " + s),
-            "\u2579" + new string('\u2580', Width - 1), .. picker ? ["  #5301 Lane handoff for Claude and Codex", "  #5302 Lane recovery"] : Array.Empty<string>(),
+        var frame = environment?.GetValueOrDefault("COPILOT_PROMPT_FRAME") != "0";
+        string[] rows = [.. Enumerable.Repeat("", 8), frame ? "\u257B" + new string('\u2584', width - 1) : new string('\u2500', width), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select((s, i) => (frame ? "\u2503 " : i == 0 ? "\u276F " : "  ") + s),
+            frame ? "\u2579" + new string('\u2580', width - 1) : new string('\u2500', width), .. picker ? ["  #5301 Lane handoff for Claude and Codex", "  #5302 Lane recovery"] : Array.Empty<string>(),
             working ? " Working \u00B7 esc interrupt" : Box.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
         return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
     }
@@ -153,6 +155,12 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
             case ComposerFault.ScreenChangePartway: working = true; break;
             case ComposerFault.PickerOpen when text.Contains('#'): picker = true; break;
             case ComposerFault.ForeignParagraph: Box += "\n\n" + Foreign; break;
+            case ComposerFault.SameRowEdit: Box = "X" + Box[1..]; break;
+            case ComposerFault.SpaceEdit: Box = Box[..^1] + " " + Box[^1..]; break;
+            case ComposerFault.BlankRow: Box = Box[..1] + "\n\n" + Box[1..]; break;
+            case ComposerFault.IndentedContinuation:
+                var at = agent == AgentKind.Copilot && Box.Length > width - 4 ? Wrap(Box + " ", width - 4).First().Length : 56;
+                Box = Box[..at] + "\n " + Box[at..]; break;
             case ComposerFault.UnreadableScreen: unreadable = true; break;
             default: return;
         }
@@ -173,18 +181,22 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         if (armed && fault == ComposerFault.EnterSwallowed) { armed = false; return; }
         // A turn still running does not take the prompt, so the host's words stay in the box unrecorded.
         if (Box.Length == 0 || turn) { return; }
-        Recorded.Add(Box);
-        Fixture.Append(transcript, agent switch
+        var taken = Box;
+        var entry = agent switch
         {
-            AgentKind.Claude => ClaudePrompt(Box, second++),
+            AgentKind.Claude => ClaudePrompt(taken, second++),
             AgentKind.Codex => Codex.Event(new { type = "item_completed", item = new { type = "UserMessage",
-                content = new object[] { new { type = "text", text = Box, text_elements = Array.Empty<object>() } } } }, second++),
+                content = new object[] { new { type = "text", text = taken, text_elements = Array.Empty<object>() } } } }, second++),
             // Copilot CLI records a Ctrl+Q prompt as queued (docs/host-replies.md).
-            _ when key == SubmitKey.Queue => Copilot.Event("user.message", new { content = Box, attachments = Array.Empty<object>(), delivery = "queued" }, second++),
-            _ => Copilot.User(Box, second++),
-        });
+            _ when key == SubmitKey.Queue => Copilot.Event("user.message", new { content = taken, attachments = Array.Empty<object>(), delivery = "queued" }, second++),
+            _ => Copilot.User(taken, second++),
+        };
+        void Record() { Recorded.Add(taken); Fixture.Append(transcript, entry); }
+        if (LateRecord is { } late) { LateRecord = null; late(Record); } else { Record(); }
         Box = "";
     }
+
+    public Action<Action>? LateRecord { get; set; }
 
     static string ClaudePrompt(string text, int s)
     {

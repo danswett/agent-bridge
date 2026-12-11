@@ -1101,7 +1101,7 @@ public sealed partial class ReplyService : ISessionReplier
         {
             var screen = await injector.ReadScreenAsync(pid);
             if (screen.Rows is { } rows && Find(agent, rows, handoff ? rows.Count : null, handoff ? shows : null) is { } box && box.Holds(shows)
-                && (!handoff || box.Rows[0].Row == firstRow))
+                && (!handoff || box.Rows[0].Row == firstRow && box.HoldsExactly(agent, shows)))
             { return handoff ? box.ForHandoff(agent, rows, requireIdle) : box; }
             if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return null; }
             await Task.Delay(options.PollInterval, options.Time);

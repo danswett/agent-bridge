@@ -1227,7 +1227,11 @@ controls consume that same contract; this extraction does not disable or remove 
     however recently a press was answered. A check from Settings that succeeds meanwhile ends the
     hold (#934), unless its answer is a copy older than the refusal (the machine's shared one, or
     the CDN's, #927), and a change of source (Include pre-releases, `feed.txt`) drops it. A press from a
-    device in the meantime is answered with the refusal and retry time without asking the feed.
+    device to Check in the meantime is answered with the refusal and retry time without asking
+    the feed. A queued Install stays queued through the hold and resumes at its end without
+    another press. An already-downloaded package may still install under the ordinary guards
+    without asking the feed again; cache/CDN fallback keeps discovery's existing validation,
+    freshness and service-limit rules.
     A known-current machine with nothing newer pending or found keeps that knowledge across
     consecutive refused presses, including a fresh process loaded from persisted `Current`
     before any check succeeds: those presses report `refused`, not `failed`. A real failed
@@ -1239,9 +1243,9 @@ controls consume that same contract; this extraction does not disable or remove 
     durable retry deadline too, not a second 30-minute schedule. A queued Install and its
     downloaded target stay queued while discovery retries; nothing installs on the strength
     of the failed recheck. A successful fresh check resumes the ordinary download and install
-    guards, and a source change drops the old source's hold. Update now keeps its original
-    expiry, and an app restart still refuses an unfinished press rather than replaying it.
-    Rate-limit refusals still answer a device's press immediately, as above. Discovery's
+    guards, and a source change drops the old source's hold. An accepted Update now stays queued
+    past its 15 minutes; an app restart still refuses an unfinished press rather than replaying it.
+    Rate-limit refusals still answer a device's Check immediately, as above. Discovery's
     existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
     downloaded is applied (`IUpdater.Ready`), checked again immediately before the host stops: a
@@ -1273,6 +1277,14 @@ controls consume that same contract; this extraction does not disable or remove 
     that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
     Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
     not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
+    A logon task that races Start and reports an already-running instance is re-observed, then
+    its host must answer before recovery succeeds. A transient startup failure after the update's
+    Stop is logged and retried every three seconds while the app runs, including after the
+    reporting deadline; it never reapplies the update or nests another recovery operation.
+    Retry waits release the lifecycle turn so an ordinary Start can still report its own result.
+    Permission, elevation and host refusals remain terminal rather than being retried.
+    A refused Stop that discards its marker grants no recovery retries, even if the host stops
+    answering; its original refusal is still reported.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo

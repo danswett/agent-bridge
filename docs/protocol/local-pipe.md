@@ -775,8 +775,12 @@ that registered it closes; messages already in the mailbox stay there. Refusal r
 mailbox wired; activation is #5865), `request` (a field other than `session`, `reader` or `verbs`, a non-string
 `session` or `reader`, or `verbs` not an array of at most 8 strings), `reader` (not `inbox-reader v1` with
 `read`), `unattributed` (no live agent credential), `session-mismatch`, `ancestry-unreadable` or
-`ancestry-ambiguous`. The MCP server ignores a refusal or an older host's error; the session then stays on
-the typed route.
+`ancestry-ambiguous`. A closed pipe is never acknowledged. Re-registering the same live pipe reconciles its
+bound incarnation and re-advertises its proof. The MCP server requires an explicit `registered: true`;
+a refusal or an older host's error leaves the session typed, not permanently abandoned. On each connection
+it retries after 1, 2, 4, 8, 16, then at most 30 seconds, and renews acknowledged registrations every 30
+seconds until the pipe closes. A successful same-pipe inbox read also reconciles registration immediately;
+it never creates CLI proof.
 
 ### The MCP server (`mcp/`)
 

@@ -35,8 +35,8 @@ public sealed record GateDecision(bool Allowed, string? Code, string? Reason)
 }
 
 // Decides whether a session may be typed into by a verified lite message. The host composes
-// every registered gate as OR (any Allowed wins): forced-ask sessions launched here or
-// allow-all sessions with the all-launched switch or the master-switch-plus-exact-id grant.
+// every registered gate as OR (any Allowed wins). Receipt never depends on permission mode: a live launch here
+// in any mode receives under the all-launched switch or the master-switch-plus-exact-id grant.
 public interface IReplyTargetGate
 {
     Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession);
@@ -51,7 +51,7 @@ public interface ILiteLaunches
     bool HasForcedAskProof(string session) => false;
 }
 
-// Registers the delivery routine's forced-ask and allowlisted allow-all gates;
+// Registers the delivery routine's launched-session grant gate;
 // the routine never names a gate itself.
 public static class LiteComposition
 {
@@ -60,7 +60,7 @@ public static class LiteComposition
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
-        IReplyTargetGate[] gates = [new ForcedAskGate(launches), new AllowlistedAllTargetsGate(launches, currentSettings)];
+        IReplyTargetGate[] gates = [new AllowlistedAllTargetsGate(launches, currentSettings)];
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
@@ -87,7 +87,7 @@ public static class LiteComposition
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
-        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
+        return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
 
     // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.
@@ -223,16 +223,18 @@ public static class LiteComposition
         return (Current, Revoked);
     };
 
+    // #6176: only a positive allow-all launch keeps the legacy screen rule; Ask or unknown needs an empty box. Tests wire this same rule.
+    internal static Func<string, bool> StrictComposer(ILiteLaunches launches) => id => launches.PermissionsOf(id) != LaunchProtocol.AllowAll;
+
     internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn, Func<bool>? open = null)
     {
-        var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
             // Phase 1 (#6382): with agents.restrictions off any session is a target; the kill switch and the messaging switch still hold.
             return () => modeOn() && settings().RemoteEnabled && (open?.Invoke() == true
-                || admitted is not null && launches.Capture(id) == admitted && (ask.Allows(id) || all.Allows(id)));
+                || admitted is not null && launches.Capture(id) == admitted && all.Allows(id));
         };
     }
 
@@ -259,6 +261,7 @@ public static class LiteComposition
     }
 }
 
+// Governs only answering protected prompts in forced-ask sessions (no proof provider yet), never message receipt.
 // The launch log alone cannot prove isolation, including after a restart.
 public sealed class ForcedAskGate(ILiteLaunches launches) : IReplyTargetGate
 {
@@ -269,16 +272,16 @@ public sealed class ForcedAskGate(ILiteLaunches launches) : IReplyTargetGate
         launches.PermissionsOf(targetSession) == LaunchProtocol.Ask && launches.HasForcedAskProof(targetSession);
 }
 
-// Either the all-launched switch or the existing master-plus-list grant, for live launches here.
+// Either the all-launched switch or the existing master-plus-list grant, for live launches here in any permission mode.
 public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<AgentMessagingSettings> currentSettings) : IReplyTargetGate
 {
     public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession)
-        => Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("the allow-all session is not a live launch here with an enabled grant"));
+        => Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("the session is not a live launch here with an enabled grant"));
 
     internal bool Allows(string targetSession)
     {
         var settings = currentSettings();
-        return launches.PermissionsOf(targetSession) == LaunchProtocol.AllowAll
+        return launches.PermissionsOf(targetSession) is LaunchProtocol.Ask or LaunchProtocol.AllowAll
             && settings.RemoteEnabled
             && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets
                 && (settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)
