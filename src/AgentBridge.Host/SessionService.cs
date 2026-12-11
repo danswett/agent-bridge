@@ -261,6 +261,9 @@ public sealed class SessionService
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
     internal Func<JsonElement, object>? Inbox { get; init; }
+    // #5874: a person's reply as owner mail where the lane would not type it; null, every reply is typed. Not set in
+    // production until owner reads are authorized without a Lite grant (#5865).
+    internal PersonReplyMailbox? PersonMailbox { get; init; }
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
@@ -869,12 +872,20 @@ public sealed class SessionService
         var takeBack = BeginTakeBack(request.Id, request.Request);
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
+        // The mailbox sees the clear as asked, so it never files a reply whose clear this wiring would drop (#6476).
+        var (asked, repeat) = (request, false);
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
-        var authority = OwnerAuthority?.Invoke(channel, request.Intent);
-        var queued = OwnerReplies is not null && authority is not null
-            ? await OwnerReplies.OfferAsync(request, authority, () => OwnerAuthority?.Invoke(channel, request.Intent) == authority) : null;
-        var result = ReplyClearWiring.Offer(queued ?? await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
-        if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed or AnswerOutcome.Queued)
+        ReplyResult result;
+        if (PersonMailbox?.Offer(asked, channel.PeerId, out repeat, () => !channel.IsOpen) is { } mailed) { result = mailed; }
+        else
+        {
+            var authority = OwnerAuthority?.Invoke(channel, request.Intent);
+            var queued = OwnerReplies is not null && authority is not null
+                ? await OwnerReplies.OfferAsync(request, authority, () => OwnerAuthority?.Invoke(channel, request.Intent) == authority) : null;
+            result = ReplyClearWiring.Offer(queued ?? await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
+        }
+        // A mailbox answer from history (a retry, even after a restart) sent nothing: it takes nothing back from a later agent.
+        if (!repeat && result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed or AnswerOutcome.Queued)
         {
             push?.Replied(channel.PeerId, request.Id);
             TakeBack(takeBack, answer: false);
