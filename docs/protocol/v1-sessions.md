@@ -1156,7 +1156,7 @@ Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `ask
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.
 `mode` is `queue` or `steer` (absent or unknown reads as `steer`).
-Hosts emit `stage` only on `unconfirmed`: `typed`, `recorded`, or `queued` below;
+Hosts emit `stage` only on `unconfirmed`: `typed`, `recorded`, `queued` or `mailboxed` below;
 unknown reads as `typed`, never as delivery. Tolerant records may retain a stage on
 another outcome; clients ignore it there rather than override the outcome.
 
@@ -1192,8 +1192,8 @@ appear in the transcript; this field carries no file bytes or fetch authority.
 
 | `outcome` | Meaning | Typed? |
 |---|---|---|
-| `delivered` | The host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only | Yes |
-| `unconfirmed` | The host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. Never automatically retried | Yes |
+| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
+| `unconfirmed` | On the typed path, the host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. At stage `mailboxed`, the reply is filed but unread. Never automatically retried | Yes for typed replies; no for mailboxed replies |
 | `stale` | The session has ended, or its process has | No |
 | `busy` | An answer or another reply to this session is being typed | No |
 | `refused` | The host will not type it: an invalid reply (above), **a question or permission prompt pending in the session** (the words would answer it, and Enter accept it; answer it first, at the machine for one marked `answerAtMachine`), a transcript the host cannot read to rule that out, an attachment the host does not hold (expired, removed, sent by another device, still arriving, or gone with an earlier reply) or cannot hand over, an elevated or otherwise unreachable session, an agent or platform without delivery yet, or agent-ha-bridge active for this user | No |
@@ -1208,10 +1208,19 @@ They never confirm delivery or authorize another typing attempt.
 | `typed` | Keys went; no matching recorded prompt or queued screen hint yet | `queued`, `recorded`, or `delivered` |
 | `recorded` | The matching prompt is recorded, but not every required attachment is confirmed | `delivered` |
 | `queued` | Copilot's queued screen hint was seen, but the matching transcript record is still missing | `recorded` or `delivered` |
+| `mailboxed` | Nothing was typed: the reply was filed as `owner` mail for the session's proven reader ([doorbell mailbox](../design/doorbell-mailbox-delivery.md), Q1) and is unread | `delivered` once the session reads it; `refused` if it is dropped |
+
+Once hosts wire it (#5865; none do yet), a person's reply (the app, the host CLI or a current person pin) with no attachments or clear is filed
+this way only where the lane would not type it: the mailbox is chosen, or the shared store refuses (`refused`).
+Its `delivered` is the session's committed read. A repeat from the same device with the same words answers from the
+mailbox; a repeat with other words or from anyone else is `refused`, and none is typed. Where lane delivery is wired but
+cannot choose a route (refused, stopped, or its journal in doubt), or the host is read-only, the reply is `refused` and nothing
+is typed. If the route turns typed just before filing, the lane types the words itself and the answer carries no `mailboxed` stage.
+Every other reply keeps the typed path above.
 
 A stage may stay unchanged. `typed` may go directly to `delivered`, including when
 Copilot takes the prompt before a queued row is seen. `recorded` never regresses to
-`queued`. Only transcript confirmation (and all attachments) makes the outcome
+`queued`. For typed replies, only transcript confirmation (and all attachments) makes the outcome
 `delivered`; a repeat rechecks evidence without typing again.
 
 Copilot CLI, Claude Code and Codex sessions take replies. A Claude Code or Codex reply is
