@@ -207,7 +207,7 @@ sealed class UpdateNowRecord
     // departure can be verified again by a host that has restarted since; Done once it has left or
     // been refused at the departure, so it never leaves twice.
     public sealed record Entry(string Request, DateTimeOffset IssuedAt, string By, string? Outcome = null, string? Code = null, string? Reason = null,
-        SignedCommand? Command = null, bool Done = false);
+        SignedCommand? Command = null, bool Done = false, bool Taken = false);
 
     sealed class Saved
     {
@@ -252,6 +252,11 @@ sealed class UpdateNowRecord
     // ManageService's lock (Consume), so this must never be held while taking any other.
     readonly Lock sync = new();
 
+    public IReadOnlyList<Entry> Pending
+    {
+        get { lock (sync) { return [.. entries.Where(e => Live(e) && !e.Taken)]; } }
+    }
+
     public Entry? Find(string request, DateTimeOffset now)
     {
         lock (sync)
@@ -264,7 +269,7 @@ sealed class UpdateNowRecord
     // Whether this record can vouch that a press signed at issued was never acted on.
     public bool Knows(DateTimeOffset issued) => unreadableAt is not { } at || issued > at + ManageService.Skew;
 
-    // Whether a host before this one took the press: its ask and its departure went with that host.
+    // Whether a host before this one recorded the press.
     public bool Earlier(string request) => earlier.Contains(request);
 
     // Written through before the caller goes on; false if it could not be, and nothing is kept. A
@@ -287,20 +292,41 @@ sealed class UpdateNowRecord
     }
 
     // The press's answer, once it has one, with its signed command if it was accepted; one accepted
-    // replaces any earlier press still waiting to depart, which then never leaves. A failed
-    // write keeps the answer here; the press stays recorded either way, so it is never acted on again.
-    public void Answer(string request, string outcome, string? code, string? reason, SignedCommand? command = null)
+    // replaces any earlier press still waiting to depart, which then never leaves. Failed
+    // acceptance restores the previous press; the new request remains recorded for deduplication.
+    public bool Answer(string request, string outcome, string? code, string? reason, SignedCommand? command = null)
     {
         lock (sync)
         {
             var i = entries.FindIndex(e => e.Request == request);
-            if (i < 0) { return; }
+            if (i < 0) { return false; }
+            var before = command is null ? null : entries.ToArray();
             if (outcome == "accepted" && command is not null)
             {
                 for (var j = 0; j < entries.Count; j++) { if (j != i && Live(entries[j])) { entries[j] = entries[j] with { Done = true }; } }
             }
             entries[i] = entries[i] with { Outcome = outcome, Code = code, Reason = reason, Command = command ?? entries[i].Command };
-            Write();
+            if (Write()) { return true; }
+            if (before is not null)
+            {
+                entries.Clear();
+                entries.AddRange(before);
+            }
+            return false;
+        }
+    }
+
+    public bool Take(string request, bool cancel = false)
+    {
+        lock (sync)
+        {
+            var i = entries.FindIndex(e => e.Request == request);
+            if (i < 0 || entries[i].Command is null || entries[i].Taken) { return true; }
+            var was = entries[i];
+            entries[i] = was with { Taken = true, Done = was.Done || cancel };
+            if (Write()) { return true; }
+            entries[i] = was;
+            return false;
         }
     }
 
