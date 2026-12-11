@@ -33,8 +33,12 @@ Question/trust prompts, shell/vim modes, narrow or unreadable screens, edited
 drafts, changed process/authority and worker uncertainty still prevent submission.
 Normal/agent delivery and recovery after an uncertain or unrecorded Enter are
 unchanged; no text is resent and the owned Enter is attempted only once.
-With the busy-queue setting on, recovery shares the urgent steer budget: if its
-Enter is already spent, Ctrl+Q submits the proven paste to the native queue instead.
+Owner urgent always uses Enter, including when an agent's steer budget is spent;
+enqueue remains Ctrl+Q. A later owner message stays in the lane behind a parked
+handoff instead of mistaking its paste for a person's draft. When it is current,
+recovery may clear only native-proven unsent bridge text to free the busy composer;
+the interrupted normal message stays unconfirmed and is never resent. A person's
+edit or an uncertain submit still parks the lane with the draft/verification reason.
 
 ## Assistant receipt journal (first slice of [#5590](https://github.com/danswett/agent-bridge/issues/5590))
 

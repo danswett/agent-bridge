@@ -119,7 +119,6 @@ public sealed partial class DeliveryLaneSchedulerTests
         public bool Current = true;
         public int Submits;
         public SubmitKey LastSubmit;
-        public bool RecordQueue;
         public string? Footer, Cleared;
         public Action? AfterPaste;
         public Action? BeforeInject, AfterInject, Attached;
@@ -207,8 +206,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"
                         ? Text.Replace(" [ab:", "  [ab:", StringComparison.Ordinal) : recordedChange == "collapsed"
                             ? Text.Replace("  [ab:", " [ab:", StringComparison.Ordinal) : Text;
-                    Fixture.Append(events, RecordQueue && send.Submit == SubmitKey.Queue
-                        ? Copilot.Event("user.message", new { content = recorded, delivery = "queued" }, 5) : Copilot.User(recorded, 5));
+                    Fixture.Append(events, Copilot.User(recorded, 5));
                 }
             }
             AfterInject?.Invoke();

@@ -73,7 +73,9 @@ internal sealed class OwnerReplyQueue
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         { log($"owner reply screen unavailable ({e.GetType().Name}); no keys sent"); }
-        if (screen?.Rows is { } rows && SubmitGuard.ReadCopilot(rows) is { Seen: true, Problem: not null })
+        // A parked handoff owns its paste proof; only its recovery may distinguish ours from a person's draft.
+        if (resolution.Scheduler?.CanResume(request.Id) != true
+            && screen?.Rows is { } rows && SubmitGuard.ReadCopilot(rows) is { Seen: true, Problem: not null })
         { return await replier.ReplyAsync(request, authority.Peer); }
         var saved = new DeliveryQueueItem(id, request.Id, request.Id, sender, DeliveryEnvelope.NormalizeBody(request.Text ?? ""),
             acceptedAccount, process, lane.Time.GetUtcNow()) { Owner = authority };

@@ -124,8 +124,7 @@ public sealed partial class ReplyService
     // is owned; any transcript advance seen at any step gives it up for good, and the transcript is checked again just
     // before the one Enter so a late record never gets a second submit. `recorded` (#6110): true, false once it never will, null not yet.
     Func<Task<string?>> ResumeHandoff(Session session, ReplyRequest request, string words, InjectionResult write,
-        Func<bool, string?> authority, Func<bool?> recorded, Func<bool>? unrecorded = null, bool clearOnly = false,
-        Action<SubmitKey>? submitted = null)
+        Func<bool, string?> authority, Func<bool?> recorded, Func<bool>? unrecorded = null, bool clearOnly = false)
     {
         string? owned = unrecorded is not null
             ? write.Status == InjectionStatus.Typed && write.TextWritten == words.Length && words.Length > 0
@@ -197,22 +196,24 @@ public sealed partial class ReplyService
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
                     if (clearOnly || text.Length < words.Length || box.Working && !workingReady || !Current(true, workingReady))
                     {
+                        var preempt = box.Working && request.OwnerWaiting?.Invoke() == true;
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
-                        // generates, ours alone is taken back out of the box: exactly ours, on one row or soft-wrapped, no Enter,
+                        // generates, or a current owner needs the box, only ours is taken out: one row or soft-wrapped, no Enter,
                         // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
                         // box at its line cap, whose rows above may hide a person's words, is never cleared, one row or many.
                         // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
-                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly
+                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly && !preempt
                             || !UnderCap(box) || !Exact(box, text) && !SoftWrapped(box, text)
                             || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
                         { return Refuse("busy", keep: true); }
                         string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
+                            && (!preempt || request.OwnerWaiting?.Invoke() == true)
                             ? null : "recovery authority changed";
                         var clear = new KeyPlan([new KeySend("\u001b[1;5F\u0015", false, 0, 0, box.Rows,
                         [
                             new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
                             new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
-                            .. SubmitGuard.IdleChecks(box, footer, held: true),
+                            .. !preempt ? SubmitGuard.IdleChecks(box, footer, held: true) : Array.Empty<ScreenRowCheck>(),
                             new(footer + 1, ScreenCheck.BlankFrom, []),
                             new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                         ])]) { Proceed = Fenced, Final = Fenced };
@@ -225,28 +226,18 @@ public sealed partial class ReplyService
                         log($"lane resume {request.Request} removed {text.Length} owned characters");
                         return reason;
                     }
-                    var idle = source.GetForDelivery(session.Id) is { } fresh && SubmitGuard.Ready(fresh, box);
-                    var steering = workingReady && !idle;
-                    var submit = workingReady
-                        ? QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown, idle, true, urgent: true)
-                            ?? throw new InvalidOperationException("No owner recovery submit mapping.")
-                        : SubmitKey.Enter;
-                    var spent = steering && submit == SubmitKey.Enter
-                        && QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
-                    string? Fence() => !Current(true, steering) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
-                    var plan = new KeyPlan([new KeySend("", submit, 0, 0, box.Rows,
+                    string? Fence() => !Current(true, workingReady) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
+                    var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [
                         new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
                         new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
-                        .. !steering ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
+                        .. !workingReady ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
                         new(footer + 1, ScreenCheck.BlankFrom, []),
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                     ])]) { Proceed = Fence, Final = Fence };
-                    submitted?.Invoke(submit);
                     owned = null;
                     var sent = await injector.InjectAsync(session.ProcessId!.Value, plan);
-                    if (spent && (sent.Status == InjectionStatus.NothingTyped || sent.SubmitWritten == false)) { Steers.Refund(session.Id); }
                     if (sent.Status != InjectionStatus.Typed) { return Refuse("fence"); }
                     log($"lane recovered {request.Request}");
                     return recorded() == true ? ReplyResult.ResumeDelivered : reason;

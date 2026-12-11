@@ -437,6 +437,15 @@ internal sealed partial class DeliveryLaneScheduler
                      QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, item.Header.Priority == "urgent") == submit);
             }
         }
+        bool OwnerWaiting()
+        {
+            lock (sync)
+            {
+                using var snapshot = BeginFence?.Invoke();
+                return !uncertain && !cancellation.IsCancellationRequested && Head(session) is { Sender: DeliveryClass.Owner } owner
+                    && ItemCurrent(session, owner);
+            }
+        }
         string Handoff()
         {
             lock (sync)
@@ -473,7 +482,7 @@ internal sealed partial class DeliveryLaneScheduler
                 RequireIdle = item.Header.Priority != "urgent" && submit is not (SubmitKey.Queue or SubmitKey.Tab),
                 RequireEmptyBox = true, QueueSubmit = submit is SubmitKey.Queue or SubmitKey.Tab,
                 Urgent = item.Header.Priority == "urgent",
-                StillCurrent = Current, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
+                StillCurrent = Current, OwnerWaiting = OwnerWaiting, HandoffText = Handoff, HandoffSummary = () => summary, KeysGoing = KeysGoing,
                 LimitHandoff = fits => { lock (sync) { geometry = fits; batch = BatchFor(session, item, batch, fits, checkAuthority: false);
                     // #6158: trimmed members may be superseded again; Claude's and Codex's fit is advisory, never too large.
                     inFlight.ExceptWith(admitted.Where(a => !batch.Any(member => member.Header.Id == a.Item2)));
