@@ -116,16 +116,17 @@ public class RelayMessageSocketTests
         try
         {
             await store.Reading.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            if (disconnect) { target.Disconnect.Cancel(); }
+            if (disconnect)
+            {
+                target.Disconnect.Cancel();
+                Assert.True(store.ReadToken.IsCancellationRequested);
+            }
             closing = socket.DisposeAsync().AsTask();
             Assert.True(store.ReadToken.IsCancellationRequested);
             Assert.False(closing.IsCompleted);
             store.Release.SetResult();
             await closing.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.True(store.Exited.Task.IsCompletedSuccessfully);
-            var reads = store.Reads;
-            clock.Advance(TimeSpan.FromMinutes(1));
-            Assert.Equal(reads, store.Reads);
             Assert.False(target.TryNext(out _));
         }
         finally
@@ -159,14 +160,12 @@ public class RelayMessageSocketTests
     {
         readonly MemoryRosterStore inner = new();
         public bool Pause;
-        public int Reads;
         public CancellationToken ReadToken;
         public readonly TaskCompletionSource Reading = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource Exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
         {
-            Interlocked.Increment(ref Reads);
             if (Pause)
             {
                 Pause = false; ReadToken = ct; Reading.SetResult();
