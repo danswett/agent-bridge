@@ -294,9 +294,13 @@ after the sections; a page of only held messages starts with it, never with `No 
 (#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
 holds alone an unread message whose authority is unknown (its payload cannot be loaded) or known and
 not current (its own sender's address, account or remote switch): the rest still rings when one known
-message is current, and the reader never shows the held one. Session-wide fences still hold every
-message, since each authority requires the session's status, agent and owner words need no question,
-and keys need nothing asking; a revoked message a page still holds keeps the whole ring until dropped.
+message is current, and the reader never shows the held one. Each authority requires the session's
+status. Agent mail and queued owner replies require no pending question; a filed person reply's
+retained authority does not, but every doorbell key still requires a transcript with nothing asking.
+For mail with retained live authority, remote messaging off holds agent and system mail, not owner
+words or filed person replies; a ring for those words never makes held mail readable. After a
+restart, recovered mail of every class uses the remote-gated recovery authority. A revoked message
+a page still holds keeps the whole ring until dropped.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
