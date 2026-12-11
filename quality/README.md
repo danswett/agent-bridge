@@ -34,8 +34,7 @@ The offline upload suite needs a Release Quality build and exercises that native
 
 `agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
 `.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
-`quality/powershell-ceiling.txt` is one integer line, currently 85 at integrated main
-`61662db92466d3e5f8187d5d161c31c84963b7cb`. Stage script deletions and the lowered
+`quality/powershell-ceiling.txt` is one integer line, currently 70. Stage script deletions and the lowered
 ceiling together: both the script count and ceiling come from the Git index, so
 unstaged ceiling edits or deletion do not affect the result. Counts above or below
 the ceiling fail; raising both count and ceiling also fails against the merge base with `--base`
@@ -2173,22 +2172,20 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   pre-window spell while its listed duration remains 90 minutes.
   The production `quality/red-minutes.ps1` remains for online acquisition/text reports
   and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
-- **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
+- **CI speed on main** (#4104): `agent-bridge-quality ci-speed --repo OWNER/REPO [--runs 100] [--format summary] [--csv runs.csv]
+  [--days-csv days.csv]` (or `--runs-file FILE --jobs-file FILE` offline; see [ci-speed.md](ci-speed.md)) measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
-  day (labelled with the year). The gate is the jobs matching `-GatePattern` (default `product` and `quality-gate`, which joins
+  day (labelled with the year). The gate is the jobs matching `--gate-pattern` (default `product` and `quality-gate`, which joins
   plan/runner-pool/product/product-complete/HA/light, not app/installer), and the summary line names the gate jobs it matched. Cancelled
   and skipped runs and runs still going are left out of every median and counted apart, other conclusions are counted as "other",
   and red is the red-minutes rule. A median is the nearest-rank (lower) one, and an empty window says "no data". **Re-runs:** a
   re-run keeps its first created_at but restarts run_started_at, so its gate-from-created figure includes the earlier attempt and
   the first failed attempt is invisible to the red rate (it undercounts, like red-minutes); re-runs are counted on the line and in
-  the CSV (attempt). It prints one summary line (median and p90) and writes the CSVs. Read-only (GET only), and **it fails closed
-  on the rate limit**: it reads the budget from `gh api rate_limit` (free) before its first call and from every response's
-  `x-ratelimit-*` headers before each run page and each batch of at most six job reads, and makes only the calls that keep the
-  remaining budget above 10 % of the limit; a header that is missing, not a number, or zero stops it, and the line then says
-  "STOPPED EARLY" and the figures cover only the runs read. Reads use an ETag cache (a 304 is free). Offline test:
-  `quality/test-ci-speed.ps1` (catalog suite `ci-speed-script`, `planned` until `ci.yml` runs it: the step is
-  `patches/ci-speed-step-4104.patch`, for Quality to apply).
+  the CSV (attempt). `--format summary` prints one summary line (median and p90); JSON is the default. Read-only (GET only), and
+  **it fails closed on the rate limit**: it reads `gh api rate_limit` (free) first and checks every response's `x-ratelimit-*`
+  headers; a missing or invalid header or a budget at the 10 % floor stops it with an error and no partial report. Offline tests:
+  `CiSpeedCommandTests` (goldens captured from the retired `quality/ci-speed.ps1`) and `CiSpeedCollectionTests`.
 
 - **The win-arm64 waiver** (#2564, owner decision 2026-11-13; **made permanent by the owner on Nov 22**,
   [#2454](https://github.com/danswett/agent-bridge/issues/2454#issuecomment-7091772336), applying his
