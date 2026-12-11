@@ -6,7 +6,7 @@ namespace AgentBridge.Host;
 
 // Leaf 7 of the doorbell + mailbox design (docs/design/doorbell-mailbox-delivery.md, section 5): which route a
 // message takes, decided once. Live lane delivery calls it (#5865, LiteComposition); a successful inbox read is the
-// door that proves a reader today, MCP registration (#5935) and the migration batch are later slices.
+// door that proves a reader today; #6192 also gates the live migration batch.
 internal enum MessageRoute { Typed, Mailbox, Refused }
 
 // Healthy; MailboxUnavailable when only mailbox-specific parts fail (typed is still safe); SharedRefuses when the
@@ -32,18 +32,22 @@ internal sealed class ProvenReaderGate
 {
     internal const string Capability = "inbox-reader v1";
 
-    readonly ConcurrentDictionary<DoorbellTarget, byte> proven = new();
+    readonly ConcurrentDictionary<DoorbellTarget, long> proven = new();
+    long version;
+    internal event Action<string>? Changed;
 
     internal ProvenReaderGate(IInboxReaderAdverts doors)
     {
         doors.Advertised += a =>
         {
-            if (a.Capability == Capability && a.Verbs.Contains("read")) { proven[a.Incarnation] = 0; }
+            if (a.Capability == Capability && a.Verbs.Contains("read") &&
+                proven.TryAdd(a.Incarnation, Interlocked.Increment(ref version))) { Changed?.Invoke(a.Incarnation.Session); }
         };
         doors.Closed += t => proven.TryRemove(t, out _);
     }
 
     internal bool Proven(DoorbellTarget incarnation) => proven.ContainsKey(incarnation);
+    internal long? Version(DoorbellTarget incarnation) => proven.TryGetValue(incarnation, out var value) ? value : null;
 }
 
 // #5865: a successful inbox read (bound to the caller's ancestry) advertises the session's incarnation until it is gone.
@@ -61,6 +65,11 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
     }
 
     internal DoorbellTarget? Incarnation(string session) => source.ProcessOf(session) is { Id: > 0, StartedAt: { } at } p ? new(session, p.Id, at.UtcTicks) : null; // #6191: no start, unknown
+
+    internal void Close(DoorbellTarget target)
+    {
+        if (read.TryRemove(new(target.Session, target))) { Closed?.Invoke(target); }
+    }
 
     // Only while the read's bound incarnation is still the session's: a replacement in between proves nothing.
     internal void Read(DoorbellTarget bound)

@@ -13,6 +13,8 @@ public interface IUpdater
     string? InstalledVersion { get; }
     Task<string?> CheckAsync();
     Task<string?> CheckAsync(bool pressed) => CheckAsync();
+    // Between checks, whether the feed's list has moved since the last check read it (#6366): null when it can't say.
+    Task<ReleaseProbe?> ProbeAsync() => Task.FromResult<ReleaseProbe?>(null);
     // When the feed itself was last asked, where a check may be answered from the machine's
     // shared copy of it (#530): null when every check asks the feed.
     DateTimeOffset? DiscoveredAt => null;
@@ -23,6 +25,7 @@ public interface IUpdater
     HaltPolicySnapshot? HaltPolicy => null;
     // The release notes of the release the last check found, when it has any.
     string? PendingNotes => null;
+    PackageDigest? PendingDigest => null;
     Task DownloadAsync(Action<int> progress);
     bool ReportsDownloadFacts => false;
     Task DownloadAsync(Action<int> progress, Action<long, long?> bytes) => DownloadAsync(progress);
@@ -147,7 +150,8 @@ public sealed partial class SettingsViewModel : Observable
 
     public string HostState => host.State switch
     {
-        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})",
+        LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
+            + (Status?.PathWarning is { } warning ? $" - {warning}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
@@ -177,7 +181,8 @@ public sealed partial class SettingsViewModel : Observable
         {
             if (!HostRunning || !host.Can(HostOps.AgentReadinessCapability) || Status?.Agents is not { } report) { return []; }
             AgentReadinessRow[] rows = [.. report.Agents.Select(a => new AgentReadinessRow(a, CanManageAgents, CanInstallAgents, agentNotes.GetValueOrDefault(a.Id),
-                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents))];
+                shared: hookResults.GetValueOrDefault(AgentReadinessRow.HooksOf(a.Id)), install: InstallOf(a.Id), installOffered: InstallOffered, canSignIn: CanSignInAgents,
+                mcpSetup: CanSetUpMcp(a.Id) && (AgentReadinessRow.HooksOf(a.Id) != "copilot" || AgentMessagingSamePerson)))];
             // Never on a host that is read-only or beside agent-ha-bridge: the row's own words say why
             // there (Review migration, Read-only), and the card would offer what can't be done.
             var mayOffer = Status?.ReadOnly is null && Status?.AgentHaBridge is null;
@@ -382,6 +387,8 @@ public sealed partial class SettingsViewModel : Observable
 
     // Asked before turning messaging off, which cuts every agent's messages at once; null where nothing can ask (tests).
     public Func<Task<bool>>? ConfirmAgentMessagingOff { get; set; }
+    public Func<Task<bool>>? ConfirmAgentMessagingOn { get; set; }
+    public string AgentMessagingMcpNotice => AgentWords.McpNotice(Status?.McpRegistration);
     public bool AgentMessagingSamePerson
     {
         get => Status?.Settings.AgentMessagingScope == "same-person";
@@ -391,12 +398,14 @@ public sealed partial class SettingsViewModel : Observable
             var scope = value ? "same-person" : "off";
             _ = RunAsync(async () =>
             {
+                var registerMcp = value && host.Can(HostOps.AgentMcpSetupCapability) && ConfirmAgentMessagingOn is not null;
+                if (registerMcp && !await ConfirmAgentMessagingOn!()) { Raise(nameof(AgentMessagingSamePerson)); return; }
                 if (!value && ConfirmAgentMessagingOff is { } confirm && !await confirm())
                 {
                     Raise(nameof(AgentMessagingSamePerson));
                     return;
                 }
-                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope));
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: registerMcp));
                 if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
             });
@@ -730,7 +739,7 @@ public sealed partial class SettingsViewModel : Observable
         ? WhenReadyBetweenTurns
         : WhenReadyRestart;
     public const string WhenReadyRestart = "Nothing restarts until you choose Restart to update, here or on the banner at the top of the app.";
-    public const string WhenReadyBetweenTurns = "Installs when no session here has a turn running or a question waiting; after 6 hours, even mid-turn, but never while a question waits.";
+    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns; still waits for questions to be answered and sessions to be read in full.";
 
     public string? Error { get => error; private set { if (Set(ref error, value)) { Raise(nameof(HasError)); } } }
     public bool HasError => error is not null;
@@ -982,7 +991,10 @@ public sealed partial class SettingsViewModel : Observable
         await host.RefreshStatusAsync();
     });
 
-    public Task SetUpAgentAsync(string agent, bool remove = false) => RunAsync(async () =>
+    bool CanSetUpMcp(string agent) => host.Can(AgentReadinessRow.HooksOf(agent) == "copilot"
+        ? HostOps.AgentMcpSetupCapability : HostOps.AgentMcpMultiAgentSetupCapability);
+
+    public Task SetUpAgentAsync(string agent, bool remove = false, bool mcpConsent = false) => RunAsync(async () =>
     {
         var verb = Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb;
         // A press refused before the host is asked still ends on its own row, not only in the page's
@@ -999,6 +1011,9 @@ public sealed partial class SettingsViewModel : Observable
         }
         // Agency's removal takes Copilot CLI's hooks, whose card it is that must not come back.
         var offered = AgentReadinessRow.HooksOf(agent);
+        var registerMcp = mcpConsent && !remove && (offered != "copilot" || AgentMessagingSamePerson);
+        if (registerMcp && !CanSetUpMcp(agent))
+            throw new InvalidOperationException("Update the app and restart the host before setting up the messaging MCP server.");
         var version = Agents.FirstOrDefault(a => a.Id == offered)?.Version;
         var gone = hostsGone;
         Note(agent, new(remove ? "Removing…" : verb == "Repair" ? "Repairing…" : "Setting up…", Tone.Progress));
@@ -1006,7 +1021,7 @@ public sealed partial class SettingsViewModel : Observable
         try
         {
             result = await host.CallAsync<AgentSetupResult>(HostOps.AgentsSetup,
-                new AgentSetupRequest(agent, remove ? "remove" : "install"), SetupTimeout);
+                new AgentSetupRequest(agent, remove ? "remove" : "install", RegisterMcp: registerMcp), SetupTimeout);
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
@@ -1039,7 +1054,7 @@ public sealed partial class SettingsViewModel : Observable
         // A press the host called done that left the row offering the same verb changed nothing the
         // bridge can see; say so instead of a success the row contradicts (#1473). A setup that
         // needs a restart keeps reporting the old state until then, so that is not "nothing".
-        if (!remove && !result.RestartRequired && verb is not null && gone == hostsGone && Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb == verb)
+        if (!remove && result.McpRegistration is null && !result.RestartRequired && verb is not (null or "Set up MCP") && gone == hostsGone && Agents.FirstOrDefault(a => a.Id == agent)?.SetUpVerb == verb)
         {
             Note(agent, new(AgentWords.SetupChangedNothing(verb), Tone.Warn));
         }

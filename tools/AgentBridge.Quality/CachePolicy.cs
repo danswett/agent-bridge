@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
@@ -15,12 +17,13 @@ namespace AgentBridge.Quality;
 /// may be anything but a known hosted label (<see cref="RunnerRouting"/>, fail closed) may land on a reused ab-ci
 /// machine: before it restores or builds it sets NuGet's folders, the .NET tools' home and MSBuild node reuse off under
 /// <c>RUNNER_TEMP</c> (emptied for each job) and runs <c>git clean -ffdx</c>, it caches only from there, and its last
-/// non-upload step stops its build servers. Comments and steps with <c>if: false</c> don't count.
+/// non-upload step stops its build servers (planning may disable servers on every build instead).
+/// Comments and steps with <c>if: false</c> don't count.
 /// </summary>
 static partial class CachePolicy
 {
     const string MainPush = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
-    static readonly HashSet<string> Ships = ["app", "app-installer", "sign", "publish", "attest", "publish-gate"];
+    static readonly HashSet<string> Ships = ["app-pack", "app", "app-installer", "sign", "publish", "attest", "publish-gate"];
     static readonly string[] PerJob = ["NUGET_PACKAGES=", "NUGET_HTTP_CACHE_PATH=", "NUGET_PLUGINS_CACHE_PATH=", "DOTNET_CLI_HOME=", "MSBUILDDISABLENODEREUSE=1", "RUNNER_TEMP"];
     // The two documented exceptions (B221), by local action, and the one rule each may break:
     static readonly Dictionary<string, string> Exceptions = new(StringComparer.Ordinal)
@@ -34,6 +37,20 @@ static partial class CachePolicy
 
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
+    // Pin shell + complete script, not a shell parser: an executable can come from a variable or environment.
+    // ci.yml plan changes must deliberately re-review this no-build-server contract before updating a fingerprint.
+    static readonly HashSet<string> PlanningScripts = [
+        "62843BAD2B913C0A49CA2FCAEDD0A8CD4A80F63A7A9D0375FBED77102C9385BA", // Manual admission
+        "107DA710AB2FA8AF98E6C24BB2849F8C344CE6DF6548AAB48C66DCFB82F67766", // PR tree equality
+        "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
+        "D707CE4D2557A4C8F8B6211A6B3CA3B33323E6E2CFBBA63C93984F7A4F41EBA1", // Mirror bootstrap
+        "F3E33989BA5F5CEF6D32177AC0089277D60A7DC0B9EC60D9EE2777FB4B43D7E2", // Whole-ring selection
+        "4841A1E2281A537EE0748105880D658F98B69ECC969A1CD6B40365EB194F78FC", // Selector build
+        "7DD4EB9BFEC302F86DE8079E6496BBA4056615A9114605C48BA9DE2EF307FDA1", // Catalog
+        "4355EC3D1AE6E11A5D579C9D96F5296F4D2C8020BE11ECC914307DA2356E910C", // Shadow PR-result reuse
+        "A514E1F3142F8FC61E7A68F1C6AA16980B3D11AB720E7EBA442CC19FBF0C05DA", // Silent-revert
+        "0CBF08AD52BCE8ACD5AA241AC54BE2FD2536EFCD93C7CB8D98E3D4789B54F330", // Native plan
+    ];
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
     {
@@ -79,12 +96,20 @@ static partial class CachePolicy
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
             // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
             var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
-            if (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal))
+            if (!(name == "plan" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
+                && (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal)))
             {
-                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown");
+                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan may instead disable build servers on every build");
             }
         }
         return problems;
+    }
+
+    static bool DisablesBuildServers(IEnumerable<YamlMappingNode> steps)
+    {
+        var scripts = steps.Where(s => Scalar(s, "run") is not null).ToList();
+        return scripts.Count > 0 && scripts.All(s => PlanningScripts.Contains(Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes((Scalar(s, "shell") ?? "") + "\n" + Scalar(s, "run")!.Replace("\r\n", "\n", StringComparison.Ordinal).Trim())))));
     }
 
     // A step, or a local composite action's steps in its place (they run in the job), each with the local action it came from.

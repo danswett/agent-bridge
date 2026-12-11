@@ -6,13 +6,14 @@ using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Migration;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
 // Explicit opt-in for machines with no legacy installation. Migration keeps its own
 // registrations and shared runtime; this path never writes anything under the legacy home.
-public sealed class StandaloneHooks(
+public sealed partial class StandaloneHooks(
     string profile, IntakeState.AgentHomes homes, string hookSource, string legacyHome,
     Func<string?> active, IAgentLocator locator, ICommandRunner codex, Func<string, string?>? processUsing = null)
 {
@@ -23,6 +24,7 @@ public sealed class StandaloneHooks(
     // Set by Preflight, which every install and removal runs first.
     MigrationRecord.HookRecord? adopted;
     internal bool UsesMigratedHook => adopted is not null;
+    internal AgentMcpRegistrationNotice? McpRegistration { get; private set; }
     string Hook => adopted?.Path ?? Path.Combine(HookFolder, "agent-bridge-host-hook.exe");
     string Runtime => Path.Combine(profile, "runtime");
     string CodexMarketplace => Path.Combine(HookFolder, "codex");
@@ -222,8 +224,9 @@ public sealed class StandaloneHooks(
         return settings.Launch;
     }
 
-    public async Task InstallAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default)
+    public async Task InstallAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default, bool registerMcp = false)
     {
+        McpRegistration = null;
         Preflight(agent, removing: false);
         using var held = dryRun ? null : Lock(profile);
         Preflight(agent, removing: false);
@@ -260,12 +263,15 @@ public sealed class StandaloneHooks(
         }
         if (agent == "codex") { ManagedInstructions.CheckNotShadowed(Path.Combine(homes.Codex, "AGENTS.override.md")); }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: false);
+        var mcp = agent == "copilot" && registerMcp ? McpPlan(true) : null;
+        var otherMcp = agent != "copilot" && registerMcp ? await PlanMcpAsync(agent, output, ct) : null;
         Preflight(agent, removing: false);
         output.WriteLine($"{(dryRun ? "Would register" : "Registering")} {agent} hooks for {profile}; runtime {Runtime}.");
         // Preflight let a leftover through only as unused; it is judged again here, just before it is renamed.
         var retiring = adopted is null && Directory.Exists(legacyHome);
         if (dryRun)
         {
+            mcp?.Describe(output, dryRun: true);
             if (retiring) { output.WriteLine($"Would rename {legacyHome}, an unused older bridge folder, to {LegacyHome.Target(legacyHome, DateTimeOffset.UtcNow)}."); }
             return;
         }
@@ -286,7 +292,10 @@ public sealed class StandaloneHooks(
         // outlive a repair that fails below; readiness reports this record as incomplete.
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, ownerBefore);
+        if (otherMcp != null) { await otherMcp(ct); }
         RefreshHook();
+        mcp?.Apply(output);
+        if (mcp != null) { McpRegistration = mcp.Notice; }
         instructions.Apply(InstructionBackup(agent));
         if (root is not null) { DurableFile.Replace(path, Bytes(root), before); }
         else
@@ -329,6 +338,7 @@ public sealed class StandaloneHooks(
 
     public async Task RemoveAsync(string agent, bool dryRun, TextWriter output, CancellationToken ct = default)
     {
+        McpRegistration = null;
         Preflight(agent, removing: true);
         using var held = dryRun ? null : Lock(profile);
         Preflight(agent, removing: true);
@@ -350,6 +360,7 @@ public sealed class StandaloneHooks(
             if (before is not null) { root = Read(path); Unregister(root, agent); }
         }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: true);
+        var mcp = agent == "copilot" ? McpPlan(false) : null;
         var original = agent == "claude" && root is not null ? ClaudeOriginal(root, output) : null;
         Preflight(agent, removing: true);
         output.WriteLine($"{(dryRun ? "Would remove" : "Removing")} only {agent} hooks owned by {profile}.");
@@ -361,6 +372,7 @@ public sealed class StandaloneHooks(
         var owner = Path.Combine(Home(agent), OwnerFile);
         var incomplete = Bytes(new JsonObject { ["version"] = 1, ["profile"] = profile });
         DurableFile.Replace(owner, incomplete, MigrationRecord.Hash(owner));
+        mcp?.Apply(output);
         if (agent == "codex")
         {
             if (present)
@@ -414,6 +426,32 @@ public sealed class StandaloneHooks(
         Directory.CreateDirectory(Path.GetDirectoryName(profile)!);
         return new FileStream(Path.Combine(Path.GetDirectoryName(profile)!, "migration.lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+    }
+
+    CopilotMcpRegistration McpPlan(bool enabled, bool refreshOnly = false)
+    {
+        var executable = Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe");
+        if (enabled && !AgentBridge.Host.Lite.LiteKill.IsOn(profile))
+            throw new InvalidOperationException("Turn on agent messaging before setting up its MCP server.");
+        if (enabled && !File.Exists(executable))
+            throw new InvalidOperationException("The native MCP server is missing beside the hook; reinstall the app.");
+        return CopilotMcpRegistration.Plan(homes.Copilot, profile, executable, enabled, refreshOnly);
+    }
+
+    internal AgentMcpRegistrationNotice? MessagingMcp(bool enabled, bool ownedOnly = false)
+    {
+        McpRegistration = null;
+        if (ownedOnly)
+        {
+            try { _ = File.GetAttributes(Path.Combine(homes.Copilot, "agent-bridge-mcp.json")); }
+            catch (FileNotFoundException) { return null; }
+            catch (DirectoryNotFoundException) { return null; }
+        }
+        using var held = Lock(profile);
+        if (active() is { } why) { throw new InvalidOperationException($"MCP setup is unavailable while this host is read-only: {why}"); }
+        var plan = McpPlan(enabled, refreshOnly: ownedOnly);
+        plan.Apply();
+        return McpRegistration = plan.Notice;
     }
 
     public static void Refresh(string profile, string source)

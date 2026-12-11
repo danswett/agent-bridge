@@ -8,8 +8,8 @@ using Codec = AgentBridge.Roster.Codec;
 namespace AgentBridge.Host;
 
 // G9b2b (docs/design/fleet-grants.md, "Remote targets" and "Remote subject attestation"): serves a signed fleet.launch from another
-// host of this account. Fixed order, every refusal before any side effect: own-peer trust, per-peer rate cap, envelope verify,
-// request binding, replay, then the receiving host's own grant is the authority through the shared launch pipeline.
+// host of this account. Own-peer trust, envelope verification, request binding and replay precede the shared launch pipeline.
+// Malformed and granted traffic is metered; authenticated grantless launches and watches are not.
 // signPoint is believed only because it arrived on this channel, which the sender's device key authenticates (as in lite);
 // the hostSign suspension is temporary, and a signed roster replaces this later.
 public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants, ILiteMode mode, TimeProvider? clock = null, DateTimeOffset? startedAt = null)
@@ -30,11 +30,13 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
     // Warm-up: for about 2.5 minutes after a start nothing is accepted, so an envelope sealed before a restart cannot replay.
     readonly FleetActionReplayCache replays = new(4096, TimeSpan.FromSeconds(30), startedAt ?? (clock ?? TimeProvider.System).GetUtcNow());
 
-    public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data)
+    public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data, Task? closed = null)
     {
         // The lite kill (ILiteMode.On, the same switch as lite messaging) turns remote launch off, before any parse or side effect.
         if (!gate.On) { return Refuse("kill-switch"); }
-        if (channel.Untrusted is not null || !rates.Allow(channel.PeerId, Op)) { return Refuse("policy"); }
+        if (channel.Untrusted is not null) { return Refuse("policy"); }
+        FleetLaunchReceipt Reject(string reason, FleetLaunchInput? rejected = null, string? peer = null) =>
+            Refuse(rates.Allow(channel.PeerId, Op) ? reason : "policy", rejected, peer);
         FleetActionSigned signed; FleetLaunchInput input; byte[] point = [];
         try
         {
@@ -42,21 +44,31 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
                 || !e.TryGetProperty("body", out var body) || !e.TryGetProperty("signature", out var sig)
                 || !data.TryGetProperty("launch", out var launchData) || !data.TryGetProperty("signPoint", out var p)
                 || body.GetString() is not { } b || sig.GetString() is not { } s || !Codec.TryBase64Url(p.GetString() ?? "", out point))
-            { return Refuse("bad-argument"); }
+            { return Reject("bad-argument"); }
             signed = new(b, s);
             input = FleetGrantLaunch.Parse(launchData);
         }
         catch (Exception x) when (x is FleetLaunchDenied or InvalidOperationException or JsonException)
-        { return Refuse("bad-argument"); }
+        { return Reject("bad-argument"); }
 
         var now = time.GetUtcNow();
         FleetActionBody action;
         try { action = FleetActionEnvelope.Verify(signed, point, channel.Account, channel.PeerId, channel.Self, now); }
-        catch (InvalidDataException) { return Refuse("policy", input); }
+        catch (InvalidDataException) { return Reject("policy", input); }
         if (action.GrantId != input.Grant.ToString("D") || action.Request != input.Request
             || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options))
-            || !replays.TryAdd(action, now)) { return Refuse("policy", input, channel.PeerId); }
+            || !replays.TryAdd(action, now)) { return Reject("policy", input, channel.PeerId); }
 
+        // Phase 1 (#6381, #6384): no grant names the subject, so the sender states it beside the envelope. It is believed only when it
+        // hashes to the subject digest the sender's own device key signed, for this account and the authenticated peer device.
+        if (FleetGrantLaunch.Ungranted(input))
+        {
+            return FleetGrantLaunch.Stated(data) is { Account: { } a, SourceHost: { } h, Session: { } se, Credential: { } c, ProcessInstance: { } pi } stated
+                && a == action.Account && h == action.SourceDevice && h == channel.PeerId
+                && FleetActionEnvelope.SubjectDigest(a, h, se, c, pi.Pid, pi.StartedAt.UtcTicks) == action.Subject
+                ? await launch.LaunchGrantedRemoteAsync(stated, input, closed) : Reject("scope", input, channel.PeerId);
+        }
+        if (!rates.Allow(channel.PeerId, Op)) { return Refuse("policy", input, channel.PeerId); }
         var found = grants.TryGetUsable(input.Grant);
         if (!found.Usable) { return Refuse(FleetGrantLaunch.StoreReason(found.Problem), input, channel.PeerId); }
         // The envelope's generation is diagnostic only. As for a local launch (G5), the generation is the one this host's own

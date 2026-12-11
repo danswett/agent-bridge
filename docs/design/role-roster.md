@@ -154,9 +154,13 @@ its normal independently trusted roster pin and reader state are prerequisites,
 not state recovered from a role map.
 
 Existing host-owned names remain in their current protected per-host setting;
-signed registry records remain relay-memory data and C1/C2 reader-memory/cache data
-under the owning retention/removal rules. Relay restart rebuilds publication from
-host heartbeats; reader restart cannot manufacture freshness or verified holders.
+signed registry records remain in relay memory and C1/C2 reader memory/cache
+under the owning retention/removal rules. The
+[registry recovery design](../protocol/roster.md#session-registry-each-machines-sessions)
+also checkpoints records with the Azure backend; recovered rows are stale and
+cannot establish live holders before host confirmation. Memory/off backends
+rebuild from host heartbeats;
+reader restart cannot manufacture freshness or verified holders.
 `Remove` purges immediately and clears ordering history; reconciliation purges
 unlisted machines, and known-only entries carry no sessions. The role view never
 keeps a longer-lived result to undo a removal or 24-hour purge.

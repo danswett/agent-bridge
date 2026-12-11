@@ -6,8 +6,8 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host.Lite;
 
 // Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
-// NothingSent is true only on an expects-reply refusal this host made before anything left it (#5910).
-public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null);
+// NothingSent is true only on a refusal this host made before anything left it: an expects-reply one (#5910) or sender custody (#6399).
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -69,6 +69,13 @@ public static partial class LiteAgentSend
             expects = flag.ValueKind == JsonValueKind.True;
         }
         var addressee = Field(data, "sessionId");
+        Guid? replyTo = null;
+        if (data.TryGetProperty("replyTo", out var reply) &&
+            (reply.ValueKind != JsonValueKind.String || !AgentLiteSender.ValidRequest(reply.GetString())))
+        { throw new ArgumentException("refused: badReplyTo: replyTo must be a nonempty lowercase UUID in D format; nothing was sent"); }
+        if (data.TryGetProperty("replyTo", out reply)) { replyTo = Guid.Parse(reply.GetString()!); }
+        if (replyTo is not null && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session)))
+        { throw new InvalidOperationException("refused: replyUnbound: only a bound agent session can reply; nothing was sent"); }
         if (expects && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session) || caller.RootPid <= 0 ||
             caller.RootStartUtc <= DateTimeOffset.UnixEpoch))
         {
@@ -97,7 +104,7 @@ public static partial class LiteAgentSend
             }
         }
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic), ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, session, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo), ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
@@ -119,10 +126,10 @@ public static partial class LiteAgentSend
         }
         AppendTerminal(name);
         // An older host ignores expectsReply and cannot tell its refusals apart, so the CLI reads any expects-reply refusal
-        // as unconfirmed unless this host vouches that nothing left it.
-        bool? nothingSent = expects && outcome is { Kind: LiteKind.Refused, NothingSent: true } ? true : null;
+        // as unconfirmed unless this host vouches that nothing left it. A sender custody refusal (#6399) is vouched on every send.
+        bool? nothingSent = outcome is { Kind: LiteKind.Refused, NothingSent: true } && (expects || LiteSenderOutbox.IsRefusal(outcome.Code)) ? true : null;
         return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent,
-            outcome.Kind == LiteKind.Delivered ? outcome.At?.ToUniversalTime() : null);
+            outcome.Kind == LiteKind.Delivered ? outcome.At?.ToUniversalTime() : null, outcome.ReplyTo);
 
         void AppendTerminal(string terminal)
         {

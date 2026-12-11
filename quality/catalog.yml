@@ -45,6 +45,9 @@
 #   tier_jobs     required with tier: post-merge: the exact ci.yml job display names it makes
 #                 post-merge ("pwa-ui (webkit 1/3)"), each a job its where names. Any post-merge
 #                 suite naming a job makes it post-merge; a renamed job blocks again
+#   schedule_after_merge
+#                 exact ci.yml job names to schedule only after merge, without exempting their
+#                 main-green results. Each must belong to this suite's where; default empty.
 #   lane          fast (the default) | full (S2, #4104, quality/README.md §4.7). A fast suite's where names
 #                 ci.yml jobs, the merge gate; a full suite's where names full.yml jobs, the FULL lane that
 #                 never gates a merge. check reports an unknown lane (it counts as fast), a full suite whose
@@ -76,6 +79,7 @@ global_triggers:
   - tools/AgentBridge.Quality/**
   - tools/AgentBridge.QualityBootstrap/**
   - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
+  - src/AgentBridge.App.Core/SelfTestShard.cs # linked self-test stage plan; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
 no_test_paths:
@@ -710,6 +714,18 @@ suites:
     where: ci.yml product
     status: exists
 
+  - id: ci-gate
+    validation_plan: native
+    kind: unit
+    ring: 1
+    select: affected
+    platforms: [linux-x64]
+    runner: hosted
+    triggers: [.github/workflows/ci.yml, tools/ci-gate/**]
+    command: node --test tools/ci-gate/gate.test.mjs
+    where: ci.yml light
+    status: exists
+
   - id: rerun-known-flakes
     validation_plan: native
     kind: unit
@@ -794,7 +810,7 @@ suites:
     select: affected
     # Publish, pack, release-vs-dev host identity, the published app's self-test, the
     # installer's silent per-user install and the installed copy's self-test, publish dry run.
-    # The installer half reuses app's tested pack and notices from this run, without repacking.
+    # Published and installed checks reuse app-pack's pack from this run, in parallel.
     platforms: [win-x64, win-arm64]
     runner: hosted
     # What the app's build takes in from outside src/ (the protocol's example sessions, embedded
@@ -804,11 +820,12 @@ suites:
     # projects pack-app.ps1 publishes, and the packaging inputs are. app-package-host adds the
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/notices/**, LICENSE, design/**]
-    command: see ci.yml app and app-installer jobs; app-full.yml is an uncalled additive definition
-    where: ci.yml app, app-installer; app-full.yml verify, app, app-installer
+    command: see ci.yml app-pack, app and app-installer jobs; app-full.yml is an uncalled additive definition
+    where: ci.yml app-pack, app, app-installer, app-shards, app-shards-join; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
+    schedule_after_merge: [app-pack (win-arm64)]
     status: exists
 
   - id: app-package-host
@@ -821,8 +838,8 @@ suites:
     platforms: [win-x64, win-arm64]
     runner: hosted
     builds: src/AgentBridge.Host
-    command: see ci.yml app and app-installer jobs
-    where: ci.yml app, app-installer
+    command: see ci.yml app-pack, app and app-installer jobs
+    where: ci.yml app-pack, app, app-installer
     status: exists
 
   - id: app-publish
@@ -1061,7 +1078,7 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/halts-upload.yml, quality/test-halts-upload.ps1, build/validate-halt-list.ps1, ops/halts.json]
+    triggers: [.github/workflows/halts-upload.yml, quality/test-halts-upload.ps1, tools/AgentBridge.Quality/ValidateHaltListCommand.cs, tests/AgentBridge.Quality.Tests/HaltsUploadWorkflowTests.cs, ops/halts.json]
     command: pwsh -NoProfile -File quality/test-halts-upload.ps1
     where: ci.yml light
     status: exists
@@ -1074,7 +1091,7 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [ops/halts.json, .github/workflows/halts-upload.yml]
-    command: see halts-upload.yml (main policy pushes or manual dispatch from main; no build)
+    command: see halts-upload.yml (main policy pushes or manual dispatch from main; native Quality build)
     where: halts-upload.yml upload
     status: exists
 
@@ -1509,8 +1526,8 @@ suites:
     runner: hosted
     # CycloneDX SBOMs on every build; provenance and SBOM attestations on main (#433). Still to do:
     # a check that an installed copy's binaries match them.
-    command: see ci.yml app (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
-    where: ci.yml app, attest; relay.yml scan, attest
+    command: see ci.yml app-pack (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
+    where: ci.yml app-pack, attest; relay.yml scan, attest; pr-result-attest.yml attest-result
     status: partial
 
   # ---------------------------------------------------------------- accessibility

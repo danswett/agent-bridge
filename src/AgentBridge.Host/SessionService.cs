@@ -42,6 +42,8 @@ public sealed class SessionService
     public Func<string?>? ReadOnly { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
+    // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
+    internal Func<bool>? RestrictionsOff { get; init; }
 
     // The host's shared G5 check, held for each hello so its readOnly and every capability G5 takes
     // away come from one look (SharedAgentHaBridgeProbe.Hold); null where nothing shares it.
@@ -55,11 +57,38 @@ public sealed class SessionService
     public Fleet.FleetNames? FleetNames { get; init; }
     public Fleet.SessionTitles? SessionTitles { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    internal OwnerReplyQueue? OwnerReplies { get; init; }
+    internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
     internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
+    internal void ObserveAgentLaunches(AgentPipeLaunch launches, AgentLaunchGate gate)
+    {
+        if (launcher is null) { return; }
+        launcher.RequestRegistered += (id, session) =>
+        {
+            try { launches.Registered(id, session); }
+            finally { ReleaseRemoved(session); }
+        };
+        launcher.RequestFailed += launches.Failed;
+        launcher.RequestFollowingEnded += (id, observed) =>
+        {
+            try { launches.FollowingEnded(id, observed); }
+            finally { if (observed is not null) { ReleaseRemoved(observed); } }
+        };
+        source.Changed += (_, change) =>
+        {
+            if (change.Kind == SessionChangeKind.Removed) { gate.SessionEnded(change.Id); }
+        };
+        void ReleaseRemoved(string session)
+        {
+            // Removal can precede binding, before the reservation has a session to release.
+            if (source.Held is null && source.Get(session) is null) { gate.SessionEnded(session); }
+        }
+    }
+
     internal object LaunchStatus(JsonElement data, bool list)
     {
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
@@ -146,7 +175,7 @@ public sealed class SessionService
             : running.Workspaces.Any(w => w.Isolate && w.Label == request.Workspace) ? null : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         var result = await GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant),
-            refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget);
+            refusal: Dispatch, confirmed: confirmed, registeredTarget: grant is null ? null : GrantTarget, dispatch: Dispatch);
         return result with { Trust = null, Launched = result.Launched is { } launched ? launched with { Cwd = null, Profile = null, McpProfiles = null } : null };
     }
 
@@ -232,6 +261,9 @@ public sealed class SessionService
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
     internal Func<JsonElement, object>? Inbox { get; init; }
+    // #5874: a person's reply as owner mail where the lane would not type it; null, every reply is typed. Not set in
+    // production until owner reads are authorized without a Lite grant (#5865).
+    internal PersonReplyMailbox? PersonMailbox { get; init; }
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
@@ -343,7 +375,7 @@ public sealed class SessionService
             case Lite.LiteReceiver.Op when LiteReceiver is not null && channel is SecureChannel secure:
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
             case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
-                return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
+                return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
@@ -840,9 +872,20 @@ public sealed class SessionService
         var takeBack = BeginTakeBack(request.Id, request.Request);
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
+        // The mailbox sees the clear as asked, so it never files a reply whose clear this wiring would drop (#6476).
+        var (asked, repeat) = (request, false);
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
-        var result = ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
-        if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
+        ReplyResult result;
+        if (PersonMailbox?.Offer(asked, channel.PeerId, out repeat, () => !channel.IsOpen) is { } mailed) { result = mailed; }
+        else
+        {
+            var authority = OwnerAuthority?.Invoke(channel, request.Intent);
+            var queued = OwnerReplies is not null && authority is not null
+                ? await OwnerReplies.OfferAsync(request, authority, () => OwnerAuthority?.Invoke(channel, request.Intent) == authority) : null;
+            result = ReplyClearWiring.Offer(queued ?? await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
+        }
+        // A mailbox answer from history (a retry, even after a restart) sent nothing: it takes nothing back from a later agent.
+        if (!repeat && result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed or AnswerOutcome.Queued)
         {
             push?.Replied(channel.PeerId, request.Id);
             TakeBack(takeBack, answer: false);

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Security.Authentication;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using AgentBridge.Protocol;
@@ -104,6 +105,12 @@ public sealed partial class ReleaseDiscovery : IDisposable
     // How the lock file is opened; a test stands in for a disk that fails.
     internal Func<string, FileStream> OpenLock { get; set; } =
         path => new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    internal Func<string, string> ReadState { get; set; } = File.ReadAllText;
+    internal Action<string, string> ReplaceState { get; set; } = (path, text) =>
+    {
+        File.WriteAllText(path + ".tmp", text);
+        File.Move(path + ".tmp", path, overwrite: true);
+    };
 
     // folder: the app's data folder, which the app and every profile's host share. log: where
     // which source answered is said (the app's or the host's log). cdn: ReadCdnFirst, which only
@@ -180,6 +187,8 @@ public sealed partial class ReleaseDiscovery : IDisposable
             // raises it, so a forged high version can't make later genuine lists look old.
             var floor = channel is not null && state.Url == url && state.Floors?.TryGetValue(Floor(channel, prereleases), out var f) == true ? f : null;
             var askCdn = cdn && url == GitHubList && channel is not null;
+            var relayRefresh = url == GitHubList && refreshRelay;
+            if (relayRefresh) { refreshRelay = false; }
             // Only GitHub's own answer moves this, so a relay can't renew its own list's welcome.
             var revalidate = GitHubRevalidationDue(state, now);
             var press = pressed && !holding;
@@ -187,9 +196,9 @@ public sealed partial class ReleaseDiscovery : IDisposable
             // answer is used when it validates as a background one does and is at most PressCdnOldest old.
             // Not while GitHub's revalidation is due (it answers that first, as before) and under the same
             // grace as the background check while GitHub is limited. Otherwise GitHub, as before.
-            if (pressed && askCdn && RelayAllowed(state, now, holding))
+            if ((pressed || relayRefresh) && askCdn && RelayAllowed(state, now, holding))
             {
-                var (fresh, freshAge, freshRefused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, PressCdnOldest);
+                var (fresh, freshAge, freshRefused) = await AskCdnAsync(floor, installed, channel!, prereleases, cancellationToken, pressed ? PressCdnOldest : CdnOldest);
                 now = time.GetUtcNow();
                 holding = state.NotBefore is { } retry && now < retry;
                 press = pressed && !holding;
@@ -199,11 +208,12 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 {
                     state = state with { Url = url, Body = fresh, ETag = null, FetchedAt = now - freshBy, FreshUntil = now + Interval + IntervalJitter * random(), Source = Sources.Cdn };
                     Write(state);
-                    log?.Invoke($"update check: the release list came from the CDN for a pressed check, from its copy of {Span(freshBy)} ago");
+                    log?.Invoke($"update check: the release list came from the CDN for a {(pressed ? "pressed" : "probe-triggered")} check, from its copy of {Span(freshBy)} ago");
                     return freshList;
                 }
-                log?.Invoke($"update check: the CDN's fresh list was not used for the pressed check, as {freshRefused ?? "it could not be read"}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
+                log?.Invoke($"update check: the CDN's fresh list was not used, as {freshRefused ?? "it could not be read"}; {(holding ? "GitHub is not asked again yet" : "using the normal shared-cache schedule")}");
                 if (holding) { throw Held(state); }
+                if (relayRefresh && !pressed) { askCdn = false; }
             }
             if (cached && now < state.FreshUntil && (!holding || state.Source == Sources.Cdn))
             {
@@ -216,7 +226,9 @@ public sealed partial class ReleaseDiscovery : IDisposable
                 else
                 {
                     log?.Invoke($"update check: the CDN's release list kept here was not used for this check, as {problem}; {(holding ? "GitHub is not asked again yet" : "asking GitHub")}");
-                    askCdn = false;
+                    // Keep the GitHub fallback unless its persisted hold requires trying
+                    // a fresh CDN answer under the normal source/grace checks below.
+                    askCdn = askCdn && holding;
                 }
             }
             Answer? rechecked = null;
@@ -312,7 +324,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
             }
             state = BackedOff(state, answer, now, url);
             Write(state);
-            throw Held(state);
+            throw Held(state, answer.Error);
         }
         finally { turn.Release(); }
     }
@@ -328,13 +340,13 @@ public sealed partial class ReleaseDiscovery : IDisposable
     static bool GitHubRevalidationDue(State state, DateTimeOffset now) =>
         state.RelayExpired || state.GitHubAnsweredAt is not { } answered || answered > now || now - answered >= GithubRevalidateEvery;
 
-    bool RelayAllowed(State state, DateTimeOffset now, bool holding) =>
-        !state.RelayExpired && (!GitHubRevalidationDue(state, now) || holding && state.Problem == Problems.Limited && RelayWindow(state, now));
+    bool RelayAllowed(State state, DateTimeOffset now, bool holding, bool persist = true) =>
+        !state.RelayExpired && (!GitHubRevalidationDue(state, now) || holding && state.Problem == Problems.Limited && RelayWindow(state, now, persist));
 
-    bool RelayWindow(State state, DateTimeOffset now)
+    bool RelayWindow(State state, DateTimeOffset now, bool persist = true)
     {
         var sane = Sane(state, now);
-        if (sane != state) { Write(sane); }
+        if (persist && sane != state) { Write(sane); }
         return !unsaved && !sane.RelayExpired && RelayAnchor(sane) is { } start && start <= now && RelayGraceEnd(sane) is { } end && now < end;
     }
 
@@ -389,7 +401,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
     };
 
     internal sealed record Quota(int Remaining, DateTimeOffset At);
-    sealed record Answer(HttpStatusCode Status, string? Body = null, string? ETag = null, TimeSpan? Wait = null, string? Problem = null, Quota? Quota = null);
+    sealed record Answer(HttpStatusCode Status, string? Body = null, string? ETag = null, TimeSpan? Wait = null, string? Problem = null, Quota? Quota = null, Exception? Error = null);
     static State ObservedQuota(State state, Answer answer) => answer.Quota is { } quota ? state with { GitHubQuota = quota } : state;
 
     // The relay's list and how old its copy is, or why it is not used: words for the log, never
@@ -590,7 +602,12 @@ public sealed partial class ReleaseDiscovery : IDisposable
         }
         catch (Exception e) when (e is HttpRequestException or IOException || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            return new Answer(0, Problem: Problems.Unreachable, Quota: quota);
+            var tls = false;
+            for (Exception? cause = e; cause is not null; cause = cause.InnerException)
+            {
+                if (cause is AuthenticationException or HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }) { tls = true; break; }
+            }
+            return new Answer(0, Problem: tls ? Problems.Tls : Problems.Unreachable, Quota: quota, Error: tls ? e : null);
         }
     }
 
@@ -649,17 +666,18 @@ public sealed partial class ReleaseDiscovery : IDisposable
     static string? Header(HttpResponseMessage response, string name) =>
         response.Headers.TryGetValues(name, out var values) ? values.FirstOrDefault()?.Trim() : null;
 
-    ReleaseDiscoveryException Held(State state)
+    ReleaseDiscoveryException Held(State state, Exception? error = null)
     {
         var at = state.NotBefore ?? time.GetUtcNow();
         var what = state.Problem switch
         {
             Problems.Limited => "GitHub is limiting how often this network can check for updates.",
+            Problems.Tls => "TLS failed while checking GitHub's release list.",
             Problems.Unreachable => "GitHub could not be reached to check for updates.",
             Problems.Unexpected => "GitHub's answer to the update check could not be read.",
             _ => "GitHub turned the update check away.",
         };
-        return new ReleaseDiscoveryException(what, at, state.Problem == Problems.Limited, state.FetchedAt);
+        return new ReleaseDiscoveryException(what, at, state.Problem == Problems.Limited, state.FetchedAt, error);
     }
 
     // The processes take turns through a file none of them shares while it holds it. A folder
@@ -693,12 +711,14 @@ public sealed partial class ReleaseDiscovery : IDisposable
     // The file, unless this process's last write didn't take and the file is still the one it
     // was laid over: then what this process holds is newer, and the older file must not undo its
     // backoff (a full disk, a file another process holds).
-    State Read()
+    State Read() => Read(out _);
+    State Read(out bool unavailable)
     {
+        unavailable = false;
         try
         {
             if (!File.Exists(StatePath)) { return memory; }
-            var disk = JsonSerializer.Deserialize(File.ReadAllText(StatePath), ReleaseDiscoveryJson.Default.State) ?? new State();
+            var disk = JsonSerializer.Deserialize(ReadState(StatePath), ReleaseDiscoveryJson.Default.State) ?? new State();
             var now = time.GetUtcNow();
             var backoff = Sane(memory, now).NotBefore is { } wait && wait > now && wait > (Sane(disk, now).NotBefore ?? DateTimeOffset.MinValue) ? memory : disk;
             disk = disk with { HaltPolicy = MergePolicy(memory.HaltPolicy, disk.HaltPolicy),
@@ -708,7 +728,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
             return memory = disk;
         }
         catch (JsonException) { return memory = memory with { GitHubAnsweredAt = null, RelayBootstrapAt = DateTimeOffset.MinValue }; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return memory; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unavailable = true; return memory; }
     }
 
     // Unsaved expiry fails closed here, but cannot revoke an older file across a
@@ -718,9 +738,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
         memory = state = state with { Saved = time.GetUtcNow() };
         try
         {
-            var temp = StatePath + ".tmp";
-            File.WriteAllText(temp, JsonSerializer.Serialize(state, ReleaseDiscoveryJson.Default.State));
-            File.Move(temp, StatePath, overwrite: true);
+            ReplaceState(StatePath, JsonSerializer.Serialize(state, ReleaseDiscoveryJson.Default.State));
             (unsaved, underneath) = (false, state.Saved);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unsaved = true; }
@@ -743,6 +761,7 @@ public sealed partial class ReleaseDiscovery : IDisposable
     {
         public const string Limited = "limited";
         public const string Unreachable = "unreachable";
+        public const string Tls = "tls";
         public const string Refused = "refused";
         public const string Unexpected = "unexpected";
     }
@@ -783,7 +802,7 @@ internal sealed partial class ReleaseDiscoveryJson : JsonSerializerContext;
 // (RetryAt, LastSuccess), and its message says them in the local time of the process that reads
 // it, where it is shown (Settings' status), as the product shows times (docs/status.md, 11-04):
 // a status, not an alarm.
-public sealed class ReleaseDiscoveryException(string what, DateTimeOffset retryAt, bool limited, DateTimeOffset? lastSuccess = null) : Exception(what)
+public sealed class ReleaseDiscoveryException(string what, DateTimeOffset retryAt, bool limited, DateTimeOffset? lastSuccess = null, Exception? inner = null) : Exception(what, inner)
 {
     public string What { get; } = what;
     public DateTimeOffset RetryAt { get; } = retryAt;

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Host.Migration;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -25,9 +26,9 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     static byte[] Edit(byte[] bytes, int start, int end, byte[] replacement)
         => [.. bytes.AsSpan(0, start), .. replacement, .. bytes.AsSpan(end)];
 
-    public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install)
+    public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, bool refreshOnly = false, string? configPath = null)
     {
-        var path = System.IO.Path.Combine(home, "mcp-config.json");
+        var path = configPath ?? System.IO.Path.Combine(home, "mcp-config.json");
         var ownerPath = System.IO.Path.Combine(home, "agent-bridge-mcp.json");
         var ownerBefore = Read(ownerPath);
         if (!install && ownerBefore == null) return new(path, null, null, ownerPath, null, null);
@@ -46,26 +47,31 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         if (property != null && legacy != null)
             throw new InvalidOperationException("Both slipgates and agent-bridge MCP entries exist; inspect them before setup. No changes made.");
         property ??= legacy;
-        var native = new { type = "local", command = executable, args = new[] { "mcp" }, tools = new[] { "*" } };
+        var native = new Dictionary<string, object> { ["type"] = configPath == null ? "local" : "stdio",
+            ["command"] = executable, ["args"] = new[] { "mcp" } };
+        if (configPath == null) native["tools"] = new[] { "*" };
         var manual = JsonSerializer.SerializeToElement(native);
-        var entry = JsonSerializer.SerializeToElement(new
+        native["env"] = new Dictionary<string, string>
         {
-            native.type, native.command, native.args, native.tools,
-            env = new Dictionary<string, string>
-            {
-                ["AGENT_BRIDGE_ROOT"] = System.IO.Path.GetDirectoryName(profile)!,
-                ["AGENT_BRIDGE_PROFILE"] = System.IO.Path.GetFileName(profile)
-            }
-        });
+            ["AGENT_BRIDGE_ROOT"] = System.IO.Path.GetDirectoryName(profile)!,
+            ["AGENT_BRIDGE_PROFILE"] = System.IO.Path.GetFileName(profile)
+        };
+        var entry = JsonSerializer.SerializeToElement(native);
         Owner? owner = null;
         if (ownerBefore != null)
         {
-            try { owner = JsonSerializer.Deserialize<Owner>(ownerBefore); }
-            catch (JsonException) { throw new InvalidOperationException("Invalid Bridge MCP ownership record; no changes made."); }
-            if (owner == null || !StandaloneHooks.Same(owner.Profile, profile) || owner.Entry.ValueKind != JsonValueKind.Object)
-                throw new InvalidOperationException("Foreign Bridge MCP ownership record; no changes made.");
+            try
+            {
+                owner = JsonSerializer.Deserialize<Owner>(ownerBefore);
+                if (owner == null || string.IsNullOrWhiteSpace(owner.Profile) || !StandaloneHooks.Same(owner.Profile, profile) || owner.Entry.ValueKind != JsonValueKind.Object)
+                    throw new InvalidOperationException("Foreign or invalid Bridge MCP ownership record; no changes made.");
+            }
+            catch (Exception e) when (e is JsonException or ArgumentException)
+            { throw new InvalidOperationException("Invalid Bridge MCP ownership record; no changes made.", e); }
         }
         var existing = property == null ? (JsonElement?)null : document.RootElement.GetProperty("mcpServers").GetProperty(property.Name);
+        if (install && refreshOnly && (owner is null || existing is null))
+            throw new InvalidOperationException("The owned Copilot MCP entry is missing; confirm setup to register it again.");
         if (existing is { } current && (owner == null
                 ? !(install && (JsonElement.DeepEquals(current, entry) || JsonElement.DeepEquals(current, manual)))
                 : !JsonElement.DeepEquals(current, owner.Entry)
@@ -112,12 +118,14 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             if (before == null || owner.CreatedFile && after.AsSpan().SequenceEqual("{}"u8) && new FileInfo(path).LinkTarget is null) after = null;
         }
         var plan = new CopilotMcpRegistration(path, before, after, ownerPath, ownerBefore, ownerAfter, ownerFinal, install && legacy != null);
-        if (install && plan.Changed && before != null && File.Exists(plan.BackupPath)) Save(plan.BackupPath, before, before, privateFile: true);
+        if (install && plan.Changed && before != null && File.Exists(plan.BackupPath)) Save(plan.BackupPath!, before, before, privateFile: true);
         return plan;
     }
 
     bool Changed => Before == null ? After != null : After == null || !Before.AsSpan().SequenceEqual(After);
     string BackupPath => Path + ".slipgates-" + MigrationRecord.Hash(Before!) + ".bak";
+    public AgentMcpRegistrationNotice? Notice => OwnerAfter != null && Changed
+        ? new(Path, Before == null ? null : BackupPath, Migrating) : null;
     public void Describe(TextWriter output, bool dryRun = false)
     {
         if (OwnerAfter != null && Changed)
@@ -130,16 +138,21 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     {
         if (OwnerAfter != null && Changed && Before != null)
         {
-            var backup = BackupPath;
-            if (new FileInfo(backup).LinkTarget is not null)
-                throw new InvalidOperationException("Copilot MCP backup is a file link; no changes made.");
-            Save(backup, Read(backup) == null ? null : Before, Before, privateFile: true);
+            Backup(Path, Before);
         }
         if (OwnerAfter != null) Save(OwnerPath, OwnerBefore, OwnerAfter);
         if (OwnerBefore != null || OwnerAfter != null) Save(Path, Before, After);
         if (OwnerFinal != null) Save(OwnerPath, OwnerAfter, OwnerFinal);
         if (OwnerAfter == null) Save(OwnerPath, OwnerBefore, null);
         Describe(output);
+    }
+    internal static string Backup(string path, byte[] before)
+    {
+        var backup = path + ".slipgates-" + MigrationRecord.Hash(before) + ".bak";
+        if (new FileInfo(backup).LinkTarget is not null)
+            throw new InvalidOperationException("MCP backup is a file link; no changes made.");
+        Save(backup, Read(backup) == null ? null : before, before, privateFile: true);
+        return backup;
     }
     static FileStream CreatePrivate(string path)
     {

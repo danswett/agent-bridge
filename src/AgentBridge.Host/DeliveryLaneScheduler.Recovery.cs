@@ -7,7 +7,8 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id) || Watching(id)).Union(Mailbox?.Owing() ?? [])
-                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? []).ToArray();
+                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? [])
+                .Union((Mailbox?.Endable() ?? []).Where(id => TargetFailure?.Invoke(id) is not null)).ToArray();
         }
     }
 
@@ -17,6 +18,7 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             var items = payloads.ToDictionary(item => item.Request);
+            journal.ReconcileHandoffs(items);
             // Lane-entry order includes demotions, even when receipt timestamps tie.
             foreach (var record in journal.PendingRecords())
             {
@@ -30,13 +32,26 @@ internal sealed partial class DeliveryLaneScheduler
                     continue;
                 }
                 var fence = authority(saved);
-                var revoked = false;
-                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, () => revoked |= fence.Revoked(), null, null);
+                var revoked = new RevocationLatch(fence.Revoked);
+                fences[(saved.Target, header.Id)] = new(saved.Sender, fence.Current, revoked.Probe, null, null);
                 if (!sessions.TryGetValue(saved.Target, out var lanes)) { sessions[saved.Target] = lanes = new(); }
                 var sender = MailboxSenderClass.Of(saved.Sender);
                 (header.Priority == "urgent" ? lanes.Urgent : lanes.Queueable).Add(new(header, saved.Body, sender,
                     Preview: AgentBridge.Protocol.Limits.KeepStart(saved.Body, 160)!));
                 recoverable.Add(id);
+            }
+            // #6428: a payload the journal never routed (a crash before its append) or already delivered is collected.
+            // Uncertain or damaged history keeps every blob, and the mailbox's own blobs share this store.
+            // A failed delete is not deferred: a retry may readmit that UUID, so the next restart tries again instead.
+            if (journal.Uncertain || journal.MailboxDamaged) { return; }
+            // Only an authenticated terminal counts as delivered: a legacy record without TerminalHmac replays unverified.
+            var unrecovered = items.Where(item => !recoverable.Contains(item.Key) && !journal.MailboxOwns(item.Key)).ToArray();
+            var routed = journal.Routed(unrecovered.Select(item => item.Key), items.Values);
+            foreach (var (id, saved) in unrecovered)
+            {
+                if (routed.Contains(id) && journal.Terminal(id, saved.Target, saved.Sender)?.Outcome != "delivered") { continue; }
+                try { QueueStore?.Remove(id); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { journal.PayloadRemovalFailed(e); }
             }
         }
     }

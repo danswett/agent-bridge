@@ -125,13 +125,18 @@ public class CatalogTests
             line => line.TrimStart().StartsWith("$roots = '", StringComparison.Ordinal)).Split('\'')[1];
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
+        var sensitive = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml")).SensitivePaths.Select(path => new Glob(path, ignoreCase: true)).ToArray();
+        var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")),
+            line => line.TrimStart().StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal));
         foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
         {
             var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');
+            Assert.Contains(sensitive, glob => glob.IsMatch(file));
             if (file.StartsWith("tools/AgentBridge.Quality/", StringComparison.Ordinal)) continue;
             Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
             Assert.Contains(file, catalog.GlobalTriggers);
             Assert.Contains(owners, line => Regex.IsMatch(line, $"^/{Regex.Escape(file)}\\s+@danswett\\s*$"));
+            Assert.Contains($"'{file}'", evaluatorKey, StringComparison.Ordinal);
         }
     }
 
@@ -173,6 +178,19 @@ public class CatalogTests
             "tier: suite typo names tier_jobs but isn't tier post-merge",
             "tier: suite bare is tier post-merge but names no tier_jobs",
         ], catalog.Validate(_ => 1).Select(p => $"{p.Kind}: {p.Message}"));
+    }
+
+    [Theory]
+    [InlineData("unrelated")]
+    [InlineData("null")]
+    [InlineData("''")]
+    public void Scheduling_only_names_must_belong_to_the_suites_ci_jobs_and_never_grant_exemptions(string invalid)
+    {
+        var catalog = Catalog.Parse(Fixture.CatalogYaml.Replace("where: ci.yml ha-integration",
+            $"where: ci.yml ha-integration\n    schedule_after_merge: [ha-integration, {invalid}]", StringComparison.Ordinal));
+        Assert.Empty(catalog.PostMergeJobs());
+        Assert.Contains(catalog.Validate(_ => 1), p => p.Kind == "schema"
+            && p.Message.Contains("schedule_after_merge job '", StringComparison.Ordinal));
     }
 
     [Fact]

@@ -65,17 +65,22 @@ public static class LiteComposition
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
-        var targetFence = TargetFence(launches, fenceSettings, modeOn);
+        // #6392: restrictions come from the fence's one settings snapshot, not a config.json read per member.
+        Func<bool> open = () => fenceSettings().RestrictionsOff;
+        gates = [.. gates, new RestrictionsOffGate(open, currentSettings)];
+        var targetFence = TargetFence(launches, fenceSettings, modeOn, open);
         InboxReadOps? inbox = null;
         if (gate is not null)
         {
             var recovery = RecoveryFence(source, targetFence, account);
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
-            inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
-            lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded), folder, log,
+            inbox = new InboxReadOps(() => reader, adverts);
+            lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
+                new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
-                    opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly) };
+                    opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
+                    id => launcher.IsFleetWorker(id, source.ProcessOf(id))) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
@@ -91,10 +96,21 @@ public static class LiteComposition
     // A read-only host (settings or G5) mailboxes, serves and types nothing; a mailbox that fails to open leaves the lane typed.
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,
-        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null) => (journal, on) =>
+        InboxReaderAdverts adverts, Action<MailboxReader> opened, TimeProvider time, Action<string> log, Func<string, SessionProcess, bool, bool> keys, Func<string?>? readOnly = null,
+        Func<string, bool>? fleetLaunched = null) => (journal, on) =>
     {
         bool Writable() => readOnly?.Invoke() is null;
         var defaultProfile = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default";
+        var fleetDoubt = 0;
+        bool Fleet(string session)
+        {
+            try { return fleetLaunched?.Invoke(session) == true; }
+            catch (InvalidOperationException)
+            {
+                if (Interlocked.Exchange(ref fleetDoubt, 1) == 0) { log("mailbox fleet provenance unavailable; delivery stays typed"); }
+                return false;
+            }
+        }
         try
         {
             var queue = new DeliveryQueueStore(folder);
@@ -102,8 +118,8 @@ public static class LiteComposition
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
             var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
-            var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
-            var delivery = new MailboxDelivery(() => MailboxMode(folder, settings, readOnly), s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, _ => false, readers,
+            var ringer = new DoorbellRinger(store, journal, composer, time, log, gate, readers.Version);
+            var delivery = new MailboxDelivery(() => on() ? MailboxMode(folder, settings, readOnly) : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, Fleet, readers,
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             {
@@ -112,7 +128,7 @@ public static class LiteComposition
                     && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
                 Time = time, Current = adverts.Incarnation,
             };
-            opened(new MailboxReader(store, journal, queue, item => Writable() && recovery(item).Current(), () => source.Snapshot()
+            opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
             delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
             return delivery;
@@ -182,15 +198,16 @@ public static class LiteComposition
         return (Current, Revoked);
     };
 
-    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn)
+    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn, Func<bool>? open = null)
     {
         var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
-            return () => modeOn() && settings().RemoteEnabled && admitted is not null && launches.Capture(id) == admitted
-                && (ask.Allows(id) || all.Allows(id));
+            // Phase 1 (#6382): with agents.restrictions off any session is a target; the kill switch and the messaging switch still hold.
+            return () => modeOn() && settings().RemoteEnabled && (open?.Invoke() == true
+                || admitted is not null && launches.Capture(id) == admitted && (ask.Allows(id) || all.Allows(id)));
         };
     }
 
@@ -242,4 +259,11 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
                 && (settings.AllowAllTargetSessions.Contains(targetSession, StringComparer.Ordinal)
                     || launches.LaunchSessionOf(targetSession) is { } original && settings.AllowAllTargetSessions.Contains(original, StringComparer.Ordinal))));
     }
+}
+
+// Phase 1 (#6382): agents.restrictions off makes every session a target while messaging is on; the account check stays in LiteDeliver.
+public sealed class RestrictionsOffGate(Func<bool> open, Func<AgentMessagingSettings> currentSettings) : IReplyTargetGate
+{
+    public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession)
+        => Task.FromResult(open() && currentSettings().RemoteEnabled ? GateDecision.Allow() : GateDecision.Refuse("agents.restrictions is on"));
 }

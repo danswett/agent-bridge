@@ -5,10 +5,10 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 
 // #6158: typed-route backlog policy. Only queueable agent items expire or merge; owner, system and granted urgent words never do.
+// #6415: reliable (normal) accepted work never expires; only an explicit fyi notice does, and a sender's own topic offer coalesces.
 internal sealed partial class DeliveryLaneScheduler
 {
     internal const int MaxSummary = 96;
-    static readonly TimeSpan FyiTtl = TimeSpan.FromMinutes(30), NormalTtl = TimeSpan.FromHours(4);
     // Per target and sender (full header From, never the label two senders may share): drops since its last summary.
     readonly Dictionary<(string Session, string From), (int Ttl, int Replaced)> drops = [];
 
@@ -17,7 +17,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (dispatching.Contains(session) || !sessions.TryGetValue(session, out var lanes)) { return; }
         var now = time.GetUtcNow();
-        foreach (var item in lanes.Queueable.Where(i => now - i.Header.At >= (i.Header.Priority == "fyi" ? FyiTtl : NormalTtl)).ToArray())
+        foreach (var item in lanes.Queueable.Where(i => MessageRetention.Ttl(i.Sender, i.Header.Priority) is { } ttl && now - i.Header.At >= ttl).ToArray())
         { Drop(session, item, "ttl", DeliveryNoticeCause.Expired, notices); }
     }
 

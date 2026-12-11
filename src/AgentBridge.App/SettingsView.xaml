@@ -191,6 +191,14 @@
                                             AutomationProperties.Name="{x:Bind SetUpName}"
                                             AutomationProperties.AutomationId="{x:Bind SetUpId}" />
                                         <Button
+                                            Content="Set up MCP"
+                                            Tag="{x:Bind Id}"
+                                            Visibility="{x:Bind local:Ui.Show(ShowSetUpMcp)}"
+                                            IsEnabled="{x:Bind CanSetUpMcp}"
+                                            Click="OnSetUpAgent"
+                                            AutomationProperties.Name="{x:Bind SetUpMcpName}"
+                                            AutomationProperties.AutomationId="{x:Bind SetUpMcpId}" />
+                                        <Button
                                             Content="Remove connection"
                                             Foreground="{ThemeResource AbDangerText}"
                                             Tag="{x:Bind Id}"
@@ -327,6 +335,8 @@
                     TextWrapping="Wrap"
                     AutomationProperties.AutomationId="AgentMessagingStatus"
                     Text="{x:Bind ViewModel.AgentMessagingStatus, Mode=OneWay}" />
+                <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                    Text="{x:Bind ViewModel.AgentMessagingMcpNotice, Mode=OneWay}" />
                 <TextBlock
                     Style="{StaticResource AbSecondaryText}"
                     TextWrapping="Wrap"

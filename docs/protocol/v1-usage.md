@@ -356,7 +356,15 @@ E4). So the host never kills a probe:
   down whatever it is still doing (E13). With no answer in 60 s the host reports nothing but leaves
   the process running with its input open; a late answer is still followed by the grace period.
   Only at 10 minutes is it given up on as hung, with its input closed. A Codex process left running
-  counts as another Codex process, so no standalone probe starts beside it. Its input goes with the
+  counts as another Codex process, so no standalone probe starts beside it. On Windows the host
+  starts it through a custodian (#6729): its own executable copied out of the package, as a session
+  console runs, which takes the probe's lease over from the host before it starts Codex (and starts
+  none if another host took it meanwhile; one it cannot start is not run directly instead), relays
+  its lines both ways and keeps both the probe and copied-runtime leases until Codex exits.
+  The loaded image protects the runtime-lease handoff. Later runtime preparation prunes an unused
+  older copy only after both leases and its loaded image are gone. The host's own close of its input is
+  passed on at once; a host ended first (an update, a crash) leaves its input open until the
+  10-minute ceiling from its start, then closed. Elsewhere its input goes with the
   host. Before ordinary Stop, Restart and nonlocal updates, the app asks the host to hold its probes
   (`host.probes.hold`, [local-pipe.md](local-pipe.md)): no
   standalone probe starts for the next 15 minutes, and the app waits until any running one has
