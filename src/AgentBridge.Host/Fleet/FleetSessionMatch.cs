@@ -4,7 +4,7 @@ namespace AgentBridge.Host.Fleet;
 
 internal static class FleetSessionMatch
 {
-    public static bool Active(string state) => state is "idle" or "working" or "waiting" or "agents" or "shell" or "errored" or "parked" or RegistrySessionStates.AwaitingAnswer;
+    public static bool Active(string state) => state is "idle" or "working" or "waiting" or "agents" or "shell" or "errored" or "parked" or RegistrySessionStates.AwaitingAnswer or RecentFleetActivity.State;
     public static bool IsId(string? id) => FleetSessionId.IsCanonical(id)
         || id is { Length: 16 } && Hex(id)
         || id is { Length: 29 } && id.StartsWith("agent_bridge_", StringComparison.Ordinal) && Hex(id[13..]);
@@ -17,6 +17,9 @@ internal static class FleetSessionMatch
 
     public static bool Matches(FleetSession session, string id) =>
         IsId(id) && Active(session.State)
-        && !(session.Evidence?.Copy().TryGetValue("stale", out var stale) == true && stale.ValueKind == System.Text.Json.JsonValueKind.True)
+        && !IsStale(session)
         && MatchesId(session.Node, session.SessionId, id);
+
+    public static bool IsStale(FleetSession session) =>
+        session.Evidence?.Copy().TryGetValue("stale", out var stale) == true && stale.ValueKind == System.Text.Json.JsonValueKind.True;
 }

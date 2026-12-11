@@ -169,11 +169,11 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/lab/test-run.ps1` | Draft runner refuses effects | `test-scripts.ps1` | QL native nonexecution tests | [4956][i4956] | not started |
 | `quality/lab/test-scripts.ps1` | Aggregate offline lab fixtures | CI and Quality catalog | QL native test-suite entry point | [4956][i4956] | not started |
 | `quality/main-red.ps1` | Read CI failure evidence and maintain main-red issue | `main-red.yml`, fixtures, revert helper | Pure evaluator [PR 5188][p5188]; native read/publish/caller parity remains | [4956][i4956] | not started |
-| `quality/merge-rule-backstop.ps1` | Detect stuck writer queue before judging | `merge-rule.yml` | `merge-rule-backstop` [PR 5173][p5173]; workflow/helper cutover remains | [4956][i4956] | not started |
+| `quality/merge-rule-backstop.ps1` (retired) | Detect stuck writer queue before judging | Native caller in `merge-rule.yml` | `merge-rule-backstop` [PR 5173][p5173]; workflow caller merged in [PR 6706](https://github.com/danswett/agent-bridge/pull/6706) | [4956][i4956] | source deleted in [5805](https://github.com/danswett/agent-bridge/issues/5805); merged receipt pending |
 | `quality/merge-rule-sweep.ps1` | Cancel only stuck merge-rule runs | `merge-rule-sweep.yml` | QA native sweep with same bounded cancellation policy | [4956][i4956] | not started |
 | `quality/nuget-mirror.ps1` | Emit restore/audit mirror configuration | `ci.yml`, `quality/run.ps1` use the package-free native bootstrap; `ab-ci-smoke.yml` uses the signed exact-commit tool | `nuget-mirror-config` [PR 5010][p5010]; native output/policy and bootstrap byte-parity tests | [4956][i4956] | source deleted in [5811](https://github.com/danswett/agent-bridge/issues/5811); merged receipt pending |
-| `quality/pages-candidate.ps1` | Pick exact-set green FAST/FULL Pages cut | `pages.yml`, gate fixtures | QA native candidate selection; FULL lookup alone is insufficient | [4956][i4956] | not started |
-| `quality/pages-gate.ps1` | Decide deploy/skip against live commit | `pages.yml`, offline fixtures | `pages-gate` evaluator [PR 5181][p5181]; caller/removal remain | [4956][i4956] | not started |
+| `quality/pages-candidate.ps1` | Pick exact-set green FAST/FULL Pages cut | Legacy gate fixtures only; `pages.yml` calls native `pages-candidate` | QA native candidate selection with lazy FULL lookup and exact-set parity; retained oracle deletion is separate | [4956][i4956] | native caller cutover; script retained for fixtures |
+| `quality/pages-gate.ps1` | Decide deploy/skip against live commit | `pages.yml`, offline fixtures | Native `pages-gate` and `PagesGateCommandTests`; workflow calls native evaluator | [4956][i4956] | source deleted in [PR 5998](https://github.com/danswett/agent-bridge/pull/5998); merged receipt pending |
 | `quality/plan.ps1` (retired) | Project selector output into CI job outputs | Native CI planning/tests | `plan` [PR 5209][p5209]; native source pin [PR 5294][p5294]; changed-file cases and frozen legacy output/summary fingerprints replace the script oracle | [4956][i4956] | source retired |
 | `quality/post-receipt.ps1` | Exact-head receipt batch publication | Approved repo-side publisher; offline CI tests | `post-receipt` [PR 4965][p4965]; approved publisher cutover is separate | [4952][i4952] | not started |
 | `quality/product-test-retry.ps1` | Classify TRX and select one bounded retry | CI/product shard executor | TRX primitive [PR 5112][p5112]; orchestration/fixture cutover remains | [4956][i4956] | not started |
@@ -188,10 +188,10 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/test-ci-speed.ps1` | Offline timing/queue fixtures | Quality catalog | Native evaluator cases [PR 5288][p5288]; fixture-source removal remains | [4956][i4956] | not started |
 | `quality/test-halts-upload.ps1` | Validate upload workflow and halt-list guard order | CI and Quality catalog | QB/QA native workflow/validator tests | [4956][i4956] | not started |
 | `quality/test-main-red.ps1` | Fake GitHub main-red cases | CI and Quality catalog | QA native gather/publish parity tests | [4956][i4956] | not started |
-| `quality/test-merge-rule-backstop.ps1` | Offline queue/workflow contract cases | `MergeRuleBackstopTests` | Native tests [PR 5173][p5173]; script fixture removal remains | [4956][i4956] | not started |
+| `quality/test-merge-rule-backstop.ps1` (retired) | Offline queue/workflow contract cases | Native `MergeRuleBackstopCommandTests` and `MergeRuleBackstopTests` | Native fake-GitHub parity and fake-command workflow tests replace the script fixture | [4956][i4956] | source deleted in [5805](https://github.com/danswett/agent-bridge/issues/5805); merged receipt pending |
 | `quality/test-merge-rule-sweep.ps1` | Fake run-list cancellation cases | CI and Quality catalog | QA native cancellation regression tests | [4956][i4956] | not started |
-| `quality/test-pages-gate.ps1` | Gate/candidate/rollback decision fixtures | CI, catalog, workflow fixtures | Native gate tests [PR 5181][p5181]; remaining cases/removal separate | [4956][i4956] | not started |
-| `quality/test-pages-workflow.ps1` | Enforce exact green-cut Pages wiring | CI and Quality catalog | QA native workflow contract tests | [4956][i4956] | not started |
+| `quality/test-pages-gate.ps1` | Gate/candidate/rollback decision fixtures | CI, catalog, workflow fixtures | Native gate tests [PR 5181][p5181]; candidate/rollback/workflow fixtures consolidated in `test-pages-workflow.ps1` | [4956][i4956] | source deleted in [PR 5998](https://github.com/danswett/agent-bridge/pull/5998); merged receipt pending |
+| `quality/test-pages-workflow.ps1` | Enforce exact green-cut Pages wiring | CI and Quality catalog | Combined offline suite exercises native gate and rollback commands; native workflow-test retirement remains | [4956][i4956] | not started (retained) |
 | `quality/test-post-receipt.ps1` | Offline argument/signature/dry-run cases | CI and Quality catalog | Native receipt tests [PR 4965][p4965]; remaining fixture removal separate | [4952][i4952] | not started |
 | `quality/test-product-crash.ps1` | Assert crash/timeout diagnostic wiring | CI and Quality catalog | QA native executor/wiring tests | [4956][i4956] | not started |
 | `quality/test-product-retry.ps1` | Bounded, fail-closed retry fixtures | CI and Quality catalog | QA native retry/adapter parity tests | [4956][i4956] | not started |
@@ -296,7 +296,7 @@ non-PowerShell wiring; it is not migration of CI/review policy into the engine.
 | `workflows/lab-release-verify.yml` | 2 / 0 | Held release gate and outcome binding | QL native gate/verdict wrappers, keep all holds | [4956][i4956] | not started |
 | `workflows/main-red.yml` | 1 / 0 | Read/record failed main CI | QA native evidence and issue publication; evaluator-only [PR 5188][p5188] | [4956][i4956] | not started |
 | `workflows/merge-rule-sweep.yml` | 1 / 0 | Cancel bounded stuck merge-rule runs | QA native sweep and caller | [4956][i4956] | not started |
-| `workflows/merge-rule.yml` | 1 / 0 | Backstop before native merge evaluator | `merge-rule-backstop` [PR 5173][p5173], wrapper cutover remains | [4956][i4956] | not started |
+| `workflows/merge-rule.yml` | 1 / 0 at baseline; 0 / 0 after cutover | Native backstop before native merge evaluator | `merge-rule-backstop` [PR 5173][p5173]; bash/native caller merged in [PR 6706](https://github.com/danswett/agent-bridge/pull/6706) | [4956][i4956] | caller cutover merged; legacy backstop scripts retired in [5805](https://github.com/danswett/agent-bridge/issues/5805) |
 | `workflows/ops-probe.yml` | 3 / 0 | Probe, publish native result, propagate failure | QO probe A2 parity in linked PR; wrapper/source removal still separate | [4956][i4956] | in flight ([PR 5067][p5067], parity only) |
 | `workflows/pages.yml` | 2 / 0 | Candidate/gate evaluation and manual rerun refusal | QA native candidate/gate plus caller guards | [4956][i4956] | not started |
 | `workflows/perf.yml` | 2 / 0 | Native hook and microbenchmark command orchestration | QA native argument/result driver | [4956][i4956] | not started |
@@ -320,6 +320,13 @@ build and command failures still fail the job. This is a caller-only cutover,
 not deletion of `quality/rerun-known-flakes.ps1`: the main-red helper and legacy
 fixtures still use it. The snapshot counts above and source-retirement rows
 remain open until reconciled with merged-PR evidence.
+
+The `main-red.yml` caller now builds trusted main's Quality source and invokes
+native `main-red` with bash. Its triggers, permissions, concurrency and event
+environment are unchanged; build and command failures still fail the job.
+The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1` remain for
+separate removal. This source cutover changes no installed automation; the
+pinned snapshot counts above remain historical.
 
 ### Weekly-report caller follow-on
 

@@ -147,9 +147,10 @@ static class MainRedCommand
             .SelectMany(MainRedEvidence.EntryTests).GroupBy(t => t, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var rows = new List<(string Job, string Test, string Verdict, string Evidence)>();
         var open = (flakes ?? []).Select(f => new OpenIssue(f.Number, f.Title, f.Body, [], f.Author)).ToArray();
+        var echoes = CiGateJobs.Echoes(jobs.Select(j => j.Name), StringComparer.Ordinal);
         foreach (var job in jobs)
         {
-            if (job.Name == "quality-gate" || job.Name == "product-complete" && jobs.Any(j => Regex.IsMatch(j.Name, @"^product(?: \(|$)", RegexOptions.IgnoreCase)))
+            if (echoes.Contains(job.Name) || job.Name == "product-complete" && jobs.Any(j => Regex.IsMatch(j.Name, @"^product(?: \(|$)", RegexOptions.IgnoreCase)))
                 rows.Add((job.Name, "", "AGGREGATE", "sums the other jobs"));
             else if (!job.LogReadable) rows.Add((job.Name, "", "INFRA", "log unreadable"));
             else if (job.Tests.Count == 0) rows.Add((job.Name, "", "INFRA", "no test failed in its log (build, timeout or runner)"));

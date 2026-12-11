@@ -56,15 +56,21 @@ public interface ISessionLauncher
 
     // Also raised when registration succeeds after the initial answer was unconfirmed.
     event Action<Guid, string>? RequestRegistered { add { } remove { } }
+    // Display metadata only: a proven session/process, not necessarily a ready console. May repeat.
+    event Action<Guid, string>? RequestObserved { add { } remove { } }
     // Only a proven failure, including after an initial unconfirmed answer.
     event Action<Guid>? RequestFailed { add { } remove { } }
+    // The starter failed before publishing any process identity; unlike RequestFailed, nothing ran.
+    event Action<Guid>? RequestNotStarted { add { } remove { } }
+    // Following ended; the session, if observed, may still be live without a ready window.
+    event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
 
     // The agents launches started that still run, registered or not: whatever runs inside one
     // is an agent's, and may not manage the host (§6.3 invariant 13).
     IReadOnlyList<Started> LaunchedProcesses() => [];
 
     bool LaunchedSession(string session, SessionProcess? process) => false;
-    // Available while RequestRegistered handlers run, including transcript-confirmed late registration.
+    // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
@@ -217,7 +223,10 @@ public sealed class LaunchServiceOptions
 public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 {
     public event Action<Guid, string>? RequestRegistered;
+    public event Action<Guid, string>? RequestObserved;
     public event Action<Guid>? RequestFailed;
+    public event Action<Guid>? RequestNotStarted;
+    public event Action<Guid, string?>? RequestFollowingEnded;
     // Signal-only handlers: durable provenance commits notify under its gate.
     public event Action? RegistryMetadataCommitted;
 
@@ -770,13 +779,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Test-BridgeWorkspacePathApproved has it, or anywhere in a worktree this host made for an
     // isolated one; null when neither. Not a folder below a workspace: approving ~\repos
     // approved resuming every session in every repository under it, which agent-ha-bridge
-    // never offered (found by the shadow comparison, #40).
+    // never offered (found by the shadow comparison, #40). A workspace's start folder is the
+    // workspace's own: a session launched into a folder of repositories ran there.
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         if (!Path.IsPathFullyQualified(folder) || Folders.Physical(folder) is not { } physical || options.IsSystemDirectory(physical)) { return null; }
         ct.ThrowIfCancellationRequested();
-        return Folders.Exactly(Config.Workspaces, physical) ?? Worktrees.Managed(Config.Workspaces, physical, ct)?.Workspace;
+        return Folders.Launched(Config.Workspaces, physical) ?? Worktrees.Managed(Config.Workspaces, physical, ct)?.Workspace;
     }
 
     // ---- session.transfer, the source's half ----
@@ -1372,6 +1382,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 worktree = (await Task.Run(() => Worktrees.Managed(Config.Workspaces, directory)))?.Worktree;
             }
+            else if (plan.Transfer is null && plan.Launcher.Kind == AgentKind.Copilot && await Task.Run(() => Folders.HoldsRepositories(directory)))
+            {
+                // See Folders.StartFolder. Unusable, it starts where it always did, in the approved workspace.
+                if (await Task.Run(() => Folders.StartIn(directory)) is { } start) { directory = start; }
+                else { log($"launch {Short(key)}: the workspace's start folder {Folders.StartFolder} is unusable; starting in the workspace"); }
+            }
             if (worktree is not null)
             {
                 var (token, problem) = await Task.Run(() => Worktrees.Reserve(worktree));
@@ -1553,6 +1569,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     _ => ("processStartFailed", ""),
                 };
                 log($"launch {Short(key)}: {plan.Launcher.Label} could not be started: code={code}");
+                if (preparing is null) { RequestNotStarted?.Invoke(key); }
                 return new LaunchResult(LaunchOutcome.Failed, $"{plan.Launcher.Label} couldn't be started{detail}") { Code = code, Launched = launched };
             }
             if (credentialIssued) { credentials!.Bind(launchId, started.ProcessId, started.StartedAt); }
@@ -1822,6 +1839,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             p.Decided.TrySetResult(new LaunchResult(LaunchOutcome.Unconfirmed, $"{label} in {p.Where} was not seen to start; check its window") { Launched = p.Launched });
+            RequestFollowingEnded?.Invoke(p.Key, p.RegisteredAt is not null || p.RegisteredLate ? p.LiveId ?? p.SessionId : null);
         }
     }
 
@@ -2024,9 +2042,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            lock (pendingGate) { registering[p.Key] = p.Started; }
-            try { RequestRegistered?.Invoke(p.Key, id); }
-            finally { lock (pendingGate) { registering.Remove(p.Key); } }
+            WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {
@@ -2046,6 +2062,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    void WithRegistration(Pending p, Action notify)
+    {
+        lock (pendingGate) { registering[p.Key] = p.Started; }
+        try { notify(); }
+        finally { lock (pendingGate) { registering.Remove(p.Key); } }
+    }
+
     // Once the agent has registered the session, whatever the launch's outcome comes to: one whose
     // window is never seen ready (Unconfirmed) is still a session this launch started, with what it
     // was started with. Once per session id.
@@ -2057,6 +2080,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             try { provenance.Bound(p.Key, id, process); }
             catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(p.Key)}: process provenance could not be bound: {e.Message}"); }
+        }
+        // Enroll names even if readiness stays unknown; never promote the launch outcome.
+        if (RequestObserved is not null)
+        {
+            WithRegistration(p, () =>
+            {
+                if (RegisteredLaunch(p.Key, id, process)) { RequestObserved?.Invoke(p.Key, id); }
+            });
         }
         if (p.NotedId == id || (SessionStarted is null && SessionOwned is null && options.RecordOwner is null)) { return; }
         p.NotedId = id;

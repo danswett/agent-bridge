@@ -209,6 +209,50 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
     }
 
+    [Fact]
+    public async Task A_relay_offer_during_a_question_waits_then_records_one_typed_delivery_without_launch_records()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        Fixture.Append(transcript, Copilot.Event("permission.requested",
+            new { requestId = "q", permissionRequest = new { kind = "shell" } }, 4));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        Assert.NotNull(source.Get(id)!.Question);
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
+            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), Time = clock,
+        });
+        var screens = LaneScreens.Create(source, console, fixture.Time);
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: fixture.Time);
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true };
+        var request = Guid.NewGuid();
+        var sender = new DeliverySender("agent:sender");
+        var item = new DeliveryQueueItem(request, id, id, sender, Body, "acct", source.ProcessOf(id)!, fixture.Time.GetUtcNow()) { Relay = true };
+        var drain = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true)(item);
+        var admission = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true, admission: true)(item);
+        Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender, Body, drain.Current,
+            revoked: drain.Revoked, admissionCurrent: admission.Current).State);
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.Empty(console.HostTyped);
+        Assert.True(scheduler.HasPending(id));
+        Fixture.Append(transcript, Copilot.PermissionDone("q", "c1", "approved", 5), Copilot.TurnEnd(6));
+        await source.RefreshAsync();
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+        Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(request, id, sender).State);
+        Assert.Equal(DeliveryOfferState.Delivered, scheduler.Offer(request, id, sender, Body, () => false).State);
+        Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+        Assert.False(scheduler.HasPending(id));
+    }
+
     // #6110: a recovery look at a box still being redrawn keeps the words for the next safe point; main gave them up there.
     [Fact]
     public async Task A_recovery_look_at_a_half_drawn_box_keeps_ownership()
@@ -327,6 +371,114 @@ public sealed class TypedDeliveryContractTests
         Assert.True((await From("SENDER", Body)).Typed);
         Assert.False((await From("OTHER", "other words")).Typed);
         Assert.True(Assert.Single(console.Recorded).Contains(Body) && !console.HostTyped.Contains("other words"), console.HostTyped);
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Claude, ComposerFault.None, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.EnterSwallowed, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.SpaceEdit, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.BlankRow, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.IndentedContinuation, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.SameRowEdit, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.ForeignParagraph, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, true)]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, true, "\n")]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false, "\n\n")]
+    [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false, "")]
+    [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false, false, false)]
+    [InlineData(AgentKind.Claude, ComposerFault.None, false, true)]
+    [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false, true)]
+    [InlineData(AgentKind.Claude, ComposerFault.BlankRow, false, true)]
+    public async Task An_ask_mode_lite_launch_receives_a_message_once_with_only_its_own_words_and_never_submits_a_persons_draft(AgentKind agent, ComposerFault fault, bool oversized, bool busyQueue = false, bool frame = true, string? separator = null)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, agent);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(agent, transcript, fault, frame ? null : new Dictionary<string, string?> { ["COPILOT_PROMPT_FRAME"] = "0" }, width: frame ? 300 : 100);
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
+        var launches = new LiteLaunchLog(source.ProcessOf);
+        launches.Launched(id, new LaunchedWith { Agent = agent == AgentKind.Claude ? "claude" : "copilot", Permissions = LaunchProtocol.Ask });
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => new AgentMessagingSettings
+            { Remote = AgentMessagingSettings.OwnAccount, AllowAllTargets = true, AllowAllTargetSessions = [id] })], source, replier, console, _ => { },
+            fixture.Time, _ => () => true, () => "acct") { EmptyComposerOnly = LiteComposition.StrictComposer(launches),
+            ClaudeBusyQueue = () => busyQueue, BusyStore = busyQueue ? new BusyQueueStore(fixture.Time) : null };
+        var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
+        Task<LiteDelivery> Send(string text, string request) => deliver.DeliverAsync(new(new EnvelopeBody(request, "acct", "g", [],
+            sender, new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
+        console.Draft(ComposerConsole.Foreign);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.ComposerNotEmpty), await Send("drafted over", Guid.NewGuid().ToString("D")));
+        Assert.True(console.Recorded.Count == 0 && console.HostTyped.Length == 0 && console.Box == ComposerConsole.Foreign, console.HostTyped);
+        console.Draft("");
+        var request = Guid.NewGuid().ToString("D");
+        var message = separator == "" ? " \n\t" : separator is null ? Body : string.Join(separator, Enumerable.Repeat(Body, 6)) + separator;
+        var sent = await Send(oversized ? new string('x', LiteDeliver.MaxChars) : message, request);
+        if (oversized || separator == "")
+        {
+            Assert.Equal(new LiteDelivery(false, oversized ? "tooLargeToVerify" : LiteCodes.NotReplyTarget), sent);
+            Assert.True(console.HostTyped.Length == 0 && !console.Submits.Any() && console.Recorded.Count == 0 && console.Box.Length == 0, console.Box);
+            return;
+        }
+        Assert.NotEmpty(console.HostTyped);
+        if (fault is ComposerFault.ForeignParagraph or ComposerFault.SameRowEdit or ComposerFault.SpaceEdit or ComposerFault.BlankRow or ComposerFault.IndentedContinuation)
+        {
+            Assert.True(console.Recorded.Count == 0 && !console.Submits.Any() && console.HostTyped != console.Box, console.Box);
+            if (fault == ComposerFault.ForeignParagraph) { Assert.EndsWith(ComposerConsole.Foreign, console.Box, StringComparison.Ordinal); }
+            Assert.Equal((false, LiteKind.Unconfirmed), (sent.Typed, sent.Outcome));
+            return;
+        }
+        Assert.True(sent.Typed, $"{sent}; box={console.Box}; recorded={string.Join(" | ", console.Recorded)}");
+        Assert.Equal(LiteDeliver.Frame(sender, request, separator is null ? Body : string.Join(" ", Enumerable.Repeat(Body, 6))), Assert.Single(console.Recorded));
+        Assert.DoesNotContain("drafted over", console.HostTyped);
+    }
+
+    [Theory]
+    [InlineData(AgentKind.Copilot, "stop")]
+    [InlineData(AgentKind.Claude, "stop")]
+    [InlineData(AgentKind.Copilot, "late-record")]
+    [InlineData(AgentKind.Copilot, "multiline")]
+    public async Task A_lane_off_lite_handoff_preserves_stop_admission_delayed_confirmation_and_collapsed_fit(AgentKind agent, string mode)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, agent);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(agent, transcript, mode == "multiline" ? ComposerFault.None : ComposerFault.EnterSwallowed, width: 300);
+        if (mode == "late-record") { console.LateRecord = record => clock.OnNextWait(record); }
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions { CopilotHome = fixture.CopilotHome,
+            PlatformSupported = true, PreRead = true, ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), SubmitAfter = TimeSpan.FromMilliseconds(200), Time = clock });
+        var deliver = new LiteDeliver([], source, replier, console, _ => { });
+        var request = Guid.NewGuid().ToString("D");
+        var body = mode == "multiline" ? string.Join("\n", Enumerable.Repeat("short line", 14)) : Body;
+        var sender = new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher");
+        var envelope = new VerifiedEnvelope(new EnvelopeBody(request, "acct", "g", [], sender, new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", id, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(body)), 0, 0), []);
+        Task<IDisposable?>? stopping = null;
+        if (mode == "stop") { gate.AdmissionReleased = () => { gate.AdmissionReleased = null; stopping = gate.PrepareStopAsync(TimeSpan.FromSeconds(30)); }; }
+        var tooLarge = false;
+        var result = await deliver.ReplyAsAgentAsync(new ReplyRequest { Id = id, Request = request, Text = body, HandoffText = () => body, StillCurrent = () => true, RequireIdle = true },
+            envelope, default, resume: mode != "multiline", tooLarge: mode == "multiline" ? () => tooLarge = true : null);
+        Assert.False(tooLarge);
+        using var stop = mode == "stop" ? await Assert.IsAssignableFrom<Task<IDisposable?>>(stopping).WaitAsync(TimeSpan.FromSeconds(30)) : null;
+        Assert.Equal(mode == "stop", stop is not null);
+        Assert.Equal(mode == "stop" ? AnswerOutcome.Unconfirmed : AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(mode == "stop" ? Array.Empty<string>() : [InjectableText.Collapse(LiteDeliver.Frame(sender, request, body))], console.Recorded);
+        Assert.Equal(Enumerable.Repeat(SubmitKey.Enter, mode == "late-record" ? 2 : 1), console.Submits);
+        Assert.Equal(mode == "stop" ? console.HostTyped : "", console.Box);
     }
 
     [Theory]
@@ -470,6 +622,22 @@ public sealed class TypedDeliveryContractTests
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
             offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code);
+    }
+
+    [Fact]
+    public void A_scratch_protection_failure_refuses_typed_delivery_before_any_offer_is_recorded()
+    {
+        using var fixture = new Fixture();
+        var queue = new DeliveryQueueStore(fixture.Root);
+        var folder = Directory.CreateDirectory(Path.Combine(fixture.Root, "delivery-queue", ".transactions")).FullName;
+        using var busy = File.Open(Path.Combine(folder, "lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var records = new List<byte[]>();
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true,
+            new DeliveryGate(), new ReplyFlowTests.IntentRecorder(), new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), fixture.Time), fixture.Root, _ => { },
+            open: () => new(new byte[32], records.Add, _ => { }), openPriority: () => new(new byte[32], records.Add, _ => { }),
+            recovery: _ => (() => true, () => false), openQueue: () => queue);
+        Assert.Equal(DeliveryOfferState.Refused, lane.Offer(Guid.NewGuid(), "target", new("sender"), Body, () => true).State);
+        Assert.Empty(records);
     }
 
     static (string Id, string Transcript) Session(Fixture fixture, AgentKind agent)

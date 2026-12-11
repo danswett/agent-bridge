@@ -5,6 +5,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using System.Text.RegularExpressions;
+using System.Collections.Concurrent;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -58,7 +59,8 @@ public sealed class DeliveryDispatchPumpTests
     {
         public readonly FakeTimeProvider Clock = new();
         public readonly Source Sessions;
-        public readonly List<string> Sent = [], Logs = [];
+        public readonly List<string> Sent = [];
+        public readonly ConcurrentQueue<string> Logs = [];
         public readonly List<string> SentText = [];
         public readonly DeliveryGate Gate;
         public DeliveryJournal? Journal;
@@ -78,11 +80,11 @@ public sealed class DeliveryDispatchPumpTests
             Lane = new(() => { SettingsReads++; return new AgentMessagingSettings { LaneDelivery = Flag }; }, () => true, Gate, this,
                 new LaneScreens(async (_, _) => { Interlocked.Increment(ref Reads); await Reading(); return (Idle, Empty); }, Clock)
                 { TargetFailure = id => Sessions.Removed.Contains(id) ? "targetEnded" : null },
-                "unused", Logs.Add, Clock, () => { Opens++; return Journal = new(new byte[32],
+                "unused", Logs.Enqueue, Clock, () => { Opens++; return Journal = new(new byte[32],
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
                 () => new(new byte[32], _ => { }, _ => { }),
                 recovery: recovery ? _ => (() => true, () => false) : null);
-            Pump = new(Lane, Sessions, Logs.Add, startHeld);
+            Pump = new(Lane, Sessions, Logs.Enqueue, startHeld);
         }
         public bool Available => true;
         public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null,
@@ -205,7 +207,7 @@ public sealed class DeliveryDispatchPumpTests
         release.SetResult();
         f.Flag = false; f.Pump.Wake("t"); f.Flag = true; f.Pump.Wake("t");
         f.Clock.Advance(TimeSpan.FromSeconds(20)); await f.Pump.WhenIdleAsync();
-        await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
+        await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Enqueue);
         f.Pump.Wake("t"); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
         f.Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
@@ -285,7 +287,7 @@ public sealed class DeliveryDispatchPumpTests
         {
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
             Assert.Equal("worker", f.Lane.DeliveryStopped?.Reason);
-            await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
+            await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Enqueue);
             Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State);
             Assert.Single(f.Sent);
         }
@@ -523,7 +525,7 @@ public sealed class DeliveryDispatchPumpTests
         Assert.Contains(f.Logs, s => s.Contains("IOException"));
         f.FailWrite = false; f.Pump.Wake("other"); f.Clock.Advance(TimeSpan.FromSeconds(20));
         await f.Pump.WhenIdleAsync();
-        await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Add);
+        await f.Pump.DisposeAsync(); f.Pump = new(f.Lane, f.Sessions, f.Logs.Enqueue);
         f.Pump.Wake("other"); await f.Pump.WhenIdleAsync();
         Assert.Empty(f.Sent);
         Assert.Equal(("journal", since), f.Lane.DeliveryStopped);
@@ -589,7 +591,7 @@ public sealed class DeliveryDispatchPumpTests
     {
         await using var f = new Fake { Idle = false };
         var pending = f.Offer(); await f.Pump.WhenIdleAsync();
-        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Add)
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Enqueue)
         { StopHeld = f.Pump.BeginStop, StopAborted = f.Pump.AbortStop };
         using var ending = new CancellationTokenSource();
         var restart = new SettledRestart(null, () => { f.Idle = true; throw new IOException("fake handover"); },
@@ -628,7 +630,7 @@ public sealed class DeliveryDispatchPumpTests
     public async Task A_throwing_abort_hook_is_logged_without_blocking_a_later_stop_or_hiding_the_handover_error(bool restart)
     {
         await using var f = new Fake();
-        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Add)
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Enqueue)
         { StopAborted = () => throw new InvalidOperationException("fake abort") };
         if (restart)
         {
@@ -654,7 +656,7 @@ public sealed class DeliveryDispatchPumpTests
     {
         await using var f = new Fake { Idle = false };
         f.Offer(); await f.Pump.WhenIdleAsync();
-        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Add)
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Enqueue)
         { StopHeld = f.Pump.BeginStop, StopAborted = f.Pump.AbortStop };
         var lease = await stops.PrepareStopAsync();
         Assert.NotNull(lease);

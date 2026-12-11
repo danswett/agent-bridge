@@ -33,7 +33,7 @@ boundary with an explicit, shrinking allow-list of legacy callers tracked to the
 - Message bodies stay in a host-owned **mailbox**: the existing protected queue store, new
   journal records and a per-session index, private to the user.
 - The agent runs one **read** (a host verb or MCP tool). A committed read is the delivery record.
-- Stale agent and system messages expire (60 min, urgent included) and are never shown as live.
+- Stale fyi notices from agents expire (30 min) and are never shown as live; reliable words never expire (#6415).
 - Sessions without a proven reader fall back to today's typed delivery. A person can show,
   spill, purge or ring a mailbox; agents cannot.
 
@@ -41,6 +41,17 @@ boundary with an explicit, shrinking allow-list of legacy callers tracked to the
 the existing `from` classification, unchanged: `owner` (the owner's HA user or paired device),
 `system` (the host) and `agent` (agent token or Lite principal). Being authenticated or allowed
 to send never promotes a sender to `owner`. Typed delivery remains only as the fallback (section 5).
+A person's own `session.reply` (the app, the host CLI or a current person pin, without attachments or
+a clear) is offered as `owner`, bound to the session's incarnation and the signed-in account (#5874).
+A read-only host (`delivery.readOnly`, G5) refuses it before filing and holds earlier mail unannounced until it may type.
+A wired lane that cannot choose a route (refused, stopped, journal in doubt) refuses it and types nothing; a
+mailbox-off setting does not bypass that refusal. A same-device repeat with other words or a different signed-in
+account is refused; a matching shared-store refusal retains its saved reason. Typed-route reservations expire before
+the first retry after 24 hours is routed again. After a restart a wired lane loads its journal before it looks at the
+UUID, so a retry of mail filed earlier is never typed, even with the mailbox since turned off or no reader proven yet;
+if it cannot load the journal, every reply is refused and nothing is typed.
+With lane delivery off the journal is still loaded, so that retry is refused and nothing is typed.
+The host does not file person replies yet: the mailbox reader still checks owner mail against a Lite grant, so #5865 wires it.
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.
@@ -164,10 +175,31 @@ Rules:
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
   after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
   read resets the backoff. Each goes through the same fences, with the updated range. Waiting out
-  the backoff is not pending work: a wake or new mail inside it neither reads the console nor
-  retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+  the backoff is not pending work: a wake with unchanged unread state neither reads the console
+  nor retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+- **Settled-hint reconciliation (#6413)** keeps Q6 for unchanged unread state, while a fresh
+  unread sequence beyond the last hint's range wakes the lane immediately. A host restart
+  reconciles a recovered settled hint immediately; a reader that closes and proves itself
+  again wakes the pump and bypasses the settled backoff.
+  Production `inbox.register` adverts and last-pipe closure feed the same proof source as
+  successful inbox reads, so a same-incarnation MCP reconnect renews that proof.
+  Repeating an already-live reader advert does neither. These are attempts at the next eligible
+  safe point, not delivery deadlines: every authority, incarnation, composer and key fence stays.
+  The pump retains one timer for unchanged unread state, without refreshing the console before due.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
+
+This is the settled-hint slice of #6413, not the structured wake implementation proposed in
+[the runtime-neutral inbox contract](../protocol/inbox-contract.md). A notification never marks
+mail read; committed mailbox reads retain consumer deduplication. Reconnect and fresh mail
+never replay an uncertain pending ring or release typed work behind it. Unknown transcript
+evidence still exposes `doorbell-parked` (wire: `composer-unverified`) until positive settlement
+or retirement proof; safe progress without that proof needs the structured transport.
+The host session's `queueDeferral.blocker` names the first missing proof from its latest
+settlement check: binding, idle, composer, transcript, or the positive clear window.
+It refreshes without restarting the parked episode. Before an observation it says
+`handoff-unconfirmed`; an unopened mailbox says `mailbox-unavailable`, and journal doubt
+or damage takes precedence. These diagnostics confer no authority to retry keys or retire a ring.
 
 ## 2. The mailbox store
 
@@ -224,6 +256,36 @@ never promoted (existing rule). A re-offer of a known UUID changes nothing.
 - Read and expired blobs are kept 7 days for page replay and `show`, then deleted; journal
   metadata stays.
 
+**Transaction scratch (#6434).** Queue, index, reply-marker and launch-provenance writes use
+private deterministic `*.stage.tmp` slots, flushed before rename under exclusive per-folder ownership.
+All queue/index/marker scratch, including foreign files, is debt: bytes plus 4 KiB per artifact,
+charged before staging. Budgets: queue 136 KiB, index 1 MiB, marker/provenance 4 MiB plus 4 KiB;
+shared-root provenance charges only its recognized slots. Queue/index debt also counts against
+mailbox admission. Oversized indexes are not staged; logged failure leaves the journal authoritative.
+Startup collects only recognized legacy UUID-suffixed or owned scratch, never final payloads,
+unrelated files, links or active transactions. Queue collection needs present, replayed, certain
+history proving the UUID unreferenced. Typed `scratchHmac` is domain-separated metadata proof,
+not delivery authority; it verifies UUIDs after body removal. Legacy records need available bodies.
+A one-time authenticated upgrade boundary binds the ordered prefix only after every existing
+pending body and recognized queue scratch is durably held, independently of unverifiable UUIDs.
+It attests protection, not legacy truth or authority. New/zero-body signature damage, damage after
+upgraded records and invalid/repeated boundaries cannot re-baseline. Later crash scratch/pending
+bodies can be collected without removed legacy bodies; terminal successors never prove earlier UUIDs.
+Missing history holds queue scratch (`*.held.tmp`, collection off until every rename lands) and
+pending markers. Startup flushes a per-UUID `*.held` for every recognized body, even if unreadable.
+These holds exempt renewed UUIDs and survive journal recreation; only a gone body or authenticated
+matching route releases a hold. Uncertain history keeps payloads.
+Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
+but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
+charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary
+orphan bodies stay held; later sweeping resumes. Failed boundary appends or missing-history
+protection refuse every later journal append, including typed fallback, until reopen.
+Quarantined scratch needs a decrypted match to an authenticated durable final copy before reclaim;
+opaque/different bodies stay held and charged. Quarantine/collection share queue ownership checks:
+neither renames links or foreign scratch. Disposable marker/provenance caches need a successful
+canonical-state read (including absent uncommitted metadata on first write). Failed cleanup stays
+charged and can refuse another transaction instead of silently growing disk usage.
+
 **Damaged history (#5895).** A journal record that fails its MAC or batch check may have named any
 UUID, session or terminal, so after replay every unread entry admitted before it is held, and an
 `agent` or `system` offer is refused `mailbox-damaged` (not `storeFull`), as is any offer reusing a
@@ -276,9 +338,15 @@ it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authorit
 `[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,
 after the sections; a page of only held messages starts with it, never with `No unread messages.`
 (#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
-holds only an unread message whose authority is unknown (its payload cannot be loaded): the rest still
-rings, and the reader never shows it. A known message whose authority is not current holds the whole
-ring, since session-wide fences (account, binding, question, status) live in that authority.
+holds alone an unread message whose authority is unknown (its payload cannot be loaded) or known and
+not current (its own sender's address, account or remote switch): the rest still rings when one known
+message is current, and the reader never shows the held one. Each authority requires the session's
+status. Agent mail and queued owner replies require no pending question; a filed person reply's
+retained authority does not, but every doorbell key still requires a transcript with nothing asking.
+For mail with retained live authority, remote messaging off holds agent and system mail, not owner
+words or filed person replies; a ring for those words never makes held mail readable. After a
+restart, recovered mail of every class uses the remote-gated recovery authority. A revoked message
+a page still holds keeps the whole ring until dropped.
 
 **Output.** Plain text in three fixed sections, each with a host
 heading of the form `[ab:section=<name>]` that bodies cannot forge (the body escape turns any
@@ -369,12 +437,15 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 - **Per-sender merge** (#3574 backlog rule 2). The read groups each agent sender's messages under
   one heading, so a session sees one combined block per sender per read. Every message keeps its
   own UUID, frame and outcome. Nothing is rewritten, summarised or superseded.
-- **TTL** (#3574 backlog rule 1, **Q3**). An unread `agent` or `system` message older than
-  60 minutes (host setting `messageDelivery.ttlMinutes`, 1 to 10080) since host acceptance expires, `urgent` included. Expiry is checked
+- **TTL** (#3574 backlog rule 1, **Q3**, #6415). Only an unread `agent` `fyi` notice expires, 30 minutes after host
+  acceptance (host setting `messageDelivery.ttlMinutes`, 1 to 10080, caps it lower). Owner and system words and an agent's
+  `normal` and `urgent` messages are reliable and never expire. `MessageRetention` is the one rule for both the typed lane and
+  the mailbox; its `NormalTtl` restores the old 4-hour `normal` TTL in one line. Expiry is checked
   at ring, at read, and by a once-a-minute sweep, each as a committed batch. An expired message is
   never shown as live and is journaled `dropped reason=ttl`. A message already read never expires.
 - **Owner messages do not expire (owner ruling Dec 5, 20:04 PT).** A person's words wait
-  until read, purged or the session ends (the existing target-ended drop). Applying the TTL to
+  until read, purged or the session ends (the existing target-ended drop; #6415 also drops all unread mail as
+  `target-ended` on the typed lane's positive end proof, sender outcome `targetEnded`). Applying the TTL to
   people's words would hide them from the agent. The owner reserve still applies.
 - **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
   expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
@@ -419,6 +490,18 @@ Evidence ends with the
 incarnation or when the registered MCP connection closes; already-mailboxed messages stay. No
 evidence: typed route.
 
+The live lane combines successful CLI reads with `inbox.register` evidence. Multiple registered
+pipes keep an incarnation proven until the last closes; closing MCP does not revoke a successful
+CLI read. Reads through a registered MCP pipe stay connection-scoped; they never become CLI
+read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
+CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
+kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
+registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
+to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
+Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
+proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
+
 **Route once.** Each UUID's route is chosen at acceptance and journaled, for every sender class.
 The typed route is chosen
 when the setting is off, the session lacks a proven reader, or only the mailbox-specific parts are
@@ -433,11 +516,16 @@ Damaged mailbox history refuses a new agent or system UUID to an unrepaired sess
 `mailbox-damaged` (#5930) and writes nothing, rather than choosing either route; owner words still go typed. A query or unchanged retry of an authentic accepted mail UUID whose outcome
 is held or unproven answers Pending; a different body, sender or sender class is still refused.
 
+Person replies check open questions and startup holds before new mail. Their live person
+authority is checked last before filing and before disclosing a retry receipt. Non-mail
+lane receipts also require the original account and incarnation; a restart without that
+binding refuses the retry, never releasing its UUID to direct typing.
+
 **Migration**, the one explicit route change. When the setting currently covers a session, it has
 a proven reader and the mailbox is healthy, the host,
 under the dispatch gate, moves its authenticated items of every class that have no reservation or
 handoff to the mailbox in one committed batch, keeping original acceptance time and class. Agent
-and system items past the TTL expire in the same batch; owner items never do. A 190-message (or
+fyi notices past the TTL expire in the same batch; reliable items never do. A 190-message (or
 305-message) backlog becomes one expired summary per sender
 plus at most one doorbell for the rest, instead of 190 typed turns. Handed-off and `unconfirmed`
 items keep today's rule: never replayed, unless a keys-marked reservation proves no key
@@ -450,7 +538,7 @@ delivery; unread mailbox messages stay readable until read, expired or purged.
 setting, reader proof, exact process incarnation and live offer-authority fences. Items move in typed lane order. An item the
 caps refuse, or one not provably pending (a lane class its authenticated owner flag or typed `From`
 contradicts, for example), stays typed and in order, as does a granted urgent agent item with its fence.
-Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
+Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue fyi notices expire in that same batch;
 mail already overdue in the mailbox expires first, and the move waits a millisecond. A moved UUID's query or unchanged retry answers from the mailbox.
 The mailbox retains the offer's sticky revocation fence through reads and replayable committed
 pages until their payload is trimmed; a failed trim retains the fence too.
@@ -571,8 +659,8 @@ Owner answers, about 17:55 PT via Chief S35:
   only the fallback.
 - **Q2** Keep `--session-id` in the doorbell (about 130 characters, cap 150). Ancestry is now a
   cross-check that must agree with it.
-- **Q3** The 60-minute TTL also applies to urgent messages. Owner messages never expire (owner
-  ruling Dec 5, 20:04 PT; section 4).
+- **Q3** Superseded by #6415: only an agent's fyi notice expires (30 minutes); urgent, normal, system and owner
+  messages never expire (owner ruling Dec 5, 20:04 PT; section 4).
 - **Q4** Expired messages show to the agent as a per-sender count only; a person sees bodies
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.

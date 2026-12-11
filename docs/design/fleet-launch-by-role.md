@@ -60,6 +60,9 @@ covering the 16-MiB launch history, must land before activation (resetting is no
 still add authorization, `GateLaunchAudit`, dispatch rechecks and exact no-start/exit evidence before any ingress; no
 flag, grant, key, ACL, seat or succession policy changes.
 
+The dormant `FleetRoleLaunchAdapter` has no ingress. Failure indications retain capacity across restart.
+Only proven no-start or exact audited process exit releases it; exits retain hourly spend. Existing activation gates remain.
+
 ## Contract
 
 The person selects "Leads may launch and end builders and reviewers on fleet VMs".

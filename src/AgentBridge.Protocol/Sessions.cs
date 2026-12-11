@@ -334,7 +334,7 @@ public enum FieldType { Choice, Multi, Boolean, Text, Number }
 // An outcome a client does not know reads as Unconfirmed: never as Delivered, and never as
 // a reason to answer again.
 [UnknownAs(Unconfirmed)]
-public enum AnswerOutcome { Delivered, Unconfirmed, Stale, Busy, Refused }
+public enum AnswerOutcome { Delivered, Unconfirmed, Stale, Busy, Refused, Queued }
 
 // session.attention.kind (#800). A kind a client does not know is shown as an error: something
 // is wrong, and the agent's own message says what.
@@ -499,6 +499,7 @@ public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTime
     long OldestAgeSeconds, bool DraftBlocked)
 {
     public string? LaneError { get; init; }
+    public string? Blocker { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int PendingCount { get; init; }
 }
@@ -918,6 +919,9 @@ public sealed record ReplyRequest
     // Host-only, with claudeBusyQueue (#3828, slice C): Claude's box must be positively empty or show exactly the known queued hint; never from a protocol caller.
     [JsonIgnore]
     public bool RequireEmptyBox { get; init; }
+    // Host-only (#6176 review): a Copilot handoff drawn on several rows is submitted only as the renderer's own soft wrap.
+    [JsonIgnore]
+    public bool RequireSoftWrap { get; init; }
     // Clear and send (#804): the command a person's device signed to clear the box it was shown (ReplyClear). Only a host's relay channel acts on one;
     // anything else ignores it and the reply is refused as before.
     public SignedCommand? Clear { get; init; }

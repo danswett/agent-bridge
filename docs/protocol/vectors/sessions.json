@@ -1361,6 +1361,47 @@
         }
       ]
     },
+    "RosterSessionHealth": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "unknown",
+          "json": {}
+        },
+        {
+          "name": "zero",
+          "json": {
+            "compactions": 0,
+            "transcriptBytes": 0,
+            "effort": "medium",
+            "contextTier": "long"
+          }
+        },
+        {
+          "name": "maximum-counters",
+          "json": {
+            "compactions": 2147483647,
+            "transcriptBytes": 9223372036854775807
+          }
+        },
+        {
+          "name": "unavailable",
+          "json": {
+            "compactions": 1,
+            "transcriptBytesUnavailable": "not-found"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-transcriptBytesUnavailable",
+          "json": {
+            "transcriptBytesUnavailable": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "PendingMessage": {
       "direction": "host",
       "valid": [
@@ -9456,7 +9497,7 @@
         {
           "name": "an-unknown-outcome-reads-as-unconfirmed",
           "json": {
-            "outcome": "queued",
+            "outcome": "future",
             "reason": "later"
           },
           "reads": {
@@ -10014,6 +10055,12 @@
           "name": "delivered",
           "json": {
             "outcome": "delivered"
+          }
+        },
+        {
+          "name": "queued-without-claiming-delivery",
+          "json": {
+            "outcome": "queued"
           }
         },
         {
