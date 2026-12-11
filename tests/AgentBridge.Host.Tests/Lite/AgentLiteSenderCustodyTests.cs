@@ -239,7 +239,7 @@ public partial class AgentLiteSenderTests
 
             var first = Send(request, "hello");
             var firstOffer = await Offered();
-            clock.Advance(LiteSenderOutbox.Expiry + TimeSpan.FromHours(1));
+            clock.Advance(TimeSpan.FromHours(25));
             var unrelated = Guid.NewGuid().ToString("D");
             var next = Send(unrelated, "unrelated");
             (await Offered()).SetResult(new LiteAck("delivered", null, unrelated, 0));
@@ -364,7 +364,7 @@ public partial class AgentLiteSenderTests
         finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
     }
     [WindowsFact("sender custody uses DPAPI")]
-    public void The_outbox_is_bounded_and_expired_custody_makes_room()
+    public void The_outbox_stays_full_after_a_day_until_custody_is_explicitly_released()
     {
         var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
         try
@@ -372,14 +372,18 @@ public partial class AgentLiteSenderTests
             var clock = new FakeTimeProvider(DateTimeOffset.UnixEpoch.AddDays(1));
             LiteCustodyItem Item() => new(Guid.NewGuid(), Other, Account, "agent-b2", "agent-a1", "words", "normal", null, null, clock.GetUtcNow());
             var outbox = new LiteSenderOutbox(profile, clock, maxItems: 2);
-            outbox.Hold(Item());
+            var first = Item();
+            outbox.Hold(first);
             clock.Advance(TimeSpan.FromHours(1));
             var newer = Item();
             outbox.Hold(newer);
             Assert.Equal(LiteSenderOutbox.Full, Assert.Throws<LiteCustodyException>(() => outbox.Hold(Item())).Code);
 
-            clock.Advance(LiteSenderOutbox.Expiry - TimeSpan.FromMinutes(30));
+            clock.Advance(TimeSpan.FromHours(24));
             var third = Item();
+            Assert.Equal(LiteSenderOutbox.Full, Assert.Throws<LiteCustodyException>(() => outbox.Hold(third)).Code);
+            Assert.Equal(new[] { first.Request, newer.Request }.Order(), new LiteSenderOutbox(profile, clock).ReadAll().Select(i => i.Request).Order());
+            outbox.Release(first.Request);
             outbox.Hold(third);
             Assert.Equal(new[] { newer.Request, third.Request }.Order(), new LiteSenderOutbox(profile, clock).ReadAll().Select(i => i.Request).Order());
         }

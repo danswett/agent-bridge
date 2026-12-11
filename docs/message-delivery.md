@@ -412,15 +412,20 @@ including its kill switch, `rate`, `malformed`, `lite-sender`, `lite-add`,
 refused reoffer) may follow typed keys, so it keeps the item, as does a lost or
 ambiguous acknowledgement (`unconfirmed`, `queued`, pending, a reply for another
 request), so the text survives a restart.
-Items older than 24 hours are pruned when a new request is held, not on a timer, so
-an idle profile keeps them until its next new send: until a later slice resends them,
-that pruning keeps a full outbox from refusing every send. A request with an attempt
-still in flight is never pruned, so its id stays bound to its text.
+Custody never expires by age, including after 24 hours, a restart or an unrelated
+send (#6809). No current sender-custody item opts into disposable-notice expiry.
+Only the explicit release conditions above remove an item; unresolved work and
+unacknowledged outcomes remain held.
 If custody cannot be written (`custodyUnavailable`) or the outbox is full
-(`custodyFull`, 1024 items after pruning entries older than 24 hours), the send
+(`custodyFull`, 1024 retained files, 64 MiB of protected retained bytes, or a
+serialized item over 64 KiB), the send
 refuses with `nothingSent: true`, whether or not it expects a reply. Same-host sends keep their local fast path
 without custody. A send that fails after leaving now echoes a valid
 caller-supplied request id instead of an empty one.
+`LiteSenderOutbox.ReadUsage` counts every retained `.bin` file and its on-disk bytes,
+including corrupt, unreadable, oversized and unrecognizable-name debt.
+`ReadAll` returns readable payloads only; skipped payloads still consume capacity.
+Admission rechecks disk usage and never deletes retained custody to make room.
 
 Not in this slice: resending held items with the same request id, upgrading a
 held lost acknowledgement to `queued`, and sender-bound receipt lookup from the
