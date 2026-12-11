@@ -80,6 +80,10 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
+    // #5672: the same fence a restored item gets, so a relay offer is held to it at admission and drain too.
+    internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? Recovery => recovery;
+    // The same fence for the admission check only, where a displayed question queues the message; unset, it refuses.
+    internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? RelayAdmission { get; init; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
@@ -172,6 +176,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
                 { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
+                if (mailbox is not null) { mailbox.ReaderChanged += ReaderChanged; }
                 if (queue is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); }
                 ready = scheduler;
@@ -196,7 +201,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
         string? preview = null, DeliveryQueueItem? durable = null,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null)
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null,
+        Func<bool>? admissionCurrent = null)
     {
         var resolved = Resolve();
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
@@ -218,7 +224,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         try
         {
             status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit, recoverTyped: recoverTyped, mailing: mailing);
+                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit, recoverTyped: recoverTyped, mailing: mailing,
+                admissionCurrent: admissionCurrent is null ? null : () => Enabled() && admissionCurrent());
         }
         finally { NoteStop(); }
         if (stopped && status.State == DeliveryOfferState.Refused)
@@ -416,5 +423,14 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     }
 
     public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
-    void StopSweep() { mailbox?.Sweep?.DisposeAsync().AsTask().GetAwaiter().GetResult(); mailbox = null; } // waits out a running sweep
+    void ReaderChanged(string session)
+    {
+        lock (sync) { if (disposed || mailbox?.Owed(session) is null) { return; } }
+        Raise(Offered, session);
+    }
+    void StopSweep()
+    {
+        if (mailbox is not null) { mailbox.ReaderChanged -= ReaderChanged; }
+        mailbox?.Sweep?.DisposeAsync().AsTask().GetAwaiter().GetResult(); mailbox = null;
+    } // waits out a running sweep
 }

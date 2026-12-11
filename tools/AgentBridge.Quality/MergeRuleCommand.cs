@@ -376,7 +376,7 @@ static partial class MergeRuleCommand
         {
             baseCommit = null;
         }
-        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality", "src/AgentBridge.Transport/ProfileFolders.cs").Trim().Length > 0;
+        var dirty = ChangedFiles.Git(root, "status", "--porcelain", "--", "quality/merge-rule.yml", "quality/catalog.yml", "tools/AgentBridge.Quality", "src/AgentBridge.Transport/ProfileFolders.cs", "src/AgentBridge.App.Core/SelfTestShard.cs").Trim().Length > 0;
         return new(head, baseCommit, dirty, otherRules);
     }
 
