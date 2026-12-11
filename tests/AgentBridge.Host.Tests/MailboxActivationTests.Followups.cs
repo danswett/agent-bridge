@@ -29,7 +29,7 @@ public sealed partial class MailboxActivationTests
         if (!OperatingSystem.IsWindows()) { return; }
         var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
         await using var first = ReaderPipe();
-        ReadInbox(first); RegisterReader(first);
+        RegisterReader(first); ReadInbox(first); // the MCP order: its reads stay scoped to the registration (#6156)
         await Send(lane, pump, "unread words");
         if (settled)
         {

@@ -18,7 +18,8 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
 {
     internal const string Op = "fleet.end.batch";
     readonly SemaphoreSlim serial = new(1);
-    internal async Task<FleetEndBatchReceipt> HandleAsync(AgentCredential caller, FleetEndBatchRequest request)
+    internal async Task<FleetEndBatchReceipt> HandleAsync(AgentCredential caller, FleetEndBatchRequest request,
+        Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? execute = null)
     {
         var input = request with { Sessions = request.Sessions.ToArray() };
         FleetEndBatchReceipt Refused(string reason) { audit.Say($"fleet end batch refused: {reason}"); return new(input.Request, [], reason); }
@@ -64,7 +65,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 if (!recording) { results.Add(Missing(session)); continue; }
                 var child = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{Op}/1|{input.Request}|{session}"))[..16]);
                 FleetStopReceipt receipt;
-                try { receipt = await stop(caller, new(1, child, input.Grant, session, input.Target)); }
+                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
                     audit.Say("fleet end batch session outcome unproved: single-end failure");
@@ -130,9 +131,11 @@ public sealed partial class FleetStopCommands
         }).ToArray(), result.Reason);
     }
 
-    internal Task<FleetEndBatchReceipt> HandleBatchAsync(AgentCredential caller, FleetEndBatchRequest input) =>
+    internal Task<FleetEndBatchReceipt> HandleBatchAsync(AgentCredential caller, FleetEndBatchRequest input,
+        Func<string, string, Task<FleetEndCommands.TargetRead>>? readTarget = null) =>
         (batch ??= new(folder, audit, (agent, item) => HandleAsync(agent, JsonSerializer.SerializeToElement(item, ProtocolJson.Options)),
-            Standing, credentials.PrincipalOf)).HandleAsync(caller, input);
+            Standing, credentials.PrincipalOf)).HandleAsync(caller, input, readTarget is null ? null
+                : (agent, item) => HandleAsync(agent, JsonSerializer.SerializeToElement(item, ProtocolJson.Options), readTarget));
     (string?, long) Standing(AgentCredential caller, Guid grant)
     {
         GrantSubject subject;

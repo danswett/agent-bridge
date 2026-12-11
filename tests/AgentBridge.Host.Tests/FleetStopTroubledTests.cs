@@ -102,8 +102,9 @@ public sealed partial class FleetStopTests
                 "--grant", fixture.grant.Id.ToString(), "--session", fixture.id], fixture.f.Root, ended, refusal, "fixture-token",
                 async (op, data) => op == FleetStopCommands.Op
                     ? JsonSerializer.SerializeToElement(await handler.HandleAsync(fixture.caller,
-                        JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options)
-                    : JsonSerializer.SerializeToElement(new { })));
+                        JsonSerializer.SerializeToElement(data, ProtocolJson.Options),
+                        (session, machine) => FleetEndCommands.ReadTargetAsync(session, machine, Read)), ProtocolJson.Options)
+                    : await Read(op, data)));
             var result = JsonSerializer.Deserialize<JsonElement>(ended.ToString());
             Assert.Equal("ended", result.GetProperty("outcome").GetString());
             Assert.Equal(fixture.id, result.GetProperty("sessionId").GetString());
