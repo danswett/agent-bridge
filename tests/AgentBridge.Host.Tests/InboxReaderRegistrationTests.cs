@@ -16,7 +16,7 @@ public sealed class InboxReaderRegistrationTests : IDisposable
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 7, 20, 0, 0, TimeSpan.Zero));
     readonly List<string> logs = [];
     readonly Dictionary<Guid, DeliveryQueueItem> blobs = [];
-    readonly DateTimeOffset started; readonly DeliveryJournal journal; readonly InboxReadOps ops; readonly ProvenReaderGate readers;
+    readonly DateTimeOffset started; readonly DeliveryJournal journal; readonly MailboxReader mailbox; readonly InboxReadOps ops; readonly ProvenReaderGate readers;
 
     public InboxReaderRegistrationTests()
     {
@@ -24,7 +24,8 @@ public sealed class InboxReaderRegistrationTests : IDisposable
         journal = new(new byte[32], _ => { }, _ => { }, null, time: time);
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time);
         InboxSession[] live = [new(S, new(42, started), "account"), new(Other, new(43, started), "account")];
-        ops = new(new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => live, logs.Add));
+        mailbox = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => live, logs.Add);
+        ops = new(mailbox);
         readers = new(ops.Readers);
     }
 
@@ -85,6 +86,34 @@ public sealed class InboxReaderRegistrationTests : IDisposable
         await using var plain = Pipe(Under(42));
         Assert.Equal(new InboxReply(Refused: "unavailable"), await unwired(plain, InboxReadOps.Register,
             JsonSerializer.SerializeToElement(new { session = S, reader = ProvenReaderGate.Capability, verbs = new[] { "read" } })));
+    }
+
+    // #6161 slice 6 (O3): nothing in the producer is Copilot's. A bridge MCP server that Claude Code or Codex loads proves the
+    // agent process above it, never its own, and the proof is data only: routing covers Copilot alone until slice 7.
+    [Theory, InlineData(AgentKind.Claude, "claude.exe"), InlineData(AgentKind.Codex, "codex.exe")]
+    public async Task A_reader_loaded_by_Claude_or_Codex_proves_that_agents_incarnation_but_its_messages_stay_typed(AgentKind agent, string image)
+    {
+        var incarnation = new DoorbellTarget(S, 42, started.UtcTicks);
+        await using var pipe = Pipe(new([new(77, started, "agent-bridge-host.exe"), new(42, started, image), new(900, started, "pwsh.exe")], true));
+        Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(Register(pipe)));
+        Assert.True(readers.Proven(incarnation));
+        Assert.False(readers.Proven(new(S, 77, started.UtcTicks)));
+        foreach (var mode in new[] { MessageDeliverySettings.All, MessageDeliverySettings.Fleet })
+        {
+            Assert.False(MailboxRouting.MayMigrate(mode, agent, true, MailboxHealth.Healthy, readers, incarnation));
+            Assert.Equal(MessageRoute.Typed, MailboxRouting.Decide(mode, agent, true, MailboxHealth.Healthy, readers, incarnation, new(0, 1, 1, 1, S)).Route);
+        }
+    }
+
+    // The CLI door (`inbox read --session-id`, no credential) proves through ReadBy for any agent: the read binds the agent process.
+    [Theory, InlineData("claude.exe"), InlineData("codex.exe")]
+    public async Task A_CLI_inbox_read_under_Claude_or_Codex_proves_the_agents_incarnation(string image)
+    {
+        List<DoorbellTarget> proved = [];
+        var cli = new InboxReadOps(() => mailbox) { ReadBy = proved.Add };
+        await using var pipe = Pipe(new([new(900, started, "pwsh.exe"), new(42, started, image)], true));
+        Assert.Null(InboxReadOps.Handle(cli, pipe, InboxReadOps.Read, JsonSerializer.SerializeToElement(new { session = S }), logs.Add).Refused);
+        Assert.Equal([new DoorbellTarget(S, 42, started.UtcTicks)], proved);
     }
 
     [Fact]

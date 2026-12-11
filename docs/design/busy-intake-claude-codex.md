@@ -37,7 +37,7 @@ path off it:
 | Legacy busy path | `claudeBusyQueue`, counts only with `laneDelivery` off; inert on lane hosts | None | [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending) |
 | Reply `mode` (#2468) | Contract: working Claude reports `queue`, idle `steer`; host never reads `.Mode` | Contract: `steer` | parity.md; `src/AgentBridge.Protocol/ReplyMode.cs` |
 | Mailbox route | Typed only | Typed only | `MailboxRoute.Covers`: `agent == AgentKind.Copilot` |
-| Proven reader | No `inbox-reader v1` producer exists for any agent yet (#6156 open) | Same | `MailboxRoute.ProvenReaderGate`, `IInboxReaderAdverts` |
+| Proven reader | `inbox-reader v1` registration and a CLI `inbox read` prove the Claude incarnation (slice 6); proof only, routing stays typed | Same binding, but its MCP server gets no credential (none for a new launch; `env_vars = []`), so only a CLI read can prove it (slice 6) | `MailboxRoute.ProvenReaderGate`, `InboxReadOps`, `InboxReaderRegistrationTests` |
 
 The legacy Claude design is worth reusing for its evidence, not its plumbing. It ran on the Lite
 `AgentAsync` path with an in-memory status store, a depth cap of one and a 120-second watch. Its
@@ -124,6 +124,23 @@ ASCII line typed under the usual fences, followed by `inbox read`. The gate is t
 A mailboxed Claude or Codex session no longer needs a busy queue for message bodies: only the
 doorbell line waits or queues. That makes the reader the larger win. The busy-intake rows still
 matter for sessions without a proven reader and for typed fallback.
+
+**Slice 6 findings.** Nothing in the producer is Copilot's. The MCP server registers whenever its
+`agent.hello` credential names a session with read scope (`McpHost.OpenAsync`). The host binds
+that registration, or any successful `inbox read`, to the live session whose process is in the
+caller's ancestry: the agent process, never the MCP server's own. `InboxReaderRegistrationTests`
+pins both doors under Claude and Codex process images. It also pins that a proven Claude or Codex
+reader still routes typed under `all` and `fleet` until slice 7 (O3: proof data only).
+
+- **Claude:** both doors can prove it. The host chooses Claude's session id and issues its
+  credential, and the bridge MCP entry runs the host's `mcp` command. A live check that the
+  credential reaches the MCP server belongs to slice 7's qualification.
+- **Codex:** only a CLI read, which names the session itself, can prove it today. The agent
+  chooses a new Codex session's id, so a fresh host launch has no session to bind a credential to
+  (`LaunchService`; a resume names its id and gets one). Either way Codex's MCP entry passes no
+  environment (`env_vars = []`), so no credential reaches the MCP server. An MCP registration
+  from Codex needs a credential route to its server, and a credential design for new sessions'
+  agent-chosen ids: an owner decision before slice 7's Codex part.
 
 ## Slice plan
 
