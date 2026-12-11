@@ -487,6 +487,9 @@ In order, for every reply:
 3. One delivery per session (`busy`), shared with answers. Every request's outcome is
    remembered for 15 minutes from its first settled outcome and returned for a
    resend, which types nothing; an in-flight repeat waits for the same attempt.
+   Authenticated person replies also use durable, sender/body-bound claims for 24 hours
+   across host restarts; uncertain claims never type again. See
+   [person reply history](design/reply-deduplication.md#person-replies-6411).
 4. No question or permission prompt in the session as reported (`refused`: "answer that
    first", or, for one marked `answerAtMachine`, "answer it there first"). Its attachments
    are held, complete, for this device (`refused` otherwise), and are reserved for this

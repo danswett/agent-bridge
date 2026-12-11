@@ -1889,7 +1889,8 @@ public sealed class AutoUpdater
             {
                 fileBudget ??= await WaitForFilesAsync();
                 var nonFileWork = time.GetTimestamp();
-                if (!local && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return NotNow; }
+                // Manual recovery may have no app link; HostManager still holds any live host it finds.
+                if ((!local || host.State == LinkState.Connected) && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return local ? probe : NotNow; }
                 lastProbe = null;
                 var vetted = await VetAsync(asked, local);
                 if (vetted.Why is { } why) { throw new InstallRefusedException(why, vetted.Code); }
@@ -1912,7 +1913,8 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
-            if (local) { log("auto-update: abandoning usage probes for the manual install"); }
+            var abandonProbes = manager.InstallationOwnsProbes();
+            if (abandonProbes) { log("auto-update: detaching verified usage probe waits for the install"); }
             // The same budget, so the entry check reuses the clear scan just made; the last scan
             // runs after the stop's waits, right before the handoff (#2884 review).
             await manager.StopAndApplyAsync(() =>
@@ -1931,7 +1933,7 @@ public sealed class AutoUpdater
                 beforeHandoff?.Invoke();
                 save(prefs() with { UpdateDeliveryRetry = null });
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What

@@ -103,7 +103,19 @@ jobs:
               if (-not $row) { return $null }
               [pscustomobject]@{ Id = $row.Id; Conclusion = $row.Conclusion; jobs = @((Read-Api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($row.Id)/jobs?filter=latest&per_page=100").jobs) }
             }
-            $candidate = & quality/pages-candidate.ps1 -Runs $runs -GetFull $getFull
+            $candidateFile = New-TemporaryFile
+            $fullRuns = @{}
+            try {
+              do {
+                @{ runs = $runs; full = $fullRuns } | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $candidateFile.FullName
+                $candidateJson = & dotnet $quality pages-candidate --input $candidateFile.FullName --manifest quality/pages-jobs.json
+                if ($LASTEXITCODE) { throw 'pages-candidate-evaluation-failed' }
+                $candidate = $candidateJson | ConvertFrom-Json
+                if ($candidate.lookup) { $fullRuns[$candidate.lookup] = & $getFull $candidate.lookup }
+              } while ($candidate.lookup)
+            } finally {
+              Remove-Item -LiteralPath $candidateFile.FullName
+            }
             if (-not $candidate.sha) {
               Write-Host $candidate.reason; 'deploy=false' >> $env:GITHUB_OUTPUT; exit 0
             }
