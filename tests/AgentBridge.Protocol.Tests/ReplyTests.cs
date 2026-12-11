@@ -77,6 +77,7 @@ public class ReplyTests
         var withFiles = JsonSerializer.Deserialize<ReplyRequest>($$"""{"id":"s1","request":"r","attachments":[{"id":"{{A}}","via":"blob"}]}""", ProtocolJson.Options)!;
         Assert.Equal(A, Assert.Single(withFiles.Attachments!).Id);
         Assert.Equal("""{"outcome":"busy","reason":"x"}""", JsonSerializer.Serialize(new ReplyResult(AnswerOutcome.Busy, "x"), ProtocolJson.Options));
+        Assert.Equal(AnswerOutcome.Queued, JsonSerializer.Deserialize<ReplyResult>("""{"outcome":"queued"}""", ProtocolJson.Options)!.Outcome);
         Assert.Equal(AnswerOutcome.Unconfirmed, JsonSerializer.Deserialize<ReplyResult>("""{"outcome":"future"}""", ProtocolJson.Options)!.Outcome);
     }
 

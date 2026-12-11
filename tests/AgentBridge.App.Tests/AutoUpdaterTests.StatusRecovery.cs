@@ -1,0 +1,160 @@
+using AgentBridge.App.Core;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using Xunit;
+
+public sealed partial class AutoUpdaterTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [Trait("Category", "Network")]
+    public async Task An_accepted_install_reconciles_a_closed_status_pipe_and_rechecks_read_only(bool updateNow, bool readOnly)
+    {
+        await StartAsync();
+        Departs(Committed);
+        var reads = 0;
+        host.OnAsync(HostOps.Status, async _ =>
+        {
+            if (++reads == 1)
+            {
+                foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct())
+                {
+                    await channel.DisposeAsync();
+                }
+            }
+            return host.Status with { ReadOnly = readOnly ? "read-only now" : null };
+        });
+
+        if (updateNow) { await NowAsync(); }
+        else { await PressAsync(); }
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the reconnected fake host");
+        await TwoIdleTicksAsync();
+
+        Assert.Null(prefs.UpdateRetryAt);
+        if (readOnly)
+        {
+            Assert.False(updater.Applied);
+            Assert.Equal((UpdateOutcome.Refused, ManageReason.ReadOnly, Press),
+                (auto.State.Last!.Outcome, auto.State.Last.Code, auto.State.Last.Request));
+            Assert.Empty(host.Sent(HostOps.Stop));
+        }
+        else
+        {
+            Assert.True(updater.Applied);
+            Assert.Equal(Press, prefs.UpdateRequest);
+            Assert.Single(host.Sent(HostOps.Stop));
+            Assert.Equal(updateNow ? [Press] : [], Departed());
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Status_pipe_recovery_keeps_an_accepted_Update_now_past_its_confirmation_window()
+    {
+        var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connects = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Increment(ref connects) > 1) { await reconnect.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+        await StartAsync();
+        Departs(Committed);
+        var reads = 0;
+        host.OnAsync(HostOps.Status, async _ =>
+        {
+            if (++reads == 1)
+            {
+                foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct())
+                {
+                    await channel.DisposeAsync();
+                }
+            }
+            else if (reads == 2) { time.Advance(UpdateProtocol.NowLife); }
+            return host.Status;
+        });
+
+        var until = time.GetUtcNow() + UpdateProtocol.NowLife;
+        await NowAsync();
+        await auto.TickAsync();
+
+        Assert.True(time.GetUtcNow() >= until);
+        Assert.False(updater.Applied);
+        Assert.Null(auto.State.Last);
+        Assert.Equal((Press, true), (auto.State.Request, auto.State.RequestNow));
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Empty(Departed());
+        Assert.Empty(host.Sent(HostOps.Stop));
+
+        reconnect.TrySetResult();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the reconnected fake host");
+        await TwoIdleTicksAsync();
+        await auto.TickAsync();
+
+        Assert.True(updater.Applied);
+        Assert.Equal(Press, prefs.UpdateRequest);
+        Assert.Null(prefs.UpdateRetryAt);
+        Assert.Equal([Press], Departed());
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_late_status_closure_keeps_the_accepted_install_until_its_main_link_reconnects(bool peerRefuses)
+    {
+        var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connects = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Increment(ref connects) > 1)
+            {
+                await reconnect.Task.WaitAsync(ct);
+                if (peerRefuses) { throw new LocalRefusedException("peer refused"); }
+            }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
+        await StartAsync();
+        var reads = 0;
+        host.OnAsync(HostOps.Status, async _ =>
+        {
+            if (++reads == 3)
+            {
+                foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct()) { await channel.DisposeAsync(); }
+                await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the closed main link");
+            }
+            return host.Status;
+        });
+
+        await PressAsync();
+        await TwoIdleTicksAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        await auto.TickAsync();
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        reconnect.TrySetResult();
+        await Wait.UntilAsync(() => peerRefuses ? connection.State == LinkState.Refused
+            : connection.State == LinkState.Connected && connection.Sessions.Complete, "the main link");
+        await TwoIdleTicksAsync();
+
+        Assert.Null(prefs.UpdateRetryAt);
+        if (peerRefuses)
+        {
+            Assert.False(updater.Applied);
+            Assert.NotNull(auto.State.Last);
+            Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+            Assert.Empty(host.Sent(HostOps.Stop));
+        }
+        else
+        {
+            Assert.True(updater.Applied);
+            Assert.Equal(Press, prefs.UpdateRequest);
+            Assert.Single(host.Sent(HostOps.Stop));
+        }
+    }
+}
