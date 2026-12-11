@@ -1992,7 +1992,11 @@ public sealed class AutoUpdater
             var attempts = previous?.Release == to && previous.Source == source ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
             save(p with
             {
-                UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false,
+                UpdatedFrom = null,
+                UpdateNotes = null,
+                UpdateRequest = null,
+                UpdateWindowOpen = false,
+                UpdateHandedOver = false,
                 UpdateDeliveryRetry = new(to, source, attempts, time.GetUtcNow().AddMinutes(Math.Min(1 << (attempts - 1), 5))),
             });
             installing = false;
