@@ -742,6 +742,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // S6: the lane pump stops draining once a stop holds the delivery fence (or a restart commits), never before: a refused stop
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
+    plannedStops.StopAborted = () => liteDeliver.Pump?.AbortStop();
     using var laneComposition = liteDeliver.Composition;
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
     await using var lanePump = liteDeliver.Pump;

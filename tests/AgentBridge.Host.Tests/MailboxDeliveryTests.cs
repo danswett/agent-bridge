@@ -350,8 +350,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     // #5979 F4: no event says when a Submitted ring's proof window closes or a re-ring falls due, so the pump keeps one bounded
     // look for each; unchanged mail's reminder delay is not pending work. Fresh mail must wake immediately.
     // #5984: a pump replaced inside either window recovers that look.
-    [Theory, InlineData(false), InlineData(true)]
-    public async Task The_pump_recovers_proof_and_reminder_timers_but_fresh_mail_bypasses_the_reminder(bool replace)
+    [Theory, InlineData(false, false), InlineData(true, false), InlineData(false, true)]
+    public async Task The_pump_recovers_proof_and_reminder_timers_but_fresh_mail_bypasses_the_reminder(bool replace, bool abort)
     {
         var (reads, gate, blobs) = (0, new DeliveryGate(time), new Dictionary<Guid, DeliveryQueueItem>());
         DoorbellRinger? ringer = null;
@@ -371,7 +371,16 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         };
         var sessions = new NoSessions();
         var pump = new DeliveryDispatchPump(lane, sessions, _ => { });
-        async Task Replace() { if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); } }
+        async Task Replace()
+        {
+            if (replace) { await pump.DisposeAsync(); pump = new(lane, sessions, _ => { }); }
+            if (abort)
+            {
+                Assert.False(lane.HasPending(S));
+                Assert.NotNull(lane.WakeAt(S));
+                pump.BeginStop(); pump.AbortStop();
+            }
+        }
         DeliveryOfferState Mail()
         {
             var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
