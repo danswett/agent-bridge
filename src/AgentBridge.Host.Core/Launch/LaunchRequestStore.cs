@@ -487,7 +487,7 @@ public sealed class LaunchRequestStore
             QueueDeadline = i.QueueDeadline, FollowingDeadline = i.FollowingDeadline }, requireClaimDisplayRole) is null;
 
     // The UTF-16 units as they are: UTF-8 would read two different lone surrogates as one U+FFFD.
-    static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(text.AsSpan())));
+    public static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(text.AsSpan())));
 
     // Unlike tolerant transcript timestamps, persisted dedupe evidence must name a complete instant.
     static DateTimeOffset? Time(JsonElement item, string name)

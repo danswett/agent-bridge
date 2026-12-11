@@ -493,8 +493,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                         if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
                     }
-                    outcome = e.Message == PublicationPending ? "registryIncomplete" : "unavailable";
-                    throw new InvalidOperationException("refused: " + (outcome == "unavailable" ? "lookupUnavailable" : outcome));
+                    outcome = e.Message switch
+                    {
+                        PublicationPending => FleetLookupOutcome.RegistryIncomplete,
+                        "refused: " + FleetLookupOutcome.CoverageUnknown => FleetLookupOutcome.CoverageUnknown,
+                        "refused: " + FleetLookupOutcome.TargetUnreachable => FleetLookupOutcome.TargetUnreachable,
+                        _ => "unavailable",
+                    };
+                    throw new InvalidOperationException("refused: " + (outcome == "unavailable" ? FleetLookupOutcome.LookupUnavailable : outcome));
                 }
                 catch (Exception e) when (e is JsonException or FormatException or KeyNotFoundException or InvalidDataException or IOException or HttpRequestException or TimeoutException
                     || e is InvalidOperationException && !e.Message.StartsWith("refused:", StringComparison.Ordinal))
@@ -505,8 +511,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
-    static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.Reconnecting
-        || e is InvalidOperationException && (e.Message is "refused: lookupUnavailable" or PublicationPending
+    // A row or coverage refusal may clear with the next publication, so it gets the same bounded backoff as an outage.
+    static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
+        || e is InvalidOperationException && (e.Message is "refused: " + FleetLookupOutcome.CoverageUnknown or "refused: " + FleetLookupOutcome.TargetUnreachable or PublicationPending
             || !e.Message.StartsWith("refused: local fleet registry unavailable: unsupported", StringComparison.Ordinal)
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
 
@@ -527,13 +534,15 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         {
             var incomplete = scope.Where(x => x.Online && x.Truncated).Select(x => x.Id).ToList();
             if (incomplete.Count > 0) { outcome = "registryIncomplete"; return new { result = "incomplete", fleetScope, machines = incomplete }; }
-            // Finish the scoped read and credential-rotation fence before surfacing a refusal.
-            if (scope.Count == 0 || scope.Any(x => !x.Online || !x.HasRegistryRecord || !x.Verified && x.MessagingTrust != LiteFleetRoster.Trust
-                || x.Sessions.Any(s => FleetSessionMatch.MatchesId(s.Node, s.SessionId, sessionId)
-                    && (FleetSessionMatch.IsStale(s) || s.State is not ("dead" or "ended")))))
-            { return new FindRefusal("refused: lookupUnavailable"); }
+            // Finish the scoped read and credential-rotation fence before surfacing a refusal. A row for the ID outranks
+            // coverage: an unreachable one says the session may still exist, a current trusted ended one that it does not.
+            var rows = scope.SelectMany(x => x.Sessions.Where(s => FleetSessionMatch.MatchesId(s.Node, s.SessionId, sessionId)).Select(s => (Machine: x, Session: s))).ToList();
+            if (rows.Any(r => !r.Machine.Online || FleetSessionMatch.IsStale(r.Session) || r.Session.State is not ("dead" or "ended")))
+            { return new FindRefusal("refused: " + FleetLookupOutcome.TargetUnreachable); }
+            var basis = rows.Any(r => FleetLookupOutcome.Covers(r.Machine)) ? "terminal" : scope.Count > 0 && scope.All(FleetLookupOutcome.Covers) ? "coverage" : null;
+            if (basis is null) { return new FindRefusal("refused: " + FleetLookupOutcome.CoverageUnknown); }
             outcome = "notFound";
-            return new { result = "notFound", fleetScope };
+            return new { result = "notFound", fleetScope, basis };
         }
         // One live routing match; messaging trust never authorizes another operation.
         outcome = "found";

@@ -17,7 +17,7 @@ static class RegistryReads
         return new Restore(() => fresh.Value = before);
     }
 
-    // One lookup's first relay account, shared by its backoff retries: a later attempt on another account is notSameAccount.
+    // Pin the first signed-in account before any connection gap; backoff retries cannot switch accounts.
     static readonly AsyncLocal<StrongBox<string?>?> account = new();
     public static StrongBox<string?>? LookupAccount => account.Value;
 

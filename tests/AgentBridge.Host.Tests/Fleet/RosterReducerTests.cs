@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
@@ -86,6 +87,35 @@ public sealed class RosterReducerTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task Rotating_session_updates_do_not_retain_historical_machine_frames()
+    {
+        var fixture = new Fixture(64, 30, retainedFields: true);
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(fixture);
+        var frames = new List<JsonElement> { fixture.RegistrySnapshot!.Frames[0] };
+        for (var i = 0; i < 8; i++)
+        {
+            var before = (await reader.ReadScopedAsync(default)).Machines[0].Sessions;
+            var frame = fixture.PrepareNextUpdate(session: i);
+            frames.Add(frame);
+            fixture.Commit(frame);
+            var after = (await reader.ReadScopedAsync(default)).Machines[0].Sessions;
+            Assert.NotSame(before[i], after[i]);
+            for (var s = 0; s < before.Count; s++) { if (s != i) { Assert.Same(before[s], after[s]); } }
+        }
+        foreach (var session in (await reader.ReadScopedAsync(default)).Machines[0].Sessions)
+        {
+            JsonElement[] values = [.. session.Evidence!.Copy().Values, session.Metadata!.Value, session.Decisions!.Get("state", Now)!.Value];
+            foreach (var value in values)
+            {
+                Assert.All(frames, frame => Assert.False(
+                    JsonMarshal.GetRawUtf8Value(frame).Overlaps(JsonMarshal.GetRawUtf8Value(value)),
+                    "Retained session fields must not share a whole-machine frame buffer."));
+            }
+        }
+    }
+
+    [Fact]
     public async Task Presence_and_freshness_changes_still_reach_unchanged_frames()
     {
         var fixture = new Fixture(16, 20);
@@ -128,9 +158,18 @@ public sealed class RosterReducerTests(ITestOutputHelper output)
         public event Action<IReadOnlyList<PresenceEntry>>? PresenceChanged;
         public string FirstState => (string)rows[0][0]["state"]!;
 
-        public Fixture(int total, int columns)
+        public Fixture(int total, int columns, bool retainedFields = false)
         {
             rows = [.. Enumerable.Range(0, Machines).Select(m => Enumerable.Range(m * (total / Machines) + 1, total / Machines).Select(n => Row(n, columns)).ToArray())];
+            if (retainedFields)
+            {
+                var stamp = Now.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+                foreach (var row in rows.SelectMany(m => m))
+                {
+                    row["metadata"] = new { o = new object[][] { [1, stamp, "launcher-claim", "untrusted", "known"] }, displayRole = new object[] { 0, new { role = "helper" } } };
+                    row["observations"] = new { state = new { quality = "known", revision = 1, source = "host-observed", observedAt = stamp, expiresAt = (Now + TimeSpan.FromSeconds(60)).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } };
+                }
+            }
             Snapshot = new([.. Enumerable.Range(0, Machines).Select(m => new PresenceEntry(Machine(m), $"machine-{m}", "host", Now))], null);
             RegistrySnapshot = new("0000000000000001", 1, [.. Enumerable.Range(0, Machines).Select(Frame)]);
         }
@@ -160,9 +199,9 @@ public sealed class RosterReducerTests(ITestOutputHelper output)
             record = new { v = 1, machine = Machine(machine), epoch = "0000000000000001", seq = sequence, at, truncated = false, sessions = rows[machine] },
         }, ProtocolJson.Options);
 
-        public JsonElement PrepareNextUpdate(DateTimeOffset? stamp = null)
+        public JsonElement PrepareNextUpdate(DateTimeOffset? stamp = null, int session = 0)
         {
-            rows[0][0]["state"] = FirstState == "working" ? "idle" : "working";
+            rows[0][session]["state"] = (string)rows[0][session]["state"]! == "working" ? "idle" : "working";
             sequence++;
             at = stamp ?? at;
             return Frame(0);

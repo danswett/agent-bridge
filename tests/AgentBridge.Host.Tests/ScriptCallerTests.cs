@@ -307,7 +307,7 @@ public sealed class ScriptCallerTests : IDisposable
             { LookupRetryDelay = (_, _) => Task.CompletedTask }
             .FindAsync(channel, JsonSerializer.SerializeToElement(new { sessionId = "agent_bridge_1234567890abcdef" })));
         if (expire) { Assert.Contains("credential is no longer live", refusal.Message); }
-        else { Assert.Equal("refused: lookupUnavailable", refusal.Message); }
+        else { Assert.Equal("refused: coverageUnknown", refusal.Message); }
         Assert.Equal(expire ? 2 : 1, Store().Count);
     }
 
