@@ -10017,6 +10017,12 @@
           }
         },
         {
+          "name": "queued-without-claiming-delivery",
+          "json": {
+            "outcome": "queued"
+          }
+        },
+        {
           "name": "delivered-with-bindings",
           "json": {
             "outcome": "delivered",
