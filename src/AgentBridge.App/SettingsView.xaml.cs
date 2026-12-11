@@ -193,16 +193,17 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { CanManageAgents: true } v || sender is not Button { Tag: string id }
             || v.Agents.FirstOrDefault(a => a.Id == id) is not { } row) { return; }
-        var mcpConsent = !remove && AgentReadinessRow.HooksOf(id) == "copilot" && v.AgentMessagingSamePerson;
+        var mcpConsent = !remove && row.SupportsMcpSetup;
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = remove ? row.RemoveQuestion : row.SetUpQuestion,
+            Title = remove ? row.RemoveQuestion : row.ShowSetUpMcp ? $"{row.SetUpMcpName}?" : row.SetUpQuestion,
             Content = remove
-                ? "Remove only this installation's hooks, owned MCP registration and guidance blocks. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
+                ? "Remove only this installation's hooks and guidance blocks, and its owned Copilot MCP registration. Claude and Codex MCP registrations remain. Other settings, instructions, CLI sign-in and hook trust stay unchanged. Existing sessions keep their hooks until they end."
                 : "Register hooks and guidance owned by this installation, preserving other settings and instructions. Copilot CLI and Agency share their hooks. You will need to restart the host and start a new agent session. Codex also asks you to trust its hooks at this machine. Nothing restarts or accepts trust automatically."
-                    + (mcpConsent ? " " + AgentWords.McpConsent : ""),
-            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up",
+                    + (!mcpConsent ? "" : AgentReadinessRow.HooksOf(id) == "copilot" ? " " + AgentWords.McpConsent
+                        : " Register the packaged slipgates MCP server in this CLI's user-wide config. Any session of this CLI can read local titles, latest answers, folders and questions across your workspaces without a token. Prior config is backed up; exact or owned agent-bridge entries migrate to slipgates."),
+            PrimaryButtonText = remove ? "Remove connection" : row.SetUpVerb ?? "Set up MCP",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Close,
         };
