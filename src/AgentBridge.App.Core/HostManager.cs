@@ -661,7 +661,8 @@ public sealed class HostManager
             {
                 (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
                 await OthersDoneAsync(own, giveUp, abandonUsageProbes);
-                await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
+                var durable = own is { } h && InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, h.Pid, h.Started, Log) is not null;
+                await StopAsync(abandonUsageProbes || durable ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
                 // let a probe start while this host was waited for is waited for too.
                 return await OthersDoneAsync(own, giveUp, abandonUsageProbes);
@@ -1106,8 +1107,8 @@ public sealed class HostManager
     }
 
     // Before an update (#238): Velopack ends every process in the package, the other profiles'
-    // hosts too, so their usage probes are held and waited for as this profile's are. One that
-    // cannot confirm stops the update. They are left running: the update ends them once this host
+    // hosts too. A matching durable owner keeps refresh-capable probes outside the package with
+    // their input and lease; older hosts still need live holds. They are left running: the update ends them once this host
     // has stopped. Every one is held again each round, so no hold lapses while another is waited
     // for, and the package is looked at again once they are done: a host started during the wait
     // was never held. own: this profile's host and its start time, which its own stop holds. The
@@ -1141,11 +1142,20 @@ public sealed class HostManager
     {
         var package = PackageHosts();
         var seen = new Dictionary<int, DateTimeOffset?>();
+        var durableProfiles = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        foreach (var pid in package.Where(p => p != own))
+        {
+            var started = processes.StartedAt(pid);
+            if (InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, pid, started, Log) is not { } profile) { continue; }
+            seen[pid] = started;
+            durableProfiles.Add(profile);
+        }
         var reached = new List<(string Who, LocalChannel Channel)>();
         try
         {
             foreach (var folder in OtherProfiles())
             {
+                if (durableProfiles.Any(profile => InstallationProbeOwnership.MatchesProfile(profile, folder))) { continue; }
                 var who = $"profile {Path.GetFileName(folder)}'s host";
                 LocalChannel ch;
                 // Nothing answering there; whether a host of the package went unreached is asked below.
