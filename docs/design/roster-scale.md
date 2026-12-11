@@ -13,10 +13,7 @@ Related: [fit-before-sign](https://github.com/danswett/agent-bridge/issues/2837)
 
 ## Current limits and failure
 
-**Publication update (#6394):** discovery no longer caps at 250 rows. Production refuses
-inventories over 64 rows or the negotiated record budget before any put, never evicting rows.
-The bounded page publisher stays dark, even with `registryPagesV1`, until relay/readers
-#6395, #6397 and #6398 land. The failure baseline and deferred v2 sketch below are historical.
+**Publication update (#6394; history below):** discovery no longer caps at 250 rows; production refuses over-budget inventories without eviction and keeps page publication dark, even with `registryPagesV1`, until relay/readers #6395, #6397 and #6398 land. The failure baseline and deferred v2 sketch below are historical.
 
 `src/AgentBridge.Host/Fleet/FleetPublisher.cs`, `PublishAsync`, selects
 `Take(64)` and removes trailing sessions until the signed record fits 16 KiB.

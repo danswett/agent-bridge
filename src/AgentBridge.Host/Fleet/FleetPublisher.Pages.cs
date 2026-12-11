@@ -22,7 +22,13 @@ public sealed partial class FleetPublisher
         static int Bytes(JsonElement record) => Encoding.UTF8.GetByteCount(record.GetRawText());
         var signatureReserve = sign is null ? 0 : 105;
         var sizes = sessions.Select(s => JsonSerializer.SerializeToUtf8Bytes(s, ProtocolJson.Options).Length).ToArray();
-        var wholeBytes = Bytes(Record([])) + signatureReserve + sizes.Sum(s => (long)s) + Math.Max(0, sessions.Length - 1);
+        var rows = signatureReserve + sizes.Sum(s => (long)s) + Math.Max(0, sessions.Length - 1);
+        var wholeBytes = Bytes(Record([])) + rows;
+        if (!relaySupportsPages && launch is not null && sessions.Length <= 64 && wholeBytes > budget)
+        {   // Optional launch offers yield before routing rows on the single-record path.
+            launch = null; wholeBytes = Bytes(Record([])) + rows;
+            if (wholeBytes <= budget) { log?.Invoke("fleet launch offers: record-limit"); }
+        }
         if (!relaySupportsPages && (sessions.Length > 64 || wholeBytes > budget))
         { throw new RegistryPublicationRefusedException("too-large"); }
         List<JsonElement> records;

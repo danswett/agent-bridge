@@ -445,7 +445,7 @@ A discovery hold still publishes and heartbeats: held agents' rows are omitted a
 marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
-On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
+The publisher emits no `total`: `truncated` means a discovery hold, not eviction. Skipped-invalid-ID counts remain separate in host status.
 Registry reads use relaxed JSON escaping to keep 64 maximum-length plus names within the
 128 KiB registry-frame budget (legacy readers: see below). Other control messages and the put encoding are unchanged.
 Records remain unsigned display hints; `fleet.find` remains fail-closed.

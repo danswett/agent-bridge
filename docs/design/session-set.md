@@ -36,10 +36,7 @@ Their revisioned stream is not a durable, complete or universally verified catal
 | Ended rows visible in clients | No: the publisher reads live sessions. Both clients retain up to 20 Ended rows in memory, not a roaming history | [session-order.js:11-12,32,358-388][pwa-order], [SessionOrder.cs:35-48,361-370][win-order] |
 | Another account's shared host/sessions | No: registry reads/fanout are own-account only. Current discovery follows its account; the decided Collaborators section uses separate link-grant projections, not this registry | [RelayHub.cs:453-525][hub], [Machines.cs:124-138][machines], [ui.md:723-729,2518-2565][ui] |
 
-Bounds matter even with every host online. Publication skips unusable node IDs but never
-evicts usable rows: production refuses over 64 rows or the negotiated record budget before
-any put. Page publication stays dark even with `registryPagesV1` until relay/readers #6395,
-#6397 and #6398 land ([roster contract](../protocol/roster.md#session-registry-each-machines-sessions)).
+Production skips unusable IDs but never evicts usable rows: over-budget inventories are refused and pages stay dark ([roster contract](../protocol/roster.md#session-registry-each-machines-sessions)).
 A discovery hold omits held agents' rows and sets `truncated`; sharing off publishes an empty set. Neither an empty set nor
 `truncated=false` proves the host's discovery is complete. Names are fleet labels,
 not the channel's full title/workspace metadata. Full `sessionId` is negotiated and
