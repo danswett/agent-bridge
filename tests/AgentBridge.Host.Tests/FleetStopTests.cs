@@ -730,13 +730,14 @@ public sealed partial class FleetStopTests : IDisposable
         await Assert.ThrowsAsync<InvalidOperationException>(() => handle(channel, batch ? "fleet.end.batch" : FleetStopCommands.Op, body));
         Assert.Equal(0, injector.Calls);
     }
-    Func<string, object?, Task<JsonElement>> Pipe(AgentCredential? who = null, IScopedFleetRoster? roster = null, bool missingRoster = false)
+    Func<string, object?, Task<JsonElement>> Pipe(AgentCredential? who = null, IScopedFleetRoster? roster = null, bool missingRoster = false,
+        bool platformSupported = true)
     {
         var channel = new Chan();
         credentials.Accept(channel, who ?? caller);
         var handle = LocalApi.Handler(sessions, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
             credentials: credentials, fleetStop: Open(), audit: new(Folder), fleet: missingRoster ? null : new FleetList(credentials, roster ?? new EndRoster(id))
-            { LookupRetryDelay = (_, _) => Task.CompletedTask });
+            { PlatformSupported = platformSupported, LookupRetryDelay = (_, _) => Task.CompletedTask });
         return async (op, data) => op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
             : JsonSerializer.SerializeToElement(await handle(channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
     }

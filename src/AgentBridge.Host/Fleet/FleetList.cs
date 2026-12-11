@@ -364,6 +364,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     public const string FindOp = "fleet.find";
     IFleetRoster? RoutingRoster => messagingRoster ?? roster;
     internal IScopedFleetRoster? WarningRoster => roster as IScopedFleetRoster;
+    internal bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
     internal Func<TimeSpan, CancellationToken, Task> LookupRetryDelay { get; init; } = Task.Delay;
     internal Action<string> LogLookup { get; init; } = HostLog.Write;
 
@@ -571,7 +572,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     AgentCredential Authorize(IProtocolChannel channel, string op, AgentAuditLog? auditLog)
     {
         credentials?.CheckScriptOperation(channel, op);
-        if (credentials is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
+        if (credentials is null || !PlatformSupported) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
         if (credentials.Of(channel) is not { } caller)
         {
             throw new InvalidOperationException($"refused: {op} is for an agent connection that has passed agent.hello");

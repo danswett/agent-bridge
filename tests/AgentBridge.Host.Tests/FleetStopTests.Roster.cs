@@ -57,6 +57,17 @@ public sealed partial class FleetStopTests
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, row => row.Action == FleetList.FindOp && row.Outcome == "attempted");
     }
 
+    [Fact]
+    public async Task An_unsupported_roster_platform_refuses_before_reading_or_stopping()
+    {
+        Own();
+        var roster = Roster();
+        var result = await Cli(Pipe(roster: roster, platformSupported: false));
+        Assert.Equal(6, result.Exit);
+        Assert.Equal("unavailable", result.Json.GetProperty("reason").GetString());
+        Assert.Equal((0, 0), (roster.Reads, injector.Calls));
+    }
+
     [Theory]
     [InlineData("ambiguous")]
     [InlineData("ended")]
