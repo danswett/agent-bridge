@@ -874,7 +874,9 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, previous)).Outcome);
         updates.Report(app, new UpdateReport(Reported with
         {
-            Phase = UpdatePhase.Waiting, Request = request, RequestNow = true,
+            Phase = UpdatePhase.Waiting,
+            Request = request,
+            RequestNow = true,
         }, [request], true));
         sessions.OnSnapshot = () => BlockWrites("update-now.json");
 
@@ -913,6 +915,26 @@ public sealed class UpdateNowTests : IAsyncLifetime
         readOnly = "read-only";
         Assert.Empty(updates.Asks);
 
+        readOnly = null;
+        Compose();
+
+        Assert.Empty(updates.Asks);
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+    }
+
+    [Fact]
+    public async Task Read_only_status_withholds_dispatch_and_retries_a_cancellation_that_cannot_be_written()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        BlockWrites("update-now.json");
+        readOnly = "read-only";
+
+        Assert.Empty(updates.Asks);
+        Assert.Contains(log, l => l.Contains("could not be written", StringComparison.Ordinal));
+        UnblockWrites("update-now.json");
+        Assert.Empty(updates.Asks);
         readOnly = null;
         Compose();
 

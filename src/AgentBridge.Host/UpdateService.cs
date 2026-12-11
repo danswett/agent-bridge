@@ -179,14 +179,9 @@ public sealed class UpdateService
                 Prune();
                 if (readOnly)
                 {
-                    foreach (var ask in asks.Where(a => a.Now is not null))
-                    {
-                        if (record?.Take(ask.Request, cancel: true) == false)
-                        {
-                            throw new InvalidOperationException("this machine could not record cancellation of an Update now dispatch");
-                        }
-                    }
-                    asks.Clear();
+                    // Retry unsaved cancellations on the next read without breaking host status.
+                    asks.RemoveAll(a => a.Now is null || record?.Take(a.Request, cancel: true) != false);
+                    return [];
                 }
                 return [.. asks.Where(a => a.Now is null || Volatile.Read(ref carries))];
             }
