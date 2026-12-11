@@ -154,7 +154,10 @@ joins the message's own fences with the lane's real recovery fence at admission 
 safe-point drain. For a relay item that fence checks account, the kill and messaging
 trust switches, the live session and its exact process, never launch records, so a
 restart that lost them still drains. A question showing at admission or drain, or a
-draft, queues the message and defers typing without revoking. Legacy and priority
+draft, queues the message and defers typing without revoking. An explicit admission
+fence covers the whole offer, including mailbox acceptance; mailbox reads, drain
+and restart recovery retain the full fence, independent of how often admission checks it.
+Legacy and priority
 items keep their launch-shaped fence. The relay fence admits Copilot targets only
 until the Claude/Codex adapter owners land; device approval is not yet persisted
 for recovery, and nothing in production pulls from the relay yet.

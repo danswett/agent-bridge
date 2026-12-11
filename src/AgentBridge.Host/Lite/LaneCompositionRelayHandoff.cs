@@ -17,11 +17,9 @@ internal sealed class LaneCompositionRelayHandoff(LaneComposition lane) : IRelay
         var relay = durable with { Relay = true };
         var (current, revoked) = recovery(relay);
         var admit = (lane.RelayAdmission ?? recovery)(relay).Current;
-        // The first fence call is the admission check (the lane registers the item for drain only after it), so a question
-        // showing then queues the message and defers typing, as at drain, instead of refusing it for good.
-        var admitted = 0;
         return lane.Offer(message.Request, message.Target, message.Sender, message.Body,
-            () => message.Current() && (Interlocked.Exchange(ref admitted, 1) == 0 ? admit() : current()),
-            revoked: () => message.Revoked?.Invoke() == true || revoked(), durable: relay, verifiedPrincipal: message.VerifiedPrincipal);
+            () => message.Current() && current(),
+            revoked: () => message.Revoked?.Invoke() == true || revoked(), durable: relay, verifiedPrincipal: message.VerifiedPrincipal,
+            admissionCurrent: () => message.Current() && admit());
     }
 }

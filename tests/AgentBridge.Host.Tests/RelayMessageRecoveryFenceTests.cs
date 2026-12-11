@@ -75,11 +75,16 @@ public sealed class RelayMessageRecoveryFenceTests
             var source = new Source();
             var replier = new Replier();
             var trusted = true;
+            var gate = new DeliveryGate(clock);
             LaneComposition Open() => new(
                 () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = true },
-                () => true, new DeliveryGate(clock), replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), clock),
+                () => true, gate, replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), clock),
                 root, _ => { }, clock, recovery: LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted))
-            { RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted, admission: true) };
+            {
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted, admission: true),
+                OpenMailbox = (journal, _) => Mailbox(root, journal, clock, source, replier, gate,
+                    LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted), proven: false),
+            };
             var message = Message(clock);
 
             using (var first = Open())
@@ -118,6 +123,96 @@ public sealed class RelayMessageRecoveryFenceTests
         finally { Directory.Delete(root, true); }
     }
 
+    [WindowsFact("durable mailbox custody uses the Windows journal")]
+    public Task A_relay_offer_and_same_ID_resend_during_a_question_are_mailboxed_and_wait_through_restart() =>
+        MailboxDelay(asking: true);
+
+    [WindowsFact("durable mailbox custody uses the Windows journal")]
+    public Task A_relay_offer_during_a_draft_is_mailboxed_and_waits_through_restart() =>
+        MailboxDelay(asking: false);
+
+    static async Task MailboxDelay(bool asking)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "relay-mailbox-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var clock = new FakeTimeProvider();
+            var source = new Source { Asking = asking };
+            var draft = !asking;
+            var replier = new Replier();
+            var gate = new DeliveryGate(clock);
+            var recovery = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => true);
+            MailboxDelivery? mail = null;
+            DeliveryJournal? opened = null;
+            LaneComposition Open() => new(() => new AgentMessagingSettings { LaneDelivery = true }, () => true,
+                gate, replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, !draft)), clock),
+                root, _ => { }, clock, recovery: recovery)
+            {
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => true, admission: true),
+                OpenMailbox = (journal, _) => { opened = journal; return mail = Mailbox(root, journal, clock, source, replier, gate, recovery); },
+            };
+            var message = Message(clock);
+
+            async Task Waiting(LaneComposition lane)
+            {
+                await lane.Screens.RefreshAsync(Target);
+                Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+                Assert.Empty(replier.Typed);
+                Assert.Empty(replier.Bells);
+                Assert.True(lane.HasPending(Target));
+            }
+
+            using (var first = Open())
+            {
+                var handoff = new LaneCompositionRelayHandoff(first);
+                Assert.Equal(DeliveryOfferState.Queued, handoff.Offer(message).State);
+                Assert.Equal(DeliveryOfferState.Queued, handoff.Offer(message).State);
+                Assert.Equal(message.Request, Assert.Single(opened!.Mailbox(Target)).Id);
+                Assert.True(Assert.Single(new DeliveryQueueStore(root).ReadAll(_ => { })).Relay);
+                if (asking) { Assert.False(mail!.Readable(message.Request, () => false)); }
+                await Waiting(first);
+            }
+
+            using var reopened = Open();
+            var scheduler = reopened.Resolve().Scheduler!;
+            Assert.Equal(DeliveryOfferState.Queued, reopened.Status(message.Request, Target, message.Sender)!.State);
+            await Waiting(reopened);
+            source.Asking = false;
+            draft = false;
+            await reopened.Screens.RefreshAsync(Target);
+            Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
+            Assert.Contains("--session-id " + Target, Assert.Single(replier.Bells), StringComparison.Ordinal);
+            Assert.Empty(replier.Typed);
+            Assert.Equal(Body, new DeliveryQueueStore(root).TryLoad(message.Request)!.Body);
+            Assert.False(reopened.HasPending(Target));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    static MailboxDelivery Mailbox(string root, DeliveryJournal journal, TimeProvider clock, Source source, Replier replier, DeliveryGate gate,
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, bool proven = true)
+    {
+        var queue = new DeliveryQueueStore(root);
+        var store = new MailboxStore(root, journal, queue, _ => { }, clock);
+        var adverts = new Doors();
+        var readers = new ProvenReaderGate(adverts);
+        var process = source.Process!;
+        var target = new DoorbellTarget(Target, process.Id, process.StartedAt!.Value.UtcTicks);
+        if (proven) { adverts.Prove(target); }
+        return new(() => MessageDeliverySettings.All, _ => source.Agent, _ => false, readers, store,
+            new DoorbellRinger(store, journal, replier, clock, _ => { }, gate), journal, _ => 0,
+            entry => queue.TryLoad(entry.Id) is { } item ? recovery(item) : null, _ => new HashSet<Guid>())
+        { Time = clock, Current = _ => target };
+    }
+
+    sealed class Doors : IInboxReaderAdverts
+    {
+        public event Action<InboxReaderAdvert>? Advertised;
+        public event Action<DoorbellTarget>? Closed { add { } remove { } }
+        public void Prove(DoorbellTarget target) => Advertised?.Invoke(new(target, ProvenReaderGate.Capability, ["read"]));
+    }
+
     static DeliveryQueueItem Item(Guid request, TimeProvider clock) =>
         new(request, Target, Target, new DeliverySender("agent:sender"), Body, "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
 
@@ -127,9 +222,17 @@ public sealed class RelayMessageRecoveryFenceTests
         return new(request, Target, new DeliverySender("agent:sender"), Body, () => true, Durable: Item(request, clock));
     }
 
-    sealed class Replier : ISessionReplier
+    sealed class Replier : ISessionReplier, IDoorbellComposer
     {
         public List<string> Typed { get; } = [];
+        public List<string> Bells { get; } = [];
+        public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
+        {
+            if (!paste() || !enter()) { return DoorbellKeys.NotTyped; }
+            Bells.Add(text);
+            return DoorbellKeys.Submitted;
+        }
+        public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) => false;
         public bool Available => true;
         public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken cancellationToken = default, DeliveryWatch? watch = null)
         {
