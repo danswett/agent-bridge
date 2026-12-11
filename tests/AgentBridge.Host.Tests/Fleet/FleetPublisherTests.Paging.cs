@@ -25,20 +25,39 @@ public sealed partial class FleetPublisherTests
     [Theory]
     [InlineData(65, 98304)]
     [InlineData(64, 16384)]
-    public async Task Paging_an_older_relay_gets_an_explicit_refusal_before_any_unrepresentable_put(int count, int budget)
+    public async Task Production_keeps_legacy_rows_health_and_heartbeats_when_inventory_exceeds_the_cap(int count, int budget)
     {
-        source.Sessions = Enumerable.Range(1, count).Select(i => NewSession(i) with
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0);
+        source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with
         { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
-        var publication = new FleetPublication(source, "machine", true, _ => new string('n', 64), time);
-        Assert.False(await publication.PollAsync(Put, relayRecordMaxBytes: budget));
-        Assert.Empty(sent);
-        Assert.Equal("refused:too-large", publication.Status.Failure);
-        Assert.Equal(time.GetUtcNow().AddSeconds(2), publication.Status.NextRetry);
-        time.Advance(TimeSpan.FromSeconds(2));
-        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var run = publication.RunAsync(Put, disconnected.Task, relayRecordMaxBytes: budget, relaySupportsPages: true);
-        try { Assert.Equal(count, sent.Sum(r => Published(r).Length)); }
-        finally { disconnected.SetResult(); await run.WaitAsync(TimeSpan.FromSeconds(5)); }
+        var registry = new SessionRegistry(time);
+        var publication = new FleetPublication(source, "machine", true, _ => new string('n', 64), time,
+            health: at => new MachineHealth(new HealthObservation("1.2.3", at), null));
+        Task Store(JsonElement record, CancellationToken ct)
+        {
+            Assert.InRange(Encoding.UTF8.GetByteCount(record.GetRawText()), 1, budget);
+            Assert.Null(registry.Put("account", "machine", record));
+            return Put(record, ct);
+        }
+        Assert.True(await publication.PollAsync(Store, relayRecordMaxBytes: budget, relaySupportsHealth: true));
+        var visible = Published(sent[^1]).Select(s => s.GetProperty("id").GetString()).ToArray();
+        if (count > 64) { source.Sessions.Add(NewSession(count) with { StatusSince = Fixture.T0 }); }
+        source.Sessions[^2] = source.Sessions[^2] with { Status = SessionStatus.Working };
+        Assert.True(await publication.PollAsync(Store, force: true, relayRecordMaxBytes: budget, relaySupportsHealth: true));
+        Assert.Equal(visible, Published(sent[^1]).Select(s => s.GetProperty("id").GetString()));
+        Assert.Contains(Published(sent[^1]), s => s.GetProperty("state").GetString() == "working");
+        for (var i = 0; i < 4; i++)
+        {
+            time.Advance(TimeSpan.FromSeconds(20));
+            Assert.True(await publication.PollAsync(Store, relayRecordMaxBytes: budget, relaySupportsHealth: true));
+        }
+        var current = Assert.Single(registry.Read("account"));
+        Assert.True(current.Fresh);
+        Assert.Equal(visible, Published(JsonSerializer.Deserialize<JsonElement>(current.Json)).Select(s => s.GetProperty("id").GetString()));
+        Assert.True(sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.Equal(count, sent[^1].GetProperty("total").GetInt32());
+        Assert.Equal(time.GetUtcNow(), sent[^1].GetProperty("health").GetProperty("hostVersion").GetProperty("observedAt").GetDateTimeOffset());
+        Assert.Null(publication.Status.Failure);
     }
 
     [Theory]

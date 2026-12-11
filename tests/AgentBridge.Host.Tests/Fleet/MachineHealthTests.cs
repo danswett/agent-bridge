@@ -319,27 +319,16 @@ public sealed class MachineHealthTests
     }
 
     [Fact]
-    public async Task Health_fits_before_one_signer_call_per_page_without_losing_sessions()
+    public async Task Health_fits_before_a_single_signer_call_and_survives_session_truncation()
     {
         var source = new FleetPublisherTests.Source();
         source.Sessions = Enumerable.Range(1, 64).Select(i => source.Sessions[0] with { Id = $"{i:x8}-0000-0000-0000-000000000000" }).ToList();
         var calls = 0;
-        var pages = new List<JsonElement>();
-        Assert.True(await Publisher(source, signed: () => calls++).PollAsync((record, ct) =>
-        {
-            pages.Add(record);
-            return Put(record, ct);
-        }, relaySupportsHealth: true, relaySupportsEvidence: true, relaySupportsSessionId: true, relaySupportsPages: true));
-        Assert.True(pages.Count > 1);
-        Assert.Equal(pages.Count, calls);
-        Assert.Equal(64, pages.Sum(record => record.GetProperty("sessions").GetArrayLength()));
-        Assert.All(pages, record =>
-        {
-            Assert.False(record.GetProperty("truncated").GetBoolean());
-            Assert.InRange(Encoding.UTF8.GetByteCount(record.GetRawText()), 1, 16 * 1024);
-            Assert.True(FleetRecordSigning.Verify(record, World.Keys("H").Sign.Public));
-            Assert.NotNull(Listed(new(() => roster, time), Frame(record)));
-        });
+        await Publisher(source, signed: () => calls++).PollAsync(Put, relaySupportsHealth: true, relaySupportsEvidence: true, relaySupportsSessionId: true);
+        Assert.Equal(1, calls);
+        Assert.True(sent.GetProperty("truncated").GetBoolean());
+        Assert.True(Encoding.UTF8.GetByteCount(sent.GetRawText()) <= 16 * 1024);
+        Assert.NotNull(Listed(new(() => roster, time), Frame()));
     }
 
     sealed class Chan : IProtocolChannel

@@ -87,10 +87,8 @@ public sealed partial class FleetPublisherTests
         Assert.False(FleetLaunchOffers.Valid(JsonDocument.Parse("""{"v":1,"launchRequest":true,"agents":[],"workspaces":[{"label":"\uD800","isolate":true}]}""").RootElement));
     }
 
-    [Theory]
-    [InlineData(true, 64)]
-    [InlineData(false, 52)]
-    public async Task Invalid_offers_are_diagnosed_and_valid_offers_never_evict_session_routing(bool pages, int nameLength)
+    [Fact]
+    public async Task Invalid_or_overfull_offers_are_diagnosed_without_evicting_session_routing()
     {
         var logs = new List<string>();
         var invalid = LaunchOffer() with { Workspaces = [new(@"C:\private")] };
@@ -102,18 +100,14 @@ public sealed partial class FleetPublisherTests
         await publisher.PublishAsync(Put, force: true, relaySupportsLaunchOffers: true);
         Assert.Single(logs);
         source.Sessions = Enumerable.Range(1, 64).Select(NewSession).ToList();
-        var crowded = new FleetPublisher(source, "machine", _ => new string(pages ? '+' : 'x', nameLength), time, launchOffers: LaunchOffer, log: logs.Add);
-        sent.Clear();
-        Assert.True(await crowded.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsLaunchOffers: true, relaySupportsPages: pages));
-        Assert.All(sent, r => Assert.Equal(pages, r.TryGetProperty("launch", out _)));
-        if (!pages) { Assert.Single(sent); Assert.Contains("fleet launch offers: record-limit", logs); }
-        Assert.Equal(64, sent.Sum(r => r.GetProperty("sessions").GetArrayLength()));
-        var registry = new SessionRegistry(time);
-        Assert.All(sent, r => Assert.Null(registry.Put("account", "machine", r)));
-        var baseline = new FleetPublisher(source, "machine", _ => new string(pages ? '+' : 'x', nameLength), time);
-        sent.Clear();
-        await baseline.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsPages: pages);
-        Assert.Equal(64, sent.Sum(r => r.GetProperty("sessions").GetArrayLength()));
+        var crowded = new FleetPublisher(source, "machine", _ => new string('+', 64), time, launchOffers: LaunchOffer, log: logs.Add);
+        Assert.True(await crowded.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsLaunchOffers: true));
+        Assert.False(sent[^1].TryGetProperty("launch", out _));
+        Assert.Contains("fleet launch offers: record-limit", logs);
+        Assert.Null(new SessionRegistry(time).Put("account", "machine", sent[^1]));
+        var baseline = new FleetPublisher(source, "machine", _ => new string('+', 64), time);
+        await baseline.PublishAsync(Put, relaySupportsEvidence: true);
+        Assert.Equal(sent[^1].GetProperty("sessions").GetArrayLength(), sent[^2].GetProperty("sessions").GetArrayLength());
         var huge = LaunchOffer() with { Agents = [new("copilot", Enumerable.Range(0, 40).Select(i => "model" + i + new string('x', 110)).ToArray(), [], [])] };
         Assert.False(FleetLaunchOffers.Valid(JsonSerializer.SerializeToElement(huge, ProtocolJson.Options)));
     }

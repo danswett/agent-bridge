@@ -69,11 +69,9 @@ public sealed partial class FleetPublisherTests
             ContextUse = new(long.MaxValue, long.MaxValue, 100, "complete"),
         }).ToList();
         var publisher = new FleetPublisher(source, "machine", time: time);
-        Assert.True(await publisher.PublishAsync(Put, relaySupportsModelContext: true, relayRecordMaxBytes: budget, relaySupportsPages: true));
+        Assert.True(await publisher.PublishAsync(Put, relaySupportsModelContext: true, relayRecordMaxBytes: budget));
         Assert.InRange(Encoding.UTF8.GetByteCount(sent[^1].GetRawText()), 1, budget);
-        Assert.All(sent, record => Assert.False(record.GetProperty("truncated").GetBoolean()));
-        var rows = sent.SelectMany(Published).ToArray();
-        Assert.Equal(64, rows.Length);
-        Assert.All(rows, row => Assert.Equal(64, row.GetProperty("model").GetString()!.Length));
+        Assert.Equal(budget == 16384, sent[^1].GetProperty("truncated").GetBoolean());
+        Assert.All(Published(sent[^1]), row => Assert.Equal(64, row.GetProperty("model").GetString()!.Length));
     }
 }

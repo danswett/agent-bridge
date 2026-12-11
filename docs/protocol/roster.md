@@ -235,15 +235,15 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
   The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
   assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
-  rather than show one page. **Production page publication stays dark until relay/readers
-  #6395, #6397 and #6398 land**, even when `registryPagesV1` is advertised. Production
-  refuses inventories over 64 rows or the negotiated record budget with typed `too-large`
-  before any put and never truncates them. The unwired publisher retains all usable rows and fields,
+  rather than show one page. **Production page publication stays dark pending reader
+  assembly**, even when `registryPagesV1` is advertised. Production keeps publishing
+  the newest fitting subset, at most 64 rows, with `truncated`/`total`; over-cap inventories
+  do not refuse or stop heartbeats. The unwired publisher retains all usable rows and fields,
   packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
   All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
   a newer revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
   before any put. Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
-  legacy resume guards remain. Field-group producers, reader assembly (#6129), unchanged-heartbeat
+  legacy resume guards remain. Field-group producers, reader assembly, unchanged-heartbeat
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
@@ -379,7 +379,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   appends `Dev Box may hibernate` to machine `attention` without replacing a lane warning.
   Success clears it; a busy pass or diagnostic dry run does not. No account or diagnostic text is sent.
   The publisher reserves signature room before signing once, retaining health inside
-  its 16 KiB record budget; oversize inventories are refused, never truncated.
+  its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,
   observedAt, lastReplyAt, provenance, senderVerified, owner, pr, finished, startedAt`, with the bounded types and
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
@@ -454,7 +454,7 @@ A discovery hold still publishes and heartbeats: held agents' rows are omitted a
 marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
-The publisher emits no `total`: `truncated` means a discovery hold, not eviction. Skipped-invalid-ID counts remain separate in host status.
+On legacy truncation, `total` counts usable IDs; it stays absent during a discovery hold. Skipped-invalid-ID counts remain separate in host status.
 Registry reads use relaxed JSON escaping to keep 64 maximum-length plus names within the
 128 KiB registry-frame budget (legacy readers: see below). Other control messages and the put encoding are unchanged.
 Records remain unsigned display hints; `fleet.find` remains fail-closed.

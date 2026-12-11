@@ -36,12 +36,12 @@ Their revisioned stream is not a durable, complete or universally verified catal
 | Ended rows visible in clients | No: the publisher reads live sessions. Both clients retain up to 20 Ended rows in memory, not a roaming history | [session-order.js:11-12,32,358-388][pwa-order], [SessionOrder.cs:35-48,361-370][win-order] |
 | Another account's shared host/sessions | No: registry reads/fanout are own-account only. Current discovery follows its account; the decided Collaborators section uses separate link-grant projections, not this registry | [RelayHub.cs:453-525][hub], [Machines.cs:124-138][machines], [ui.md:723-729,2518-2565][ui] |
 
-Production skips unusable IDs but never evicts usable rows: over-budget inventories are refused and pages stay dark ([roster contract](../protocol/roster.md#session-registry-each-machines-sessions)).
+Production skips unusable IDs and publishes the newest fitting subset, at most 64 rows, with `truncated`/`total`; pages stay dark ([roster contract](../protocol/roster.md#session-registry-each-machines-sessions)).
 A discovery hold omits held agents' rows and sets `truncated`; sharing off publishes an empty set. Neither an empty set nor
 `truncated=false` proves the host's discovery is complete. Names are fleet labels,
 not the channel's full title/workspace metadata. Full `sessionId` is negotiated and
 may be absent; a short node ID is not a collision-free arrangement key.
-Evidence: [FleetPublisher.cs][publisher]. Reader page assembly remains #6129:
+Evidence: [FleetPublisher.cs][publisher]. Reader page assembly remains a follow-up:
 multi-page reads refuse `update-needed`; this is not yet a complete enumeration contract.
 
 ### Publication, signing and freshness
@@ -358,7 +358,7 @@ All implementation is dark until the prerequisites above; no slice enables sync.
 1. Show live sessions plus this device's own Ended sessions only. There is no
    cross-device Ended history. The local/private overlay and separate, decided
    Collaborators projection retain their existing authority boundaries.
-2. Assemble bounded registry page sets (#6129). Show sharing-off and held
+2. Assemble bounded registry page sets. Show sharing-off and held
    discovery distinctly from "no sessions"; a bounded snapshot is not the whole set.
 3. Keep today's local Ended behavior. Automatically prune shared pins and positions
    only on a verified signed end from the owning machine; there is no relay Ended

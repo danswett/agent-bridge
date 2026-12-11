@@ -14,23 +14,39 @@ public sealed partial class FleetPublisher
     IReadOnlyList<JsonElement> PublicationPages(object[] sessions, JsonElement? launch, MachineHealth? health,
         long seq, DateTimeOffset at, bool truncated, int budget, bool relaySupportsPages)
     {
+        var held = truncated;
+        int? total = null;
         JsonElement Record(IEnumerable<object> rows, int? page = null, int? pages = null) =>
             JsonSerializer.SerializeToElement(new
             {
-                v = 1, machine, epoch, seq, at, truncated, sessions = rows, launch, health, page, pages,
+                v = 1, machine, epoch, seq, at, truncated, total, sessions = rows, launch, health, page, pages,
             }, ProtocolJson.Options);
         static int Bytes(JsonElement record) => Encoding.UTF8.GetByteCount(record.GetRawText());
         var signatureReserve = sign is null ? 0 : 105;
+        if (!relaySupportsPages)
+        {
+            // Keep the legacy partial snapshot available while production paging is dark.
+            var published = sessions.Take(64).ToList();
+            truncated |= sessions.Length > 64;
+            total = sessions.Length > 64 && !held ? sessions.Length : null;
+            JsonElement record;
+            while (true)
+            {
+                record = Record(published);
+                if (Bytes(record) + signatureReserve <= budget) { break; }
+                if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
+                if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {budget / 1024} KiB record limit"); }
+                published.RemoveAt(published.Count - 1);
+                truncated = true;
+                total = held ? null : sessions.Length;
+            }
+            record = sign?.Invoke(record) ?? record;
+            if (Bytes(record) > budget) { throw new InvalidDataException("signed registry publication exceeds the record limit"); }
+            return [record];
+        }
         var sizes = sessions.Select(s => JsonSerializer.SerializeToUtf8Bytes(s, ProtocolJson.Options).Length).ToArray();
         var rows = signatureReserve + sizes.Sum(s => (long)s) + Math.Max(0, sessions.Length - 1);
         var wholeBytes = Bytes(Record([])) + rows;
-        if (!relaySupportsPages && launch is not null && sessions.Length <= 64 && wholeBytes > budget)
-        {   // Optional launch offers yield before routing rows on the single-record path.
-            launch = null; wholeBytes = Bytes(Record([])) + rows;
-            if (wholeBytes <= budget) { log?.Invoke("fleet launch offers: record-limit"); }
-        }
-        if (!relaySupportsPages && (sessions.Length > 64 || wholeBytes > budget))
-        { throw new RegistryPublicationRefusedException("too-large"); }
         List<JsonElement> records;
         if (wholeBytes <= budget) { records = [Record(sessions)]; }
         else
