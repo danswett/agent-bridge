@@ -7,12 +7,12 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk, Damaged }
+internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk, Damaged, AuthorityChanged }
 
 // Host-wide (design section 2, Q6): every class's blobs count, including retained read and expired ones.
 internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30, int TtlMinutes = 60)
 {
-    // The TTL is config.json's messageDelivery.ttlMinutes; the byte caps are fixed.
+    // The TTL ceiling is config.json's messageDelivery.ttlMinutes; the byte caps are fixed.
     internal static MailboxCaps For(MessageDeliverySettings settings) => new() { TtlMinutes = settings.TtlMinutes };
 }
 
@@ -77,7 +77,7 @@ internal sealed partial class MailboxStore
         return Total() + Charge(item) > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null; } }
 
     // Payload blob flushed, then `mailboxed` flushed, then the index: only then is `queued` answered.
-    internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority)
+    internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority, Func<bool>? current = null)
     {
         // The class comes from the authenticated ingress principal, so an agent is never filed as owner.
         if (senderClass is not ("owner" or "system" or "agent") || !OwnerMatches(senderClass, item.Sender) ||
@@ -107,7 +107,11 @@ internal sealed partial class MailboxStore
                 if (!save(item)) { throw new InvalidDataException("Mailbox payload does not match its UUID."); }
             }
             catch { Forget(pending); throw; }
-            journal.Mailboxed(item, senderClass, priority, size);
+            bool accepted;
+            try { accepted = journal.Mailboxed(item, senderClass, priority, size, current); }
+            catch { if (!journal.Uncertain) { remove(item.Request); Forget(pending); } throw; }
+            if (!accepted)
+            { remove(item.Request); Forget(pending); log("mailbox offer refused: reason=authorityChanged"); return MailboxAdmission.AuthorityChanged; }
             Forget(pending);
             WriteIndex(item.Target);
             return MailboxAdmission.Queued;
