@@ -1601,6 +1601,8 @@ pre-releases" in Settings stops it finding them until there are full releases.
 
 ### The release train (#2225)
 
+A newer proposal places this train after the R1 ring, with a meaningful-change gate and set cadences: [validation rings and release train](design/validation-rings-and-release-train.md).
+
 **Design, not yet built here:** `.github/workflows/release-train.yml` has never existed on `main`; what exists is the commit selector,
 `build/select-release-commit.ps1`, and its fixtures. The train is to be a second way to publish, apart from merging: it is to run hourly
 (and by hand, `workflow_dispatch`) and publish the newest `main` commit whose FAST lane and FULL lane both passed (below).
