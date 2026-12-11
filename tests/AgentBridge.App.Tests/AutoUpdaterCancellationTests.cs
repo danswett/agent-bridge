@@ -173,7 +173,7 @@ public sealed partial class AutoUpdaterTests
         await StartCancellationAsync();
         TaskCompletionSource recovering = new(TaskCreationOptions.RunContinuationsAsynchronously), resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new OperationCanceledException("internal interruption");
-        processes.OnStart = () => { recovering.TrySetResult(); if (pending) { resume.Task.GetAwaiter().GetResult(); } throw new IOException("fake restart failure"); };
+        processes.OnStart = () => { recovering.TrySetResult(); if (pending) { resume.Task.GetAwaiter().GetResult(); } throw new UnauthorizedAccessException("fake restart failure"); };
         var update = manager.StopAndApplyAsync(() => { }, () => throw cancelled);
         try
         {
@@ -182,7 +182,7 @@ public sealed partial class AutoUpdaterTests
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(pending, ObservedUpdater.InternalCancellation(error));
             if (pending) { Assert.Same(cancelled, error.InnerException); }
-            else { Assert.Collection(Assert.IsType<AggregateException>(error.InnerException).InnerExceptions, e => Assert.Same(cancelled, e), e => Assert.IsType<IOException>(e)); }
+            else { Assert.Collection(Assert.IsType<AggregateException>(error.InnerException).InnerExceptions, e => Assert.Same(cancelled, e), e => Assert.IsType<UnauthorizedAccessException>(e)); }
         }
         finally { resume.TrySetResult(); await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5))); }
     }
