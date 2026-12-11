@@ -12,6 +12,7 @@ public static class HostOps
     public const string AgentsRefresh = "host.agents.refresh";
     public const string AgentSetupCapability = "host.agents.setup";
     public const string AgentMcpSetupCapability = "host.agents.setup.mcp";
+    public const string AgentMcpMultiAgentSetupCapability = "host.agents.setup.mcp.multi-agent";
     public const string AgentsSetup = "host.agents.setup";
     public const string AgentInstallCapability = "host.agents.install";
     public const string AgentsInstall = "host.agents.install";
@@ -53,7 +54,8 @@ public static class HostOps
     public const string RelayAccount = "host.relay.account";
     // The app tells its host what its updater is doing, for the host to serve to the account's
     // other devices (update.*, docs/protocol/v1-update.md), and which of the host's asks
-    // (HostStatus.UpdateAsks) it has taken on. For the app alone, like every management op.
+    // (HostStatus.UpdateAsks) it has taken on. The canonical app may report regardless of ancestry;
+    // this does not give it person-only management authority.
     public const string UpdateReport = "host.update.report";
     // The app is about to stop the host, or replace it with an update (#238): the host starts no
     // usage probe whose process would go with it for the next while, and says whether one is still
@@ -111,7 +113,7 @@ public sealed record UpdateAsk(string Request, UpdateAskKind Kind, string By, Da
 
 // An Update now's terms, as the person signed them: the release they were shown, what they
 // confirmed it may go over (absent on a quiet machine), and the end of the press's life (15 minutes
-// from its signature), after which the app drops it expired.
+// from its signature), after which the host admits departure only at a quiet moment.
 public sealed record UpdateNowAsk(string Release, UpdateBusy? Accept, DateTimeOffset Until, bool Batch = false, bool Unchecked = false);
 
 // An unknown kind reads as Check, which changes nothing on the machine.

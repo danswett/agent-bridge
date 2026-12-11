@@ -7,7 +7,8 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync)
         {
             return sessions.Keys.Where(id => Head(id) is not null || parked.ContainsKey(id) || Watching(id)).Union(Mailbox?.Owing() ?? [])
-                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? []).ToArray();
+                .Union((Mailbox?.RingingSessions() ?? []).Where(id => RingParked(id) is not null)).Union(Mailbox?.Waking() ?? [])
+                .Union((Mailbox?.Endable() ?? []).Where(id => TargetFailure?.Invoke(id) is not null)).ToArray();
         }
     }
 
@@ -49,6 +50,13 @@ internal sealed partial class DeliveryLaneScheduler
             foreach (var (id, saved) in unrecovered)
             {
                 if (routed.Contains(id) && journal.Terminal(id, saved.Target, saved.Sender)?.Outcome != "delivered") { continue; }
+                // Missing history is never proof of an orphan, even without a mailbox marker.
+                if (!journal.ScratchHistoryAvailable)
+                {
+                    journal.ProtectScratch(() => QueueStore?.Hold(id));
+                    continue;
+                }
+                if (QueueStore?.Held(id) == true) { continue; }
                 try { QueueStore?.Remove(id); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { journal.PayloadRemovalFailed(e); }
             }
