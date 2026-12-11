@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.AgentEnvelope;
+using AgentBridge.Protocol;
 using Codec = AgentBridge.Roster.Codec;
 using AgentBridge.Transport;
 
@@ -44,6 +45,8 @@ public sealed class AgentLiteSender(
     readonly string instance = Codec.Base64Url(RandomNumberGenerator.GetBytes(12));
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
+    internal RelayMessageSender? Relay { get; init; }
+
     internal static bool ValidRequest(string? request) =>
         Guid.TryParseExact(request, "D", out var id) && id != Guid.Empty && id.ToString("D") == request;
 
@@ -57,6 +60,8 @@ public sealed class AgentLiteSender(
         LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
 
         if (input.Request is not null && !ValidRequest(input.Request)) { return Out(LiteKind.Refused, "badRequest"); }
+        if (input.ReplyTo == Guid.Empty || input.ReplyTo is not null && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session)))
+        { return Out(LiteKind.Refused, "badReplyTo"); }
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
         var data = Encoding.UTF8.GetBytes(input.Text);
         // Checked afresh, before anything is signed: a credential revoked or expired since the pipe call signs nothing.
@@ -69,6 +74,9 @@ public sealed class AgentLiteSender(
         // One account is read here and held through signing and the opened channel, so a sign-in meanwhile sends nothing.
         var account = link.Account;
         if (!Wire.IsDeviceId(input.Machine)) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, BadMachine, "must be an exact device ID; names never route")); }
+        // X2b: a composed relay route takes another machine's plain agent message whether or not the target is present now.
+        if (Relay is { } relay && !script && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null, ReplyTo: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
+        { return await relay.SendAsync(account, machine, caller.Session, input, request, () => mode.On, () => credentialLive(caller), ct).ConfigureAwait(false); }
         var ids = input.Machine == link.Self ? [link.Self]
             : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
         if (string.IsNullOrEmpty(account)) { return Out(LiteKind.Undeliverable, OfflineText); }
@@ -109,13 +117,22 @@ public sealed class AgentLiteSender(
         LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !mode.On ? ModeSwitchedOff : code);
         try
         {
-            var ack = await link.SendAsync(peerId, account, new { envelope = Codec.Base64Url(envelope), text = input.Text, killEpoch = mode.KillEpoch, signPoint = Codec.Base64Url(key.Point), sentAt = Math.Min(input.SentAt ?? issuedAt, issuedAt), priority = input.Priority, reason = input.Reason, topic = input.Topic }, flight.Token).ConfigureAwait(false);
+            var message = new Dictionary<string, object?>
+            {
+                ["envelope"] = Codec.Base64Url(envelope), ["text"] = input.Text, ["killEpoch"] = mode.KillEpoch,
+                ["signPoint"] = Codec.Base64Url(key.Point), ["sentAt"] = Math.Min(input.SentAt ?? issuedAt, issuedAt),
+                ["priority"] = input.Priority, ["reason"] = input.Reason, ["topic"] = input.Topic,
+            };
+            if (input.ReplyTo is { } replyTo) { message["replyTo"] = replyTo; }
+            var ack = await link.SendAsync(peerId, account, message, flight.Token).ConfigureAwait(false);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (switchedOff || !mode.On) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
             if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
+            if (input.ReplyTo is not null && ack.ReplyTo != input.ReplyTo && ack.Status is "delivered" or "pending" or "queued")
+            { return Out(LiteKind.Unconfirmed, BadAck); }
             return (ack.Status switch
             {
                 "delivered" => Out(LiteKind.Delivered, null) with { At = ack.At?.ToUniversalTime() },
@@ -125,7 +142,7 @@ public sealed class AgentLiteSender(
                 // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
                 "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
-            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null };
+            }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo };
         }
         catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.

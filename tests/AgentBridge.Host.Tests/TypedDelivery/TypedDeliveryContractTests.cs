@@ -136,6 +136,50 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
     }
 
+    [Fact]
+    public async Task A_relay_offer_during_a_question_waits_then_records_one_typed_delivery_without_launch_records()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = Session(fixture, AgentKind.Copilot);
+        Fixture.Append(transcript, Copilot.Event("permission.requested",
+            new { requestId = "q", permissionRequest = new { kind = "shell" } }, 4));
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        Assert.NotNull(source.Get(id)!.Question);
+        await using var clock = new PollClock();
+        var console = new ComposerConsole(AgentKind.Copilot, transcript, ComposerFault.None);
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console, new ReplyOptions
+        {
+            CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false,
+            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), Time = clock,
+        });
+        var screens = LaneScreens.Create(source, console, fixture.Time);
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: fixture.Time);
+        var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
+            _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct), BatchDispatch = true };
+        var request = Guid.NewGuid();
+        var sender = new DeliverySender("agent:sender");
+        var item = new DeliveryQueueItem(request, id, id, sender, Body, "acct", source.ProcessOf(id)!, fixture.Time.GetUtcNow()) { Relay = true };
+        var drain = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true)(item);
+        var admission = LiteComposition.RecoveryFence(source, _ => () => false, () => "acct", () => true, admission: true)(item);
+        Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender, Body, drain.Current,
+            revoked: drain.Revoked, admissionCurrent: admission.Current).State);
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
+        Assert.Empty(console.HostTyped);
+        Assert.True(scheduler.HasPending(id));
+        Fixture.Append(transcript, Copilot.PermissionDone("q", "c1", "approved", 5), Copilot.TurnEnd(6));
+        await source.RefreshAsync();
+        await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id));
+        Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(request, id, sender).State);
+        Assert.Equal(DeliveryOfferState.Delivered, scheduler.Offer(request, id, sender, Body, () => false).State);
+        Assert.Contains(Body, Assert.Single(console.Recorded), StringComparison.Ordinal);
+        Assert.Equal([SubmitKey.Enter], console.Submits);
+        Assert.False(scheduler.HasPending(id));
+    }
+
     // #6110: a recovery look at a box still being redrawn keeps the words for the next safe point; main gave them up there.
     [Fact]
     public async Task A_recovery_look_at_a_half_drawn_box_keeps_ownership()
@@ -276,7 +320,6 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false, "\n\n")]
     [InlineData(AgentKind.Copilot, ComposerFault.None, false, false, false, "")]
     [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false, false, false)]
-    [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false, false, false)]
     [InlineData(AgentKind.Claude, ComposerFault.None, false, true)]
     [InlineData(AgentKind.Claude, ComposerFault.ForeignParagraph, false, true)]
     [InlineData(AgentKind.Claude, ComposerFault.BlankRow, false, true)]

@@ -33,6 +33,15 @@ session per minute; no footer, draft or message text is logged. An unanchored Co
 box reports `footer=unknown anchor=<code>`, where the closed reason is `cutOff`,
 `noFooterRow`, `blankFooter`, `notFooter` or `rowsBelow`; these name a missing or
 unsafe anchor, never the row's text. No live footer qualification is claimed.
+A Copilot box the host could not check (not found, unanchored, too narrow or without its
+idle commands) also keeps a local sample in `<profile>\logs\composer-samples` (#6307),
+at most once per session per minute and never sent over the wire: the session id (a digest
+for any name that is not a GUID), the CLI version, the anchor code, rows read and the longest
+row's length, then at most the last 80 rows of 240 characters, every letter and digit masked
+except whole footer labels the CLI itself draws on the row under a whole box, so typed, drafted
+or reply text, tokens and paths keep only their shape. The newest 20 samples are kept; when
+the oldest cannot be deleted, no new sample is written. A sample that cannot be made is only
+logged; it never changes the lane's reading or what delivery does.
 Generating turns, unknown/unreadable screens, drafts and questions keep the item waiting.
 After two continuous minutes of positively observed draft blocking, the session card
 says "Queue blocked by a draft in the input box". Session list/get and subscriptions
@@ -109,6 +118,22 @@ An incomplete process binding returns unknown (`null`), not a false clear signal
 R8n's protocol-surface ruling: `--reply-to` will be authenticated-channel metadata
 like priority, checked against verified sender and persisted local AP1 PID/start;
 it is not signed data. S12a does not change the signed envelope or ship the flags.
+
+S12c (https://github.com/danswett/agent-bridge/issues/5659): `send --reply-to <correlation>`
+claims the asker's marker durably before receiver delivery. Only the recorded
+addressee/account/device, original target and persisted AP1 incarnation match.
+A repeat refuses `replyMarkerUsed`, even with the same request id after restart;
+only an authenticated in-memory replay may query its existing delivery without a new offer.
+An absent or already-reclaimed marker refuses `replyMarkerUnknown`; a retained
+expired marker refuses `replyMarkerExpired`, and a wrong binding refuses
+`replyMarkerBinding`. Claims survive restart and retain the outstanding marker;
+they never stand in for delivered plus attributable Working. Delivery/Working
+attribution remains unwired. Any admitted attempt keeps the claim, even a delivery
+refusal that typed nothing. `--reply-to` therefore never automatically retries busy;
+it preserves the first refusal instead of replacing it with `replyMarkerUsed`.
+This metadata uses the authenticated Lite channel, not the relay store-and-forward
+route, which has no reply metadata contract yet. An older host that ignores it
+cannot produce a confirmed successful CLI outcome.
 
 ## Ruling deadline planning (part of https://github.com/danswett/agent-bridge/issues/5316)
 

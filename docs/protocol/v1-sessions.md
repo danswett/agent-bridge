@@ -1143,6 +1143,15 @@ those characters, with no attachments, is `refused` as empty.
 
 Result: `{ "outcome", "reason", "mode", "stage"? }`, the outcomes of `session.answer`,
 with `timings` for a request that asked for progress, and optional `attachments`.
+An authenticated person's Copilot text reply may also return `outcome: "queued"`:
+its protected payload and journal are durable, but no typing is claimed. It waits
+in the existing typed lane for a verified-empty safe point and survives a host restart;
+the same UUID returns its current queue outcome without a second send.
+This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
+The app and PWA show `queued, will type when the session is ready`, without a
+delivered check or an error. They remove only the accepted draft, preserving later
+edits; queued acceptance is not permission to resend it. Older clients read this
+outcome as `unconfirmed`. Attachments and signed clears keep their existing direct path.
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.
@@ -1723,10 +1732,9 @@ since a restart cancels a pending sign-in (Connection, Q-C8). The owner's 2026-1
 #1159 ("I need a way to force updates to happen from my phone ... I want to be able to accept the
 temporary downtime of an update") supersedes "never carried out later" for an update a person
 presses **Update now** for, and for nothing else: that press waits for its download and up to a
-minute for the same lease, never goes over a busy session its confirmation didn't cover (a
-machine that became busier meanwhile keeps the download and installs at its next quiet moment;
-Product, #1161), lives at most 15 minutes from its signature (then it is dropped, spending no
-restart and cancelling no sign-in), is still never forced past the lease, and has its own
+minute for the same lease, checks consent before durable acceptance and does not defer for
+later session activity within its 15-minute consent window (#6513); after that it is kept but
+leaves only a quiet machine (#6507), is still never forced past the lease, and has its own
 allowance of 1 restart in 6 hours (owner, #1161), spent first, then counts against the same cap
 below ([v1-update.md](v1-update.md#update-now-1159); the host's half built, the app's not yet).
 At most **2 committed restarts

@@ -57,14 +57,15 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
-    // #5979 F4: owed mail waiting out its re-ring backoff is not pending work, so a wake then does not refresh the console;
+    // #5979 F4: unchanged unread mail waiting for its reminder is not pending work, so a wake then does not refresh the console;
     // the pump's WakeAt timer returns when it is due.
     internal bool HasPending(string session)
     {
         lock (sync)
         {
             return Head(session) is not null || parked.ContainsKey(session) || Watching(session) ||
-                Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null;
+                Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null ||
+                Mailbox?.Endable(session) == true && TargetFailure?.Invoke(session) is not null;
         }
     }
 

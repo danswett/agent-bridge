@@ -220,7 +220,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             var result = await done.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
             if (result.TryGetProperty("error", out var error) && error.GetString() is { } why)
             {
-                throw new InvalidOperationException("registry publication refused: " + why);
+                throw new RegistryPublicationRefusedException(why);
             }
         }
         finally { registryPuts.TryRemove(id, out _); }
@@ -317,7 +317,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
             await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
-                registry = new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes } }, ct);
+                registry = new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true } }, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);
             var eph = Wire.Unhex(challenge.GetProperty("eph").GetString()!);
             var nonce = Wire.Unhex(challenge.GetProperty("nonce").GetString()!);

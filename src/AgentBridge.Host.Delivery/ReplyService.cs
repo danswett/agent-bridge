@@ -694,7 +694,7 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 request.KeysGoing?.Invoke();
                 result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
-                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait, choose, request.RequireSoftWrap);
+                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait, choose);
                 if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); }
                 // A steer that sent no Enter (refused before, interrupted after the paste, or stopped at the final fence) is refunded.
                 if (steered && (result.Status == InjectionStatus.NothingTyped || result.SubmitWritten == false)) { Steers.Refund(session.Id); }

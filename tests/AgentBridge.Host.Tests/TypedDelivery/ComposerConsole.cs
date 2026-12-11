@@ -74,7 +74,7 @@ sealed class ComposerConsole(AgentKind agent, string transcript, ComposerFault f
         var columns = width - 4;
         var wrapped = lines.SelectMany(line => Wrap(line + " ", columns)).ToList();
         var frame = environment?.GetValueOrDefault("COPILOT_PROMPT_FRAME") != "0";
-        string[] rows = [.. Enumerable.Repeat("", 8), frame ? "\u257B" + new string('\u2584', width - 1) : new string('\u2500', width), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select((s, i) => (frame ? "\u2503 " : i == 0 ? "\u276F " : "") + s),
+        string[] rows = [.. Enumerable.Repeat("", 8), frame ? "\u257B" + new string('\u2584', width - 1) : new string('\u2500', width), .. wrapped.Skip(wrapped.Count - Math.Max(3, (30 - 4) / 2)).Select((s, i) => (frame ? "\u2503 " : i == 0 ? "\u276F " : "  ") + s),
             frame ? "\u2579" + new string('\u2580', width - 1) : new string('\u2500', width), .. picker ? ["  #5301 Lane handoff for Claude and Codex", "  #5302 Lane recovery"] : Array.Empty<string>(),
             working ? " Working \u00B7 esc interrupt" : Box.Length == 0 ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues"];
         return rows.Length <= 30 ? [.. rows, .. Enumerable.Repeat("", 30 - rows.Length)] : rows[^30..];
