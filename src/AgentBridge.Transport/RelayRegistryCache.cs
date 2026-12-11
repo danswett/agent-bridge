@@ -14,6 +14,7 @@ public sealed class RelayRegistryCache
     readonly object gate = new();
     readonly List<JsonElement> buffered = [];
     Dictionary<string, JsonElement> rows = new(StringComparer.Ordinal);
+    readonly Arriving arriving = new();
     RelayRegistrySnapshot? snapshot;
     long lease;
     int bufferedBytes;
@@ -35,6 +36,7 @@ public sealed class RelayRegistryCache
         buffered.Clear();
         bufferedBytes = 0;
         rows.Clear();
+        arriving.Reset();
         Volatile.Write(ref snapshot, null);
     }
 
@@ -53,7 +55,7 @@ public sealed class RelayRegistryCache
             {
                 foreach (var change in buffered)
                 {
-                    if (!Apply(next, change, generation, ref revision)) { interrupted = true; valid = false; break; }
+                    if (!Apply(next, arriving, change, generation, ref revision)) { interrupted = true; valid = false; break; }
                 }
             }
             if (!valid) { Clear(); }
@@ -87,7 +89,7 @@ public sealed class RelayRegistryCache
             {
                 var current = snapshot!;
                 var revision = current.Revision;
-                if (!Apply(rows, frame, current.Generation, ref revision)) { resync = true; }
+                if (!Apply(rows, arriving, frame, current.Generation, ref revision)) { resync = true; }
                 else if (revision != current.Revision) { Publish(current.Generation, revision); }
             }
             if (resync) { Clear(); }
@@ -116,6 +118,7 @@ public sealed class RelayRegistryCache
         }
         var parts = new HashSet<int>();
         var machines = new HashSet<string>(StringComparer.Ordinal);
+        var arriving = new Arriving();
         for (var i = 0; i < frames.Count - 1; i++)
         {
             var frame = frames[i];
@@ -123,14 +126,74 @@ public sealed class RelayRegistryCache
                 || frame.TryGetProperty("known", out _) || !Machine(frame, out var id) || !Metadata(frame)
                 || !Record(frame) || !Integer(frame, "part", out var part) || part < 1 || part >= frames.Count
                 || !Integer(frame, "of", out var total) || total != frames.Count - 1
-                || !parts.Add((int)part) || !machines.Add(id)) { return false; }
-            next.TryGetValue(id, out var previous);
-            next[id] = Merge(previous, frame);
+                || !parts.Add((int)part) || !machines.Add(id) && !arriving.ContainsKey(id) || !Put(next, arriving, id, frame)) { return false; }
         }
+        // A baseline shows every page set whole; one cut short is malformed.
+        return arriving.Count == 0;
+    }
+
+    // Page sets still arriving, with their pending total in frames and UTF-8 bytes.
+    sealed class Arriving() : Dictionary<string, List<JsonElement>>(StringComparer.Ordinal)
+    {
+        public int Frames;
+        public long Bytes;
+        public void Reset() { Clear(); Frames = 0; Bytes = 0; }
+    }
+
+    // A machine's page set (docs/protocol/roster.md "Page sets") arrives as consecutive frames, page 0 first. Until
+    // its last page, the machine keeps its previous row; then the set replaces it at once, assembled into one record.
+    // Pending sets are bounded like a baseline (RosterFields.MaxPages per set; 256 frames / 8 MiB in all); past that, resync.
+    static bool Put(Dictionary<string, JsonElement> next, Arriving arriving, string id, JsonElement frame)
+    {
+        var (page, pages) = Page(frame);
+        // `head` is this cache's own assembly member: a relay-sent one could pair an old signed page with a new order.
+        if (pages > 32 || frame.TryGetProperty("record", out var wire) && wire.ValueKind == JsonValueKind.Object && wire.TryGetProperty("head", out _)) { return false; }
+        arriving.TryGetValue(id, out var set);
+        if (pages == 1) { if (set is not null) { return false; } }
+        else
+        {
+            if (page == 0 && set is null) { arriving[id] = set = []; }
+            var record = frame.GetProperty("record");
+            if (set is null || page != set.Count || set.Count > 0 && !Same(set[0].GetProperty("record"), record)) { return false; }
+            set.Add(frame);
+            arriving.Bytes += Encoding.UTF8.GetByteCount(frame.GetRawText());
+            if (++arriving.Frames > 256 || arriving.Bytes > 8 * 1024 * 1024) { return false; }
+            if (set.Count < pages) { return true; }
+            arriving.Remove(id);
+            arriving.Frames -= set.Count;
+            arriving.Bytes -= set.Sum(f => (long)Encoding.UTF8.GetByteCount(f.GetRawText()));
+            frame = Assemble(set);
+        }
+        next.TryGetValue(id, out var previous);
+        next[id] = Merge(previous, frame);
         return true;
     }
 
-    static bool Apply(Dictionary<string, JsonElement> next, JsonElement frame, string generation, ref long revision)
+    // Page and pages are signed record members; a frame without them is a whole one-page set.
+    static (long Page, long Pages) Page(JsonElement frame) =>
+        frame.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && Integer(r, "pages", out var pages) && pages > 0
+            && Integer(r, "page", out var page) && page >= 0 && page < pages ? (page, pages) : (0, 1);
+
+    static bool Same(JsonElement a, JsonElement b) => new[] { "epoch", "seq", "at", "pages" }.All(k =>
+        a.TryGetProperty(k, out var x) && b.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText());
+
+    // One record with every page's rows in page order. Page 0 is kept whole under `head` so its signature still
+    // verifies the machine-level members (health) that every page repeats.
+    static JsonElement Assemble(List<JsonElement> set)
+    {
+        var head = set[0].GetProperty("record");
+        var record = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var p in head.EnumerateObject().Where(p => p.Name is not ("sessions" or "page" or "pages" or "sig"))) { record[p.Name] = p.Value; }
+        record["truncated"] = JsonSerializer.SerializeToElement(set.Any(f => f.GetProperty("record").TryGetProperty("truncated", out var t) && t.ValueKind == JsonValueKind.True));
+        record["sessions"] = JsonSerializer.SerializeToElement(set.SelectMany(f => f.GetProperty("record").TryGetProperty("sessions", out var s)
+            && s.ValueKind == JsonValueKind.Array ? s.EnumerateArray() : []));
+        record["head"] = head;
+        var frame = set[^1].EnumerateObject().ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+        frame["record"] = JsonSerializer.SerializeToElement(record);
+        return JsonSerializer.SerializeToElement(frame);
+    }
+
+    static bool Apply(Dictionary<string, JsonElement> next, Arriving arriving, JsonElement frame, string generation, ref long revision)
     {
         // Buffered frames were validated on arrival; replay never sorts around a hole.
         if (frame.GetProperty("generation").GetString() != generation) { return false; }
@@ -138,12 +201,8 @@ public sealed class RelayRegistryCache
         if (incoming <= revision) { return true; }
         if (revision == long.MaxValue || incoming != revision + 1) { return false; }
         var id = frame.GetProperty("machine").GetString()!;
-        if (frame.TryGetProperty("removed", out _)) { next.Remove(id); }
-        else
-        {
-            next.TryGetValue(id, out var previous);
-            next[id] = Merge(previous, frame);
-        }
+        if (frame.TryGetProperty("removed", out _)) { if (arriving.ContainsKey(id)) { return false; } next.Remove(id); }
+        else if (!Put(next, arriving, id, frame)) { return false; }
         revision = incoming;
         return true;
     }

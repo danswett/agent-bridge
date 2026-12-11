@@ -202,6 +202,11 @@ public sealed class MachineHealthTests
         oldRecord["at"] = Start.ToString("O");
         var oldSigned = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(oldRecord), World.Keys("H").Sign.Sign);
         Assert.Null(Listed(new(() => roster, time), Frame(oldSigned)));
+        // #6394: a `head` cannot lend another order's signed health to a newer unsigned record.
+        var forged = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        forged["seq"] = forged["seq"]!.GetValue<long>() + 1;
+        forged["head"] = JsonNode.Parse(oldSigned.GetRawText());
+        Assert.Null(Listed(new(() => roster, time), Frame(JsonSerializer.SerializeToElement(forged))));
         var stale = JsonNode.Parse(sent.GetRawText())!.AsObject();
         stale["health"]!["hostVersion"]!["observedAt"] = Start.ToString("O");
         var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(stale), World.Keys("H").Sign.Sign);

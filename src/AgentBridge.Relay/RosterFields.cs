@@ -23,11 +23,14 @@ public static class RosterFields
     // The largest registry frame this reader takes; one that does not say keeps the legacy frame bound.
     public static int ReaderFrameMax(JsonElement hello) =>
         RegistryStreamProtocol.ReadCap(hello, "maxFrameBytes", AgentBridge.Transport.Wire.MaxFrame, MaxFrameBytes);
-    public static bool ReaderHandlesStale(JsonElement hello) => hello.ValueKind == JsonValueKind.Object
+    public static bool ReaderHandlesStale(JsonElement hello) => ReaderFlag(hello, "stale");
+    // A reader that assembles page sets (#6394) is sent one frame per page instead of update-needed.
+    public static bool ReaderHandlesPages(JsonElement hello) => ReaderFlag(hello, "pages");
+    static bool ReaderFlag(JsonElement hello, string flag) => hello.ValueKind == JsonValueKind.Object
         && hello.EnumerateObject().Count(p => p.NameEquals("registry")) == 1
         && hello.TryGetProperty("registry", out var caps) && caps.ValueKind == JsonValueKind.Object
-        && caps.EnumerateObject().Count(p => p.NameEquals("stale")) == 1
-        && caps.TryGetProperty("stale", out var flag) && flag.ValueKind == JsonValueKind.True;
+        && caps.EnumerateObject().Count(p => p.NameEquals(flag)) == 1
+        && caps.TryGetProperty(flag, out var value) && value.ValueKind == JsonValueKind.True;
     // Envelope room around a record in a registry or registry-changed frame: ids, a 64-character
     // device name and the watermark.
     public const int FrameReserve = 1024;

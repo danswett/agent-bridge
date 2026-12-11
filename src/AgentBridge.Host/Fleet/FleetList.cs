@@ -239,7 +239,9 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 sessions.Add(reuse?.Invoke(sessions.Count, s) ?? ReadSession(s));
             }
             launch = hasRegistryRecord && r.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
-            healthRecord = hasRegistryRecord && r.TryGetProperty("health", out _) ? r.Clone() : null;
+            // An assembled page set (RelayRegistryCache) keeps its signed page 0 as `head`, used only for the same order.
+            healthRecord = hasRegistryRecord && r.TryGetProperty("health", out _) ? (r.TryGetProperty("head", out var head) && head.ValueKind == JsonValueKind.Object
+                && new[] { "epoch", "seq", "at" }.All(k => head.TryGetProperty(k, out var x) && r.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText()) ? head : r).Clone() : null;
         }
         return new FleetMachine(id, !stale && header.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(header), HasRegistryRecord: hasRegistryRecord, Order: order)
         { Rehydrated = stale, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null };
