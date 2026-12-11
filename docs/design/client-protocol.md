@@ -35,10 +35,10 @@ in this slice.
   authority or a store for decrypted session content.
 * If a host leaves, its sessions become unavailable/stale, not empty or completed.
   Another live node can read the remaining fleet; it cannot impersonate the lost
-  host or inherit its keys. The staged [registry recovery design](../protocol/roster.md#session-registry-each-machines-sessions)
+  host or inherit its keys. The [registry recovery design](../protocol/roster.md#session-registry-each-machines-sessions)
   adds an Azure checkpoint, rehydrated as stale display-only rows until host
   confirmation; memory/off backends still rebuild from host snapshots after a
-  relay restart. This docs-only slice does not ship recovery.
+  relay restart.
   Client caches are disposable and never grant authority.
   Removing HA changes only that client's view, not messaging, pairing or approval
   delivery for the other clients.

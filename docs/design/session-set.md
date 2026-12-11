@@ -6,10 +6,6 @@ lifecycle/field recovery target, replacing memory-only recovery assumptions belo
 Recovered offline rows are not live/actionable; this adds no cross-device Ended
 UI, arrangement pruning authority or sync activation. Serving stays single-replica.
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 Design only, for https://github.com/danswett/agent-bridge/issues/759.
 Owner direction, Dec 2, 2026, 09:21 PT: the relay account registry supplies the session
 set; one sealed, revisioned account record supplies order, pins, groups, names and
