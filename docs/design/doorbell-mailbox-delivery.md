@@ -33,7 +33,7 @@ boundary with an explicit, shrinking allow-list of legacy callers tracked to the
 - Message bodies stay in a host-owned **mailbox**: the existing protected queue store, new
   journal records and a per-session index, private to the user.
 - The agent runs one **read** (a host verb or MCP tool). A committed read is the delivery record.
-- Stale agent and system messages expire (60 min, urgent included) and are never shown as live.
+- Stale fyi notices from agents expire (30 min) and are never shown as live; reliable words never expire (#6415).
 - Sessions without a proven reader fall back to today's typed delivery. A person can show,
   spill, purge or ring a mailbox; agents cannot.
 
@@ -164,10 +164,26 @@ Rules:
 - Re-ring only when the previous doorbell is settled but unanswered and unread messages remain
   after 10 minutes (**Q6**), then 30, then 60, then hourly (owner, Dec 5 20:04 PT); a committed
   read resets the backoff. Each goes through the same fences, with the updated range. Waiting out
-  the backoff is not pending work: a wake or new mail inside it neither reads the console nor
-  retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+  the backoff is not pending work: a wake with unchanged unread state neither reads the console
+  nor retries; the lane pump keeps one timer for the due time (at most an hour ahead, then re-armed).
+- **Settled-hint reconciliation (#6413)** keeps Q6 for unchanged unread state, while a fresh
+  unread sequence beyond the last hint's range wakes the lane immediately. A host restart
+  reconciles a recovered settled hint immediately; a reader that closes and proves itself
+  again wakes the pump and bypasses the settled backoff.
+  Production `inbox.register` adverts and last-pipe closure feed the same proof source as
+  successful inbox reads, so a same-incarnation MCP reconnect renews that proof.
+  Repeating an already-live reader advert does neither. These are attempts at the next eligible
+  safe point, not delivery deadlines: every authority, incarnation, composer and key fence stays.
+  The pump retains one timer for unchanged unread state, without refreshing the console before due.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
   message. Mailbox messages stay readable while the lane is parked.
+
+This is the settled-hint slice of #6413, not the structured wake implementation proposed in
+[the runtime-neutral inbox contract](../protocol/inbox-contract.md). A notification never marks
+mail read; committed mailbox reads retain consumer deduplication. Reconnect and fresh mail
+never replay an uncertain pending ring or release typed work behind it. Unknown transcript
+evidence still exposes `doorbell-parked` (wire: `composer-unverified`) until positive settlement
+or retirement proof; safe progress without that proof needs the structured transport.
 
 ## 2. The mailbox store
 
@@ -369,12 +385,15 @@ lookup is limited, so durable sender-bound outcomes are part of the read and exp
 - **Per-sender merge** (#3574 backlog rule 2). The read groups each agent sender's messages under
   one heading, so a session sees one combined block per sender per read. Every message keeps its
   own UUID, frame and outcome. Nothing is rewritten, summarised or superseded.
-- **TTL** (#3574 backlog rule 1, **Q3**). An unread `agent` or `system` message older than
-  60 minutes (host setting `messageDelivery.ttlMinutes`, 1 to 10080) since host acceptance expires, `urgent` included. Expiry is checked
+- **TTL** (#3574 backlog rule 1, **Q3**, #6415). Only an unread `agent` `fyi` notice expires, 30 minutes after host
+  acceptance (host setting `messageDelivery.ttlMinutes`, 1 to 10080, caps it lower). Owner and system words and an agent's
+  `normal` and `urgent` messages are reliable and never expire. `MessageRetention` is the one rule for both the typed lane and
+  the mailbox; its `NormalTtl` restores the old 4-hour `normal` TTL in one line. Expiry is checked
   at ring, at read, and by a once-a-minute sweep, each as a committed batch. An expired message is
   never shown as live and is journaled `dropped reason=ttl`. A message already read never expires.
 - **Owner messages do not expire (owner ruling Dec 5, 20:04 PT).** A person's words wait
-  until read, purged or the session ends (the existing target-ended drop). Applying the TTL to
+  until read, purged or the session ends (the existing target-ended drop; #6415 also drops all unread mail as
+  `target-ended` on the typed lane's positive end proof, sender outcome `targetEnded`). Applying the TTL to
   people's words would hide them from the agent. The owner reserve still applies.
 - **In-flight pages (#5217).** A served but uncommitted page, or a message mid-parts, is never
   expired, dropped or re-sent, so `--page` replays exactly that page while it is retained. An
@@ -442,7 +461,7 @@ binding refuses the retry, never releasing its UUID to direct typing.
 a proven reader and the mailbox is healthy, the host,
 under the dispatch gate, moves its authenticated items of every class that have no reservation or
 handoff to the mailbox in one committed batch, keeping original acceptance time and class. Agent
-and system items past the TTL expire in the same batch; owner items never do. A 190-message (or
+fyi notices past the TTL expire in the same batch; reliable items never do. A 190-message (or
 305-message) backlog becomes one expired summary per sender
 plus at most one doorbell for the rest, instead of 190 typed turns. Handed-off and `unconfirmed`
 items keep today's rule: never replayed, unless a keys-marked reservation proves no key
@@ -455,7 +474,7 @@ delivery; unread mailbox messages stay readable until read, expired or purged.
 setting, reader proof, exact process incarnation and live offer-authority fences. Items move in typed lane order. An item the
 caps refuse, or one not provably pending (a lane class its authenticated owner flag or typed `From`
 contradicts, for example), stays typed and in order, as does a granted urgent agent item with its fence.
-Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue agent and system items expire in that same batch;
+Acceptance time is the journaled enqueue (milliseconds, kept across demotion); overdue fyi notices expire in that same batch;
 mail already overdue in the mailbox expires first, and the move waits a millisecond. A moved UUID's query or unchanged retry answers from the mailbox.
 The mailbox retains the offer's sticky revocation fence through reads and replayable committed
 pages until their payload is trimmed; a failed trim retains the fence too.
@@ -576,8 +595,8 @@ Owner answers, about 17:55 PT via Chief S35:
   only the fallback.
 - **Q2** Keep `--session-id` in the doorbell (about 130 characters, cap 150). Ancestry is now a
   cross-check that must agree with it.
-- **Q3** The 60-minute TTL also applies to urgent messages. Owner messages never expire (owner
-  ruling Dec 5, 20:04 PT; section 4).
+- **Q3** Superseded by #6415: only an agent's fyi notice expires (30 minutes); urgent, normal, system and owner
+  messages never expire (owner ruling Dec 5, 20:04 PT; section 4).
 - **Q4** Expired messages show to the agent as a per-sender count only; a person sees bodies
   through `show`.
 - **Q5** Copilot CLI first, Claude later; setting default `off`, fleet enabled by config.

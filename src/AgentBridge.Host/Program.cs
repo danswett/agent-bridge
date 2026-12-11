@@ -91,6 +91,8 @@ using AgentBridge.Transport;
 // The dedicated console's bootstrap never opens a profile or starts a serving host.
 if (args is ["--session-console", var consolePipe] && OperatingSystem.IsWindows())
 { return WindowsAgentStarter.RunConsoleClient(consolePipe); }
+// Nor does a standalone Codex probe's custodian (#6729).
+if (args is ["--probe-custodian", ..]) { return ProbeCustodian.RunAsync(args[1..]).GetAwaiter().GetResult(); }
 
 // Device names carry characters outside the console's legacy code page ("iPhone · Agent Bridge"),
 // which a redirected log otherwise records as replacement characters.
@@ -1486,16 +1488,20 @@ UsageMonitor NewUsageMonitor(ISessionSource source, IUsageHttp http, Action<stri
 UsageProbes NewUsageProbes(string folder)
 {
     var locator = new AgentLocator();
+    string LeaseFile(string key) => Path.Combine(Identity.DefaultRoot, "usage-probes", key + ".lock");
     return new UsageProbes
     {
-        Launcher = new ProbeLauncher(),
+        // On Windows a standalone Codex is started in a custodian's keeping (#6729), so an update
+        // ending this host neither ends its input mid-refresh nor lets go of its lease.
+        Launcher = OperatingSystem.IsWindows() ? ProbeLauncher.Custodied() : new ProbeLauncher(),
         Processes = new SystemProcessInspector(),
         Find = agent => Launchers.Find(agent.ToString().ToLowerInvariant()) is { } l ? locator.Find(l, settings.Launch.Agent(l.Id)) : null,
         WorkingDirectory = Path.Combine(folder, UsageProbes.FolderName),
         ClaudeAccountSeen = Path.Combine(folder, "usage-claude-account.json"),
         ClientVersion = HostVersion(),
         // Beside every profile, so hosts serving different bridge profiles share it (#238).
-        Lease = key => new FileKeepAwakeLock(Path.Combine(Identity.DefaultRoot, "usage-probes", key + ".lock")).TryTake(),
+        Lease = key => new FileKeepAwakeLock(LeaseFile(key)).TryTake(),
+        LeaseFile = LeaseFile,
     };
 }
 

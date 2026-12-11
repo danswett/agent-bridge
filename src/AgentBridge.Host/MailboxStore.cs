@@ -12,7 +12,7 @@ internal enum MailboxAdmission { Queued, Known, StoreFull, LowDisk, Damaged, Aut
 // Host-wide (design section 2, Q6): every class's blobs count, including retained read and expired ones.
 internal sealed record MailboxCaps(long Store = 64L << 20, long OwnerReserve = 4L << 20, long DiskFloor = 1L << 30, int TtlMinutes = 60)
 {
-    // The TTL is config.json's messageDelivery.ttlMinutes; the byte caps are fixed.
+    // The TTL ceiling is config.json's messageDelivery.ttlMinutes; the byte caps are fixed.
     internal static MailboxCaps For(MessageDeliverySettings settings) => new() { TtlMinutes = settings.TtlMinutes };
 }
 
