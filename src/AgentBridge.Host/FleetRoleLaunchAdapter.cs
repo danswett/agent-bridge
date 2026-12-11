@@ -98,7 +98,8 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
             if (settlement != "none") { audit.Say($"fleet role registration retained: {settlement}"); }
         }
         var result = await sessions.LaunchAgentAsync(request, principal, audit, Check, Marker, Confirm, admitted.Caller.Chain);
-        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy)
+        // Initial process-start failures return directly without RequestFailed.
+        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy or LaunchOutcome.Failed)
         {
             if (accounting.NoStart(id).Problem != "none") { return new(LaunchOutcome.Unconfirmed, "accounting-unavailable"); }
         }

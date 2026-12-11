@@ -1,7 +1,9 @@
 using System.ComponentModel;
 using System.Text.Json;
+using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Transport;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -9,6 +11,43 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
     const string PrivateDetail = @"PRIVATE C:\secret\agent.exe prompt-text credential-value";
+
+    [Fact]
+    public async Task A_direct_starter_failure_refunds_role_capacity_without_a_failure_event_and_survives_restart()
+    {
+        Git(f.Root, "init", "-q", "-b", "main", app);
+        Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "fixture");
+        using var key = P256KeyPair.Generate();
+        var audit = new AgentAuditLog(Path.Combine(f.Root, "role-profile"), clock, logged.Enqueue) { DeviceKey = key };
+        var caller = new FleetRoleCaller(new("123", new('a', 32), "11111111-1111-4111-8111-111111111111",
+            "AAAAAAAAAAAAAAAAAAAAAA", new(42, DateTimeOffset.UnixEpoch)), [], "Engineering", "");
+        var policy = new FleetRoleLaunchPolicy { Enabled = true, LivePerMachine = 1,
+            LaunchesPerCallerPerHour = 1, LeadRoles = ["Engineering"] };
+        var launcher = Launcher(Config(c => c with { Workspaces = [new("App", app, true)] }),
+            agentWorktreeCheck: (_, _, _) => null);
+        var sessions = new SessionService(source, new("machine", "fixture", "windows", "1"), launcher: launcher);
+        FleetRoleLaunchAdapter Adapter() => new(launcher, sessions, audit, _ => new(caller, policy,
+            new("123", new('a', 32), new HashSet<string>([new('a', 32)]), 0, 0), true), clock);
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"),
+            Agent = "copilot", Workspace = "App", DisplayRole = "builder" };
+        var failures = 0;
+        launcher.RequestFailed += _ => failures++;
+        starter.Throws = new IOException(PrivateDetail);
+        using (var adapter = Adapter())
+        {
+            var result = await adapter.LaunchAsync(request).WaitAsync(Patience);
+            Assert.True(result.Outcome == LaunchOutcome.Failed, result.Reason);
+            Assert.Equal("processStartFailed", result.Code);
+            Assert.Equal(0, failures);
+        }
+        using var restarted = Adapter();
+        var replay = await restarted.LaunchAsync(request).WaitAsync(Patience);
+        Assert.Equal((LaunchOutcome.Refused, "no-start"), (replay.Outcome, replay.Reason));
+        starter.Throws = null;
+        var next = await restarted.LaunchAsync(request with { Request = Guid.NewGuid().ToString("D") }).WaitAsync(Patience);
+        Assert.Equal((LaunchOutcome.Started, (string?)null), (next.Outcome, next.Reason));
+        Assert.Single(starter.Specs);
+    }
 
     [Theory]
     [InlineData(2, "executableNotFound", "the launch executable was not found")]
