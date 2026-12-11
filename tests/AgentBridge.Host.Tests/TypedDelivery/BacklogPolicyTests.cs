@@ -9,12 +9,12 @@ public sealed partial class DeliveryLaneSchedulerTests
     static readonly DeliverySender Quality = new("m/quality", "Quality"), Sre = new("m/sre", "SRE");
 
     [Fact]
-    public async Task A_queued_fyi_notice_expires_at_its_ttl_even_while_the_target_is_busy_and_owner_words_never_do()
+    public async Task A_queued_fyi_notice_expires_at_its_ttl_even_while_the_target_is_busy_and_owner_and_system_words_never_do()
     {
         using var f = new Fake(dispatch: true);
         var id = Guid.NewGuid();
         f.Scheduler.Offer(id, "target", Quality, "body", () => true, priority: new("fyi"));
-        f.Add("owner-1", DeliveryClass.Owner);
+        f.Add("owner-1", DeliveryClass.Owner); f.Add("system-1", DeliveryClass.System, "fyi");
         f.Screen = (false, false);
         f.Clock.Advance(TimeSpan.FromMinutes(30) - TimeSpan.FromSeconds(1));
         await f.Next();
@@ -25,6 +25,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal((DeliveryOfferState.Dropped, "ttl"), (status.State, status.Reason));
         Assert.Equal((id.ToString("D"), DeliveryNoticeCause.Expired), Assert.Single(f.Causes));
         Assert.NotEqual(DeliveryState.Dropped, f.Journal.State("target", "owner-1"));
+        Assert.NotEqual(DeliveryState.Dropped, f.Journal.State("target", "system-1"));
     }
 
     // #6415: reliable accepted work never silently expires; only an explicit fyi notice does.

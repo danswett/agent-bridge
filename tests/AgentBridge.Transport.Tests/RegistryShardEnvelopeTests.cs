@@ -17,7 +17,7 @@ public sealed class RegistryShardEnvelopeTests
     SessionRegistry? store;
     SessionRegistry registry => store ??= new(clock);
 
-    static JsonObject Page(long seq = 1, int page = 0, int pages = 1, long revision = 9007199254740993)
+    static JsonObject Page(long seq = 1, int page = 0, int pages = 1, long revision = 9007199254740993, int bytes = 0)
     {
         var view = new JsonObject
         {
@@ -25,7 +25,7 @@ public sealed class RegistryShardEnvelopeTests
             ["page"] = new JsonObject { ["snapshot"] = "snapshot-a", ["index"] = page, ["complete"] = true,
                 ["next"] = page + 1 < pages ? $"page-{page + 1}" : null },
         };
-        var data = Encoding.UTF8.GetBytes("""{"value":"x"}""");
+        var data = bytes > 0 ? new byte[bytes] : Encoding.UTF8.GetBytes("""{"value":"x"}""");
         return new JsonObject
         {
             ["v"] = 1, ["machine"] = "m", ["epoch"] = "0123456789abcdef", ["seq"] = seq, ["at"] = At,
@@ -217,6 +217,46 @@ public sealed class RegistryShardEnvelopeTests
         clock.Advance(TimeSpan.FromSeconds(61));
         Assert.False(Assert.Single(registry.Read("a")).Fresh);
         Assert.Equal("stale", Put(Page(seq: 5, revision: 11)));
+    }
+
+    [Fact]
+    public void Shard_sets_past_the_legacy_page_count_stage_incrementally_and_commit_whole()
+    {
+        Assert.Null(Put(Page(page: 0, pages: int.MaxValue)));
+        Assert.Empty(registry.Read("a"));
+        for (var page = 0; page < 40; page++) { Assert.Null(Put(Page(seq: 2, page: page, pages: 40, revision: 9007199254740994))); }
+        Assert.Equal(40, registry.Read("a").Count);
+        var legacy = Page(seq: 3, pages: 40, revision: 9007199254740995);
+        legacy.Remove("view"); legacy.Remove("groups"); legacy.Remove("manifest"); legacy.Remove("shards");
+        legacy["sessions"] = new JsonArray();
+        Assert.Equal("too-large", Put(legacy));
+    }
+
+    [Fact]
+    public void A_set_over_the_machine_byte_cap_is_refused_with_backpressure_and_never_trimmed_or_shown()
+    {
+        Assert.Null(Put(Page()));
+        const int pages = 1000;
+        var charged = 0L;
+        string? refused = null;
+        for (var page = 0; page < pages && refused is null; page++)
+        {
+            var next = Page(seq: 2, page: page, pages: pages, revision: 9007199254740994, bytes: 8192);
+            var size = Encoding.UTF8.GetByteCount(JsonSerializer.SerializeToElement(next).GetRawText());
+            if ((refused = Put(next)) is null) { charged += size; }
+            else { Assert.True(charged + size > RosterFields.MaxMachineBytes); }
+        }
+        Assert.Equal("backpressure", refused);
+        Assert.True(charged <= RosterFields.MaxMachineBytes);
+        // The committed revision stays whole and visible; the arriving set is neither trimmed to fit nor shown.
+        Assert.Equal(9007199254740993, JsonDocument.Parse(Assert.Single(registry.Read("a")).Json).RootElement
+            .GetProperty("view").GetProperty("revision").GetInt64());
+        Assert.Equal("backpressure", Put(Page(seq: 2, page: pages - 1, pages: pages, revision: 9007199254740994, bytes: 8192)));
+        // Another account's machine of the same id keeps its own budget.
+        for (var page = 0; page < 2; page++) { Assert.Null(Put(Page(seq: 2, page: page, pages: 2, revision: 9007199254740994, bytes: 8192), "b")); }
+        Assert.Equal(2, registry.Read("b").Count);
+        Assert.Null(Put(Page(seq: 3, revision: 9007199254740995)));
+        Assert.Single(registry.Read("a"));
     }
 
     [Fact]

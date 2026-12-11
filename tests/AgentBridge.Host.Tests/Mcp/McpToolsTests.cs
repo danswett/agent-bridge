@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host;
 using AgentBridge.Host.Mcp;
+using AgentBridge.Protocol;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -15,7 +17,7 @@ public sealed class McpToolsTests
         public Func<string, JsonNode?, JsonNode?> Answer = (op, data) => new JsonObject();
         public Task<JsonElement> CallAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
         {
-            var node = data is null ? null : JsonSerializer.SerializeToNode(data);
+            var node = data is null ? null : JsonSerializer.SerializeToNode(data, ProtocolJson.Options);
             Calls.Add((op, node));
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op, node)));
         }
@@ -175,17 +177,19 @@ public sealed class McpToolsTests
     }
 
     [Fact]
-    public async Task A_launch_names_a_default_worker_role_maps_permissions_and_remembers_its_result()
+    public async Task A_native_launch_maps_permissions_and_remembers_its_result()
     {
-        var host = new FakeHost { Answer = (op, d) => new JsonObject { ["outcome"] = "launched", ["session"] = "s9" } };
+        var host = new FakeHost { Answer = (op, d) => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(
+            Guid.Parse((string)d!["request"]!), Guid.Empty, 0, new(LaunchOutcome.Started) { Session = "s9" },
+            "allowAll", true, null, null), ProtocolJson.Options) };
         var ledger = new McpTools.LaunchLedger();
-        var answer = await McpTools.LaunchAsync(host, ledger, new JsonObject { ["prompt"] = "go", ["permissions"] = "Allow all", ["agent"] = "claude" });
+        var answer = await McpTools.LaunchAsync(host, ledger, new JsonObject { ["prompt"] = "go", ["permissions"] = "Allow all", ["agent"] = "claude", ["workspace"] = "App" });
         var data = host.Calls.Single().Data!;
-        Assert.Equal("default", (string?)data["role"]);
+        Assert.Equal(Guid.Empty.ToString("D"), (string?)data["grant"]);
         Assert.Equal("allowAll", (string?)data["permissions"]);
         Assert.Equal("go", (string?)data["prompt"]);
         Assert.Equal("s9", (string?)answer["session"]);
-        Assert.Equal("launched", (string?)ledger.Read((string)answer["request"]!)["outcome"]);
+        Assert.Equal("started", (string?)ledger.Read((string)answer["request"]!)["outcome"]);
         Assert.Equal("unknown", (string?)ledger.Read("never-made")["status"]);
     }
 
@@ -193,10 +197,33 @@ public sealed class McpToolsTests
     public async Task A_launch_the_host_refuses_is_a_refused_outcome_and_an_explicit_request_key_is_kept()
     {
         var host = new FakeHost { Answer = (op, d) => throw new McpToolException("not allowed", McpFailure.Refused) };
-        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), new JsonObject { ["request"] = "my-key", ["role"] = "builder" });
+        var options = new JsonObject { ["request"] = "my-key", ["agent"] = "claude", ["workspace"] = "App" };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), options);
         Assert.Equal("refused", (string?)answer["outcome"]);
         Assert.Equal("my-key", (string?)answer["request"]);
-        Assert.Equal("builder", (string?)host.Calls.Single().Data!["role"]);
+        var repeated = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(), options);
+        Assert.Equal((string?)answer["launch_request"], (string?)repeated["launch_request"]);
+        Assert.All(host.Calls, call => Assert.Equal("session.launch", call.Op));
+    }
+
+    [Theory]
+    [InlineData("lost")]
+    [InlineData("empty")]
+    [InlineData("missing-outcome")]
+    public async Task A_lost_or_malformed_native_launch_receipt_is_unconfirmed_and_never_retried(string fault)
+    {
+        var host = new FakeHost { Answer = (_, data) => fault switch
+        {
+            "lost" => throw new McpToolException("lost", McpFailure.Unavailable),
+            "missing-outcome" => new JsonObject { ["request"] = data!["request"]!.DeepClone(),
+                ["grant"] = Guid.Empty.ToString("D"), ["result"] = new JsonObject(), ["registered"] = true },
+            _ => new JsonObject()
+        } };
+        var answer = await McpTools.LaunchAsync(host, new McpTools.LaunchLedger(),
+            new JsonObject { ["agent"] = "claude", ["workspace"] = "App" });
+        Assert.Equal("unconfirmed", (string?)answer["outcome"]);
+        Assert.False((bool?)answer["registered"]);
+        Assert.Single(host.Calls);
     }
 
     [Fact]
