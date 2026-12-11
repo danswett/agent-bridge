@@ -798,7 +798,7 @@ public sealed class HostManager
             starts.Cancel();
             await turn;
         }
-        try { await StopNowAsync(probeWait, ct, hold, host, recovery is not null); }
+        try { await StopNowAsync(probeWait, ct, hold, host); }
         finally
         {
             if (recovery is not null) { recovery.Stopped = new(stoppedMarker, stopPossiblyAccepted ? stoppingHost : null, generation); }
@@ -811,7 +811,7 @@ public sealed class HostManager
     // only then. Nothing in the app sets it.
     internal Action? StopQueued { get; set; }
 
-    async Task StopNowAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold, (int Pid, DateTimeOffset? Started)? host, bool replacement)
+    async Task StopNowAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold, (int Pid, DateTimeOffset? Started)? host)
     {
         try
         {
@@ -823,7 +823,7 @@ public sealed class HostManager
             // held, nor asked to stop: still running, the update would end it, and a standalone Codex
             // probe with it, part-way through refreshing its sign-in (#197 E4). Refused, as a host
             // of the package that cannot be reached is, before the launcher is touched (#238 review).
-            if (!await StopHostAsync(probeWait, ct, hold, replacement) && host is { } h && processes.IsRunning(h.Pid)
+            if (!await StopHostAsync(probeWait, ct, hold) && host is { } h && processes.IsRunning(h.Pid)
                 && (h.Started is not { } began || processes.StartedAt(h.Pid) is not { } now || now == began))
             {
                 throw new HostBusyException($"this profile's host (pid {h.Pid}) could not be reached to stop it and is still running, so its usage probes cannot be held and nothing was stopped; try again later");
@@ -877,7 +877,7 @@ public sealed class HostManager
 
     // Through the host's pipe, as above, once its usage probes are done (#238). Whether it reached a
     // host and told it to stop: false when nothing answered, which is taken as no host running.
-    async Task<bool> StopHostAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default, bool replacement = false)
+    async Task<bool> StopHostAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default)
     {
         int? pid = null;
         var reached = false;
@@ -907,7 +907,7 @@ public sealed class HostManager
             MarkStopped();
             try
             {
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null), timeout: TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
