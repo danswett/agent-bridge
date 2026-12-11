@@ -137,7 +137,7 @@ public sealed class UpdateService
                     continue;
                 }
                 asks.Add(new UpdateAsk(entry.Request, UpdateAskKind.Install, entry.By, signed.IssuedAt,
-                    new UpdateNowAsk(args.Release!, args.Accept, signed.IssuedAt + UpdateProtocol.NowLife)));
+                    new UpdateNowAsk(args.Release!, args.Accept, signed.IssuedAt + UpdateProtocol.NowLife, args.Batch == true, args.Unchecked == true)));
             }
             value.Sessions.Changed += (_, _) => SessionsChanged();
         }
