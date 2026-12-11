@@ -239,7 +239,7 @@ public sealed class RosterSloTests(ITestOutputHelper output)
         Assert.True(measured.P95("fleet.list") < 1000);
     }
 
-    [Theory(Skip = "https://github.com/danswett/agent-bridge/issues/5040: publisher/relay 64-row cap prevents complete scale reads; threshold unchanged")]
+    [Theory(Skip = "https://github.com/danswett/agent-bridge/issues/6129: reader assembly of multi-page registry sets is pending; threshold unchanged")]
     [InlineData(1500)]
     [InlineData(5000)]
     public async Task Published_scale_availability_meets_five_nines(int total)

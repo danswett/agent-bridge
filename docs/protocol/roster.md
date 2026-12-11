@@ -249,10 +249,18 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   exceeding the legacy 32-page set bound is explicit backpressure before any put,
   never a trim-to-fit success. `truncated` now indicates discovery holds, not row eviction.
   Discovery has no fixed 250-session ceiling; real unreadable-discovery holds remain.
+  Persisted legacy omitted entries remain process resume guards even without a birth
+  time; the removed ceiling no longer produces new omitted entries.
   The host requires `registryPagesV1` for more than 64 rows or a multi-page set;
   without it, an unrepresentable legacy snapshot reports typed `too-large` before
   any put, never trims, and retains the normal retry backoff. Reconnects use their own advert.
   This does not activate the cut-3 shard carrier or add field-group producers.
+  Rollout requires #6129 reader assembly before deploying this publisher with a
+  `registryPagesV1` relay if complete multi-page reads are required; until then those
+  reads return `update-needed`, not a partial roster. No deployment is claimed.
+  Every 20-second heartbeat republishes the complete set; at the maximum negotiated
+  budget that is up to 3 MiB per machine. Unchanged-content heartbeat optimization
+  and load measurement remain follow-up work, not claimed by this slice.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill

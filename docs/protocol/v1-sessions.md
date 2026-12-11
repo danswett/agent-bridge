@@ -458,9 +458,9 @@ host sends:
 
 These reads use the host's in-memory live source, also used by its fleet registry
 publisher, without Home Assistant reads or a separate roster store. Every `Session`
-is scoped to `hello.machine.id`. The in-memory roster is bounded to 250 sessions;
-overflow holds discovery for the affected agent until a slot is freed, without
-evicting a live row or allowing an omitted session to resume: its process stays a resume guard.
+is scoped to `hello.machine.id`. Discovery has no fixed session-count ceiling;
+unreadable processes still hold discovery. Persisted legacy overflow entries retain
+their process resume guards, including undated guards; new overflow entries are no longer created.
 `owner`, `pr` and `finished` carry explicit evidence:
 unknown is not confirmed none or false. Idle does not mean work-finished. Removal bypasses
 upsert coalescing and quiet-session holding once discovery drops a row; list/get and new
