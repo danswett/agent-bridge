@@ -462,6 +462,9 @@ CLI read. Reads through a registered MCP pipe stay connection-scoped; they never
 read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
 CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
 kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
+registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
+to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
 Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
 proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 
