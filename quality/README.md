@@ -1215,7 +1215,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
      warnings on uncertainty, and prints `proceed=true|false`. The workflow builds main's
      command before exposing its read-only token, logs warnings and exports only the verdict.
-     It posts nothing; the retained PowerShell helper and offline tests remain as parity fixtures.
+     It posts nothing. The legacy PowerShell helper and fixture script are retired; native
+     fake-GitHub parity tests retain queue, pagination, uncertainty and bounded-history coverage.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
