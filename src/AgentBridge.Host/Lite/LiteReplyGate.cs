@@ -75,29 +75,18 @@ public static class LiteComposition
             var recovery = RecoveryFence(source, targetFence, account);
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
-            inbox = new InboxReadOps(() => reader) { ReadBy = adverts.Read };
-            adverts.ObserveRegistrations(inbox.Readers);
+            inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
                     id => launcher.IsFleetWorker(id, source.ProcessOf(id))) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
-            WakeOnProof(adverts, pump, log);
             notices = new LaneNoticeSink(lane);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
         return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox, Notices = notices };
     }
-
-    // Mail filed while proven owes no ring once the last MCP pipe closes, so a drained pump keeps no timer and no event follows a
-    // re-registration. Wake after the proof is visible, off the registration and evidence locks the scheduler must not nest under.
-    internal static void WakeOnProof(InboxReaderAdverts adverts, DeliveryDispatchPump pump, Action<string> log) =>
-        adverts.Proved += session => ThreadPool.QueueUserWorkItem(s =>
-        {
-            try { pump.Wake(s); }
-            catch (Exception e) when (e is not OutOfMemoryException) { log($"reader wake failed ({e.GetType().Name}); delivery is unaffected"); }
-        }, session, preferLocal: false);
 
     // The mailbox setting the lane runs: only the default profile on a writable host uses it; any other host is off.
     static string MailboxMode(string folder, Func<MessageDeliverySettings> settings, Func<string?>? readOnly) =>
@@ -129,7 +118,7 @@ public static class LiteComposition
             var readers = new ProvenReaderGate(adverts); // subscribed before any read can prove a reader
             var turns = new ConcurrentDictionary<string, string>(StringComparer.Ordinal);
             var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { Agent: AgentKind.Copilot, ProcessId: not null } live ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys); // #6191: and the lane's switch
-            var ringer = new DoorbellRinger(store, journal, composer, time, log, gate);
+            var ringer = new DoorbellRinger(store, journal, composer, time, log, gate, readers.Version);
             var delivery = new MailboxDelivery(() => on() ? MailboxMode(folder, settings, readOnly) : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, Fleet, readers,
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())

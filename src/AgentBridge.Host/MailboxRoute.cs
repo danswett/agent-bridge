@@ -32,18 +32,22 @@ internal sealed class ProvenReaderGate
 {
     internal const string Capability = "inbox-reader v1";
 
-    readonly ConcurrentDictionary<DoorbellTarget, byte> proven = new();
+    readonly ConcurrentDictionary<DoorbellTarget, long> proven = new();
+    long version;
+    internal event Action<string>? Changed;
 
     internal ProvenReaderGate(IInboxReaderAdverts doors)
     {
         doors.Advertised += a =>
         {
-            if (a.Capability == Capability && a.Verbs.Contains("read")) { proven[a.Incarnation] = 0; }
+            if (a.Capability == Capability && a.Verbs.Contains("read") &&
+                proven.TryAdd(a.Incarnation, Interlocked.Increment(ref version))) { Changed?.Invoke(a.Incarnation.Session); }
         };
         doors.Closed += t => proven.TryRemove(t, out _);
     }
 
     internal bool Proven(DoorbellTarget incarnation) => proven.ContainsKey(incarnation);
+    internal long? Version(DoorbellTarget incarnation) => proven.TryGetValue(incarnation, out var value) ? value : null;
 }
 
 // CLI reads and live MCP registrations prove the same incarnation, but closing a registration never revokes a CLI read.
@@ -54,8 +58,6 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
     readonly Dictionary<string, (DoorbellTarget Target, bool Read)> proof = new(StringComparer.Ordinal);
     public event Action<InboxReaderAdvert>? Advertised;
     public event Action<DoorbellTarget>? Closed;
-    // The session, once a proof is visible to every Advertised subscriber; raised outside this lock.
-    internal event Action<string>? Proved;
 
     internal InboxReaderAdverts(ISessionSource source)
     {
@@ -102,7 +104,6 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
             proof[bound.Session] = (bound, read || old.Target == bound && old.Read);
             Advertised?.Invoke(new(bound, ProvenReaderGate.Capability, ["read"]));
         }
-        Proved?.Invoke(bound.Session);
     }
 }
 

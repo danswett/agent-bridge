@@ -15,6 +15,11 @@ public sealed class InboxReadOps
 
     internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
     internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
+    internal InboxReadOps(Func<MailboxReader?> reader, InboxReaderAdverts adverts) : this(reader)
+    {
+        ReadBy = adverts.Read;
+        adverts.ObserveRegistrations(Readers);
+    }
     // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful CLI read proves the
     // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
     internal Action<DoorbellTarget>? ReadBy { get; init; }

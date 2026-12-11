@@ -1117,10 +1117,17 @@ controls consume that same contract; this extraction does not disable or remove 
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
-    is cut; an install going ahead by itself keeps its press and starts no backoff for it (#6493),
-    and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
-    logged when the refused release changes, not once per retry. Local Restart to update and
-    an Update now whose host has already departed still report stop failures. An install going
+    is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
+    This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
+    never its private location or a process-local change counter, separately from failed-update backoff; old device
+    presses still end on app restart rather than authorizing an install over unobserved sessions.
+    Local Restart to update releases the updater while waiting, pins its release and source, and
+    retries once after at most five minutes, checking the package and machine and asking for fresh
+    confirmation. Cancel restart in the banner ends that wait without stopping the host.
+    A fresh signed Update now keeps its immediate/departure rules, without inheriting that backoff.
+    Repeated delivery refusals keep that install queued; the delivery hold is logged when the
+    refused release changes, not once per retry. An Update now whose host has already departed
+    and unrelated stop failures still report failure. An install going
     ahead by itself (a device's Install, or Install between turns)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
@@ -1137,6 +1144,10 @@ controls consume that same contract; this extraction does not disable or remove 
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
     probe. Quit's bounded recovery attempt can time out before the host returns (see below).
+    Delivery needs no new updater journal: accepted queued payloads are already flushed to the
+    protected delivery queue before acceptance. The stop fence waits for active typing's durable
+    result before stopping the pump; the next host restores only authenticated pending IDs under
+    fresh account/process authority. Completed or ambiguous sends are never replayed.
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for

@@ -32,15 +32,6 @@ public sealed partial class MailboxActivationTests
         await check(mailbox, lite.Inbox!);
     }
 
-    static LocalChannel ReaderPipe()
-    {
-        var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single();
-        var channel = (LocalChannel)constructor.Invoke([Stream.Null, "fixture", "fixture", "local", null, ProtocolJson.Options, 8]);
-        typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(channel,
-            new PipePeer(int.MaxValue, "fixture", false, "agent") { Ancestry = new([new PeerProcess(42, Started, "node.exe")], true) });
-        return channel;
-    }
-
     static void RegisterReader(InboxReadOps inbox, LocalChannel channel) =>
         Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(InboxReadOps.HandleRegister(inbox, channel,
             JsonSerializer.SerializeToElement(new { session = S, reader = "inbox-reader v1", verbs = new[] { "read" } }), S, null)));
@@ -149,7 +140,7 @@ public sealed partial class MailboxActivationTests
     public async Task Re_registering_after_the_last_pipe_closed_rings_mail_the_drained_pump_left_without_a_new_offer()
     {
         var (lane, pump) = Open(reader: false, held: true); using var owned = lane; await using var pumping = pump;
-        var registrations = new InboxReaders(); adverts.ObserveRegistrations(registrations); LiteComposition.WakeOnProof(adverts, pump, _ => { });
+        var registrations = inbox.Readers;
         var (pasted, closed) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
         console.AfterPaste = () => pasted.TrySetResult(); registrations.Closed += _ => closed.TrySetResult();
         var first = ReaderPipe(); registrations.Add(first, new(First, ProvenReaderGate.Capability, ["read"]));
