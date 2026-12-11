@@ -325,7 +325,7 @@ public sealed partial class SessionView
         var direction = forward ? FocusNavigationDirection.Next : FocusNavigationDirection.Previous;
         var waited = 0;
         ConversationBlock? brought = null;
-        DispatcherQueue.TryEnqueue(Bring);
+        DispatcherQueue.TryEnqueue(UiCallbacks.Guarded(Bring));
 
         // The response may change while this waits, even to a new list of blocks, so the block is
         // found again each time; one replaced as the reply streams in gives way to the block Tab now
@@ -348,7 +348,7 @@ public sealed partial class SessionView
             if (ConversationList.ContainerFromIndex(at) is not { } container)
             {
                 // Not laid out yet: again at the next layout, a few times at most.
-                if (++waited < 5 && DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Bring)) { return; }
+                if (++waited < 5 && DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(Bring))) { return; }
                 PassOn();
                 return;
             }
