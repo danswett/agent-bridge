@@ -65,7 +65,7 @@ public sealed partial class SettingsView : UserControl
     void AnnounceOffers()
     {
         if (viewModel is null) { return; }
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
         {
             OfferList.UpdateLayout();
             var cards = Descendants(OfferList).OfType<AgentOfferGroup>().Select(g => (Group: g, Name: AutomationProperties.GetName(g))).ToList();
@@ -82,7 +82,7 @@ public sealed partial class SettingsView : UserControl
                     OffersAnnounced.Add(peer.GetName());
                 }
             }
-        });
+        }));
     }
 
     internal ItemsControl Offers => OfferList;
@@ -93,12 +93,12 @@ public sealed partial class SettingsView : UserControl
     {
         if (viewModel is not { } v || sender is not Button { Tag: string id }) { return; }
         v.DismissAgentOffer(id);
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
         {
             OfferList.UpdateLayout();
             var next = Descendants(OfferList).OfType<Button>().FirstOrDefault(b => AutomationProperties.GetAutomationId(b).StartsWith("AgentOfferSetUp_", StringComparison.Ordinal));
             (next ?? CheckAgentsButton).Focus(FocusState.Programmatic);
-        });
+        }));
     }
 
     public static string HaNote(string? why) => $"{why}. {Product.Name} only watches while it runs: answering, replying and ending sessions stay with agent-ha-bridge until you move over.";
@@ -222,7 +222,7 @@ public sealed partial class SettingsView : UserControl
     // the TextBlock that says it is new and Narrator would not hear a change: the change is raised
     // on it once it is drawn, for "Setting up…" and again for the result, unless the row has moved
     // on from what it said when the raise was queued (AgentAnnouncements).
-    internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+    internal void Announce(string id, string expected) => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, UiCallbacks.Guarded(() =>
     {
         AgentList.UpdateLayout();
         if (AgentStatusOf(id) is { } status && announcements.Take(id, expected, status.Text)
@@ -231,7 +231,7 @@ public sealed partial class SettingsView : UserControl
             peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
             Announced.Add((id, peer.GetName()));
         }
-    });
+    }));
 
     // What was raised for Narrator, by agent, as Narrator names it, for the self-test to see.
     internal List<(string Id, string Text)> Announced { get; } = [];
