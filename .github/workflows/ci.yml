@@ -177,7 +177,7 @@ jobs:
           SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
+          $roots = '^src/AgentBridge\.Transport/ProfileFolders\.cs$|^src/AgentBridge\.App\.Core/SelfTestShard\.cs$|^(\.github|quality|tools/AgentBridge\.Quality(?:Bootstrap)?|tests/AgentBridge\.Quality\.Tests|build)/|(^|/)(Directory\.[^/]+\.(props|targets)|[^/]+\.slnx?|global\.json|nuget\.config)$'
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
@@ -1076,39 +1076,63 @@ jobs:
           github.event_name != 'pull_request' && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - *app-checkout
-      - *app-clean-workspace
+      - &shadow-checkout
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        continue-on-error: true
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/arm64-foreground
+        id: foreground
+        continue-on-error: true
         if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
-      - *app-sdk
-      - *app-nuget-mirror
-      - *app-sdk-diagnostics
+      - &shadow-sdk
+        id: sdk
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        continue-on-error: true
+        with:
+          dotnet-version: '10.0.404'
       - name: Build native self-test diagnostics tool
+        id: build
+        continue-on-error: true
         run: dotnet build tools/AgentBridge.Quality -c Release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: package
+        continue-on-error: true
         with:
           name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}
           path: ${{ matrix.out }}/publish
+      - name: Only prepared inputs may produce shadow evidence
+        id: prepared
+        if: "!cancelled() && !contains(steps.*.outcome, 'failure')"
+        continue-on-error: true
+        shell: pwsh
+        run: '"ready=true" | Add-Content $env:GITHUB_OUTPUT'
       - name: The published app draws the demo's cards and answers one
         id: selftest
-        continue-on-error: ${{ matrix.runtime == 'win-arm64' }}
+        if: steps.prepared.outputs.ready == 'true'
+        continue-on-error: true
         shell: pwsh
         run: ./build/app-self-test.ps1 -Exe '${{ matrix.out }}/publish/AgentBridge.exe' -Result "$env:RUNNER_TEMP/selftest/result.json" -TimeoutSeconds 720 -Shard '${{ matrix.shard }}/3'
       - uses: ./.github/actions/arm64-foreground
+        id: retry-foreground
+        continue-on-error: true
         if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
         id: selftest-retry
-        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'
+        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && steps.retry-foreground.outcome == 'success'
         continue-on-error: true
         shell: pwsh
         run: |
           Write-Output "::warning title=app (win-arm64)::the self-test failed once; retrying it once (#2026)"
           ./build/app-self-test.ps1 -Exe '${{ matrix.out }}/publish/AgentBridge.exe' -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -TimeoutSeconds 720 -Shard '${{ matrix.shard }}/3'
       - name: The win-arm64 self-test passed on retry (flake notice, #2026)
+        continue-on-error: true
         if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
         shell: pwsh
         run: Write-Output "::warning title=app (win-arm64) flake::the self-test failed once and passed on retry; flake record https://github.com/danswett/agent-bridge/issues/2026"
       - name: The win-arm64 self-test failed twice (recorded after the package and SBOM are uploaded)
+        continue-on-error: true
         if: steps.selftest-retry.outcome == 'failure'
         shell: pwsh
         run: |
@@ -1116,12 +1140,14 @@ jobs:
           exit 1
       - name: Stage only validated shard coverage, never raw self-test fields
         id: stage-shard
+        continue-on-error: true
         if: "!cancelled() && (steps.selftest.outcome == 'success' || steps.selftest-retry.outcome == 'success')"
         shell: pwsh
         run: |
           $result = if ('${{ steps.selftest-retry.outcome }}' -eq 'success') { "$env:RUNNER_TEMP/selftest-retry/result.json" } else { "$env:RUNNER_TEMP/selftest/result.json" }
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results $result --stage-out "$env:RUNNER_TEMP/shard-${{ matrix.shard }}.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
         if: steps.stage-shard.outcome == 'success'
         with:
           name: app-shard-${{ github.run_attempt }}-${{ matrix.runtime }}-${{ matrix.shard }}
@@ -1129,20 +1155,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
-      - name: Rebuild public self-test counts and exit status
+      - name: Stop shadow build servers
         if: always()
-        id: selftest-text
         continue-on-error: true
-        shell: pwsh
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind selftest --results "$env:RUNNER_TEMP/selftest" --retry-results "$env:RUNNER_TEMP/selftest-retry" --out "$env:RUNNER_TEMP/public-selftest"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && runner.environment == 'github-hosted' && steps.selftest-text.outcome == 'success'
-        with:
-          name: app-self-test-${{ matrix.runtime }}-${{ matrix.shard }}
-          path: ${{ runner.temp }}/public-selftest/
-          retention-days: 7
-          overwrite: true
-      - *app-stop-build-servers
+        run: dotnet build-server shutdown
 
   app:
     name: app (${{ matrix.runtime }})
@@ -1227,20 +1243,28 @@ jobs:
     strategy: *app-strategy
     runs-on: ubuntu-latest
     steps:
-      - *app-checkout
-      - *app-sdk
+      - *shadow-checkout
+      - *shadow-sdk
       - name: Build native complete-stage join
+        id: build
+        continue-on-error: true
         run: dotnet build tools/AgentBridge.Quality -c Release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: shards
+        continue-on-error: true
         with:
           pattern: app-shard-${{ github.run_attempt }}-${{ matrix.runtime }}-*
           path: ${{ runner.temp }}/shards
           merge-multiple: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: whole
+        continue-on-error: true
         with:
           name: app-whole-${{ github.run_attempt }}-${{ matrix.runtime }}
           path: ${{ runner.temp }}/whole
       - name: Every shard and the unchanged whole run must pass
+        if: "!cancelled() && !contains(steps.*.outcome, 'failure')"
+        continue-on-error: true
         shell: pwsh
         run: |
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results "$env:RUNNER_TEMP/shards/shard-1.json" --results "$env:RUNNER_TEMP/shards/shard-2.json" --results "$env:RUNNER_TEMP/shards/shard-3.json"

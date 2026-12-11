@@ -616,7 +616,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
      and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
      Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
-     either required gate. Quality must record three main-run comparisons for both architectures before a separate promotion.
+     either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
+     do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
+     Quality must record three main-run comparisons for both architectures before a separate promotion.
      No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that

@@ -29,14 +29,20 @@ public sealed class PrResultCiTests
                 })
         })!
     };
-    static PrResultReuseCommand.ResultRecord Collect(Dictionary<string, JsonNode> facts, bool differentPolicy = false)
+    static PrResultReuseCommand.ResultRecord Collect(Dictionary<string, JsonNode> facts, bool differentPolicy = false, string policyPath = ".github/workflows/ci.yml")
         => PrResultCi.Collect(123, (tool, args) =>
         {
             if (tool == "gh") return facts[args[1].Replace($"repos/{Repo}/", "", StringComparison.Ordinal)].ToJsonString();
             if (args[0] == "rev-parse") return args[1].EndsWith("^{tree}", StringComparison.Ordinal) ? Tree : Head;
-            if (args[0] == "ls-tree") return $"100644 blob {(differentPolicy && args[2] == Head ? Tree : Head)}\t.github/workflows/ci.yml";
+            if (args[0] == "ls-tree") return $"100644 blob {(differentPolicy && args[2] == Head ? Tree : Head)}\t{policyPath}";
             return "";
         });
+
+    [Fact]
+    public void A_changed_linked_stage_plan_cannot_reuse_an_old_policy_result()
+    {
+        Assert.ThrowsAny<Exception>(() => Collect(Facts(), differentPolicy: true, "src/AgentBridge.App.Core/SelfTestShard.cs"));
+    }
 
     [Fact]
     public void The_protected_collector_binds_a_complete_first_attempt_to_the_actual_same_repo_head()

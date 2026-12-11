@@ -138,6 +138,8 @@ static partial class CiPlan
         {
             if (Scalar(jobs[id], "continue-on-error") != "true")
                 Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");
+            if (Steps(jobs[id]).Any(step => Scalar(step, "continue-on-error") != "true"))
+                Add($"ci.yml {id} must handle failures at step level so its check run remains nonblocking");
             if (jobs.TryGetValue(appGateId, out var releaseGate) && Needs(releaseGate).Contains(id))
                 Add($"ci.yml {appGateId} must not wait on shadow job {id}");
         }
