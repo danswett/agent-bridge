@@ -171,37 +171,51 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task A_later_stop_before_the_first_update_stop_preserves_its_marker_and_prevents_apply_or_recovery(bool priorStop, bool failBeforeOwnStop)
+    [InlineData(false, false, null)]
+    [InlineData(true, false, null)]
+    [InlineData(false, true, null)]
+    [InlineData(true, true, null)]
+    [InlineData(false, false, "absent")]
+    [InlineData(false, false, "status")]
+    public async Task A_later_stop_before_the_first_update_stop_preserves_its_marker_and_prevents_apply_or_recovery(bool priorStop, bool failBeforeOwnStop, string? missingIdentity)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Marker)!);
         if (priorStop) { File.WriteAllText(Marker, "an-earlier-stop"); }
+        if (missingIdentity == "absent") { await host.StopAsync(); }
+        var statusReads = 0;
+        if (missingIdentity == "status") { host.On(HostOps.Status, _ => ++statusReads == 1 ? throw new InvalidOperationException("initial status unreadable") : host.Status); }
         processes.OnStart = () => host.Start();
-        var later = Manager(() => []);
+        var begun = false;
+        var later = Manager(() => [], missingIdentity is null ? null : _ => throw new HostNotRunningException("no host"));
         string? laterMarker = null;
         var manager = Manager(() =>
         {
             if (laterMarker is null)
             {
-                Assert.True(File.Exists(Journal));
+                if (missingIdentity is null) { Assert.True(File.Exists(Journal)); }
                 later.StopAsync().GetAwaiter().GetResult();
                 laterMarker = File.ReadAllText(Marker);
             }
             if (failBeforeOwnStop) { throw new HostBusyException("another profile could not be held"); }
             return [];
+        }, ct =>
+        {
+            if (missingIdentity is not null && begun && laterMarker is null)
+            {
+                later.StopAsync().GetAwaiter().GetResult();
+                laterMarker = File.ReadAllText(Marker);
+            }
+            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(100), ct);
         });
 
         var failure = await Record.ExceptionAsync(() => manager.StopAndApplyAsync(
-            () => { }, () => applies++, abandonUsageProbes: true));
+            () => begun = true, () => applies++, abandonUsageProbes: true));
 
         Assert.Equal(0, applies);
         Assert.NotNull(failure);
-        if (!failBeforeOwnStop) { Assert.IsAssignableFrom<OperationCanceledException>(failure); }
+        if (!failBeforeOwnStop && missingIdentity != "status") { Assert.IsAssignableFrom<OperationCanceledException>(failure); }
         Assert.NotNull(laterMarker);
-        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(missingIdentity is null ? 1 : 0, host.Sent(HostOps.Stop).Count);
         Assert.Empty(processes.Started);
         Assert.Empty(processes.Killed);
         Assert.Equal(laterMarker, File.ReadAllText(Marker));
