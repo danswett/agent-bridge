@@ -204,7 +204,8 @@ optional session `screenIdle` and `mainInputReady` booleans with the required
 `screenIdle` is the lane screen reader's idle reading; `mainInputReady` means it
 accepted one complete, empty main input box outside shell or vim-normal mode.
 An absent reading is unknown; a reading without its time, a time without a reading,
-a non-boolean or another time format rejects the whole record. The host publishes
+a non-boolean or another time format rejects the whole record, so before signing the host checks
+each row's proof with the relay's reader and omits only a failing one. The host publishes
 only its lane's own reads that are at most 3 seconds old and still match the
 row's exact PID/start-time binding. A resumed or unbound process has unknown proof
 until its own screen is read. A read whose reading
@@ -360,7 +361,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `rosterMachineHealthV1` and sharing is on. `hostVersion` and `updateState` each contain
   only `value` and `observedAt` (ISO 8601). Version is a bounded numeric release version;
   update state is `current`, `pending` or `failed`, from the locally reporting updater,
-  never its diagnostic text. Unknown fields are absent. Both observations refresh on
+  never its diagnostic text. Unknown fields are absent. Health the relay's reader would refuse is
+  omitted before signing, not the whole record. Both observations refresh on
   the existing heartbeat without causing extra publishes; update state observes the
   last local report only while that app channel is open. This timestamp is the host's
   reading of held state, not the app report's time. The PWA's signed registry reader
