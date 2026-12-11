@@ -71,6 +71,11 @@ public sealed partial class DeliveryLaneSchedulerTests
             Text = "owner urgent words",
             IntentSource = () => ReplyIntent.Steer,
         };
+        if (!OperatingSystem.IsWindows())
+        {
+            await OwnerLaneDeclinesWithoutDpapi(owner, request, proof, console);
+            return;
+        }
         Assert.Equal(AnswerOutcome.Queued, (await owner.OfferAsync(request, proof, () => true))!.Outcome);
         var scheduler = lane.Resolve().Scheduler!;
         await lane.Screens.RefreshAsync(id);
@@ -203,6 +208,11 @@ public sealed partial class DeliveryLaneSchedulerTests
         var proof = new OwnerReplyAuthority("person", Local: true);
         var original = Guid.NewGuid();
         var first = new ReplyRequest { Id = id, Request = original.ToString(), Text = "bridge unsent words", IntentSource = () => ReplyIntent.Steer };
+        if (!OperatingSystem.IsWindows())
+        {
+            await OwnerLaneDeclinesWithoutDpapi(owner, first, proof, console);
+            return;
+        }
         if (mode == "owner") { Assert.Equal(AnswerOutcome.Queued, (await owner.OfferAsync(first, proof, () => true))!.Outcome); }
         else { Assert.Equal(DeliveryOfferState.Pending, lane.Offer(original, id, new("agent"), first.Text!, () => true).State); }
         var scheduler = lane.Resolve().Scheduler!;
@@ -250,5 +260,14 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.Equal(mode == "person" ? "foreign-draft" : "composer-unverified", scheduler.ReadDeferral(id)!.LaneError);
         }
         Assert.Equal(1, replier.Steers.Count);
+    }
+
+    // The lane journal and owner queue keep their state under DPAPI, so off Windows the lane refuses to open
+    // and the owner queue declines (null, leaving the legacy path) before reading the screen or typing.
+    static async Task OwnerLaneDeclinesWithoutDpapi(OwnerReplyQueue owner, ReplyRequest request, OwnerReplyAuthority proof, BatchConsole console)
+    {
+        Assert.Null(await owner.OfferAsync(request, proof, () => true));
+        Assert.Equal(("", 0), (console.Text, console.Submits));
+        Assert.Null(console.Cleared);
     }
 }
