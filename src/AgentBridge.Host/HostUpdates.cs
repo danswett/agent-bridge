@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Core.Usage;
 using AgentBridge.Protocol;
 using Velopack;
 using Velopack.Locators;
@@ -197,13 +198,27 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 // Before the host hands an update to Velopack from Home Assistant's Install (#238). Velopack ends
 // every process in the package. Another profile's host cannot be asked from here: its pipe takes
 // management only from the app, so one running from the package remains a refusal. This host's
-// allowance probes never gate readiness; its stop callback detaches their shutdown wait.
+// verified allowance probes do not gate readiness; unverified owners retain the live hold.
 static class HostUpdateGate
 {
-    public static Task<string?> ReadyAsync(Func<string?> otherHosts, CancellationToken cancellationToken)
+    public static readonly TimeSpan Wait = TimeSpan.FromMinutes(11);
+
+    public static bool OwnsProbes(string dataRoot, string profileFolder, Action<string> log)
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        return InstallationProbeOwnership.Profile(dataRoot, AppContext.BaseDirectory, process.Id, process.StartTime, log) is { } owner
+            && InstallationProbeOwnership.MatchesProfile(owner, profileFolder);
+    }
+
+    public static async Task<string?> ReadyAsync(Func<string?> otherHosts, Func<TimeSpan, CancellationToken, Task<bool>>? settle, CancellationToken cancellationToken, bool ownsProbes = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(Others(otherHosts));
+        if (Others(otherHosts) is { } before) { return before; }
+        if (!ownsProbes && settle is not null && !await settle(Wait, cancellationToken))
+        {
+            return $"Codex's app-server, started to read its allowance, was still finishing after {Wait.TotalMinutes:0} minutes; try again later";
+        }
+        return Others(otherHosts);
     }
 
     static string? Others(Func<string?> otherHosts) => otherHosts() is { } others

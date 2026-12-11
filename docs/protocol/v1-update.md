@@ -1,8 +1,10 @@
 # Protocol v1: updates (`update.*`)
 
-**#6482 supersedes the usage-check waits below:** current installers detach their allowance-probe
-shutdown wait at handoff; they do not wait 11 minutes or emit `usage-check`. Existing wire codes
-remain readable for older versions. See [the current install boundary](../design/updates-fast-fleet-update.md#1-where-things-stand).
+**#6482 narrows the usage-check waits below:** app and host-owned installers skip live
+allowance-probe holds only with verified installation ownership. No owner, missing/stale
+records or mixed verified/unverified hosts still require a live hold; an unreadable hold refuses
+apply and Stop. Those owners retain the 11-minute signed Update now hold and `usage-check`.
+See [the current install boundary](../design/updates-fast-fleet-update.md#1-where-things-stand).
 
 Another of the person's devices sees a machine's updates and asks for one: the PWA and the
 Windows app list, under each machine that offers them, the release it runs, a newer one once a
@@ -218,13 +220,14 @@ or prove self-repair.
 The host refuses a device that is not connected to the relay now, one that is not a person's,
 and a press with no app to carry it out. The app's refusals (another profile running, the host
 gone, a build folder) come back as `last` with `outcome: "refused"`, since the host has already
-answered `accepted` by then. A press the app has not taken within ten minutes lapses at the
+answered `accepted` by then. An ordinary Check or Install the app has not taken within ten minutes lapses at the
 host, and an app that comes to it later (from a status it was slow to read) refuses it, with
-`last` saying so, rather than carrying it out late.
+`last` saying so, rather than carrying it out late. A signed Update now accepted by the host
+does not lapse in this dispatch path (#6507); its durable identity is retried without a new press.
 
 An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
 Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
-installation, with rechecks while sessions are busy. Update now keeps its expiry; after an app
+installation, with rechecks while sessions are busy. Update now keeps its host departure checks; after an app
 restart, the interrupted press is refused, never replayed or reported successful.
 
 ## Update now (#1159)
@@ -343,7 +346,16 @@ the record survives the host's own restart. A command whose
 `request` is recorded is the same press: it gets that press's answer and is never acted on
 again, whether the first was handed to the app, was still being verified (refused `busy`, or
 `changed` once the host that was verifying it has restarted), or was taken by a host
-that has restarted since. An accepted press keeps its signed command there, so its departure
+that has restarted since. An accepted signed press also keeps whether its app acknowledged
+taking the dispatch. Until then, host restart restores the same request, re-verifying the signed
+command and arguments before handing it to a capable app. A disconnected or older app hides the
+dispatch without deleting it; a capable app reporting again wakes dispatch. Neither the ten-minute
+transport bound nor the fifteen-minute confirmation bound deletes accepted intent. Once the app
+acknowledges it, that acknowledgment is written through before the host removes the dispatch.
+A failed acknowledgment write leaves it queued and returns an explicit error. Becoming read-only
+cancels a pending dispatch durably. The restart-cap fallback remains an ordinary Install, without
+signed departure authority or durable signed dispatch; its existing ten-minute bound is unchanged.
+An accepted press keeps its signed command there, so its departure
 (step 3 of [Going](#going-the-lease-and-the-departure)) verifies the signature again, on this host
 or one that restarted meanwhile, and leaves only once. Each attempt to depart spends the press in
 the record first, written through and flushed before the lease is asked for; only a press sent
@@ -387,7 +399,7 @@ Update now interrupts what Install would wait for.
 | A signature that doesn't verify, is older than 2 minutes or from the future, or names another machine or action | `bad-signature`, `expired`, `future` | #801's bound on a disruptive press: whoever pressed did so in the last two minutes, on that device |
 | Another profile's app or host running from the same installation | `other-profile` (the app's, in `last`) | Velopack stops every process in the package, busy or not, and restarts only the profile that installed. The app refuses at once, before anything is downloaded, and again just before the host stops |
 | The app not running, a build folder rather than an installed copy, or an app too old for Update now | `unavailable`, `old-app` | Nothing would carry it out. An old app is told apart, since Install still works there |
-| Older app versions waited 11 minutes for a Codex usage check (#238) | `usage-check` (legacy app's `last`) | Historical Q5 behavior, superseded by #6482: current installers detach their probe wait. Older hosts' shutdown-drain limitation is documented in [app-windows.md](../app-windows.md) |
+| An unverified installation owner's Codex usage check still running after 11 minutes (#238) | `usage-check` (the app's `last`) | #6482 skips this hold only for verified installation ownership. Unverified owners still require the live hold, including for manual Restart to update; older hosts' shutdown-drain limitation is documented in [app-windows.md](../app-windows.md) |
 | An agent sign-in (#800) running now, not merely the entrypoint switched on (#1454) | `sign-in` | A restart cancels a running sign-in, as for `manage.restart` (Connection, Q-C8) |
 | More than 3 presses of Update now from one device in 10 minutes; 8 presses waiting already; another Update now downloading or leaving on the machine | `rate-limited`, `busy` | As today. Update now is its own kind for the per-device limit, so Install stays usable. An Update now **waiting for a quiet moment**, or in its usage-check hold, is not "under way": a new press replaces it, keeping its download (decision 3) |
 | Update now's **own allowance** (1 committed restart per machine in 6 hours) **and** the **shared cap** (2 committed restarts in 6 hours, counted together with `manage.restart`; 6 an hour once #55's roster is enforced) both used | `restart-cap` at departure | At the press, an otherwise eligible signed Update becomes one ordinary Install (Update when idle), with `now` absent from the app's ask and no slot spent. The signed release, device, lifetime, busy/queue guards and replay checks still apply; a carried waiting press is replaced by the app's ordinary Install path, keeping its download. A slot lost later, at departure, still refuses `restart-cap`. The counters and settled Q7's own-first rule are unchanged |
@@ -601,9 +613,9 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    (`HostStatus.UpdateAsks`), marked `now` with its `release` and `accept`.
 2. The app takes it, refuses at once what it refuses today (another profile, a build folder),
    then downloads and checks the package **outside the lease** (`DownloadMark`, and #984's
-   per-profile copy). Once the download is checked this signed path still holds the usage probes
-   (#238), unlike local Restart to update.
-   The press is in phase `waiting` with `waitingCode` `usage-check`, a hold of
+   per-profile copy). Once the download is checked this signed path holds the usage probes
+   (#238) unless installation ownership is verified (#6482), as for local Restart to update.
+   An unverified-owner press is in phase `waiting` with `waitingCode` `usage-check`, a hold of
    its own before any quiet check, not "the next quiet moment". It waits up to 11 minutes for a
    Codex usage check to end (settled Q5); waiting spends no restart slot (slots are spent only at
    the commit, step 3) and touches no lease. When the check ends, what is busy is compared again
@@ -941,7 +953,8 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    newer accepted press replaces the one waiting so only one departs"; "a committed update departure
    refuses new deliveries until the host exits".
 2. **App.** `AutoUpdater` takes a `now` ask: refuses another profile or a build folder at once,
-   downloads and checks, holds the probes, skips `IdleFor` (using the settled
+   downloads and checks, holds the probes unless installation ownership is verified (#6482),
+   skips `IdleFor` (using the settled
    gap only while waiting for a quiet moment), leaves through the departure op, and reports
    `last` with its code, and `waitingCode` while it waits, through `host.update.report`. It reports that it
    can carry Update now. Tests: "an Update now ask installs without waiting for the machine to be
@@ -1043,7 +1056,8 @@ Order: 0 (Update now ships only once it has landed), 1, then 2, then 3 and 4 tog
    first-outcome record and must land before Update now ships.
 - **Q5. Usage probes** (Product, 2026-11-07 12:00 PT, on #1161): "keep the 11-minute wait for a
    Codex usage check (#238) for now; if Update now is refused for that reason, the phone shows
-   why in plain words." Specified in [Going](#going-the-lease-and-the-departure) step 2
+   why in plain words." #6482 retains this wait for unverified installation owners; verified
+   owners skip it. Specified in [Going](#going-the-lease-and-the-departure) step 2
    (`waitingCode` and code `usage-check`) and the reasons table in
    [What the person sees](#what-the-person-sees).
 
@@ -1061,6 +1075,14 @@ app is not running. For an Update now the app also sends `host.update.depart` wi
 `request` once it is ready to go ([Going](#going-the-lease-and-the-departure), step 3); only the
 app may send that either.
 
+For reporting alone, the host identifies the canonical out-of-process app beside it
+by the local peer's own executable, after the existing same-account/elevation checks.
+Incidental agent ancestors or unreadable parents do not hide its progress. This
+does not classify the reporter as the person: departure, Install authorization,
+owner kill switches and signature/integrity/input/privacy checks are unchanged.
+Reports reuse the existing status and update streams; there is no new credential
+or person-press path.
+
 An unacknowledged progress report lost to a transport error is retried after five seconds,
 using the updater's latest phase and its already-persisted outcome, even without another
 state change. Reconnection still sends the current state at once. A host refusal is not a
@@ -1072,7 +1094,9 @@ Before native handoff, a lost status response is reconciled on a fresh, same-pro
 pipe. Fresh-pipe handshake/status queries have at most three attempts within one probe-call
 deadline; explicit host or peer-policy refusals are not retried. The accepted press and its
 original expiry stay unchanged, and fresh read-only and process/start-time checks still gate
-the update. Probe holds, departure, Stop and apply are never replayed by this status retry.
+the update. A status reply already received when its request finishes does not override the
+shared read deadline or caller cancellation: both are checked before accepting that status.
+Probe holds, departure, Stop and apply are never replayed by this status retry.
 An exhausted read refuses the update through the existing rollback path, not a guessed stop.
 A recovered press waits for its main link to reconnect and be vetted again; an exited host
 still follows the existing no-host/process-fence path rather than looking like a busy host.

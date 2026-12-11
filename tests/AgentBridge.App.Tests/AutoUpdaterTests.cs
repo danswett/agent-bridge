@@ -6,6 +6,7 @@ using AgentBridge.App.Core;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Core.Usage;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -555,15 +556,56 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         finally { connection.Sessions.Upserted -= Seen; }
     }
 
+    // #238's probe hold, carried into #719's tick: an install going ahead by itself, a device's
+    // Install or Install between turns, waits while a usage probe on the host finishes, however
+    // long (the backstop's six hours too), says so to the devices, and goes ahead once it is done.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_devices_Install_due_while_a_Codex_probe_finishes_on_the_host_waits_until_the_host_says_it_is_done()
+    {
+        await StartAsync();
+        var finishing = true;
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null));
+
+        await AskedAsync(UpdateAskKind.Install);
+        await TwoIdleTicksAsync();
+        // Said to the devices, not an idle timer or "installs at the next look".
+        Assert.Equal("Codex's app-server, started to read its allowance, is still answering or finishing; it installs once that is done", auto.State.Waiting);
+        // Six hours on, it still waits, and the reminder names the probe, not the sessions.
+        time.Advance(AutoUpdater.WaitAtMost);
+        await auto.TickAsync();
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.True(host.Sent(HostOps.ProbeHold).Count >= 2);
+        Assert.Single(log, l => l.Contains("waiting to install 0.2.0: Codex's app-server", StringComparison.Ordinal));
+        Assert.StartsWith("Needs you: the update to 0.2.0 has waited since ", auto.State.Waiting);
+        Assert.EndsWith("because Codex's app-server, started to read its allowance, is still answering or finishing", auto.State.Waiting);
+
+        finishing = false;
+        await auto.TickAsync();
+
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+    }
+
+    void OwnInstallationProbes()
+    {
+        manager = Manager(packageNow: () => host.Sent(HostOps.Stop).Count == 0 ? [4242] : []);
+        InstallationProbeOwnership.Register(manager.Layout.DataRoot, app, manager.Layout.ProfileFolder, 4242, Make.T0);
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+    }
+
     [Theory]
     [InlineData("device")]
     [InlineData("between-turns")]
     [InlineData("now")]
     [Trait("Category", "Network")]
-    public async Task An_install_detaches_its_probe_wait_even_when_the_allowance_server_never_answers(string mode)
+    public async Task A_verified_install_detaches_its_probe_wait_even_when_the_allowance_server_never_answers(string mode)
     {
         if (mode == "between-turns") { InstallBetweenTurns(); }
         await StartAsync();
+        OwnInstallationProbes();
         var never = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
         host.OnAsync(HostOps.ProbeHold, _ => never.Task);
         Departs(Committed);
@@ -571,10 +613,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var install = mode == "now" ? NowAsync() : mode == "device" ? PressAsync() : auto.TickAsync();
         try
         {
-            await install.WaitAsync(TimeSpan.FromSeconds(5));
+            await install.WaitAsync(FakeHost.Patience);
             if (mode != "now") { time.Advance(AutoUpdater.IdleFor); }
-            await auto.TickAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            await Wait.UntilAsync(() => updater.Applied, "the install without a probe answer", TimeSpan.FromSeconds(5));
+            await auto.TickAsync().WaitAsync(FakeHost.Patience);
+            await Wait.UntilAsync(() => updater.Applied, "the verified install without a probe answer", FakeHost.Patience);
             Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());
             Assert.Empty(host.Sent(HostOps.ProbeHold));
             Assert.Empty(processes.Killed);
@@ -584,11 +626,52 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         finally { never.TrySetResult(new ProbeHoldResult(true, "still answering")); }
     }
 
+    [Theory]
+    [InlineData("none", false)]
+    [InlineData("missing", false)]
+    [InlineData("stale", false)]
+    [InlineData("mixed", false)]
+    [InlineData("none", true)]
+    [Trait("Category", "Network")]
+    public async Task A_manual_restart_with_unverified_ownership_refuses_an_unreadable_probe_hold(string owner, bool disconnected)
+    {
+        var linkDown = false;
+        if (disconnected)
+        {
+            linkConnect = ct => linkDown ? new TaskCompletionSource<LocalChannel>().Task.WaitAsync(ct)
+                : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }
+        await StartAsync();
+        int[] package = owner switch { "none" => [], "mixed" => [4242, 4343], _ => [4242] };
+        manager = Manager(package: package);
+        if (owner is "stale" or "mixed")
+        {
+            InstallationProbeOwnership.Register(manager.Layout.DataRoot, app, manager.Layout.ProfileFolder, 4242,
+                owner == "stale" ? Make.T0.AddSeconds(-1) : Make.T0);
+        }
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
+        await auto.TickAsync();
+        if (disconnected)
+        {
+            linkDown = true;
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the disconnected app link");
+        }
+        host.On(HostOps.ProbeHold, _ => throw new IOException("quota-hold RPC pipe died before hold"));
+
+        Assert.NotNull(await auto.RestartToUpdateAsync(_ => Task.FromResult(true)));
+        Assert.False(updater.Applied);
+        Assert.NotEmpty(host.Sent(HostOps.ProbeHold));
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_manual_restart_abandons_a_usage_probe_that_stays_busy()
     {
         await StartAsync();
+        OwnInstallationProbes();
         await auto.TickAsync();
         host.On(HostOps.ProbeHold, _ =>
         {
@@ -600,7 +683,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.True(updater.Applied);
         Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.True(Assert.Single(host.Sent(HostOps.Stop)).GetProperty("abandonUsageProbes").GetBoolean());
-        Assert.Contains("auto-update: detaching usage probe waits for the install", log);
+        Assert.Contains("auto-update: detaching verified usage probe waits for the install", log);
     }
 
     [Theory]
@@ -612,8 +695,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData(true, true, "files")]
     [InlineData(false, true, "vet")]
     [InlineData(true, true, "vet")]
-    [InlineData(false, true, "status")]
-    [InlineData(true, true, "status")]
+    [InlineData(false, true, "probe")]
+    [InlineData(true, true, "probe")]
     [Trait("Category", "Network")]
     public async Task An_admitted_install_keeps_its_request_and_full_session_ids_when_activity_changes(bool automatic, bool question, string stage)
     {
@@ -637,23 +720,22 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             { Question = question ? Make.Approval() with { Id = questionId } : null });
         }
         var vetCalls = 0;
-        var stopStatusCalls = 0;
-        var changedBeforeStopStatus = false;
+        var probeCalls = 0;
+        var changedBeforeProbe = false;
         othersProbe = () =>
         {
             if (stage == "begin" && auto.State.Phase == UpdatePhase.Installing) { ChangeActivity(); }
             if (stage == "vet" && Interlocked.Increment(ref vetCalls) == (automatic ? 1 : 2))
             {
-                changedBeforeStopStatus = Volatile.Read(ref stopStatusCalls) == 0;
+                changedBeforeProbe = Volatile.Read(ref probeCalls) == 0;
                 ChangeActivity();
             }
             return null;
         };
-        host.On(HostOps.Status, _ =>
+        host.On(HostOps.ProbeHold, _ =>
         {
-            if (auto.State.Phase == UpdatePhase.Installing
-                && Interlocked.Increment(ref stopStatusCalls) == 1 && stage == "status") { ChangeActivity(); }
-            return host.Status;
+            if (Interlocked.Increment(ref probeCalls) == 1 && stage == "probe") { ChangeActivity(); }
+            return new ProbeHoldResult(false);
         });
         preflight = () => { if (stage == "files") { ChangeActivity(); } return null; };
         (string? Request, string? Asked, string? From, string[] Sessions, string? Question) handoff = (null, null, null, [], null);
@@ -669,7 +751,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience);
 
         Assert.True(changed);
-        if (stage == "vet") { Assert.True(changedBeforeStopStatus); }
+        if (stage == "vet") { Assert.True(changedBeforeProbe); }
         Assert.Equal(request, savedRequestAtChange);
         Assert.Equal(request, handoff.Request);
         Assert.Equal(request, handoff.Asked);
@@ -678,7 +760,6 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(question ? questionId : null, handoff.Question);
         Assert.True(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
-        Assert.Empty(host.Sent(HostOps.ProbeHold));
         Assert.DoesNotContain(log, l => l.Contains("reason=not-quiet", StringComparison.Ordinal));
     }
 
@@ -712,16 +793,15 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         const string replacement = "a61dbdce-4202-492b-a9c5-723b7103ee04";
         var replaced = false;
         var queued = Task.CompletedTask;
-        var statusCalls = 0;
-        host.On(HostOps.Status, _ =>
+        host.On(HostOps.ProbeHold, _ =>
         {
-            if (Interlocked.Increment(ref statusCalls) == 2)
+            if (!replaced)
             {
                 replaced = true;
                 connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
                 queued = auto.Ask(UpdateAskKind.Install, replacement, time.GetUtcNow());
             }
-            return host.Status;
+            return new ProbeHoldResult(false);
         });
 
         await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow());
@@ -777,6 +857,36 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Contains(log, l => l.Contains("without waiting for a running turn", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Set_to_install_between_turns_a_gap_while_a_Codex_probe_finishes_on_the_host_waits_until_the_host_says_it_is_done()
+    {
+        InstallBetweenTurns();
+        await StartAsync();
+        var finishing = true;
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null));
+
+        await auto.TickAsync();
+        // The gap settles: its tick (Arm) finds the probe still finishing.
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("waiting to install 0.2.0: Codex's app-server", StringComparison.Ordinal)), "the hold for the probe");
+        // Past the backstop too: still waits.
+        time.Advance(AutoUpdater.WaitAtMost);
+        await auto.TickAsync();
+        await Wait.UntilAsync(() => host.Sent(HostOps.ProbeHold).Count >= 2, "the probe asked about again");
+
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Single(log, l => l.Contains("waiting to install 0.2.0: Codex's app-server", StringComparison.Ordinal));
+        Assert.Equal("Codex's app-server, started to read its allowance, is still answering or finishing; it installs once that is done", auto.State.Waiting);
+
+        finishing = false;
+        await auto.TickAsync();
+
+        await Wait.UntilAsync(() => updater.Applied, "the install once the probe is done", TimeSpan.FromSeconds(5));
+        Assert.Single(host.Sent(HostOps.Stop));
     }
 
     [Fact]
@@ -1196,19 +1306,24 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         };
     }
 
-    // The automatic-update switch is checked again after the host's status call.
+    // #238: the switch turned off while the host answers about its probes stops the install. Since
+    // #516 that switch, "Download updates automatically", is what lets Install between turns
+    // install by itself.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Turning_it_off_while_the_host_status_is_checked_stops_the_install()
+    public async Task Turning_it_off_while_the_host_is_asked_about_its_usage_probes_stops_the_install()
     {
         InstallBetweenTurns();
         await StartAsync();
-        await auto.TickAsync();
-        host.On(HostOps.Status, _ => { prefs = prefs with { AutoUpdate = false }; return host.Status; });
-        time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => log.Contains($"auto-update: not installing updates: {AutoUpdater.SwitchedOff} (reason=disabled)"), "the switch seen off after the status check");
+        // The switch goes off while the host answers whether a probe is finishing: none is.
+        host.On(HostOps.ProbeHold, _ => { prefs = prefs with { AutoUpdate = false }; return new ProbeHoldResult(false); });
 
-        Assert.Empty(host.Sent(HostOps.ProbeHold));
+        await auto.TickAsync();
+        // The gap settles, and its tick (Arm) asks about the probes; then it looks again as of now.
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => log.Contains($"auto-update: not installing updates: {AutoUpdater.SwitchedOff} (reason=disabled)"), "the switch seen off after the probe question");
+
+        Assert.NotEmpty(host.Sent(HostOps.ProbeHold));
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
     }
@@ -5249,7 +5364,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
 
-        time.Advance(TimeSpan.FromMinutes(1));
+        time.Advance(TimeSpan.FromSeconds(59));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(TimeSpan.FromSeconds(1));
         await auto.TickAsync();
         await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 2 && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
 
@@ -5262,8 +5380,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there after another refusal");
 
-        // The delivery done: the next minute's tick installs it, with no press from the device.
+        // The delivery finishes during the second, longer backoff; no second press is needed.
         host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(betweenTurns ? null : Press, auto.State.Request);
         time.Advance(TimeSpan.FromMinutes(1));
         await auto.TickAsync();
         await Wait.UntilAsync(() => updater.Applied, "the install after delivery");
@@ -5274,22 +5396,16 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(true, false, HostStopRequest.DeliveryBusy)]
-    [InlineData(false, true, HostStopRequest.DeliveryBusy)]
-    [InlineData(false, false, "the host refused to stop for another reason")]
+    [InlineData(true, HostStopRequest.DeliveryBusy)]
+    [InlineData(false, "the host refused to stop for another reason")]
     [Trait("Category", "Network")]
-    public async Task A_delivery_hold_does_not_hide_a_local_departed_or_unrelated_stop_failure(bool local, bool departed, string refusal)
+    public async Task A_delivery_hold_does_not_hide_a_departed_or_unrelated_stop_failure(bool departed, string refusal)
     {
-        prefs = prefs with { AutoUpdate = local };
+        prefs = prefs with { AutoUpdate = false };
         await StartAsync();
         host.On(HostOps.Stop, _ => throw new InvalidOperationException(refusal));
 
-        if (local)
-        {
-            await auto.TickAsync();
-            Assert.Contains(refusal, await auto.RestartToUpdateAsync());
-        }
-        else if (departed)
+        if (departed)
         {
             Departs(Committed);
             await NowAsync();
@@ -5303,11 +5419,228 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
         var last = Assert.IsType<UpdateResult>(auto.State.Last);
-        Assert.Equal((UpdateOutcome.Failed, refusal, local ? null : Press),
+        Assert.Equal((UpdateOutcome.Failed, refusal, Press),
             (last.Outcome, last.Reason, last.Request));
         Assert.Null(auto.State.Request);
         Assert.NotNull(prefs.UpdateRetryAt);
         Assert.DoesNotContain(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+    }
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("source")]
+    [InlineData("profile")]
+    [InlineData("declined")]
+    [InlineData("busy")]
+    [Trait("Category", "Network")]
+    public async Task A_local_restart_pins_its_release_and_renews_confirmation_before_retrying_delivery(string changed)
+    {
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        var confirmations = 0;
+        var installing = auto.RestartToUpdateAsync(_ => { confirmations++; return Task.FromResult(changed != "declined" || confirmations == 1); });
+        await Wait.UntilAsync(() => installing.IsCompleted || auto.WaitingForDelivery,
+            "the local install waiting for delivery");
+        Assert.False(installing.IsCompleted);
+        Assert.Null(prefs.LastUpdate);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Contains("already", await auto.RestartToUpdateAsync(_ => throw new InvalidOperationException("second confirmation")));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the live host");
+        if (changed == "source") { updater.Source = "other-feed"; }
+        if (changed == "profile") { others = "another profile now runs from this installation"; }
+        if (changed == "busy")
+        {
+            await GoIdleAsync("s1");
+            var scans = 0;
+            preflight = () => { if (++scans == 2) { TestUi.ForTest.Invoke(() => connection.Sessions.Upsert(Make.Session("s2", SessionStatus.Working))); } return null; };
+        }
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromSeconds(59));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(TimeSpan.FromSeconds(1));
+        var result = await installing.WaitAsync(FakeHost.Patience);
+        Assert.Equal(changed == "none", updater.Applied);
+        Assert.Equal(2, confirmations);
+        if (changed == "declined") { Assert.Equal(AutoUpdater.NotNow, result); Assert.Single(host.Sent(HostOps.Stop)); }
+        else if (changed != "none") { Assert.Contains(changed == "source" ? "changed" : changed == "busy" ? "became busy" : "another profile", result); Assert.Single(host.Sent(HostOps.Stop)); }
+        else { Assert.Null(result); Assert.Equal(2, host.Sent(HostOps.Stop).Count); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_signed_Update_now_is_processed_during_a_local_delivery_wait_or_retry_dialog(bool dialog)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        var confirmation = new TaskCompletionSource<bool>();
+        var prompts = 0;
+        var installing = auto.RestartToUpdateAsync(_ => ++prompts == 1 ? Task.FromResult(true) : confirmation.Task);
+        await Wait.UntilAsync(() => prefs.UpdateDeliveryRetry is not null && auto.State.Phase != UpdatePhase.Installing, "the local delivery wait");
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host reconnected");
+        if (dialog)
+        {
+            time.Advance(TimeSpan.FromMinutes(5));
+            await Wait.UntilAsync(() => prompts == 2, "the unanswered retry dialog");
+        }
+        host.StopsWhenAsked();
+        Departs(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Cancelled));
+        try
+        {
+            await NowAsync(accept: OneTurn, life: TimeSpan.FromSeconds(30));
+            Assert.Equal([Press], Departed());
+            Assert.Equal((Press, UpdateOutcome.Refused), (auto.State.Last?.Request, auto.State.Last?.Outcome));
+            var checks = updater.Checks;
+            await shared.CheckAsync();
+            Assert.Equal(checks + 1, updater.Checks);
+            Assert.False(installing.IsCompleted);
+        }
+        finally
+        {
+            confirmation.TrySetResult(false);
+            time.Advance(TimeSpan.FromMinutes(5));
+            await installing.WaitAsync(FakeHost.Patience);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_local_delivery_wait_can_be_cancelled_and_ends_after_one_retry()
+    {
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        var banner = AppUpdateViewModel.For(auto);
+        auto.StateChanged += banner.Changed;
+        var confirmations = 0;
+        var installing = banner.RestartAsync(_ => Task.FromResult(++confirmations == 1));
+        await Wait.UntilAsync(() => auto.WaitingForDelivery, "the cancellable delivery wait");
+        updater.Ready = null;
+        Assert.True(banner.CanRestart);
+        Assert.Equal("Cancel restart", banner.ActionLabel);
+        Assert.Equal(AutoUpdater.NotNow, await banner.RestartAsync(null));
+        Assert.Equal(AutoUpdater.NotNow, await installing.WaitAsync(FakeHost.Patience));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.False(updater.Applied);
+        updater.Ready = "0.2.0";
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host");
+        installing = auto.RestartToUpdateAsync(_ => Task.FromResult(true));
+        await Wait.UntilAsync(() => auto.WaitingForDelivery, "another bounded local wait");
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host again");
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(AutoUpdater.DeliveryHold, await installing.WaitAsync(FakeHost.Patience));
+        Assert.Equal(3, host.Sent(HostOps.Stop).Count);
+        Assert.False(auto.WaitingForDelivery);
+        Assert.False(updater.Applied);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_delivery_retry_saves_no_private_feed_location_in_preferences()
+    {
+        updater.Source = "https://updates.example.test/private-feed?key=private-marker|True";
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        Assert.NotNull(prefs.UpdateDeliveryRetry);
+
+        var path = Path.Combine(app, "preferences.json");
+        prefs.Save(path);
+        var json = File.ReadAllText(path);
+        Assert.DoesNotContain("updates.example.test", json);
+        Assert.DoesNotContain("private-feed", json);
+        Assert.DoesNotContain("private-marker", json);
+        Assert.Equal(prefs.UpdateDeliveryRetry, AppPreferences.Load(path).UpdateDeliveryRetry);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_saved_delivery_retry_survives_a_restart_but_does_not_hold_a_different_feed(bool changed)
+    {
+        updater.Source = "feed-a|True";
+        shared = new ObservedUpdater(updater, time);
+        shared.SourceChanged();
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        var retry = Assert.IsType<UpdateDeliveryRetry>(prefs.UpdateDeliveryRetry);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host");
+        var path = Path.Combine(app, "preferences.json");
+        prefs.Save(path);
+        prefs = AppPreferences.Load(path);
+        if (changed) { updater.Source = "feed-b|True"; }
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time, updaterUi);
+        host.StopsWhenAsked();
+
+        time.Advance(TimeSpan.FromSeconds(59));
+        await auto.TickAsync();
+        Assert.Equal(changed, updater.Applied);
+        Assert.Equal(changed ? 2 : 1, host.Sent(HostOps.Stop).Count);
+        if (changed) { return; }
+        Assert.Equal(retry, prefs.UpdateDeliveryRetry);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+        Assert.Null(prefs.UpdateDeliveryRetry);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_kept_delivery_backoff_caps_clock_rollback_and_repeat_waits_at_five_minutes()
+    {
+        updaterUi = new Recording([]);
+        shared = new ObservedUpdater(updater, time);
+        prefs = prefs with
+        {
+            WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns,
+            UpdateDeliveryRetry = new("0.2.0", UpdateDownloadTarget.SourceKey(updater.Source), int.MaxValue, time.GetUtcNow().AddDays(1))
+        };
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        var savedRetry = prefs.UpdateDeliveryRetry! with { RetryAt = time.GetUtcNow().AddDays(1) };
+        prefs = prefs with { UpdateDeliveryRetry = savedRetry };
+        var saves = 0;
+        saved = _ => saves++;
+        _ = auto.State;
+        _ = auto.State;
+        Assert.Equal(0, saves);
+        Assert.Equal(savedRetry, prefs.UpdateDeliveryRetry);
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("retrying at", auto.State.Waiting);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(time.GetUtcNow().AddMinutes(5), prefs.UpdateDeliveryRetry?.RetryAt);
+        Assert.Null(prefs.UpdateRetryAt);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host");
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Null(prefs.UpdateDeliveryRetry);
     }
 
     [Fact]
@@ -5382,6 +5715,20 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Equal(("0.1.0", Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
         Assert.Single(log, l => l == $"update now: pressed on {Phone}, going over 1 with a turn running and 0 with a question or approval waiting");
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_new_signed_Update_now_does_not_inherit_an_earlier_delivery_backoff()
+    {
+        shared = new ObservedUpdater(updater, time);
+        prefs = prefs with { UpdateDeliveryRetry = new("0.2.0", UpdateDownloadTarget.SourceKey(updater.Source), 4, time.GetUtcNow().AddMinutes(5)) };
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(Committed);
+        await NowAsync(accept: OneTurn, life: TimeSpan.FromSeconds(30));
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
+        Assert.Equal(Press, prefs.UpdateRequest);
     }
 
     [Fact]
@@ -5519,19 +5866,147 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Busy_is_compared_with_the_confirmation_even_when_a_usage_check_is_still_running()
+    public async Task An_Update_now_waits_in_usage_check_while_a_Codex_usage_check_runs_spending_no_restart_slot()
     {
         await StartAsync();
         host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
-        // The host compares what is busy then with the confirmation (none: the machine was quiet)
-        // before it takes the lease: a new turn sends it back to wait.
-        Departs(WaitingWith(UpdateWaitingCode.TurnRunning));
+        Departs(Committed);
 
         await NowAsync();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
 
+        var state = auto.State;
+        Assert.Equal((UpdatePhase.Waiting, UpdateWaitingCode.UsageCheck, true, Press), (state.Phase, state.WaitingCode, state.RequestNow, state.Request));
+        // Restart slots are spent only at the host's commit, which nothing asked for.
+        Assert.Empty(Departed());
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.False(updater.Applied);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task When_the_usage_check_ends_busy_is_compared_with_the_confirmation_again_before_the_lease()
+    {
+        await StartAsync();
+        var finishing = true;
+        var departedWhileHeld = false;
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server is still finishing" : null));
+        // The host compares what is busy then with the confirmation (none: the machine was quiet)
+        // before it takes the lease: a turn started during the hold sends it back to wait.
+        host.On(HostOps.UpdateDepart, _ =>
+        {
+            departedWhileHeld |= finishing;
+            return WaitingWith(UpdateWaitingCode.TurnRunning);
+        });
+
+        await NowAsync();
+        Assert.Equal(UpdateWaitingCode.UsageCheck, auto.State.WaitingCode);
+        finishing = false;
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+
+        Assert.False(departedWhileHeld);
         Assert.Equal([Press], Departed());
         Assert.Equal((UpdatePhase.Waiting, UpdateWaitingCode.TurnRunning), (auto.State.Phase, auto.State.WaitingCode));
         Assert.False(updater.Applied);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_Update_now_still_held_by_a_usage_check_after_11_minutes_ends_refused_usage_check()
+    {
+        await StartAsync();
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
+        Departs(Committed);
+
+        await NowAsync();
+        time.Advance(auto.UsageCheckAtMost - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Equal(UpdateWaitingCode.UsageCheck, auto.State.WaitingCode);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+
+        var state = auto.State;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Press), (state.Last!.Outcome, state.Last.Code, state.Last.Request));
+        Assert.Equal(("0.2.0", (string?)null), (auto.Ready, state.Request));
+        Assert.Empty(Departed());
+        Assert.False(updater.Applied);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_Update_now_whose_15_minutes_run_out_during_the_usage_check_wait_ends_usage_check_at_the_holds_end()
+    {
+        await StartAsync();
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
+        Departs(Committed);
+
+        // Signed 5 minutes before the app had it downloaded: 10 minutes left, under the hold's 11.
+        await NowAsync(life: UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
+        time.Advance(UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
+        await auto.TickAsync();
+        Assert.Equal((Press, UpdateWaitingCode.UsageCheck), (auto.State.Request, auto.State.WaitingCode));
+        time.Advance(auto.UsageCheckAtMost - (UpdateProtocol.NowLife - TimeSpan.FromMinutes(5)));
+        await auto.TickAsync();
+
+        var last = auto.State.Last!;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Empty(Departed());
+        Assert.Equal("0.2.0", auto.Ready);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_new_press_during_the_usage_check_hold_replaces_the_first_without_restarting_the_11_minutes()
+    {
+        await StartAsync();
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
+        Departs(Committed);
+
+        await NowAsync();
+        time.Advance(TimeSpan.FromMinutes(6));
+        await auto.TickAsync();
+        await NowAsync(Again);
+        Assert.Equal((Again, UpdateWaitingCode.UsageCheck), (auto.State.Request, auto.State.WaitingCode));
+        // 11 minutes from the first press's hold, though the second has 10 of its own left.
+        time.Advance(auto.UsageCheckAtMost - TimeSpan.FromMinutes(6));
+        await auto.TickAsync();
+
+        var last = auto.State.Last!;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Again), (last.Outcome, last.Code, last.Request));
+        Assert.Equal(1, updater.Downloads);
+        Assert.Empty(Departed());
+    }
+
+    const string Third = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Presses_that_replace_one_another_during_the_usage_check_hold_before_it_is_looked_at_again_keep_its_11_minutes()
+    {
+        await StartAsync();
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
+        Departs(Committed);
+        await NowAsync();
+        time.Advance(TimeSpan.FromMinutes(6));
+        await auto.TickAsync();
+
+        // The second press's tick is held in its check; a third replaces it before the probe is
+        // asked about again.
+        updater.CheckGate = new TaskCompletionSource();
+        var second = NowAsync(Again);
+        await Wait.UntilAsync(() => updater.Checks == 2, "the second press's check");
+        await NowAsync(Third);
+        updater.CheckGate.SetResult();
+        await second;
+        Assert.Equal((Third, UpdateWaitingCode.UsageCheck), (auto.State.Request, auto.State.WaitingCode));
+        time.Advance(auto.UsageCheckAtMost - TimeSpan.FromMinutes(6));
+        await auto.TickAsync();
+
+        var last = auto.State.Last!;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Third), (last.Outcome, last.Code, last.Request));
+        Assert.Empty(Departed());
     }
 
     [Fact]
@@ -5570,14 +6045,19 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_keeps_its_turn_wait_when_another_turn_starts_before_the_gap_settles()
+    public async Task A_waiting_Update_now_held_by_a_usage_check_at_its_quiet_moment_says_it_waits_for_the_turn_again_once_a_turn_starts()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        var finishing = false;
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server is still finishing" : null));
         Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
         await NowAsync();
         Assert.Equal(UpdateWaitingCode.TurnRunning, auto.State.WaitingCode);
 
+        finishing = true;
         await GoIdleAsync("s1");
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => auto.State.WaitingCode == UpdateWaitingCode.UsageCheck, "the hold at the quiet moment", TimeSpan.FromSeconds(5));
         await host.SendAsync(Events.SessionUpsert, Make.Session("s1", SessionStatus.Working));
         await Wait.UntilAsync(() => connection.Sessions.Get("s1")?.Status == SessionStatus.Working, "the turn seen");
         await auto.TickAsync();
@@ -5740,12 +6220,17 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_that_finds_a_turn_started_during_its_status_check_keeps_waiting_for_the_turn()
+    public async Task A_waiting_Update_now_that_finds_a_turn_started_while_it_was_looked_at_again_says_it_waits_for_the_turn_not_the_usage_check()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        var finishing = false;
+        host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(finishing, finishing ? "Codex's app-server is still finishing" : null));
         Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
         await NowAsync();
+        finishing = true;
         await GoIdleAsync("s1");
+        time.Advance(AutoUpdater.SettleFor);
+        await Wait.UntilAsync(() => auto.State.WaitingCode == UpdateWaitingCode.UsageCheck, "the hold at the quiet moment", TimeSpan.FromSeconds(5));
 
         // The next look finds it quiet, then a turn starts while the machine is asked about.
         var turned = false;
@@ -5758,8 +6243,6 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             }
             return host.Status;
         });
-        time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => turned, "the status check at the quiet moment");
         await auto.TickAsync();
 
         Assert.True(turned);

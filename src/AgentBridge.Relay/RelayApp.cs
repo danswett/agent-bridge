@@ -62,6 +62,9 @@ public static class RelayApp
         builder.Services.AddSingleton(sp => new RelayMetrics(sp.GetRequiredService<System.Diagnostics.Metrics.IMeterFactory>(), () => Volatile.Read(ref theHub)?.Online ?? 0, () => Volatile.Read(ref theHub)?.OnlineByKind() ?? [], () => Volatile.Read(ref theHub)?.Draining ?? false));
         var devicesStore = DeviceRoster.CreateStore(options.Roster);
         builder.Services.AddSingleton(sp => new DeviceRoster(options, sp.GetRequiredService<RelayMetrics>(), sp.GetRequiredService<ILogger<DeviceRoster>>(), devicesStore));
+        builder.Services.AddSingleton(sp => new LaunchClaimService(devicesStore,
+            (account, device, ct) => sp.GetRequiredService<DeviceRoster>().HostsApprovedAsync(account, device, device, ct),
+            sp.GetRequiredService<ILogger<LaunchClaimService>>(), sp.GetRequiredService<TimeProvider>()));
         var messageStore = RelayMessageIngress.CreateStore(options.Messages);
         builder.Services.AddSingleton(sp => new RelayMessageIngress(messageStore, sp.GetRequiredService<DeviceRoster>(),
             sp.GetRequiredService<ILogger<RelayMessageIngress>>(), sp.GetRequiredService<ILogger<RelayMessageQueue>>()));

@@ -100,6 +100,24 @@ public sealed class UsageProbeTests : IDisposable
 
     string Seen => Path.Combine(f.Root, "profile", "usage-claude-account.json");
 
+    [Fact]
+    public async Task A_refresh_capable_Claude_probe_hands_its_account_lease_to_durable_custody()
+    {
+        ClaudeSaved(Now.AddMinutes(-20));
+        ClaudeScript(refresh: true);
+        string LeaseFile(string key) => Path.Combine(f.Root, key + ".lock");
+        var claude = new ClaudeUsageCollector(Options(), time, Probes(leaseFile: LeaseFile), Log);
+
+        await claude.CollectAsync();
+        await Settled(claude);
+
+        var command = Assert.Single(UsageProbesStarted).Command;
+        var custody = Assert.IsType<ProbeCustody>(command.Custody);
+        Assert.False(command.Stdio);
+        Assert.Equal(LeaseFile(UsageProbes.LeaseKey(AgentKind.Claude, f.ClaudeHome)), custody.LeaseFile);
+        Assert.NotNull(custody.Handed);
+    }
+
     // What claude auth logout (Claude Code 2.1.317) leaves: the account and its reading gone, the rest kept.
     void ClaudeLoggedOut() => File.WriteAllText(AccountPath, """{"numStartups":3,"theme":"dark"}""");
 

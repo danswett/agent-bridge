@@ -16,13 +16,24 @@ Citations are to `main` at 5226150 (no cited source changed since 0e17432). "App
 
 ## 1. Where things stand
 
-**Allowance probes (#6482).** App installs (automatic, device and manual) and host-owned
-Home Assistant installs never await an allowance probe. At handoff they detach only the
-probe shutdown wait, preserving the last usage snapshot without killing the probe or changing
-credentials. Ordinary Stop still drains probes. Session/confirmation, authority, other-profile,
-delivery-fence, package-source, integrity and file checks remain unchanged. This supersedes
-the historical 11-minute Update now usage-check hold, not the 15-minute confirmation window:
-the host keeps an accepted press for its next quiet moment after that window (#6507).
+**Durable probe ownership (#6505).** Windows hosts using copied-runtime custody publish
+an atomic, per-process owner record beside the profiles. It binds the installation, profile,
+PID and process creation time. Refresh-capable Claude and standalone Codex probes retain
+their account and runtime leases outside the package; loss of the host or its pipe cannot
+release those leases or close Codex's input early. Installation therefore needs no live
+probe-hold RPC for a matching owner. Missing, unreadable, wrong-installation or reused-PID
+records retain the older live-hold refusal. Ordinary Stop still drains probes, and host-stop
+delivery fences, own-account, owner kill switch and package validation remain unchanged.
+This is local installation state on whichever machine runs that installation, not a fleet service.
+
+**Allowance probes (#6482).** App installs (automatic, device, signed Update now and manual)
+and host-owned Home Assistant installs never await probes with verified installation ownership.
+At handoff they detach only the probe shutdown wait, preserving the last usage snapshot without
+killing the probe or changing credentials. No owner, missing/stale records or mixed verified and
+unverified hosts retain the live hold; an unreadable hold refuses apply and Stop. The legacy
+11-minute signed Update now usage-check hold remains for those unverified owners. Ordinary Stop,
+session/confirmation, authority, other-profile, delivery-fence, package-source, integrity and file
+checks remain unchanged. The separate 15-minute confirmation window is unchanged (#6507).
 
 **Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:72),
 every 5 after a host failed an update (:75). Every check on a machine, app's and host's
@@ -73,6 +84,12 @@ Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice 
   (`ManageProtocol.MaxLifetime`, src/AgentBridge.Protocol/Manage.cs:42; SignedPress.cs:83-89). **What
   it confirmed covers the machine for 15 minutes** from the same signature (`NowLife`, Update.cs:33);
   after that the accepted press waits on for a quiet machine (#6507).
+- An accepted signed Update now also outlives the ten-minute host-to-app dispatch bound (#6507).
+  Its existing durable record restores an unacknowledged request after host restart; disconnecting
+  the app or reporting an older app hides, rather than drops, it. App acknowledgment is persisted
+  before removing the dispatch. Replay keeps the same request and cannot duplicate departure.
+  Acceptance still authenticates a fresh signature; departure still enforces the kill switch,
+  release/integrity checks and the confirmation's original fifteen-minute bound.
 - A press spends its device's `NowKind` budget before it is decided (UpdateService.cs:407-419), so a
   press answered `confirm` (busier than accepted, :465-468) has spent one.
 - A second Update now is refused `busy` only while one is queued, carried or departing (:478, `UnderWay`
