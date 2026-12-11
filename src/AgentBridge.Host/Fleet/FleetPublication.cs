@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -65,6 +66,7 @@ public sealed class FleetPublication
             failedAt = clock.GetTimestamp();
             var failure = e switch
             {
+                RegistryPublicationRefusedException refused => "refused:" + refused.Reason,
                 InvalidDataException or JsonException => "invalid-snapshot", ObjectDisposedException => "transport",
                 InvalidOperationException => "refused", TimeoutException => "timeout", _ => "transport",
             };

@@ -66,10 +66,11 @@ public sealed partial class FleetFindTests : IDisposable
         return chan;
     }
 
-    FleetList Op(params FleetMachine[] machines) => new(store, new Roster(machines), audit: new AgentAuditLog(root)) { AuditFleetList = audited.Add };
+    FleetList Op(params FleetMachine[] machines) => new(store, new Roster(machines), audit: new AgentAuditLog(root))
+    { AuditFleetList = audited.Add, LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
 
     static FleetMachine M(string id, bool online, string? name, bool truncated = false, bool verified = false) =>
-        new(id, online, name is null ? [] : [new FleetSession(Node, name, "working", Started, "s-" + id)], truncated, verified);
+        new(id, online, name is null ? [] : [new FleetSession(Node, name, "working", Started, "s-" + id)], truncated, verified, HasRegistryRecord: true);
 
     static JsonElement Body(object o) => JsonSerializer.SerializeToElement(o);
 
@@ -157,12 +158,10 @@ public sealed partial class FleetFindTests : IDisposable
         var machine = M("a", true, null, verified: true) with { Sessions = [renamed, successor] };
         var result = await Find(Op(machine), new { sessionId = id });
         Assert.Equal(Node, result.GetProperty("session").GetProperty("node").GetString());
-        foreach (var rows in new[] { new[] { successor }, new[] { renamed with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, successor } })
-        {
-            var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine with { Sessions = rows }), new { sessionId = id }));
-            Assert.Contains("refused:", refusal.Message);
-            Assert.Contains(id, refusal.Message);
-        }
+        Assert.Equal("notFound", (await Find(Op(machine with { Sessions = [successor] }), new { sessionId = id })).GetProperty("result").GetString());
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine with
+        { Sessions = [renamed with { Evidence = SessionEvidence.Read(Body(new { stale = true })) }, successor] }), new { sessionId = id }));
+        Assert.Equal("refused: targetUnreachable", refusal.Message);
     }
 
     [Theory]
@@ -174,9 +173,13 @@ public sealed partial class FleetFindTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var machine = M("a", true, null, verified: true) with { Sessions = [new(Node, "Old name", "idle", Started, SessionId: Uuid)] };
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = id }));
-        Assert.Contains("refused:", refusal.Message);
-        Assert.Contains(JsonSerializer.Serialize(id.Length > 64 ? id[..63] + "..." : id), refusal.Message);
+        if (FleetSessionMatch.IsId(id)) { Assert.Equal("notFound", (await Find(Op(machine), new { sessionId = id })).GetProperty("result").GetString()); }
+        else
+        {
+            var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = id }));
+            Assert.Contains("refused:", refusal.Message);
+            Assert.Contains(JsonSerializer.Serialize(id.Length > 64 ? id[..63] + "..." : id), refusal.Message);
+        }
         await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = Node, name = "Old name" }));
         await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(machine), new { sessionId = Node, machineName = "a" }));
     }
@@ -189,7 +192,7 @@ public sealed partial class FleetFindTests : IDisposable
         var renamed = M(device, true, "SG Quality", verified: true) with { Name = "Renamed" };
         var successor = M(new string('b', 32), true, "SG Quality", verified: true) with { Name = device };
         Assert.Equal(device, (await Find(Op(renamed, successor), new { sessionId = Node, machine = device })).GetProperty("session").GetProperty("machine").GetString());
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(successor), new { sessionId = Node, machine = device }))).Message);
+        Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(successor), new { sessionId = Node, machine = device }))).Message);
     }
 
     [Theory, InlineData(Node), InlineData("1234567890abcdef"), InlineData(Uuid)]
@@ -239,15 +242,16 @@ public sealed partial class FleetFindTests : IDisposable
     [InlineData("shell", false, "found")]
     [InlineData("ended", false, "notFound")]
     [InlineData("dead", false, "notFound")]
-    [InlineData("idle", true, "notFound")]
+    [InlineData("idle", true, "targetUnreachable")]
     public async Task Only_active_nonstale_rows_qualify(string state, bool stale, string expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var row = new FleetSession(Node, "SG Lead", state, Started, Evidence: SessionEvidence.Read(Body(new { stale })));
-        if (expected == "notFound")
-        { await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node })); return; }
+        if (expected == "targetUnreachable")
+        { Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node }))).Message); return; }
         var result = await Find(Op(M("a", true, null, verified: true) with { Sessions = [row] }), new { sessionId = Node });
         Assert.Equal(expected, result.GetProperty("result").GetString());
+        if (expected == "notFound") { return; }
         var ended = row with { State = "ended" };
         if (expected == "found")
         { Assert.Equal("found", (await Find(Op(M("a", true, null, verified: true) with { Sessions = [ended, row] }), new { sessionId = Node })).GetProperty("result").GetString()); }
@@ -270,10 +274,14 @@ public sealed partial class FleetFindTests : IDisposable
         { frames = new FrameRoster(new RelayFleetRoster(), Body(new { machine = "a", online = true,
             lastSeen = failure == "lastSeen" ? "invalid" : Started.ToString("O"),
             record = new { sessions = new[] { new { node = Node, name = "SG Lead", state = "idle", since = failure == "since" ? "invalid" : Started.ToString("O") } } } })); }
-        var op = new FleetList(store, frames, audit: new AgentAuditLog(root));
+        var op = new FleetList(store, frames, audit: new AgentAuditLog(root)) { LookupRetryDelay = (_, _) => Task.CompletedTask };
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node }));
-        Assert.Contains("fleet.find registry-get:", error.Message);
-        Assert.Contains(failure == "503" ? "503" : failure is "since" or "lastSeen" ? "format" : "key", error.Message, StringComparison.OrdinalIgnoreCase);
+        if (failure == "503") { Assert.Equal("refused: lookupUnavailable", error.Message); }
+        else
+        {
+            Assert.Contains("fleet.find registry-get:", error.Message);
+            Assert.Contains(failure is "since" or "lastSeen" ? "format" : "key", error.Message, StringComparison.OrdinalIgnoreCase);
+        }
         Assert.DoesNotContain("notFound", error.Message);
     }
 
@@ -302,7 +310,7 @@ public sealed partial class FleetFindTests : IDisposable
         var link = new LiteLink();
         string? IdentityAccount()
         {
-            if (++checks == 3) { Assert.True(Monitor.IsEntered(gate)); link.Connection = new(); }
+            if (++checks == 4) { Assert.True(Monitor.IsEntered(gate)); link.Connection = new(); }
             return "account-a";
         }
         var own = LiteRoster(new FrameRoster(new RelayFleetRoster(), LiteFrame()) { Reading = () => reads++ }, new LiteKill(root), link, IdentityAccount, gate);
@@ -311,7 +319,7 @@ public sealed partial class FleetFindTests : IDisposable
             : op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body(new { }))), Web);
         if (find) { Assert.Equal("found", result.GetProperty("result").GetString()); }
         Assert.Equal(2, reads);
-        Assert.True(checks > 3);
+        Assert.True(checks > 4);
     }
 
     [Theory]
@@ -466,11 +474,12 @@ public sealed partial class FleetFindTests : IDisposable
         if (state == "absent-host") { link.Presence = []; }
         if (state == "non-host") { link.Presence = [new("a", "host-a", "phone", Started)]; }
         var own = LiteRoster(frames, new LiteKill(root), link);
-        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own);
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         if (state is "absent-host" or "non-host")
         {
             var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node }));
-            Assert.Contains(Node, refusal.Message);
+            Assert.Equal("refused: targetUnreachable", refusal.Message);
             Assert.Null(Assert.Single((await own.ReadScopedAsync(default)).Machines).MessagingTrust);
         }
         else
@@ -757,10 +766,11 @@ public sealed partial class FleetFindTests : IDisposable
                 sessions = new[] { new { id = hex, node = "agent_bridge_" + hex, name = "SG Quality", state = "idle", since = Started } },
             })));
         }
-        var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root));
+        var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root))
+        { LookupRetryDelay = (_, _) => Task.CompletedTask };
         var query = new { sessionId = "agent_bridge_aaaaaaaaaaaaaaaa", account = "account-b", fleetScope = "account-b" };
         if (!ownMatch)
-        { Assert.Contains(query.sessionId, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, query))).Message); return; }
+        { Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, query))).Message); return; }
         var result = await Find(op, query);
         Assert.Equal(expected, result.GetProperty("result").GetString());
         Assert.Equal("account-a", result.GetProperty("fleetScope").GetString());
@@ -919,9 +929,10 @@ public sealed partial class FleetFindTests : IDisposable
         }));
         var roster = new RelayFleetRoster();
         await AttachAsync(roster, own.Relay);
-        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root)),
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(new FleetList(store, roster, audit: new AgentAuditLog(root))
+            { LookupRetryDelay = (_, _) => Task.CompletedTask },
             new { sessionId = "agent_bridge_" + hex, fleetScope = other.Relay.AccountId, account = other.Relay.AccountId }));
-        Assert.Contains("agent_bridge_" + hex, refusal.Message);
+        Assert.Equal("refused: coverageUnknown", refusal.Message);
         Assert.NotEqual(own.Relay.AccountId, other.Relay.AccountId);
         Assert.DoesNotContain(other.Relay.AccountId, refusal.Message);
     }
@@ -965,7 +976,7 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Equal("unverified", r.GetProperty("result").GetString());
         Assert.DoesNotContain("node", r.GetRawText());
         Assert.Equal("unverified", (await Find(op, new { sessionId = Node, machine = impostor })).GetProperty("result").GetString());
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node, machine = orig }))).Message);
+        Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op, new { sessionId = Node, machine = orig }))).Message);
         Assert.Equal([AgentProtocol.Principal("machine1", "sess-1")], audited.Distinct());
     }
 
@@ -992,7 +1003,7 @@ public sealed partial class FleetFindTests : IDisposable
             Sessions = [new(Node, "SG Quality", "idle", Started), new(Node, "SG Quality", "working", Started)],
         }), new { sessionId = Node });
         Assert.Equal("ambiguous", sameMachine.GetProperty("result").GetString());
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Find(one, new { sessionId = "agent_bridge_fedcba0987654321" }));
+        Assert.Equal("notFound", (await Find(one, new { sessionId = "agent_bridge_fedcba0987654321" })).GetProperty("result").GetString());
         foreach (var r in new[] { named, pinned, amb, sameMachine, withOffline })
         {
             Assert.Equal("account-a", r.GetProperty("fleetScope").GetString());
@@ -1012,8 +1023,8 @@ public sealed partial class FleetFindTests : IDisposable
         Assert.Equal("found", r.GetProperty("result").GetString());
         Assert.Equal(device, r.GetProperty("session").GetProperty("machine").GetString());
         Assert.Equal("found", (await Find(op, new { sessionId = Node, machine = device })).GetProperty("result").GetString());
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Find(op,
-            new { sessionId = "agent_bridge_fedcba0987654321", machine = device }));
+        Assert.Equal("notFound", (await Find(op,
+            new { sessionId = "agent_bridge_fedcba0987654321", machine = device })).GetProperty("result").GetString());
     }
 
     [Fact]

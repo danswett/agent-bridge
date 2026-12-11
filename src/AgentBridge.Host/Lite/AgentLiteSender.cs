@@ -44,6 +44,8 @@ public sealed class AgentLiteSender(
     readonly string instance = Codec.Base64Url(RandomNumberGenerator.GetBytes(12));
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
 
+    internal RelayMessageSender? Relay { get; init; }
+
     internal static bool ValidRequest(string? request) =>
         Guid.TryParseExact(request, "D", out var id) && id != Guid.Empty && id.ToString("D") == request;
 
@@ -69,6 +71,9 @@ public sealed class AgentLiteSender(
         // One account is read here and held through signing and the opened channel, so a sign-in meanwhile sends nothing.
         var account = link.Account;
         if (!Wire.IsDeviceId(input.Machine)) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, BadMachine, "must be an exact device ID; names never route")); }
+        // X2b: a composed relay route takes another machine's plain agent message whether or not the target is present now.
+        if (Relay is { } relay && !script && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
+        { return await relay.SendAsync(account, machine, caller.Session, input, request, () => mode.On, () => credentialLive(caller), ct).ConfigureAwait(false); }
         var ids = input.Machine == link.Self ? [link.Self]
             : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
         if (string.IsNullOrEmpty(account)) { return Out(LiteKind.Undeliverable, OfflineText); }
@@ -130,6 +135,8 @@ public sealed class AgentLiteSender(
         catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
+        // The sender's own custody could not hold it (#6399): refused before anything left this host.
+        catch (LiteCustodyException e) { return Out(LiteKind.Refused, e.Code); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unconfirmed(TimedOut); }
         catch (TimeoutException) { return Unconfirmed(TimedOut); }
         catch (Exception e) when (e is not OperationCanceledException) { return Unconfirmed(ChannelLost); }
@@ -143,9 +150,10 @@ public sealed class AgentLiteSender(
         return $"refused: {code}: machine ID {JsonSerializer.Serialize(id)} {reason}";
     }
 
-    // The host's own sender; credentials are judged by the store.
+    // The host's own sender; credentials are judged by the store. Cross-machine sends go through the host's durable custody (#6399).
     public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic) =>
-        new(mode, link, c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic);
+        new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, new LiteSenderOutbox(profileFolder)) : link,
+            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic);
 
     // The agent signing key is made on first use while the mode is on (no pin or setup step), then held.
     // A damaged key file is refused, never replaced.

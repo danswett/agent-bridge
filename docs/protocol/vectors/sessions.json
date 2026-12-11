@@ -9497,7 +9497,7 @@
         {
           "name": "an-unknown-outcome-reads-as-unconfirmed",
           "json": {
-            "outcome": "queued",
+            "outcome": "future",
             "reason": "later"
           },
           "reads": {
@@ -10055,6 +10055,12 @@
           "name": "delivered",
           "json": {
             "outcome": "delivered"
+          }
+        },
+        {
+          "name": "queued-without-claiming-delivery",
+          "json": {
+            "outcome": "queued"
           }
         },
         {

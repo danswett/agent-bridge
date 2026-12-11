@@ -530,7 +530,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 {
                     error = registry.Put(account, conn.DeviceId, rec, out var committed);
                     // No registry-changed frame carries a whole page set yet (cut 4): subscribers are refused, never shown one page.
-                    if (committed > 0) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }, paged: committed > 1); }
+                    if (committed > 0) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }, paged: committed > 1 || rec.TryGetProperty("view", out _)); }
                 }
             }
             // Only the outcome is logged, never the record.
@@ -583,6 +583,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax)
     {
         if (parts.DistinctBy(p => p["machine"]).Count() != parts.Count) { return null; }
+        if (parts.Any(p => p.TryGetValue("record", out var record) && record is JsonElement r
+            && r.ValueKind == JsonValueKind.Object && r.TryGetProperty("view", out _))) { return null; }
         var frames = new List<byte[]>(parts.Count);
         for (var p = 0; p < parts.Count; p++)
         {
@@ -614,6 +616,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // visible machine holds a multi-page set. Withheld recovery rows are small offline/null projections.
     bool RegistryFitsReader(Connection conn) => registry.Read(conn.Account.Id)
         .Where(r => conn.RegistryStaleAware || !registry.IsStale(conn.Account.Id, r.Machine)).ToList() is var held && held.DistinctBy(r => r.Machine).Count() == held.Count
+        && held.All(r => !JsonSerializer.Deserialize<JsonElement>(r.Json).TryGetProperty("view", out _))
         && (conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
             || held.All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve));
 

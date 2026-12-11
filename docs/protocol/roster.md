@@ -218,9 +218,14 @@ than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
 proof grants nothing: a deliverer still reads the screen itself before typing.
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 96 KiB, or `pages` over 32), `bad-record`, `stale` (a sequence not above the
-  one held or arriving; a new `epoch` needs a later `at`) or `conflict` (a page that disagrees with its set).
+  `error` null, or `too-large` (over 96 KiB, or legacy `pages` over 32), `bad-record`, `stale` (a sequence not above the
+  one held or arriving; a new `epoch` needs a later `at`), `conflict` (a page that disagrees with its set) or
+  `backpressure` (the arriving set would pass the machine's 3 MiB cap; see [roster-views.md](roster-views.md#cut-3-envelope-first-carrier)).
   The socket stays open on every refusal.
+  The transport raises a typed `RegistryPublicationRefusedException` for a refused put.
+  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale`,
+  `conflict` or `backpressure`; any other text becomes `unknown`. Host publication status and logs report
+  `refused:<reason>`, never raw relay text or record contents, with the existing retry backoff.
 * **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
   one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,
   same `at`) carrying `page` (0-based) and `pages` (1 to 32), together or not at all. The
@@ -266,7 +271,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   ID/name matching also treats it as live, and optional roster snapshots preserve it.
   Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
   older reader hosts can omit unfamiliar states from their ID/name matching.
-  Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
+  `errored` remains a valid published state, but a host publishes it only to a relay advertising `registryLaneErrors`; otherwise it is published as `waiting`. A parked delivery lane never produces `errored` (#6566): the session publishes its actual state, and a relay advertising `registryLaneErrors` additionally receives the independent `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}` metadata. A relay without that capability receives the actual state and no error. Lane error metadata is delivery evidence only: it never implies the session failed or grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
   binding again before returning `fleet.find`'s `found.session.sessionId`

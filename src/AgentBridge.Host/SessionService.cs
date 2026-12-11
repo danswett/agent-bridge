@@ -57,11 +57,38 @@ public sealed class SessionService
     public Fleet.FleetNames? FleetNames { get; init; }
     public Fleet.SessionTitles? SessionTitles { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    internal OwnerReplyQueue? OwnerReplies { get; init; }
+    internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
     internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
     internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
+    internal void ObserveAgentLaunches(AgentPipeLaunch launches, AgentLaunchGate gate)
+    {
+        if (launcher is null) { return; }
+        launcher.RequestRegistered += (id, session) =>
+        {
+            try { launches.Registered(id, session); }
+            finally { ReleaseRemoved(session); }
+        };
+        launcher.RequestFailed += launches.Failed;
+        launcher.RequestFollowingEnded += (id, observed) =>
+        {
+            try { launches.FollowingEnded(id, observed); }
+            finally { if (observed is not null) { ReleaseRemoved(observed); } }
+        };
+        source.Changed += (_, change) =>
+        {
+            if (change.Kind == SessionChangeKind.Removed) { gate.SessionEnded(change.Id); }
+        };
+        void ReleaseRemoved(string session)
+        {
+            // Removal can precede binding, before the reservation has a session to release.
+            if (source.Held is null && source.Get(session) is null) { gate.SessionEnded(session); }
+        }
+    }
+
     internal object LaunchStatus(JsonElement data, bool list)
     {
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
@@ -843,8 +870,11 @@ public sealed class SessionService
         // Clear and send (#804): only a relay device's clear is acted on, with the screen as its draft source; everyone else loses it.
         var relayPeer = channel is SecureChannel relayed ? relayed.PeerId : null;
         request = ReplyClearWiring.Apply(request, relayPeer, ReplyClear);
-        var result = ReplyClearWiring.Offer(await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
-        if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
+        var authority = OwnerAuthority?.Invoke(channel, request.Intent);
+        var queued = OwnerReplies is not null && authority is not null
+            ? await OwnerReplies.OfferAsync(request, authority, () => OwnerAuthority?.Invoke(channel, request.Intent) == authority) : null;
+        var result = ReplyClearWiring.Offer(queued ?? await replies.ReplyAsync(request, channel.PeerId, watch: watch), relayPeer, ReplyClear);
+        if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed or AnswerOutcome.Queued)
         {
             push?.Replied(channel.PeerId, request.Id);
             TakeBack(takeBack, answer: false);
