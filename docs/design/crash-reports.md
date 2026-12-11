@@ -1,6 +1,7 @@
 # Crash reports on the next launch
 
-**Proposed design, not implemented or enabled.** Part of
+**Proposed design, except the shipped #6741 exception in
+[Opt-in and automatic send](#opt-in-and-automatic-send).** Part of
 [crash reports](https://github.com/danswett/agent-bridge/issues/742) in
 [Dogfood readiness](https://github.com/danswett/agent-bridge/issues/747).
 This document owns crash capture, next-launch offers and automatic crash-report
@@ -12,14 +13,14 @@ proof of privacy clearance, operational custody or a working upload service.
 
 [Local crash evidence](../app-windows.md#local-crash-evidence) already includes
 app crash logging and profile-owned run markers. A marker has a lifetime lease;
-startup selects an abandoned run, not another running app. Today startup saves a
-new marker and removes abandoned records, retaining the selected previous run
-in memory. Reporting needs durable custody of that snapshot before removal:
-otherwise closing the new app loses the pending offer.
+startup selects an abandoned run, not another running app. Startup now retains
+its strict recovery projection in bounded custody before removing abandoned
+records, and keeps the selected previous run in memory. Failed custody preserves
+those records while allowing the new run's marker and layout recovery to work.
 
 [RecoveryFeedback](../../src/AgentBridge.App.Core/Feedback/RecoveryFeedback.cs)
 already builds a strict structured-only bundle from a previous app run.
-It has no production offer, consent or send caller. It deliberately excludes
+The #6741 exception supplies the foreground recovery offer and send caller. It excludes
 legacy diagnostic strings, names, machine/session identifiers, notes, images
 and turns. Keep this boundary; do not fall back to the free-text collector.
 
@@ -170,6 +171,26 @@ Until that separately reviewed seam ships, the app reports host/hook evidence
 unavailable rather than scraping their logs or relaxing authorization.
 
 ## Opt-in and automatic send
+
+**Shipped exception ([#6741](https://github.com/danswett/agent-bridge/issues/6741),
+owner P0, December 10).** When the start-up recovery dialog opens, the unchanged
+structured recovery projection (version, stage, times, allowlisted exception type,
+HResult; no frames or log text) is sent once with no click, and closing the dialog
+does not cancel it. The dialog says it is being sent, or why it was not.
+Durable custody now stores that exact projection before marker cleanup, under the
+profile's run directory: three reports, at most 16 KiB each / 48 KiB total, oldest
+dropped first with typed outcomes. Malformed entries are discarded when possible;
+unreadable entries stay; failed reads or cleanup block new custody, not later valid reads. A failed transfer preserves
+the original marker without disabling current-run recording or layout-reset evidence.
+A report cannot send while its marker remains.
+The existing random `bundleId` is generated once at transfer and reused in the payload
+and encrypted envelope on retries. Only proven acceptance deletes a sent report;
+the bounded eviction and invalid-entry discard rules still apply.
+Proven-unsent failures retry on a later launch's foreground recovery dialog, at most
+once per run. A durable request-started disposition survives process death; uncertain
+uploads remain local and are never automatically replayed, including after relaunch.
+Receiver-side idempotency is deferred to the inbox follow-up (#6309); no exactly-once
+receiver guarantee is claimed. Consent, quotas and other proposed behavior remain unshipped.
 
 Automatic crash reports are **off by default, worldwide**. A person's local
 Settings choice explains exactly which closed metadata is sent, its destination,

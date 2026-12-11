@@ -93,14 +93,14 @@ public sealed partial class RelayFleetRoster
     }
 
     // One machine's reconciled frame. A registry row keeps its Source frame so an unchanged row can reuse its parse.
-    internal sealed record ReconciledFrame(string Id, string? Name, bool Live, DateTimeOffset? LastSeen, JsonElement? Source, JsonElement? Record)
+    internal sealed record ReconciledFrame(string Id, string? Name, bool Live, DateTimeOffset? LastSeen, JsonElement? Source, JsonElement? Record, bool Stale = false)
     {
         public JsonElement Frame() => Source is null
             ? JsonSerializer.SerializeToElement(Live ? new { machine = Id, name = Name, online = true } : (object)new { machine = Id, name = Name, online = false, lastSeen = LastSeen })
-            : JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, record = Record });
+            : JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, stale = Stale, record = Record });
 
         // Frame() without its record, so a registry row is read in place instead of reserialized.
-        public JsonElement Header() => JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen });
+        public JsonElement Header() => JsonSerializer.SerializeToElement(new { machine = Id, name = Name, online = Live, lastSeen = LastSeen, stale = Stale });
     }
 
     // #6440: the last parse of each registry row, reused while its frame bytes and presence fields are unchanged,
@@ -153,10 +153,11 @@ public sealed partial class RelayFleetRoster
             online.TryGetValue(id, out var host);
             KnownMachine? offline = null;
             known?.TryGetValue(id, out offline);
-            var live = host is not null && (!hasRecord || frame.GetProperty("online").GetBoolean());
+            var stale = frame.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True;
+            var live = !stale && host is not null && (!hasRecord || frame.GetProperty("online").GetBoolean());
             yield return new(id, host?.Name ?? offline?.Name ?? Text(frame, "name"), live,
                 offline?.LastSeen ?? (frame.TryGetProperty("lastSeen", out var seen) && seen.ValueKind == JsonValueKind.String ? seen.GetDateTimeOffset() : null),
-                frame, live && hasRecord ? record : null);
+                frame, (live || stale) && hasRecord ? record : null, stale);
         }
         foreach (var host in online.Values.Where(p => !listed.Contains(p.Id) && !removed.Contains(p.Id)))
         {

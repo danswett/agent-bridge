@@ -355,6 +355,11 @@ public static class ProtocolVectors
             .Valid("idle-ready", new(true, true, T0))
             .Valid("busy-unknown-composer", new(false, null, T0))
             .Valid("unknown-idle-draft", new(null, false, T0));
+        f.Record<RosterSessionHealth>(HostToHost)
+            .Valid("unknown", new(null, null, null, null, null))
+            .Valid("zero", new(0, 0, null, "medium", "long"))
+            .Valid("maximum-counters", new(int.MaxValue, long.MaxValue, null, null, null))
+            .Valid("unavailable", new(1, null, "not-found", null, null));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
@@ -711,6 +716,7 @@ public static class ProtocolVectors
             .Valid("an-escaped-box", shownBox);
         f.Record<ReplyResult>(Host)
             .Valid("delivered", new ReplyResult(AnswerOutcome.Delivered))
+            .Valid("queued-without-claiming-delivery", new ReplyResult(AnswerOutcome.Queued))
             .Valid("delivered-with-bindings", new ReplyResult(AnswerOutcome.Delivered) { Attachments = [binding] })
             .Valid("refused-without-bindings", new ReplyResult(AnswerOutcome.Refused, "the session is asking a question"))
             .Valid("refused-with-the-box", new ReplyResult(AnswerOutcome.Refused, "something is already typed") { Input = shownBox })

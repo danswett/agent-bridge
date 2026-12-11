@@ -1,9 +1,5 @@
 # Host-local fleet reads
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 Each authenticated host connection publishes immutable registry/presence views from the revisioned relay stream; queries do no I/O, reuse-timer waits or writer-cache locking.
 Presence reconciles known-only/offline names without inventing sessions or reviving expired records. Disconnect/gap refuses action/fresh reads; ordinary listing may retain same-account display history, while account replacement clears it.
 An observed gap or publication failure permanently fences earlier captures from completion, even after the same connection and stream generation recover. Healthy ordinary delta/presence updates preserve usable immutable nonfresh captures; new captures after successful recovery work normally.
@@ -21,18 +17,18 @@ still refuse. Custom scoped roster readers
 without an index retain their existing read path. Bootstrap/resync remains owned by the
 connection's single stream task, never by lookup callers.
 
-Exact-ID queries require the latest local publication through completion. A complete,
-fresh, verified or own-account registry with no live match reports `notFound`, including
-an ended ID. Empty/unverified registries, missing/stale records and uncertain matching
-session evidence report `lookupUnavailable`; truncation retains `incomplete`.
-Authoritative absence requires complete evidence for every in-scope machine.
-A fresh, complete online registry cannot prove absence while an offline bystander
-remains in scope: an unknown or ended ID still exhausts the bounded retries as
-`lookupUnavailable`, never `notFound`. Authoritative offline-absence evidence is
-a follow-up slice; this change deliberately preserves the conservative fence.
-The host retries transient registry/publication and I/O failures after
-1, 2 and 4 seconds (seven seconds of injected/cancellable delay, at most four attempts).
-Publication lag exhausts as `registryIncomplete`, other outages as `lookupUnavailable`.
+Exact-ID queries require the latest local publication through completion. No live match
+reports `notFound` with `basis: "coverage"` when every in-scope machine is online, recorded,
+complete and verified or own-account, or `basis: "terminal"` when such a machine's current
+row records the ID ended, even beside an offline bystander. Otherwise an empty scope or an
+offline, unrecorded or untrusted machine reports `coverageUnknown`; a matching row that is
+stale, not ended or cached from an offline machine reports `targetUnreachable`; truncation retains `incomplete`.
+An unknown ID with an offline bystander in scope stays `coverageUnknown`, never `notFound`;
+authoritative offline-absence evidence is a follow-up slice.
+The host retries transient registry/publication and I/O failures, `coverageUnknown` and
+`targetUnreachable` after 1, 2 and 4 seconds (seven seconds of injected/cancellable delay,
+at most four attempts), then returns the last code. Publication lag exhausts as
+`registryIncomplete`, other outages as `lookupUnavailable`.
 Authority/account refusals and unsupported registry-stream capability are not retried.
 Signed-in reconnect gaps also use that backoff: the lookup pins the current sign-in
 account even when no connection exists yet. Only that typed reconnect failure is
@@ -43,7 +39,7 @@ cover a 30-second outage. The 30-second-blip test required by
 [6308, done-when 4](https://github.com/danswett/agent-bridge/issues/6308) remains
 an open implementation requirement; this docs-only slice neither meets nor relaxes it.
 Each ID query writes one text/token-free `host.log` line,
-`fleet.find outcome=<found|notFound|unavailable|registryIncomplete|ambiguous>`, after
-completion or final failure; unverified matches log `unavailable`.
+`fleet.find outcome=<found|notFound|coverageUnknown|targetUnreachable|unavailable|registryIncomplete|ambiguous>`,
+after completion or final failure; unverified matches and read failures log `unavailable`.
 
 **Deployment order:** deploy the [PR #4814 relay](https://github.com/danswett/agent-bridge/pull/4814) advertising `registryStreamV1` before activating this host path. Without it, fleet list/find, Lite roster reads and registry-dependent named sends refuse with `unsupported`, naming the missing capability and directing deployment of a compatible relay before host fleet-read activation, without a per-query fetch fallback. This note is a prerequisite, not deployment evidence.

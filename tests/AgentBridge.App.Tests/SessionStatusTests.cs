@@ -264,4 +264,31 @@ public sealed class SessionStatusTests
         Assert.Equal("Plan Migration to Windows App, working, driven by an agent, node-a", Said(ForRule(3) with { Driver = DriverKind.Agent }).Label("Plan Migration to Windows App", "node-a"));
         Assert.Equal("Untitled session, idle", Said(Session()).Label(null, null));
     }
+
+    // #6831: each status property a row binds reads the card's line, and an upsert raises them all,
+    // so the rules ran again for every read, on the UI thread. They run once for each record.
+    [Fact]
+    public async Task A_cards_status_is_worked_out_once_for_each_session_record_it_is_given()
+    {
+        await using var connection = HostConnection.ForProfile("not-connected", new LockedDispatcher());
+        var working = Session(SessionStatus.Working, subagents: [Delegate("t1", SubagentKind.Task, name: "Main agent")]);
+        var card = new SessionCardViewModel(working, new CardContext
+        {
+            Host = connection, Deliveries = new Deliveries(connection, new LockedDispatcher()), Folds = new FoldStore(null),
+            Capabilities = () => [],
+        });
+        try
+        {
+            var line = card.Line;
+            Assert.Equal("Working · task: Delegate “Main agent”", line.Text);
+            Assert.Same(line, card.Line);
+            Assert.Equal("Working", card.RowStatus);
+
+            card.Update(working with { Status = SessionStatus.Idle });
+            Assert.NotSame(line, card.Line);
+            Assert.Equal("Idle", card.RowStatus);
+            Assert.Same(card.Line, card.Line);
+        }
+        finally { card.Detach(); }
+    }
 }

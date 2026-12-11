@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport.Tests;
@@ -61,7 +62,7 @@ public sealed partial class FleetListTests
         Assert.True(Assert.Single(roster.SeenFresh));
     }
 
-    [Theory, InlineData(0, "notFound"), InlineData(61, "lookupUnavailable")]
+    [Theory, InlineData(0, "notFound"), InlineData(61, "coverageUnknown")]
     public async Task An_index_miss_keeps_the_registry_evidence_needed_to_distinguish_absence_from_staleness(int seconds, string expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -87,7 +88,73 @@ public sealed partial class FleetListTests
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}"}""")));
             Assert.Equal("refused: " + expected, failure.Message);
         }
-        Assert.Equal(["fleet.find outcome=" + (seconds == 0 ? "notFound" : "unavailable")], lookupLines);
+        Assert.Equal(["fleet.find outcome=" + expected], lookupLines);
+    }
+
+    // #6405: absence, unknown coverage, an unreachable row and an outage are different answers for the same exact ID.
+    [Theory]
+    [InlineData("empty-publisher", "notFound", "coverage")]
+    [InlineData("ended-beside-known-only", "notFound", "terminal")]
+    [InlineData("known-only", "coverageUnknown", null)]
+    [InlineData("stale-row", "targetUnreachable", null)]
+    [InlineData("offline-row", "targetUnreachable", null)]
+    [InlineData("offline-ended-beside-terminal", "targetUnreachable", null)]
+    [InlineData("gap", "lookupUnavailable", null)]
+    public async Task Each_exact_id_lookup_outcome_names_its_evidence_and_send_keeps_it_without_sending(string evidence, string code, string? basis)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        FleetMachine Host(bool online, params FleetSession[] sessions) => new(Device, online, sessions, Verified: true, HasRegistryRecord: true);
+        var knownOnly = new FleetMachine(OtherDevice, false, []);
+        var stale = new FleetSession(Node, "s", "idle", Started) { Evidence = SessionEvidence.Read(Body("""{"stale":true}""")) };
+        roster.Machines = evidence switch
+        {
+            "empty-publisher" => [Host(true)],
+            "ended-beside-known-only" => [Host(true, new FleetSession(Node, "s", "ended", Started)), knownOnly],
+            "known-only" => [Host(true), knownOnly],
+            "stale-row" => [Host(true, stale)],
+            "offline-ended-beside-terminal" => [Host(true, new FleetSession(Node, "s", "ended", Started)),
+                new FleetMachine(OtherDevice, false, [new FleetSession(Node, "s", "ended", Started)], Verified: true, HasRegistryRecord: true)],
+            _ => [Host(false, new FleetSession(Node, "s", "idle", Started))],
+        };
+        IScopedFleetRoster source = evidence == "gap" ? new LookupRoster(() => throw new IOException("private transport gap")) : roster;
+        var request = Guid.NewGuid().ToString("D");
+        foreach (var send in new[] { false, true })
+        {
+            var op = Lookup(source);
+            var caller = Hello(AgentProtocol.ScopeRead);
+            var body = Body($$"""{"sessionId":"{{Node}}"}""");
+            if (!send)
+            {
+                if (basis is null)
+                { Assert.Equal("refused: " + code, (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(caller, body))).Message); }
+                else
+                {
+                    var reply = JsonSerializer.SerializeToElement(await op.FindAsync(caller, body), Web);
+                    Assert.Equal(code, reply.GetProperty("result").GetString());
+                    Assert.Equal(basis, reply.GetProperty("basis").GetString());
+                }
+                Assert.Equal(["fleet.find outcome=" + (code == "lookupUnavailable" ? "unavailable" : code)], lookupLines);
+                continue;
+            }
+            var ops = new List<string>();
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            async Task<JsonElement> Request(string method, object? data)
+            {
+                ops.Add(method);
+                if (method != FleetList.FindOp) { return Body("{}"); }
+                try { return JsonSerializer.SerializeToElement(await op.FindAsync(caller, JsonSerializer.SerializeToElement(data, Web)), Web); }
+                catch (InvalidOperationException e) { throw new HostErrorException(e.Message); }
+            }
+            Assert.Equal(1, await SendCommands.RunAsync(["send", "--session-id", Node, "--text", "private-message", "--request-id", request],
+                "unused", output, error, "fixture-token", Request));
+            var sent = JsonDocument.Parse(output.ToString()).RootElement;
+            Assert.Equal("refused", sent.GetProperty("outcome").GetString());
+            Assert.Equal(code, sent.GetProperty("code").GetString());
+            Assert.Equal(request, sent.GetProperty("request").GetString());
+            Assert.DoesNotContain(LiteAgentSend.Op, ops);
+            Assert.DoesNotContain("private", output + error.ToString());
+        }
     }
 
     [WindowsFact("Lookup uses Windows credential attribution")]
@@ -113,15 +180,16 @@ public sealed partial class FleetListTests
         reads = 0;
         lookupLines.Clear();
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(caller, request));
-        Assert.Equal("refused: lookupUnavailable", failure.Message);
+        Assert.Equal("refused: coverageUnknown", failure.Message);
         Assert.Equal(4, reads);
         Assert.Equal(new[] { 1, 2, 4 }.Select(s => TimeSpan.FromSeconds(s)), lookupDelays);
-        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+        Assert.Equal(["fleet.find outcome=coverageUnknown"], lookupLines);
     }
 
-    [Theory, InlineData("unverified"), InlineData("no-record"), InlineData("empty"), InlineData("unknown"),
-        InlineData("ending"), InlineData("stale-session"), InlineData("stale-ended"), InlineData("stale-dead")]
-    public async Task Missing_registry_or_uncertain_session_evidence_is_unavailable_not_authoritative_absence(string missing)
+    [Theory, InlineData("unverified", "coverageUnknown"), InlineData("no-record", "coverageUnknown"), InlineData("empty", "coverageUnknown"),
+        InlineData("unknown", "targetUnreachable"), InlineData("ending", "targetUnreachable"), InlineData("stale-session", "targetUnreachable"),
+        InlineData("stale-ended", "targetUnreachable"), InlineData("stale-dead", "targetUnreachable")]
+    public async Task Missing_registry_or_uncertain_session_evidence_is_never_authoritative_absence(string missing, string code)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var stale = missing.StartsWith("stale-", StringComparison.Ordinal);
@@ -132,8 +200,8 @@ public sealed partial class FleetListTests
             Verified: missing != "unverified", HasRegistryRecord: missing != "no-record")];
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => Lookup(roster)
             .FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}"}""")));
-        Assert.Equal("refused: lookupUnavailable", failure.Message);
-        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+        Assert.Equal("refused: " + code, failure.Message);
+        Assert.Equal(["fleet.find outcome=" + code], lookupLines);
     }
 
     [Theory]
@@ -151,6 +219,40 @@ public sealed partial class FleetListTests
         Assert.Equal(expectedReads, reads);
         Assert.Equal((expectedReads == 4 ? new[] { 1, 2, 4 } : []).Select(s => TimeSpan.FromSeconds(s)), lookupDelays);
         Assert.Equal(["fleet.find outcome=" + outcome], lookupLines);
+    }
+
+    // A relay blip or a registry stream that is not ready yet can clear within the backoff: each retry reads the current
+    // publication, one that answers on the last attempt is used, and only exhaustion becomes lookupUnavailable.
+    [Theory]
+    [InlineData("refused: local fleet registry unavailable: not-ready", true)]
+    [InlineData("refused: local fleet registry unavailable: not-ready", false)]
+    [InlineData("timeout", true)]
+    [InlineData("io", false)]
+    public async Task A_transient_lookup_failure_recovers_on_the_last_retry_or_exhausts_as_lookupUnavailable(string failure, bool recover)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reads = 0;
+        var source = new LookupRoster(() =>
+        {
+            Assert.True(RegistryReads.FreshRequested);
+            if (++reads <= 3 || !recover)
+            {
+                throw failure switch
+                {
+                    "timeout" => new TimeoutException("private-detail"),
+                    "io" => new IOException("private-detail"),
+                    _ => new InvalidOperationException(failure),
+                };
+            }
+            return Task.FromResult(new FleetRosterSnapshot("account", [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)]));
+        });
+        var find = Lookup(source).FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}"}"""));
+        if (recover) { Assert.Equal("found", JsonSerializer.SerializeToElement(await find, Web).GetProperty("result").GetString()); }
+        else { Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => find)).Message); }
+        Assert.Equal(4, reads);
+        Assert.Equal(new[] { 1, 2, 4 }.Select(s => TimeSpan.FromSeconds(s)), lookupDelays);
+        Assert.Equal(["fleet.find outcome=" + (recover ? "found" : "unavailable")], lookupLines);
+        Assert.False(RegistryReads.FreshRequested);
     }
 
     [Theory, InlineData(false), InlineData(true)]

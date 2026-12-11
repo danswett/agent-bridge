@@ -1,9 +1,5 @@
 # Roster: the account's machines, online or not
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 The relay remembers each account's hosts, so a device can list a machine that is offline,
 with when it was last seen, and a person can forget one that is gone (#50; agent-ha-bridge's
 status card did both through Home Assistant). Implemented by `AgentBridge.Relay`
@@ -218,12 +214,13 @@ than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
 proof grants nothing: a deliverer still reads the screen itself before typing.
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 96 KiB, or `pages` over 32), `bad-record`, `stale` (a sequence not above the
-  one held or arriving; a new `epoch` needs a later `at`) or `conflict` (a page that disagrees with its set).
+  `error` null, or `too-large` (over 96 KiB, or legacy `pages` over 32), `bad-record`, `stale` (a sequence not above the
+  one held or arriving; a new `epoch` needs a later `at`), `conflict` (a page that disagrees with its set) or
+  `backpressure` (the arriving set would pass the machine's 3 MiB cap; see [roster-views.md](roster-views.md#cut-3-envelope-first-carrier)).
   The socket stays open on every refusal.
   The transport raises a typed `RegistryPublicationRefusedException` for a refused put.
-  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale` or
-  `conflict`; any other text becomes `unknown`. Host publication status and logs report
+  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale`,
+  `conflict` or `backpressure`; any other text becomes `unknown`. Host publication status and logs report
   `refused:<reason>`, never raw relay text or record contents, with the existing retry backoff.
 * **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
   one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,
@@ -238,7 +235,16 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
   The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
   assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
-  rather than show one page; the host publisher and reader assembly are #6129.
+  rather than show one page. **Production page publication stays dark pending reader
+  assembly**, even when `registryPagesV1` is advertised. Production keeps publishing
+  the newest fitting subset, at most 64 rows, with `truncated`/`total`; over-cap inventories
+  do not refuse or stop heartbeats. The unwired publisher retains all usable rows and fields,
+  packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
+  All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
+  a newer revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
+  before any put. Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
+  legacy resume guards remain. Field-group producers, reader assembly, unchanged-heartbeat
+  optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
@@ -307,6 +313,17 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   or fleet-list projection. With no measurement producer, context use remains absent.
   The signed PWA registry reader accepts these bounded fields without requiring display support;
   shared signing vectors retain fractional percentages verbatim across native and browser readers.
+  `rosterSessionHealthV1` separately admits `compactions` (nonnegative signed 32-bit integer),
+  `transcriptBytes` (nonnegative signed 64-bit integer), `transcriptBytesUnavailable`
+  (`path-unavailable`, `not-a-file`, `not-found`, `access-denied`, `io-error`, `invalid-path`),
+  and `effort`/`contextTier` (the same 1..64 option-ID grammar). Bytes and unavailable reason
+  are mutually exclusive. Missing values stay absent, including unknown counters; measured
+  zeros remain zero. Malformed or duplicate fields reject the record. Hosts omit these
+  fields unless this connection advertises the capability; reconnects renegotiate it.
+  This capability also admits `model`; its previous capability remains supported.
+  `fleet.list` and `fleet list --json` expose these bounded fields without extra content
+  access or transcript/path/stat reads. Offline rows remain explicitly stale. No
+  context-use producer or per-field observation envelope is added.
   Optional `claim` is a claimed launch's opaque key, such as `agent-bridge#5073|builder`
   ([native launcher](../design/native-launcher.md#44-claims-on-the-host-not-in-a-shared-file)): 1 to 200
   printable ASCII characters with no space. A nonstring, empty, longer or other value refuses the record; the
@@ -437,7 +454,7 @@ A discovery hold still publishes and heartbeats: held agents' rows are omitted a
 marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
-On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
+On legacy truncation, `total` counts usable IDs; it stays absent during a discovery hold. Skipped-invalid-ID counts remain separate in host status.
 Registry reads use relaxed JSON escaping to keep 64 maximum-length plus names within the
 128 KiB registry-frame budget (legacy readers: see below). Other control messages and the put encoding are unchanged.
 Records remain unsigned display hints; `fleet.find` remains fail-closed.

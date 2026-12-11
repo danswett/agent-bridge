@@ -136,7 +136,7 @@ public sealed class ReleaseEligibilityTests : IDisposable
         }
         (run, body) = ("2348", Encoding.UTF8.GetBytes("""{"v":1,"halted":[]}"""));
         Assert.Equal((new HaltCheck(true), failedCommit ? null : first), (await eligibility.IsHalted("0.1.2349"), source.Snapshot.At));
-        Assert.Equal(2, handler.Requests.Count(uri => uri.AbsoluteUri == GitHubHaltListSource.Releases));
+        Assert.Equal(failedCommit ? 3 : 2, handler.Requests.Count(uri => uri.AbsoluteUri == GitHubHaltListSource.Releases));
         time.Advance(failedCommit ? TimeSpan.FromMinutes(59) : TimeSpan.FromHours(1));
         if (!failedCommit) { run = "2349"; }
         Assert.Equal((new HaltCheck(failedCommit), !failedCommit), (await eligibility.IsHalted("0.1.2349"), source.Snapshot.Fresh));

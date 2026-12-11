@@ -13,6 +13,8 @@ Related: [fit-before-sign](https://github.com/danswett/agent-bridge/issues/2837)
 
 ## Current limits and failure
 
+**Publication update (#6394):** discovery no longer caps at 250 rows. Production retains legacy row/byte fitting and keeps page publication dark, even with `registryPagesV1`, pending reader assembly. The unwired page publisher is lossless; the production limits and deferred v2 sketch below still apply.
+
 `src/AgentBridge.Host/Fleet/FleetPublisher.cs`, `PublishAsync`, selects
 `Take(64)` and removes trailing sessions until the signed record fits 16 KiB.
 It sets `truncated`/`total`; idle sessions compete for that same budget.

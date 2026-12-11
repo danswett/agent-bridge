@@ -11,7 +11,7 @@ using Xunit;
 // Installing and running the host: the logon task's definition and name, and starting,
 // stopping and restarting through the pipe, the task or the launcher. Task Scheduler and
 // processes are fakes: these tests never register anything on the machine they run on.
-public sealed class HostManagerTests : IAsyncLifetime
+public sealed partial class HostManagerTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly FakeTasks tasks = new();
@@ -1260,6 +1260,7 @@ public sealed class HostManagerTests : IAsyncLifetime
     {
         // The host answers when the update begins, then its pipe hangs while its process runs on.
         var answering = true;
+        var retries = 0;
         var m = new HostManager(manager.Layout, tasks, processes,
             ct =>
             {
@@ -1277,6 +1278,7 @@ public sealed class HostManagerTests : IAsyncLifetime
             // A pid given to another program is no longer the package's (#3241: one from the
             // package under this host's pid was never held, and refuses the update).
             PackageHosts = () => { lock (processes) { return processes.StartTimes[4242] == Make.T0 ? [4242] : []; } },
+            Log = message => { if (message.Contains("recovery will retry", StringComparison.Ordinal)) { Interlocked.Increment(ref retries); } },
         };
         Hermetic(m);
         processes.Alive.Add(4242);
@@ -1293,18 +1295,19 @@ public sealed class HostManagerTests : IAsyncLifetime
 
         if (pidReused)
         {
-            await update;
+            await Within(update, TimeSpan.FromSeconds(10));
             Assert.True(applied);
         }
         else
         {
-            var e = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => update);
+            var e = await Assert.ThrowsAnyAsync<InvalidOperationException>(() => Within(update, TimeSpan.FromSeconds(10)));
             Assert.Contains("could not be reached to stop it and is still running", e.Message, StringComparison.Ordinal);
             Assert.False(applied);
             Assert.False(File.Exists(StopMarker));
         }
         Assert.Empty(processes.Killed);
         Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Equal(0, Volatile.Read(ref retries));
     }
 
     [Fact]

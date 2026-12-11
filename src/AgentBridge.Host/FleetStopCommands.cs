@@ -24,12 +24,12 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
     readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
-    readonly SemaphoreSlim serial = new(1);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true };
 
-    public Task<FleetStopReceipt> HandleAsync(AgentCredential caller, JsonElement data) =>
-        HandleCoreAsync(new(credentials.PrincipalOf(caller), caller.Chain, "local", caller, null), data);
+    public Task<FleetStopReceipt> HandleAsync(AgentCredential caller, JsonElement data) => HandleAsync(caller, data, null);
+    internal Task<FleetStopReceipt> HandleAsync(AgentCredential caller, JsonElement data, Func<string, string, Task<FleetEndCommands.TargetRead>>? readTarget) =>
+        HandleCoreAsync(new(credentials.PrincipalOf(caller), caller.Chain, "local", caller, null), data, readTarget);
     // G10 (docs/design/fleet-grants.md, "Remote targets"): a stop from another host of this account, with the subject the grant names. Same
     // grant gate, counters, audit and stopper as a local stop; the credential-liveness check belongs to the source host, which attested it.
     // A remote stop always names a grant: ending on the host's own launch record alone is local-only.
@@ -48,9 +48,10 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         && s.SourceHost.Length == 32 && s.SourceHost.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')
         && !string.IsNullOrWhiteSpace(s.Session) && !string.IsNullOrWhiteSpace(s.Credential) && s.ProcessInstance.Pid > 0
         ? s : throw new FleetLaunchDenied("policy");
-    async Task<FleetStopReceipt> HandleCoreAsync(StopCaller caller, JsonElement data)
+    async Task<FleetStopReceipt> HandleCoreAsync(StopCaller caller, JsonElement data,
+        Func<string, string, Task<FleetEndCommands.TargetRead>>? readTarget = null, bool ownsLeases = false)
     {
-        await serial.WaitAsync();
+        IDisposable? requestLease = null, sessionLease = null;
         FleetStopInput? input = null;
         GrantDocument? grant = null;
         StopTarget? target = null;
@@ -86,6 +87,11 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
                     && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
             { input = null; return Refused("bad-argument"); }
+            if (!ownsLeases)
+            {
+                requestLease = await FleetEndGates.RequestAsync(folder, input.Request);
+                sessionLease = await FleetEndGates.SessionAsync(folder, input.Session);
+            }
             // No grant: the session is ended on the host's own launch record alone (#2741), by its exact id.
             var byRecord = input.Grant == Guid.Empty;
             var subject = caller.Remote is { } remote ? RemoteSubject(remote)
@@ -105,9 +111,11 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             // dispatches it again, and a retry after the stop ended returns what was recorded instead of
             // meeting a session that is gone. A request refused before dispatch has no intent and may be sent
             // again; one bound to another grant, caller, session or payload refuses.
+            // An intent voided with no key sent (a "cancelled" terminal) binds nothing, so its retry starts clean.
             var request = input.Request.ToString();
             var bound = rows.Where(r => r.Action == Ops.SessionStop && r.Request == request
-                && r.Gate is { Phase: "intent" }).ToArray();
+                && r.Gate is { Phase: "intent" } g && !rows.Any(c => c.Request == request
+                && c.Gate is { Phase: "terminal", ReasonCode: "cancelled" } t && t.Operation == g.Operation)).ToArray();
             if (bound.Length != 0)
             {
                 var digest = Digest(input);
@@ -145,6 +153,15 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                     ? new(input.Request, input.Grant, bound[0].Gate!.Generation ?? 0, "ended", null, session)
                     : new(input.Request, input.Grant, bound[0].Gate!.Generation ?? 0, "unconfirmed", "audit-unavailable", session);
             }
+            // Recorded requests replay above without a live target; new targets must resolve before command-side safety checks.
+            var selected = input.Session;
+            if (readTarget is not null)
+            {
+                var resolved = await readTarget(input.Session, device);
+                if (resolved.Problem is { } denied) { return Refused(denied); }
+                if (resolved.Session is not { } full || !FleetSessionId.IsCanonical(full)) { return Refused("scope"); }
+                selected = full;
+            }
             // The host's own view of where the session runs: an approved workspace and a launch agent, neither excluded.
             (string? Denied, string? Agent, WorkspaceConfig? Place) Placed(string session, bool rootExited = false)
             {
@@ -166,7 +183,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             // No grant: the launch record must show an agent started this exact process; no record, or one that cannot be read, refuses.
             string? ByRecord()
             {
-                if (sessions.GrantTarget(input.Session) is not { } found || target is not null && target != found || source.Held is not null
+                if (sessions.GrantTarget(selected) is not { } found || target is not null && target != found || source.Held is not null
                     || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || input.Target is not null && input.Target != device) { return "scope"; }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
@@ -186,7 +203,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 var own = (state.Counters?.Reservations ?? []).Where(r => r.Grant == grant.Id && r.Subject == subject
                     && r.State == GrantReservationState.Committed && r.Target is not null).Select(r => new GrantLaunch(grant.Id, subject, r.Target!)).ToArray();
                 var candidates = own.Select(l => l.Target).Concat(grant.StopTargets.IsDefault ? [] : grant.StopTargets).Distinct()
-                    .Where(t => t.Session == input.Session || t.Session.Replace("-", "")[..16] == input.Session).ToArray();
+                    .Where(t => t.Session == selected || t.Session.Replace("-", "")[..16] == selected).ToArray();
                 if (candidates.Length != 1 || target is not null && target != candidates[0]) { return "scope"; }
                 target = candidates[0];
                 var currentTarget = sessions.GrantTarget(target.Session);
@@ -218,6 +235,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             recoverySession = source.GetForStop(target!.Session);
             recovery = recoverySession is { } observed && StopService.Recoverable(observed);
             if (recovery && byRecord) { return Refused("grant-missing"); }
+            var heldBefore = false;
             bool Dispatch(int pid, DateTimeOffset at, bool rootExited)
             {
                 (GrantStore.State? Next, GrantStoreResult Result) Bind(GrantStore.State? state)
@@ -230,6 +248,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                         if (!audit.Append(intent)) { intent = null; denial = "audit-unavailable"; }
                         if (intent is not null && recovery)
                         {
+                            heldBefore = state!.Counters?.RecoveryTargets?.Contains(target!) == true;
                             try { if (!sessions.HoldRecoveryTree(target!, true)) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); } }
                             catch (InvalidOperationException) { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
                             return (GrantStore.Next(GrantCounters.HoldTree(state!, target!, true, DateTimeOffset.UtcNow), input.Grant, "grant.update"), new(GrantStoreProblem.None));
@@ -242,12 +261,21 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 return authorized.Usable && denial is null;
             }
             var replayed = false;
+            bool? cancelled = null;
+            bool Release() => sessions.HoldRecoveryTree(target!, false)
+                && store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target!, false, DateTimeOffset.UtcNow), input.Grant, "grant.update"),
+                    new(GrantStoreProblem.None)), allowNew: false, priorEffects: true).Usable;
+            // Proven to have sent no key: a hold this operation set is released (an earlier unconfirmed one's is kept), then its intent closes once.
+            void Void()
+            {
+                if (intent is not null && (!recovery || heldBefore || Release())) { cancelled = audit.Append(intent with { Outcome = "refused", Gate = intent.Gate! with { Phase = "terminal", ReasonCode = "cancelled" } }); intent = null; }
+            }
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 (pid, at) => Dispatch(pid, at, false), principal: principal, onReplay: () => replayed = true,
-                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true));
+                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void);
             var uncertainRecovery = recovery && intent is not null && result.Outcome != StopOutcome.Ended;
             var reason = uncertainRecovery ? denial == "audit-unavailable" ? denial : "still-running"
-                : denial ?? (result.Outcome == StopOutcome.Confirm ? "person-required"
+                : denial ?? (result.Outcome == StopOutcome.Confirm || result.Reason == StopService.ComposerRefusal ? "person-required"
                 : result.Outcome == StopOutcome.Ended ? "none" : result.Reason == "still-running" ? "still-running" : "policy");
             var outcome = result.Outcome == StopOutcome.Ended ? "ended" : uncertainRecovery || result.Outcome == StopOutcome.Failed ? "unconfirmed" : "refused";
             if (replayed)
@@ -256,10 +284,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                     target.Session, outcome, reason) { Grant = input.Grant.ToString() })
                     ? Receipt(outcome, reason == "none" ? null : reason) : Receipt("unconfirmed", "audit-unavailable");
             }
-            if (intent is null) { return Refused(reason); }
-            if (recovery && outcome == "ended" && (!sessions.HoldRecoveryTree(target!, false)
-                || !store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, target!, false, DateTimeOffset.UtcNow), input.Grant, "grant.update"),
-                    new(GrantStoreProblem.None)), allowNew: false, priorEffects: true).Usable))
+            if (intent is null) { return cancelled switch { true => Receipt("refused", reason), false => Receipt("unconfirmed", "audit-unavailable"), null => Refused(reason) }; }
+            if (recovery && outcome == "ended" && !Release())
             { return Receipt("unconfirmed", "audit-unavailable"); }
             if (!audit.Append(intent with { Outcome = outcome, Gate = intent.Gate! with
                 { Phase = "terminal", ReasonCode = reason == "none" ? "none" : outcome == "unconfirmed" ? "unconfirmed" : "refused" } }))
@@ -282,6 +308,6 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException)
         { return intent is null ? Refused(e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "audit-unavailable")
             : Receipt("unconfirmed", "audit-unavailable"); }
-        finally { serial.Release(); }
+        finally { sessionLease?.Dispose(); requestLease?.Dispose(); }
     }
 }

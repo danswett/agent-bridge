@@ -148,7 +148,7 @@ public sealed partial class FleetListTests
         reader.AttachRegistry(new LocalFleetRegistryTests.Connection());
         reader.AttachRegistry(null);
         var mode = new RetentionMode();
-        var lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account", gate, reader);
+        var lite = new LiteFleetRoster(reader.CaptureMessagingConnection, mode, () => "account", gate, displayRoster: reader);
         Assert.Single((await lite.ReadDisplayAsync(default)).Machines);
         var reconnect = await Assert.ThrowsAsync<LiteFleetRoster.ReconnectPending>(() => lite.ReadForIdAsync("aaaaaaaaaaaaaaaa", null, default));
         Assert.StartsWith("refused: notConnected:", reconnect.Message);
