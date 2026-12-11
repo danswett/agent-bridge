@@ -554,6 +554,33 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
     }
 
+    // #6813: on that mixed fixture the pointer counts and ranges only the message a read shows, the read that follows shows
+    // it and counts the held one, and a held message newer than the settled ring does not re-ring it before the backoff.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task The_doorbell_counts_only_what_the_following_read_shows(bool heldFirst)
+    {
+        var before = Open();
+        var (bad, good) = (Guid.NewGuid(), Guid.NewGuid());
+        if (heldFirst) { (_, _) = (Offer(before, "held words", id: bad), Offer(before, "shown words", id: good)); }
+        else { (_, _) = (Offer(before, "shown words", id: good), Offer(before, "held words", id: bad)); }
+        var rig = Open(from: before);
+        stale.Add(bad);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        var m = heldFirst ? 2 : 1;
+        Assert.Equal(Doorbell.Format(new(0, 1, m, m, S)), Assert.Single(composer.Typed));
+        var at = new DateTimeOffset(target.StartedAt, TimeSpan.Zero);
+        var reader = new MailboxReader(rig.Store, rig.Journal, id => rig.Blobs.GetValueOrDefault(id),
+            i => rig.Mail!.Readable(i.Request, () => current && !stale.Contains(i.Request)), () => [new(S, new(42, at), "account")], _ => { });
+        var page = reader.Read(S, new AgentBridge.Local.ProcessAncestry([new(900, at, "pwsh.exe"), new(42, at, "node.exe")], true), $"m{m}").Text!;
+        Assert.Contains("shown words", page);
+        Assert.DoesNotContain("held words", page);
+        Assert.Equal(heldFirst, page.Contains("[ab:held=1|authority=1]", StringComparison.Ordinal));
+        Assert.True(rig.Ringer.Sighted(target, composer.Typed[0], ++position));
+        Assert.Equal(time.GetUtcNow().AddMinutes(10), rig.Mail!.WakeAt(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
+    }
+
     // #5966: a message whose sender is revoked between its parts is dropped with the rest of the batch, and the doorbell
     // still rings this round for the mail left.
     [Fact]

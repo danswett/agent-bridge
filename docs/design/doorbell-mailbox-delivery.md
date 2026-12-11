@@ -66,7 +66,9 @@ Exact format, one line, printable ASCII, no trailing space:
 
 Example (131 characters):
 `[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id 0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b --through m122]`.
-`r` is the ring tag, 0-99 (below). `n` is 1-999 (999 means "999 or more"). `m` is a new
+`r` is the ring tag, 0-99 (below). `n` is 1-999 (999 means "999 or more"). `n` and the `seq`
+range count only unread messages a read would show under their own authority; held ones are left
+out (#6813). `m` is a new
 per-session mailbox sequence (section 2), at most 8 digits, separate from the typed lanes' `q`
 and `u`. `<id>` is the session's own full
 session id (8-4-4-4-12 lowercase hex), never a node id, so no lookup is needed. The worst case
@@ -310,7 +312,9 @@ after the sections; a page of only held messages starts with it, never with `No 
 (#6417). The count is live, so a committed page replayed after a restart omits it. Ringing likewise
 holds alone an unread message whose authority is unknown (its payload cannot be loaded) or known and
 not current (its own sender's address, account or remote switch): the rest still rings when one known
-message is current, and the reader never shows the held one. Session-wide fences still hold every
+message is current, and the reader never shows the held one. The pointer's `n` and `seq` range then
+name only the messages the reader would show, so held mail alone rings nothing (`nothing-readable`), and a
+held message newer than a settled ring does not bring the next reminder forward (#6813). Session-wide fences still hold every
 message, since each authority requires the session's status, agent and owner words need no question,
 and keys need nothing asking; a revoked message a page still holds keeps the whole ring until dropped.
 
