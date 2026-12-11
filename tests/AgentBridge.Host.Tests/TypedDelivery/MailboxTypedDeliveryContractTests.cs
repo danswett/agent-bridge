@@ -1,9 +1,98 @@
+using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
 using Xunit;
 
 // outcome_guard (#4791) for #6191: typing behind a doorbell holds on unknown evidence (no key, no 120 s timeout); a replacement retires the ring keyless.
 public sealed partial class MailboxActivationTests
 {
+    [Theory, InlineData(false, false), InlineData(false, true), InlineData(true, false), InlineData(true, true)]
+    public async Task Journal_doubt_takes_precedence_over_a_missing_mailbox_or_an_older_doorbell_blocker(bool damaged, bool mailbox)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var records = new List<DeliveryJournalRecord>();
+        using (var seed = new DeliveryJournal(new byte[32],
+            bytes => records.Add(JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!), _ => { }, time: time))
+        { seed.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, Started.UtcTicks, default)); }
+        if (damaged) { records.Add(records[0] with { Hmac = "" }); }
+        var (lane, pump) = Open(reader: true, mailbox: mailbox, replay: records); using var owned = lane; await using var pumping = pump;
+        if (!damaged)
+        {
+            failing = true;
+            Assert.Throws<System.IO.IOException>(() => journal!.CloseRing(S, Assert.Single(journal.Rings(S)), "ring-retired", "lane-clear"));
+            failing = false;
+        }
+        Assert.Equal(damaged, journal!.RingsDamaged);
+        Assert.Equal(!damaged, journal.Uncertain);
+        var deferral = lane.ReadDeferral(S);
+        Assert.Equal(damaged ? "journal-damaged" : "journal-uncertain", deferral?.Blocker);
+        Assert.Equal("doorbell-parked", deferral?.Reason);
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+        Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
+    }
+
+    [Theory]
+    [InlineData("transcript-unknown"), InlineData("composer-unknown"), InlineData("composer-not-empty")]
+    [InlineData("idle-unknown"), InlineData("not-idle"), InlineData("binding-unknown"), InlineData("clear-window")]
+    public async Task A_parked_doorbell_names_its_exact_blocker_without_releasing_typed_work(string expected)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        var ring = Assert.Single(journal!.Rings(S));
+        mode = MessageDeliverySettings.Off;
+        source.Activity = new() { UserMessage = expected == "transcript-unknown" ? null : "a person's words", TurnCount = 1 };
+        laneBox = expected switch
+        {
+            "composer-unknown" => (true, null), "composer-not-empty" => (true, false),
+            "idle-unknown" => (null, true), "not-idle" => (false, true), _ => (true, true)
+        };
+        if (expected == "binding-unknown") { source.Process = new(42, null); }
+        await Send(lane, pump, "typed words", new(42, Started));
+        time.Advance(TimeSpan.FromSeconds(11));
+        source.Change(); await pump.WhenIdleAsync();
+        var deferral = lane.ReadDeferral(S);
+        Assert.Equal("doorbell-parked", deferral?.Reason);
+        Assert.Equal("composer-unverified", deferral?.LaneError);
+        var diagnostic = JsonSerializer.SerializeToElement(deferral, ProtocolJson.Options);
+        Assert.True(diagnostic.TryGetProperty("blocker", out var blocker));
+        Assert.Equal(expected, blocker.GetString());
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+        Assert.Equal(ring.Id, Assert.Single(journal.Rings(S)).Id);
+        Assert.Empty(typed.Sent); Assert.Equal(2, console.Sent.Count);
+    }
+
+    [Fact]
+    public async Task A_doorbell_blocker_refreshes_without_restarting_its_park_or_replaying_keys()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "private words");
+        mode = MessageDeliverySettings.Off;
+        source.Activity = new() { TurnCount = 1 };
+        await Send(lane, pump, "typed words");
+        time.Advance(TimeSpan.FromSeconds(121));
+        source.Change(); await pump.WhenIdleAsync();
+        var before = lane.ReadDeferral(S)!;
+        Assert.Equal("transcript-unknown", before.Blocker);
+        Assert.True(Assert.Single(journal!.Rings(S)).Pending);
+        Assert.Empty(typed.Sent); Assert.Equal(2, console.Sent.Count);
+        ProcessAncestry caller = new([new PeerProcess(42, Started, "node.exe")], true);
+        var page = opened!.Read(S, caller); Assert.Null(page.Refused);
+        Assert.Null(opened.Commit(S, caller, page.Page!).Refused);
+        source.Activity = new() { UserMessage = "a person's words", TurnCount = 1 };
+        source.Change(); await pump.WhenIdleAsync();
+        Assert.Equal("clear-window", lane.ReadDeferral(S)?.Blocker);
+        Assert.Equal(before.Since, lane.ReadDeferral(S)?.Since);
+        typed.Complete = true;
+        time.Advance(TimeSpan.FromSeconds(120));
+        source.Change(); await pump.WhenIdleAsync();
+        Assert.Equal("ring-retired", Assert.Single(journal.Rings(S)).State);
+        Assert.Equal([S], typed.Sent); Assert.Equal(2, console.Sent.Count);
+        Assert.Null(lane.ReadDeferral(S));
+    }
+
     [Theory, InlineData("no-message"), InlineData("replaced")]
     public async Task Typed_delivery_behind_a_doorbell_holds_on_unknown_evidence_and_goes_once_the_ring_retires(string then)
     {
