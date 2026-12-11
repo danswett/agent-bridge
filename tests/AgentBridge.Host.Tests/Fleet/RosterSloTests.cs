@@ -211,7 +211,7 @@ public sealed class RosterSloTests(ITestOutputHelper output)
             {
                 Assert.Null(relay.Put("offline", $"{m:x32}", record));
                 return Task.CompletedTask;
-            }));
+            }, relaySupportsPages: true));
         }
         var machines = new RelayFleetRoster(time: clock).Read(Frames(relay));
         var measured = Measurement();

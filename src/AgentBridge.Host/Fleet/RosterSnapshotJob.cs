@@ -38,7 +38,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
         lock (lifetime)
         {
             if (shutdown is not null) { log("roster snapshot: refused (stopping); no immediate retry"); return; }
-            if (!gate.Wait(0, ct)) { log("roster snapshot: overlap skipped"); return; }
+            if (!gate.Wait(0)) { log("roster snapshot: overlap skipped"); return; }
         }
         string? temporary = null;
         var committing = false;
@@ -62,6 +62,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             using var fresh = RegistryReads.Scope(true);
             pendingRead = Task.Run(() =>
             {
+                if (!Allowed()) { throw new InvalidOperationException("disabled before read"); }
                 CheckDeadline();
                 return roster.ReadScopedAsync(token);
             }, token);

@@ -40,7 +40,7 @@ internal sealed record DoorbellTarget(string Session, int Pid, long StartedAt);
 internal sealed record DoorbellLane(bool? Ended, bool? Idle, bool? ComposerEmpty, bool? Unconsumed, DateTimeOffset Since);
 
 internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal, IDoorbellComposer composer, TimeProvider time,
-    Action<string> log, DeliveryGate gate)
+    Action<string> log, DeliveryGate gate, Func<DoorbellTarget, long?>? readerVersion = null)
 {
     // Owner, Dec 5 20:04 PT: an unanswered settled doorbell re-rings after 10, 30 and 60 minutes, then hourly.
     static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(60)];
@@ -50,13 +50,16 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     readonly ConcurrentDictionary<string, byte> submitted = new(StringComparer.Ordinal); // its Enter confirmed landed
     readonly ConcurrentDictionary<string, byte> unowned = new(StringComparer.Ordinal); // #6191: its recovery Enter given up for good
     readonly ConcurrentDictionary<string, string> narrow = new(StringComparer.Ordinal); // #6412: the last too-wide pointer logged
+    readonly ConcurrentDictionary<string, (DoorbellTarget Target, long Version)> recorded = new(StringComparer.Ordinal);
+    internal bool RecordedFor(DoorbellTarget target, long version) => recorded.TryGetValue(target.Session, out var last) && last == (target, version);
     internal void Relinquish(string ring) => unowned[ring] = 0;
 
-    // "rung", or the closed reason nothing was typed. Served pages expire first, under this lock; a person's `inbox ring` passes them as manual, skipping only the backoff.
+    // "rung", or the closed reason nothing was typed. Manual/reconnect reconciliation skips only a settled hint's delay.
     // #5968: the doorbell takes the session claim and the one typing slot that typed replies use, so no reply interleaves with it;
     // either busy rings nothing. `still` is the fence before the ring record and at paste; `enter` runs before Enter.
+    // #6813: `readable` is whether a read would show an unread message under its own authority; held ones are not counted.
     internal string Ring(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual = null, Func<bool>? still = null,
-        Func<IReadOnlySet<Guid>>? served = null, Func<bool>? enter = null)
+        Func<IReadOnlySet<Guid>>? served = null, Func<bool>? enter = null, bool reconcile = false, Func<MailboxEntry, bool>? readable = null)
     {
         var claim = Guid.NewGuid();
         if (!gate.TryClaim(target.Session, claim)) { return "composer-busy"; }
@@ -65,11 +68,12 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         // caller, and a failed expiry or ring flush here latches the shared gate before it is released. #5984: checked last, after
         // the lane's own fence (which can latch it), immediately before the key.
         bool Sound() => !journal.Uncertain && !gate.Uncertain;
-        try { return RingHeld(target, position, manual, () => still?.Invoke() != false && Sound(), served, () => enter?.Invoke() != false && Sound()); }
+        try { return RingHeld(target, position, manual, () => still?.Invoke() != false && Sound(), served, () => enter?.Invoke() != false && Sound(), reconcile, readable); }
         finally { if (journal.Uncertain) { gate.MarkJournalUncertain(); } gate.DoneTyping(); gate.Release(target.Session, claim); }
     }
 
-    string RingHeld(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual, Func<bool>? still, Func<IReadOnlySet<Guid>>? served, Func<bool> enter)
+    string RingHeld(DoorbellTarget target, long position, Func<IReadOnlySet<Guid>>? manual, Func<bool>? still, Func<IReadOnlySet<Guid>>? served, Func<bool> enter, bool reconcile,
+        Func<MailboxEntry, bool>? readable)
     {
         string id; string? text;
         lock (store.SessionLock(target.Session))
@@ -79,7 +83,9 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if ((manual ?? served) is { } pages) { store.Expire(target.Session, pages, out var deferred); if (deferred) { return "expiry-deferred"; } }
             var unread = journal.Mailbox(target.Session).Where(e => e.State == "mailboxed").ToArray();
             if (unread.Length == 0) { return "nothing-unread"; }
-            if (manual is null && Waiting(target.Session, rings, out _)) { return "doorbell-waiting"; }
+            // #6813: n and the seq range name only what the following read would show; held mail alone rings nothing.
+            if ((unread = Readable(unread, readable)).Length == 0) { return "nothing-readable"; }
+            if (manual is null && !reconcile && Waiting(target.Session, rings, out _, readable)) { return "doorbell-waiting"; }
             if (NextTag(rings) is not { } tag) { log("doorbell refused: reason=doorbell-tags-exhausted"); return "doorbell-tags-exhausted"; }
             var pointer = new DoorbellPointer(tag, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), target.Session);
             if ((text = Doorbell.Format(pointer)) is null) { log("doorbell refused: reason=format"); return "doorbell-refused"; }
@@ -93,6 +99,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (still?.Invoke() == false) { return "not-current"; }
             id = journal.Ring(target.Session, new(Guid.NewGuid().ToString("D"), tag, pointer.N, pointer.First, pointer.Last,
                 position, target.Pid, target.StartedAt, default)).Id;
+            if (readerVersion?.Invoke(target) is { } version) { recorded[target.Session] = (target, version); }
             narrow.TryRemove(target.Session, out _);
             // Keys in flight, kept per ring so an older ring's late finish cannot end them: lane-clear waits for them.
             lastKey[id] = DateTimeOffset.MaxValue;
@@ -177,16 +184,22 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
 
     static string? Text(string session, DoorbellRing r) => Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session));
 
-    // A settled, unanswered ring still inside its backoff. Under the session lock.
-    bool Waiting(string session, DoorbellRing[] rings, out DateTimeOffset due)
+    static MailboxEntry[] Readable(MailboxEntry[] unread, Func<MailboxEntry, bool>? readable) =>
+        readable is null ? unread : unread.Where(readable).ToArray();
+
+    // #6413: only unchanged unread state waits. Neither fresh mail nor a recovered settled hint inherits an old delay.
+    // #6813: held mail is not unread state here, so a held message newer than the ring does not re-ring early.
+    bool Waiting(string session, DoorbellRing[] rings, out DateTimeOffset due, Func<MailboxEntry, bool>? readable)
     {
         due = default;
-        return rings.LastOrDefault() is { State: "ring-settled" } last && !Answered(session, last) && time.GetUtcNow() < (due = Due(session, rings, last));
+        return rings.LastOrDefault() is { State: "ring-settled" } last && lastKey.ContainsKey(last.Id) &&
+            Readable(journal.Mailbox(session).Where(e => e.State == "mailboxed").ToArray(), readable) is { Length: > 0 } unread &&
+            unread.All(e => e.M <= last.Last) && !Answered(session, last) && time.GetUtcNow() < (due = Due(session, rings, last));
     }
 
     // #5979 F4: when the pump must look again though no event will say so: a Submitted ring's proof window closing (it parks
     // unless sighted), or unread mail's re-ring falling due. Null when no such time is owed.
-    internal DateTimeOffset? WakeAt(string session)
+    internal DateTimeOffset? WakeAt(string session, bool reconcile = false, Func<MailboxEntry, bool>? readable = null)
     {
         lock (store.SessionLock(session))
         {
@@ -196,7 +209,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                 return submitted.ContainsKey(ring.Id) && lastKey.GetValueOrDefault(ring.Id) is var key && key != DateTimeOffset.MaxValue &&
                     key + SubmitProof > time.GetUtcNow() ? key + SubmitProof : null;
             }
-            return journal.Mailbox(session).Any(e => e.State == "mailboxed") && Waiting(session, rings, out var due) ? due : null;
+            return !reconcile && Waiting(session, rings, out var due, readable) ? due : null;
         }
     }
 

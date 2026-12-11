@@ -19,6 +19,23 @@ public static class SubmitGuard
 {
     public static bool Supports(AgentKind agent) => agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
 
+    internal static Composer? ForStop(AgentKind agent, IReadOnlyList<string> rows)
+    {
+        if (agent != AgentKind.Copilot)
+        {
+            var other = agent == AgentKind.Claude ? ClaudeComposer.Find(rows) : agent == AgentKind.Codex ? CodexComposer.Find(rows) : null;
+            return other is not null && ComposerReady(agent, other, strictClaude: true) ? other.ForHandoff(agent, rows, requireIdle: false) : null;
+        }
+        if (ReadCopilot(rows).Box is not { } box) { return null; }
+        var footer = box.Rows[^1].Row + 1;
+        return new(box.Rows, "", true) { Checks = [
+            new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
+            new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+            .. CopilotInputBoxReader.Narrow(box) ? new[] { new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns) } : [],
+            new(footer + 1, ScreenCheck.BlankFrom, []),
+        ] };
+    }
+
     public static (bool? Idle, bool? Empty) Read(Session session, IReadOnlyList<string> rows)
     {
         if (session.Agent == AgentKind.Copilot) { return ReadCopilot(rows).Readings(session); }

@@ -25,7 +25,10 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
-`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
+`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2).
+`halts-upload.yml` builds and runs this command from the same current-main checkout as the policy.
+The offline upload suite needs a Release Quality build and exercises that native validator with fake GitHub calls.
+`build/validate-halt-list.ps1` remains for the publisher and its regression caller; this cut does not retire them.
 
 ### PowerShell retirement ratchet
 
@@ -610,6 +613,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
+     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
+     `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
+     and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
+     Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
+     either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
+     do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
+     Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
+     Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
+     this first-stage join validates both complete stage sets independently, not check-count equality.
+     No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,
@@ -1055,7 +1071,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
      manifest identity over complete membership and checkpoint/run/evaluator provenance;
      it has no production caller and does not authorize publication or completion.
-     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
+     `MergeRuleJoin.cs` then joins one acknowledged result per planned head; it also has no
+     caller. A cancelled POST counts as unpublished, keeps the drain open and owes one fresh
+     POST only to a still-current planned head; it is never redirected to a moved PR's head.
+     Cross-job SHA serialization, trusted manifest transport, join wiring and safe cutover
      remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
@@ -1202,7 +1221,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
      warnings on uncertainty, and prints `proceed=true|false`. The workflow builds main's
      command before exposing its read-only token, logs warnings and exports only the verdict.
-     It posts nothing; the retained PowerShell helper and offline tests remain as parity fixtures.
+     It posts nothing. The legacy PowerShell helper and fixture script are retired; native
+     fake-GitHub parity tests retain queue, pagination, uncertainty and bounded-history coverage.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
@@ -1431,13 +1451,16 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   describes what runs.
 * **Pages waits for FULL** (owner decision B, R8b on #4104: a Pages deploy is a release, so it never goes out on the FAST run alone. It deploys **when the
   PWA jobs passed in that commit's FULL run**; the rest of FULL being green is the app release's gate, the train's, not Pages'). `pwa-ui` (six legs) and
-  `pwa-e2e` are in `full.yml` (piece 5), and `quality/pages-candidate.ps1` takes them from either lane: a main commit deploys when `plan`,
+  `pwa-e2e` are in `full.yml` (piece 5), and native `pages-candidate` takes them from either lane: a main commit deploys when `plan`,
   all four `product (ubuntu-latest, N/4)` shards and every job in `pages-jobs.json` passed (historical runs may instead have the exact unsharded Linux job), each in the FAST run or in the same commit's FULL run, found by `head_sha`
   with the native shared `release-full-run` command (a push, a `workflow_run` or a run by hand, on `main` exactly, at that head_sha; the repository scoping comes from the API path, which lists this repository's `full.yml` runs, so no caller passes a repository column). A `workflow_run` run reports main's tip as its head_sha, so an older commit's FULL run is a **by-hand run of `full.yml` on `main`**: `gh workflow run full.yml --ref main` (it tests main's tip, so run it while that is the commit to deploy). Only people who can run workflows on this repository (write access: Quality, Engineering, the owner) can dispatch it, and a dispatch on a **branch never counts** for Pages or the train (a test proves it): no one deploys a branch's PWA by dispatching FULL on it. A FAST run that lacks the PWA jobs, with no FULL run yet,
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
-  elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` passes the lookup (`-GetFull`) and watches `Full` as well as `CI`.
+  elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` gathers only requested FULL evidence and watches `Full` as well as `CI`.
   Pages builds `tools/AgentBridge.Quality` in Release with a NuGet cache before calling its DLL.
-  The additive offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command preserves the script's ordered two-line verdicts; `PagesGateCommandTests` ports its gate cases, while candidate/rollback/workflow coverage, callers and all existing Pages scripts remain unchanged pending cutover.
+  The offline `pages-gate --head SHA [--live SHA] [--status STATUS] [--main-status STATUS] [--files [PATH ...]] [--rollback-status STATUS]` command is the workflow's deploy/skip evaluator, preserving its ordered two-line verdicts. `PagesGateCommandTests` retains the gate cases; `quality/test-pages-workflow.ps1` retains candidate, FULL-lane, rollback and workflow fixtures and propagates failures through CI. The legacy gate and duplicate test scripts are removed; `pages-candidate.ps1` remains only as the legacy fixture oracle, not a workflow caller.
+  `pages-candidate --input FILE --manifest quality/pages-jobs.json` reads `{runs:[...],full:{SHA:run-or-null}}` offline.
+  Its JSON `lookup` requests only the next missing FULL run; add that run with its jobs (or null if absent) and evaluate again.
+  Final JSON preserves `sha`, `jobs`, and `reason`; malformed input exits 2 and the workflow fails before emitting deployment outputs.
   `release-full-run --repository OWNER/REPO --sha SHA` prints the bounded, head-scoped API path;
   adding `--rows JSON` selects from a JSON array of TSV rows (id, conclusion, head_sha, event,
   head_branch, optional repository) and prints `{ "Id": "...", "Conclusion": "..." }` or `null`.
@@ -2058,7 +2081,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
-  `main-red.yml` handles completed CI push runs on main using main's trusted script, with no polling.
+  `main-red.yml` builds main's trusted Quality source and invokes
+  `agent-bridge-quality main-red --run-id N --repository OWNER/REPO` from bash, with no polling.
   Failure, timeout and startup failure open or update one bot-authored `main-red` issue; success
   closes it, including reruns. Every detector applies the newest decisive (red or green) attempt across
   main's recent push runs and all their attempts, whichever event started it: cancelled, skipped and
@@ -2090,7 +2114,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   B3b: when two entries in a row (no green between) name the same single test, and every failed job in
   each, excluding only explained gate echoes, is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
   line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
-  command. `main-red.ps1` then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
+  command. The native detector then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
   only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078
   lands, the request is only recorded). The generator keeps its own fences: the repository variable rechecked
   before each write, and only attempt 2 of one failed run; a refusal is a warning, never a failed detection.
@@ -2107,7 +2131,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   recovery, that entry's evaluation fails before its own write or any generator call rather than guess (a
   retained earlier entry published by the same detection is independent evidence and may already be recorded).
   Nothing here posts a status, check or label, so no merge verdict reads it.
-  Offline test: `quality/test-main-red.ps1` (catalog suite `main-red`).
+  Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests` and
+  `MainRedWorkflowTests`. The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1`
+  (catalog suite `main-red`) remain for separate removal.
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
   `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
   (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no
