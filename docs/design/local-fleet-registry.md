@@ -34,10 +34,12 @@ Signed-in reconnect gaps also use that backoff: the lookup pins the current sign
 account even when no connection exists yet. Only that typed reconnect failure is
 transient, not arbitrary `notConnected` refusals. A later account switch, sign-out,
 kill or credential revocation refuses before another account's records can be read.
-The `unsupported` refusal is preserved. This bounded recovery does not promise to
-cover a 30-second outage. The 30-second-blip test required by
-[6308, done-when 4](https://github.com/danswett/agent-bridge/issues/6308) remains
-an open implementation requirement; this docs-only slice neither meets nor relaxes it.
+The `unsupported` refusal is preserved. This default bounded recovery does not cover a
+30-second outage; a caller that sends `waitMs` (#6877, at most 35000) instead gets one
+deadline-bounded wait, woken by each registry or presence publication with a jittered
+1–3 s fallback poll, that refuses `lookupUnavailable` (never `notFound`) if the outage
+outlasts it. [6308, done-when 4](https://github.com/danswett/agent-bridge/issues/6308)'s
+30-second blip is met when the caller opts in; a request without `waitMs` is unchanged.
 Each ID query writes one text/token-free `host.log` line,
 `fleet.find outcome=<found|notFound|coverageUnknown|targetUnreachable|unavailable|registryIncomplete|ambiguous>`,
 after completion or final failure; unverified matches and read failures log `unavailable`.

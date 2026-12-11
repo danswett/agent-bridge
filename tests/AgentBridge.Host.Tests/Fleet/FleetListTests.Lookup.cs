@@ -296,6 +296,134 @@ public sealed partial class FleetListTests
         Assert.Equal(["fleet.find outcome=cancelled"], lookupLines);
     }
 
+    // #6877 slice 2: an opted-in waitMs waits out an outage within one deadline, woken by a registry notification or a
+    // jittered fallback poll on the fake clock; without waitMs the 1/2/4 s backoff is unchanged.
+    FleetList Waiting(IScopedFleetRoster source, FakeTimeProvider clock, Func<Task>? changed = null) => new(store, source, clock, new AgentAuditLog(root))
+    {
+        LookupRetryDelay = (delay, ct) => { lock (lookupDelays) { lookupDelays.Add(delay); } return Task.Delay(delay, clock, ct); },
+        LogLookup = lookupLines.Add,
+        LookupChanged = changed,
+    };
+
+    int Delays() { lock (lookupDelays) { return lookupDelays.Count; } }
+
+    static async Task Until(Func<bool> done) { for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(1); } }
+
+    async Task Step(FakeTimeProvider clock, int seconds, Task find)
+    {
+        var before = Delays();
+        clock.Advance(TimeSpan.FromSeconds(seconds));
+        await Until(() => Delays() > before || find.IsCompleted);
+    }
+
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task An_opted_in_wait_resolves_when_a_registry_notification_ends_a_twenty_second_outage()
+    {
+        const string Live = "agent_bridge_aaaaaaaaaaaaaaaa";
+        var connection = new LocalFleetRegistryTests.Connection();
+        var ready = connection.RegistrySnapshot!;
+        connection.RegistrySnapshot = null;
+        var clock = new FakeTimeProvider(ready.Frames[0].GetProperty("record").GetProperty("at").GetDateTimeOffset());
+        var reader = new RelayFleetRoster(time: clock);
+        reader.AttachRegistry(connection);
+        var reads = 0;
+        var find = Waiting(new LookupRoster(async () =>
+        {
+            Interlocked.Increment(ref reads);
+            var snapshot = await reader.ReadForIdAsync(Live, null, default);
+            return snapshot with { Machines = snapshot.Machines.Select(m => m with { MessagingTrust = LiteFleetRoster.Trust }).ToList() };
+        }), clock, () => reader.Changed).FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Live}}","waitMs":30000}"""));
+        await Until(() => Delays() == 1);
+        for (var s = 0; s < 4; s++) { await Step(clock, 5, find); }
+        Assert.False(find.IsCompleted);
+        var polled = Volatile.Read(ref reads);
+        connection.RegistrySnapshot = ready;
+        connection.Registry();
+        var reply = JsonSerializer.SerializeToElement(await find.WaitAsync(TimeSpan.FromSeconds(5)), Web);
+        Assert.Equal("found", reply.GetProperty("result").GetString());
+        Assert.Equal(polled + 1, reads);
+        Assert.Equal(["fleet.find outcome=found"], lookupLines);
+    }
+
+    // The opted-in fallback poll waits on the lookup's own clock, not real time, so the deadline and the poll agree.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task An_opted_in_wait_polls_on_the_lookup_clock_without_a_delay_override()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var reads = 0;
+        var find = new FleetList(store, new LookupRoster(() => { Interlocked.Increment(ref reads); throw new IOException("registry down"); }), clock, new AgentAuditLog(root)) { LogLookup = lookupLines.Add }
+            .FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}","waitMs":5000}"""));
+        // The fake clock stands still: a real-time poll (up to 3 s) would read again; the lookup's own clock never fires.
+        await Task.Delay(TimeSpan.FromSeconds(3.5));
+        Assert.Equal(1, Volatile.Read(ref reads));
+        clock.Advance(TimeSpan.FromSeconds(6));
+        Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => find.WaitAsync(TimeSpan.FromSeconds(10)))).Message);
+    }
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task An_outage_that_outlasts_the_opted_in_wait_is_an_explicit_lookupUnavailable_refusal_never_notFound()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var find = Waiting(new LookupRoster(() => throw new IOException("registry down")), clock)
+            .FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}","waitMs":30000}"""));
+        await Until(() => Delays() == 1);
+        var waited = 0;
+        while (!find.IsCompleted && waited < 40) { await Step(clock, 5, find); waited += 5; }
+        Assert.Equal(30, waited);
+        Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => find)).Message);
+        Assert.All(lookupDelays, d => Assert.InRange(d, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(3)));
+        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+    }
+
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task Without_waitMs_an_outage_keeps_the_seven_second_backoff_and_ignores_notifications()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var reads = 0;
+        var find = Waiting(new LookupRoster(() => { Interlocked.Increment(ref reads); throw new IOException("registry down"); }), clock, () => Task.CompletedTask)
+            .FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}"}"""));
+        await Until(() => Delays() == 1);
+        await Step(clock, 1, find);
+        await Step(clock, 2, find);
+        clock.Advance(TimeSpan.FromSeconds(3));
+        Assert.False(find.IsCompleted);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal("refused: lookupUnavailable", (await Assert.ThrowsAsync<InvalidOperationException>(() => find.WaitAsync(TimeSpan.FromSeconds(5)))).Message);
+        Assert.Equal(4, reads);
+        Assert.Equal(new[] { 1, 2, 4 }.Select(s => TimeSpan.FromSeconds(s)), lookupDelays);
+        Assert.Equal(["fleet.find outcome=unavailable"], lookupLines);
+    }
+
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_client_that_hangs_up_mid_wait_ends_the_opted_in_wait_at_once()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var reads = 0;
+        var changed = new TaskCompletionSource();
+        var chan = Hello(AgentProtocol.ScopeRead);
+        var find = Waiting(new LookupRoster(() => { Interlocked.Increment(ref reads); throw new IOException("registry down"); }), clock, () => changed.Task)
+            .FindAsync(chan, Body($$"""{"sessionId":"{{Node}}","waitMs":30000}"""));
+        await Until(() => Delays() == 1);
+        chan.Gone.SetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => find.WaitAsync(TimeSpan.FromSeconds(5)));
+        changed.SetResult();
+        clock.Advance(TimeSpan.FromSeconds(35));
+        Assert.Equal(1, reads);
+        Assert.Equal(1, Delays());
+        Assert.Equal(["fleet.find outcome=cancelled"], lookupLines);
+    }
+
+    [Theory, InlineData("35001"), InlineData("-1"), InlineData("1.5"), InlineData("\"30000\""), InlineData("null")]
+    public async Task A_waitMs_outside_zero_to_the_cap_is_refused_before_any_read(string waitMs)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reads = 0;
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => Lookup(new LookupRoster(() => { reads++; throw new IOException("registry down"); }))
+            .FindAsync(Hello(AgentProtocol.ScopeRead), Body($$"""{"sessionId":"{{Node}}","waitMs":{{waitMs}}}""")));
+        Assert.Equal("refused: fleet.find waitMs must be an integer from 0 to 35000", failure.Message);
+        Assert.Equal(0, reads);
+        Assert.Empty(lookupLines);
+    }
+
     [WindowsFact("Lookup uses Windows credential attribution")]
     public async Task A_truncated_registry_and_a_failed_completion_never_become_notFound()
     {

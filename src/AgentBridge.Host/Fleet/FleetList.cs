@@ -392,8 +392,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     IFleetRoster? RoutingRoster => messagingRoster ?? roster;
     internal IScopedFleetRoster? WarningRoster => roster as IScopedFleetRoster;
     internal bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
-    internal Func<TimeSpan, CancellationToken, Task> LookupRetryDelay { get; init; } = Task.Delay;
+    // Unset: the legacy backoff waits on real time, as before; an opted-in wait (waitMs) waits on the lookup's own clock.
+    internal Func<TimeSpan, CancellationToken, Task>? LookupRetryDelay { get; init; }
     internal Action<string> LogLookup { get; init; } = HostLog.Write;
+    // Wakes an opted-in fleet.find wait when the routing registry publishes; null leaves only the fallback poll.
+    internal Func<Task>? LookupChanged { get; init; }
+    // fleet.find's optional waitMs cap (#6877): longer than a relay blip, inside a client's reply wait.
+    public const int MaxFindWaitMs = 35_000;
+    static readonly TimeSpan FindWaitPoll = TimeSpan.FromSeconds(2);
 
     // Notification only: the required audit append succeeds before this hook or any roster read.
     public Action<string>? AuditFleetList { get; set; }
@@ -491,7 +497,16 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             }
         }
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+        TimeSpan? wait = null;
+        if (data.TryGetProperty("waitMs", out var w))
+        {
+            if (w.ValueKind != JsonValueKind.Number || !w.TryGetInt32(out var ms) || ms is < 0 or > MaxFindWaitMs)
+            { throw new InvalidOperationException($"refused: fleet.find waitMs must be an integer from 0 to {MaxFindWaitMs}"); }
+            wait = TimeSpan.FromMilliseconds(ms);
+        }
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
+        var clock = time ?? TimeProvider.System;
+        var started = clock.GetTimestamp();
         var outcome = "unavailable";
         using var pin = sessionId is not null ? RegistryReads.PinAccount() : null;
         // A client that hangs up ends the wait: no further registry read or backoff runs for it (#6877).
@@ -506,6 +521,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             for (var attempt = 0; ; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                // Captured before the read, so a publication between a failed read and the wait still wakes it.
+                var change = wait is null ? null : LookupChanged?.Invoke();
                 try
                 {
                     // A negative ID answer needs the current publication, not an earlier usable capture.
@@ -523,9 +540,21 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 }
                 catch (Exception e) when (sessionId is not null && TransientLookup(e))
                 {
-                    if (attempt < 3)
+                    var left = wait - clock.GetElapsedTime(started);
+                    if (wait is null ? attempt < 3 : left > TimeSpan.Zero)
                     {
-                        await UntilGone(LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), gone.Token));
+                        if (left is { } remaining)
+                        {
+                            // One deadline: a publication wakes the wait, else a jittered poll; the last poll lands on the deadline.
+                            using var poll = CancellationTokenSource.CreateLinkedTokenSource(gone.Token);
+                            var jittered = FindWaitPoll * (0.5 + Random.Shared.NextDouble());
+                            var pause = jittered < remaining ? jittered : remaining;
+                            var fallback = LookupRetryDelay?.Invoke(pause, poll.Token) ?? Task.Delay(pause, clock, poll.Token);
+                            await UntilGone(change is null ? fallback : Task.WhenAny(change, fallback));
+                            poll.Cancel();
+                            gone.Token.ThrowIfCancellationRequested();
+                        }
+                        else { await UntilGone((LookupRetryDelay ?? Task.Delay)(TimeSpan.FromSeconds(1 << attempt), gone.Token)); }
                         // A credential revoked or ended during backoff gets no further reads.
                         if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
