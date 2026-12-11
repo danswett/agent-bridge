@@ -154,7 +154,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 var observed = source.GetForStop(session) ?? (rootExited ? recoverySession : null);
                 var agent = observed?.Agent.ToString().ToLowerInvariant();
                 var approved = observed?.Cwd is { } cwd && Path.IsPathFullyQualified(cwd)
-                    ? Folders.Exactly(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
+                    ? Folders.Launched(settings.Launch.Workspaces, cwd) ?? Worktrees.Managed(settings.Launch.Workspaces, cwd)?.Workspace : null;
                 if (approved is null || agent is null || !LaunchProtocol.Agents.Contains(agent) || workspace is not null && workspace != approved
                     || settings.Agents.ExcludedWorkspaces.Contains(approved.Label)) { return ("scope", null, null); }
                 workspace = approved;
