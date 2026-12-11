@@ -2059,7 +2059,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   - The `--blame-hang` setting stays in place.
 - **Known flakes on `main` are re-run once, automatically**
   ([rerun-known-flakes.yml](../.github/workflows/rerun-known-flakes.yml), owner decision
-  2026-11-08). When a push run of CI on `main` ends red, `quality/rerun-known-flakes.ps1` reads
+  2026-11-08). When a push run of CI on `main` ends red, the native `rerun-known-flakes` command reads
   each failed job's log (except gates explained by a failed own dependency, and `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
@@ -2067,7 +2067,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   is already a re-run (attempt 2 or later), or a newer push run exists on `main`. Each re-run is
   a comment on every flake issue it concerned, one line per test
   (`rerun-known-flakes: test=<name> run=<id> attempt=1 job=<job>`), so the flips of a test can be
-  counted against the quarantine thresholds. The workflow runs main's copy of the script with a
+  counted against the quarantine thresholds. The workflow builds and runs main's copy of the command with a
   token that can re-run workflows and comment on issues, and never runs the failed run's code.
   #2018 adds a Windows timeout path beside the existing recognized-flake rule on any OS.
   A timed-out job labelled `windows-latest` or `windows-11-arm` may be re-run once without
@@ -2076,8 +2076,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Each retry records the source run, original job ids, names, attempt and per-job reasons
   in the retry run's summary, before posting issue comments. GitHub retains the next attempt
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
-  Offline test: `quality/test-rerun-known-flakes.ps1` (catalog suite `rerun-known-flakes`).
-  Additive native port: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline `RerunKnownFlakesTests`; the workflow, PowerShell script/test and dot-sourcing callers remain unchanged until their separate cutover.
+  Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
+  `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):

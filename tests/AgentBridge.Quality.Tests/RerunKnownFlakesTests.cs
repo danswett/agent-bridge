@@ -75,6 +75,7 @@ public sealed class RerunKnownFlakesTests
     [InlineData("\x1b[38:5:196mFailed TypedDeliveryContractTests.Delivers\x1b[0m", "unreadable log")]
     [InlineData("\x1b[?25lstill running", "unreadable log")]
     [InlineData("[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]", "unparsed typed-delivery contract failure")]
+    [InlineData("[xUnit.net 00:00:01.23]     AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]", "unparsed typed-delivery contract failure")]
     [InlineData("  Failed TypedDeliveryContractTests.Delivers(lane: 1) [1 s]", "is a never-retried contract test")]
     [InlineData("  Failed A.B.C.Method [1 s]", null)] [InlineData("", null)]
     public void A_timed_out_log_that_cannot_rule_out_a_contract_failure_stays_red(string log, string? reason)
@@ -126,6 +127,8 @@ public sealed class RerunKnownFlakesTests
     [InlineData("contract-timeout-escape", false)] [InlineData("timeout-escape", false)] [InlineData("contract-failed-mixed", false)]
     [InlineData("wrong-workflow", false)] [InlineData("wrong-event", false)] [InlineData("wrong-branch", false)]
     [InlineData("wrong-repository", false)] [InlineData("green-run", false)] [InlineData("no-jobs", false)]
+    [InlineData("app-gate-pack", true)] [InlineData("empty-windows-timeout", true)] [InlineData("empty-arm-timeout", true)]
+    [InlineData("contract-xunit-timeout", false)]
     public void Offline_scenarios_preserve_rerun_comments_and_evidence(string scenario, bool eligible)
     {
         var fake = new Fake(scenario);
@@ -153,6 +156,7 @@ public sealed class RerunKnownFlakesTests
                 if (comments.Length > 0) Assert.Contains($"rerun-known-flakes: test=A.B.C.Method run=100 attempt=1 job={fake.FailedName}", comments[0][^1], StringComparison.Ordinal);
             }
             if (dry) Assert.False(File.Exists(path));
+            if (!eligible) Assert.DoesNotContain("Re-ran", File.Exists(path) ? File.ReadAllText(path) : "", StringComparison.Ordinal);
         }
         finally { if (File.Exists(path)) File.Delete(path); }
     }
@@ -217,6 +221,9 @@ public sealed class RerunKnownFlakesTests
                 case "contract-timeout-escape": logs["7"] = "  Failed AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [1 s]\n\x1b[?25l"; break;
                 case "timeout-escape": logs["7"] = "\x1b[?25lstill running"; break;
                 case "contract-failed-mixed": logs["7"] += "\n[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]"; break;
+                case "contract-xunit-timeout": logs["7"] = "[xUnit.net 00:00:01.23]     AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]"; break;
+                case "empty-windows-timeout": logs["7"] = ""; break;
+                case "empty-arm-timeout": logs["7"] = ""; job["labels"] = new JsonArray("windows-11-arm"); break;
                 case "case-duplicate": jobs.Add(Job(9, "PRODUCT (WINDOWS-LATEST)", "failure")); logs["9"] = logs["7"]; logs["7"] = "  Failed New.Real.Failure [1 s]"; break;
             }
             if (scenario.StartsWith("gate", StringComparison.Ordinal) || scenario.StartsWith("complete", StringComparison.Ordinal))
@@ -227,6 +234,7 @@ public sealed class RerunKnownFlakesTests
                 logs["8"] = "Error: selected but did not succeed";
                 if (scenario != "app-gate-unrelated") job["name"] = "app (win-x64)";
                 if (scenario == "app-gate-installer") job["name"] = "app-installer (win-x64)";
+                if (scenario == "app-gate-pack") job["name"] = "app-pack (win-x64)";
                 if (scenario == "app-gate-quality") { jobs.Add(Job(9, "quality-gate", "failure")); logs["9"] = logs["8"]; }
                 if (scenario == "app-gate-linux-timeout") job["labels"] = new JsonArray("ubuntu-latest");
                 if (scenario == "app-gate-alone") job["conclusion"] = "success";
