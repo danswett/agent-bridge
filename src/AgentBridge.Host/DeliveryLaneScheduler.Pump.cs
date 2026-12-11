@@ -69,7 +69,7 @@ internal sealed partial class DeliveryLaneScheduler
         }
     }
 
-    internal DateTimeOffset? WakeAt(string session) => Mailbox?.WakeAt(session);
+    internal DateTimeOffset? WakeAt(string session) => Mailbox?.Due(session);
 
     // #5968 F3: a doorbell whose Enter was refused or unconfirmed, or recovered unknown after a restart, stays parked and observed
     // (never re-typed) until that ring settles or retires; a ring merely awaiting its sighting is not pending work. Under sync.

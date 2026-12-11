@@ -47,6 +47,17 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session, Owed(session) is { } target &&
         readers.Version(target) is { } version && Reconcile(target, version));
     bool Reconcile(DoorbellTarget target, long version) => !ringer.RecordedFor(target, version);
+    // The pump's next look: the ringer's (WakeAt, with #6767's reminder backoff), or a retired ring's retry while its incarnation
+    // or transcript is still unknown. One sample of WakeAt: a second could see a different (or no) wake and return the later of
+    // two looks (#6350 review). Ringer work that fell due since the pump's pending check (an owed reminder or reconcile, or a
+    // closed proof window's parked ring) keeps null, so the pump checks pending again rather than waiting for the retry (#6475 review).
+    internal DateTimeOffset? Due(string session)
+    {
+        var at = WakeAt(session);
+        if (!retired.TryGetValue(session, out var r)) { return at; }
+        if (at is null) { return Owed(session) is not null || ringer.ParkedRing(session) is not null ? null : r.At; }
+        return r.At < at ? r.At : at;
+    }
     internal string[] RingingSessions() => journal.RingingSessions();
     // Whether messageDelivery.mailbox is off, so every offer keeps the typed route; any mode string this host lacks is off.
     internal bool Off => IsOff(mode());
@@ -59,6 +70,30 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal Func<string, DoorbellTarget?>? Current { get; init; }
     internal ITimer? Sweep { get; set; } // #6191: the store's expiry sweep; the lane stops it before its journal closes
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
+
+    // A source change can reveal a retired pointer even when the pump owes no delivery. Only that ring's
+    // bound transcript may settle it; the replacement's pending state and all message states are untouched.
+    // #6192: a change seen before discovery binds the incarnation or reads its transcript would be the only look, so an
+    // unknown keeps a bounded, backed-off retry (Due) until the ring settles, ages out or is known not sighted.
+    readonly ConcurrentDictionary<string, (DateTimeOffset At, TimeSpan Delay)> retired = new(StringComparer.Ordinal);
+    internal void ObserveRetired(string session)
+    {
+        var rings = journal.Rings(session).Where(r => r.State == "ring-retired" && r.Reason != "not-typed" &&
+            Time.GetUtcNow() - r.Closed!.Value < TimeSpan.FromHours(24)).ToArray();
+        if (rings.Length == 0) { retired.TryRemove(session, out _); return; }
+        if (Current?.Invoke(session) is not { } target) { Retry(session); return; }
+        if (!rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt)) { retired.TryRemove(session, out _); return; }
+        if (Seen?.Invoke(target) is not { Text: { } text } seen) { Retry(session); return; }
+        retired.TryRemove(session, out _);
+        if (Current(session) == target && rings.Any(r => r.Pid == target.Pid && r.StartedAt == target.StartedAt &&
+                text == Doorbell.Format(new(r.Tag, r.N, r.First, r.Last, session))))
+        { ringer.Sighted(target, text, seen.Position); }
+    }
+    void Retry(string session)
+    {
+        var delay = retired.TryGetValue(session, out var r) ? TimeSpan.FromTicks(Math.Min(r.Delay.Ticks * 2, TimeSpan.FromMinutes(1).Ticks)) : TimeSpan.FromSeconds(1);
+        if (retired.Count < 64 || retired.ContainsKey(session)) { retired[session] = (Time.GetUtcNow() + delay, delay); }
+    }
 
     // Called under dispatch admission and the scheduler's settings fence, before typed expiry or reservation.
     // True defers this pass after a TTL batch; the move must wait for another journal millisecond. The store's own
@@ -86,8 +121,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         { clearSince.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
         if (current is null && !ended) { clearSince.TryRemove(session, out _); return "doorbell-parked"; } // #6191: unknown breaks the window
         var (target, seen) = (rung, Seen?.Invoke(rung));
-        if (seen is { Text: { } text } s && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
         var rang = Doorbell.Format(new(ring.Tag, ring.N, ring.First, ring.Last, session));
+        if (seen is { Text: { } text } s && text == rang && ringer.Sighted(target, text, s.Position)) { clearSince.TryRemove(session, out _); return "ring-settled"; }
         // #6191: a prompt consumed after the ring ends its episode (the box may hold a recall), so recovery ownership is given up for good.
         bool Owned((string? Text, long Position)? s) { if (s?.Position > ring.Position) { ringer.Relinquish(ring.Id); return false; } return true; }
         Owned(seen); bool? unconsumed = seen is { Text: { } said } ? said != rang : null;
@@ -167,8 +202,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
             start) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
-    internal IEnumerable<string> Waking() =>
-        journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Distinct().Where(s => WakeAt(s) is not null).ToArray();
+    internal IEnumerable<string> Waking()
+    {
+        // Discovery may predate the pump: persisted retired rings need a first look even with no unread mail or source change.
+        foreach (var session in journal.RetiredSessions(Time.GetUtcNow()))
+        { if (!retired.ContainsKey(session)) { Retry(session); } }
+        return journal.Mailbox().Select(e => e.Accepted.Session).Union(journal.RingingSessions()).Union(retired.Keys).Distinct().Where(s => Due(s) is not null).ToArray();
+    }
 
     // At the idle safe point, outside the scheduler lock: the ringer expires due mail (a same-millisecond TTL batch defers),
     // then rechecks `paste` before the ring record and the composer runs it again right before paste; `enter` runs before Enter

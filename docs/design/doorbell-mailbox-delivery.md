@@ -3,8 +3,10 @@
 Part of https://github.com/danswett/agent-bridge/issues/5863 (parent of leaves #5864-#5868, under #5826).
 Part of https://github.com/danswett/agent-bridge/issues/3574. Related: https://github.com/danswett/agent-bridge/issues/4791.
 
-**Status, Dec 5, 2026 PT:** design only. P0 by owner decision (17:12 PT, relayed by Chief S34).
-Nothing here enables a setting or changes runtime behavior. The owner answered the seven open
+**Status, Dec 8, 2026 PT:** Copilot mailbox activation and the
+[fleet detection, migration and late-sighting follow-ups](https://github.com/danswett/agent-bridge/issues/6192)
+are implemented behind `messageDelivery.mailbox`; its default remains `off`. No deployment or fleet configuration change is claimed.
+The owner answered the seven open
 questions on Dec 5 (about 17:55 PT, via Chief S35); answers are listed at the end as **Qn**.
 [Message delivery](../message-delivery.md) stays the implementation reference until the
 activating slice updates it in the same PR.
@@ -489,7 +491,11 @@ addresses that profile. Named profiles stay typed, even with a proven reader; al
 remains readable. Without the setting, a proven reader or a Copilot CLI session, items stay typed.
 Fleet coverage uses launch provenance for the exact live process; missing provenance keeps the
 typed route and is logged once. Migration and fleet detection are wired (#6192), and fleet launch
-prompt text is supplied by #5942. `inbox.person` and other CLIs' composers remain separate work.
+prompt text is supplied by #5942. Source changes observe retired-ring sightings even without pending
+delivery; a valid sighting settles only its own ring, without delivering mail or settling its replacement.
+Restart recovery seeds the same backed-off observations for at most 64 sessions with unexpired
+retired rings (excluding `not-typed`), even without unread mail or a subsequent source change.
+`inbox.person` and other CLIs' composers remain separate work.
 
 ## 6. Person-only inbox commands
 

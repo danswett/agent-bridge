@@ -280,7 +280,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     InboxReadOps inbox = null!; ProvenReaderGate readerProof = null!;
         Action<string>? onLog; void Log(string line) { logs.Add(line); onLog?.Invoke(line); }
 
-    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false)
+    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false, DeliveryJournalRecord[]? recovered = null)
     {
         var profileFolder = Path.Combine(root, profile);
         gate = new DeliveryGate(time); adverts = new InboxReaderAdverts(source);
@@ -289,7 +289,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
             new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,
-            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
+            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, recovered, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
                 (_, _, _) => true, () => readOnly ? "read-only" : null, id => fleetProof?.Invoke(id) ?? fleet) };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); if (reader) { adverts.Read(First); }
         return (lane, new DeliveryDispatchPump(lane, source, logs.Add, startHeld: held));

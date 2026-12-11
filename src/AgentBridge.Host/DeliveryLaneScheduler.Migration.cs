@@ -61,4 +61,10 @@ internal sealed partial class DeliveryLaneScheduler
             return moved.Count;
         }
     }
+
+    internal void ObserveRetired(string session)
+    {
+        try { Mailbox?.ObserveRetired(session); }
+        finally { lock (sync) { LatchJournalUncertainty(); } }
+    }
 }

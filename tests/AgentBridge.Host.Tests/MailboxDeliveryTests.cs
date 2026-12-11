@@ -92,7 +92,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var gate = new DeliveryGate(time);
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
-            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) : null;
+            _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current, () => revoked || gone.Contains(e.Id)) : null, _ => new HashSet<Guid>()) { Time = time } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -119,6 +119,29 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     }
 
     [Fact]
+    public void Restart_seeds_at_most_64_retired_sessions_and_excludes_expired_untyped_and_settled_rings()
+    {
+        var rig = Open();
+        void Close(string session, string state, string? reason = null)
+        {
+            var ring = rig.Journal.Ring(session, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+            rig.Journal.CloseRing(session, ring, state, reason);
+        }
+        Close(Guid.NewGuid().ToString("D"), "ring-retired", "lane-clear");
+        time.Advance(TimeSpan.FromHours(24));
+        Close(Guid.NewGuid().ToString("D"), "ring-retired", "not-typed");
+        Close(Guid.NewGuid().ToString("D"), "ring-settled");
+        var eligible = Enumerable.Range(0, 65).Select(_ => Guid.NewGuid().ToString("D")).ToArray();
+        foreach (var session in eligible) { Close(session, "ring-retired", "lane-clear"); }
+        var reopened = Open(from: rig);
+        var wakes = reopened.Lane.PendingTargets();
+        Assert.Equal(64, wakes.Length);
+        Assert.All(wakes, session => Assert.Contains(session, eligible));
+        Assert.All(wakes, session => Assert.False(reopened.Lane.HasPending(session)));
+        Assert.Empty(composer.Typed); Assert.Empty(typed);
+    }
+
+    [Fact]
     public async Task With_the_setting_off_the_lane_journals_and_types_byte_for_byte_what_it_does_without_a_mailbox()
     {
         mode = MessageDeliverySettings.Off;
@@ -138,6 +161,53 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Empty(with.Blobs);
         Assert.Empty(with.Journal.Mailbox(S));
         Assert.Empty(composer.Typed);
+    }
+
+    // #6350 review: the ringer's wake reads the clock, so a retired ring's later retry is weighed against one sample of it;
+    // a second sample could miss the re-ring the first saw due.
+    [Fact]
+    public void A_retired_rings_later_retry_never_hides_a_re_ring_due_when_the_clock_moves_between_looks()
+    {
+        var rig = Open(); Offer(rig);
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        var old = rig.Journal.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+        rig.Journal.CloseRing(S, old, "ring-retired", "lane-clear");
+        // #6767: only a hint this ringer keyed waits for its reminder, so the settled one is rung here, not hand-written.
+        Assert.Equal("rung", rig.Ringer.Ring(target, ++position));
+        Assert.True(rig.Ringer.Sighted(target, Assert.Single(composer.Typed), ++position));
+        var due = rig.Ringer.WakeAt(S)!.Value;
+        time.Advance(due - time.GetUtcNow() - TimeSpan.FromMilliseconds(500));
+        var mail = new MailboxDelivery(() => mode, _ => agent, _ => false, readers, rig.Store, rig.Ringer, rig.Journal, _ => ++position,
+            _ => (() => current, () => revoked), _ => new HashSet<Guid>()) { Time = time };
+        mail.ObserveRetired(S); // no bound incarnation yet: a retry a second from now, after the re-ring
+        time.AutoAdvanceAmount = TimeSpan.FromSeconds(1);
+        Assert.Equal(due, mail.Due(S));
+    }
+
+    // #6475 review: a re-ring or a proof window that falls due between the pump's pending check and its next look is pending
+    // work, so the look stays null and the pump checks pending again, rather than waiting for a retired ring's later retry.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_retired_rings_retry_never_delays_ringer_work_that_fell_due_between_the_pumps_looks(bool proof)
+    {
+        var rig = Open(); Offer(rig);
+        var old = rig.Journal.Ring(S, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, target.StartedAt, time.GetUtcNow()));
+        rig.Journal.CloseRing(S, old, "ring-retired", "lane-clear");
+        if (proof) { await rig.Lane.DeliverNextAsync(S); Assert.Single(composer.Typed); }
+        else
+        {
+            // #6767: only a hint this ringer keyed waits for its reminder, so the settled one is rung here, not hand-written.
+            Assert.Equal("rung", rig.Ringer.Ring(target, ++position));
+            Assert.True(rig.Ringer.Sighted(target, Assert.Single(composer.Typed), ++position));
+        }
+        var due = rig.Ringer.WakeAt(S)!.Value;
+        time.Advance(due - time.GetUtcNow() - TimeSpan.FromMilliseconds(500));
+        var mail = new MailboxDelivery(() => mode, _ => agent, _ => false, readers, rig.Store, rig.Ringer, rig.Journal, _ => ++position,
+            _ => (() => current, () => revoked), _ => new HashSet<Guid>()) { Time = time };
+        mail.ObserveRetired(S); // no bound incarnation yet: a retry a second from now, after the ringer's own look
+        Assert.False(rig.Lane.HasPending(S));
+        time.Advance(TimeSpan.FromMilliseconds(600));
+        Assert.Null(mail.Due(S));
+        Assert.True(rig.Lane.HasPending(S));
     }
 
     [Fact]
