@@ -108,13 +108,14 @@ public sealed class MailboxDeliveryTests : IDisposable
         return new(journal, lane, lines, blobs, ringer, gate, store, mail);
     }
 
-    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42, Func<string, bool>? budget = null, bool keep = true)
+    DeliveryOfferStatus Offer(Rig rig, string body = "private words", bool owner = false, Guid? id = null, int pid = 42,     Func<string, bool>? budget = null, bool keep = true, string? priority = null)
     {
         var request = id ?? Guid.NewGuid();
         var sender = new DeliverySender(owner ? "me" : "peer", Owner: owner);
         var item = new DeliveryQueueItem(request, S, S, sender, body, "account",
             new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
-        return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget);
+        return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget,
+            priority: priority is null ? null : new(priority));
     }
 
     [Fact]
@@ -478,11 +479,29 @@ public sealed class MailboxDeliveryTests : IDisposable
         Assert.NotEqual(DeliveryOfferState.Refused, Offer(rig, "owner words", owner: true).State);
     }
 
+    // #6415: on positive end proof unread mail, owner words included, drops as target-ended with that sender outcome; nothing is typed anywhere.
+    [Fact]
+    public async Task An_ended_target_drops_its_unread_mail_as_target_ended_and_never_types_it()
+    {
+        var rig = Open();
+        var mail = Guid.NewGuid();
+        (_, _) = (Offer(rig, id: mail), Offer(rig, "owner words", owner: true));
+        failure = "targetEnded";
+        Assert.Contains(S, rig.Lane.PendingTargets());
+        Assert.True(rig.Lane.HasPending(S)); // the pump's own gate, with no reader proof needed
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.All(rig.Journal.Mailbox(S), e => Assert.Equal(("dropped", "target-ended"), (e.State, e.Reason)));
+        Assert.Equal("targetEnded", rig.Journal.MailboxOutcome(mail, S, new("peer"))!.Outcome);
+        Assert.Empty(composer.Typed); Assert.Empty(typed);
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.DoesNotContain(S, rig.Lane.PendingTargets());
+    }
+
     [Fact]
     public async Task Filed_mail_rings_once_after_a_restart_but_never_past_its_ttl()
     {
         var before = Open();
-        (_, _) = (Offer(before), Offer(before, owner: true));
+        (_, _) = (Offer(before, priority: "fyi"), Offer(before, owner: true));
         time.Advance(TimeSpan.FromMinutes(61));
         var rig = Open(from: before);
         Assert.Contains(S, rig.Lane.PendingTargets());

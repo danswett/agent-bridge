@@ -292,11 +292,12 @@ public sealed partial class MailboxActivationTests : IDisposable
         return (lane, new DeliveryDispatchPump(lane, source, logs.Add, startHeld: held));
     }
 
-    async Task<Guid> Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null)
+    async Task<Guid> Send(LaneComposition lane, DeliveryDispatchPump pump, string words, SessionProcess? process = null, string? priority = null)
     {
         var (request, sender) = (Guid.NewGuid(), new DeliverySender("peer"));
         var item = new DeliveryQueueItem(request, S, S, sender, words, "account", process ?? source.Process!, time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(request, S, sender, words, () => true, durable: item).State); await pump.WhenIdleAsync();
+        Assert.Equal(DeliveryOfferState.Queued,         lane.Offer(request, S, sender, words, () => true, durable: item,
+                    priority: priority is null ? null : new(priority)).State); await pump.WhenIdleAsync();
         return request;
     }
 
@@ -401,7 +402,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; } (ttl, console.AfterPaste) = (2, () => laneOn = false);
         var (lane, pump) = Open(reader: true); await using var pumping = pump;
         string State() => string.Join(",", journal!.Mailbox(S).Select(e => e.State + e.Reason));
-        await Send(lane, pump, "private words"); Assert.DoesNotContain(console.Sent, s => s.Enter);
+        await Send(lane, pump, "private words", priority: "fyi"); Assert.DoesNotContain(console.Sent, s => s.Enter);
         time.Advance(TimeSpan.FromMinutes(1)); Assert.Equal("mailboxed", State());
         time.Advance(TimeSpan.FromMinutes(1)); Assert.Equal("droppedttl", State());
         (laneOn, console.AfterPaste) = (true, null); await Send(lane, pump, "more words");
@@ -430,7 +431,7 @@ public sealed partial class MailboxActivationTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; } ttl = 2;
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
-        await Send(lane, pump, "private words");
+        await Send(lane, pump, "private words", priority: "fyi");
         ProcessAncestry caller = new([new PeerProcess(42, Started, "node.exe")], true); var page = commit ? opened!.Read(S, caller).Page : null;
         failing = true;
         if (commit) { Assert.Throws<IOException>(() => opened!.Commit(S, caller, page!)); } else { time.Advance(TimeSpan.FromMinutes(2)); }
