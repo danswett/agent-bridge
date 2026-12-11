@@ -11,7 +11,7 @@ using Xunit;
 // Installing and running the host: the logon task's definition and name, and starting,
 // stopping and restarting through the pipe, the task or the launcher. Task Scheduler and
 // processes are fakes: these tests never register anything on the machine they run on.
-public sealed class HostManagerTests : IAsyncLifetime
+public sealed partial class HostManagerTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly FakeTasks tasks = new();

@@ -29,9 +29,9 @@ public sealed partial class HostManager
         HostStatus status;
         try
         {
-            await using var ch = await connect(quit.Token);
-            hello = await ch.HelloAsync(quit.Token);
-            status = await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: quit.Token);
+            var observed = await ReadUpdateStatusAsync(await connect(quit.Token), connect, quit.Token);
+            await using var ch = observed.Channel;
+            (hello, status) = (observed.Hello, observed.Status);
         }
         catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException) { return null; }
@@ -126,10 +126,9 @@ public sealed partial class HostManager
         InstallOwnership observed;
         try
         {
-            await using var ch = await connect(ct);
-            var hello = await ch.HelloAsync(ct);
-            var status = await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: ct);
-            observed = ObserveInstallHost(owner, hello, status);
+            var status = await ReadUpdateStatusAsync(await connect(ct), connect, ct);
+            await using var ch = status.Channel;
+            observed = ObserveInstallHost(owner, status.Hello, status.Status);
         }
         catch (LocalRefusedException e) { recovery.Refused = true; throw new HostRefusedException(e.Message); }
         catch (HostBusyException) { recovery.Refused = true; throw; }

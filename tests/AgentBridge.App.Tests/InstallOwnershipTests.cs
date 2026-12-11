@@ -80,6 +80,39 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Replacement_status_recovery_revalidates_the_reconnected_hosts_identity(bool changedIdentity)
+    {
+        var closed = false;
+        host.OnAsync(HostOps.Status, async _ =>
+        {
+            if (replaced && !closed)
+            {
+                closed = true;
+                if (changedIdentity) { machine = "unrelated-host"; }
+                foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct()) { await channel.DisposeAsync(); }
+            }
+            return host.Status;
+        });
+        var manager = Manager(() =>
+        {
+            if (!replaced && host.Sent(HostOps.Stop).Count == 1) { Replace(5151); }
+            return host.Sent(HostOps.Stop).Count >= 2 ? [] : [host.Status.ProcessId];
+        });
+        Task Install() => manager.StopAndApplyAsync(() => { }, () => applies++, abandonUsageProbes: true);
+
+        if (changedIdentity) { await Assert.ThrowsAsync<HostBusyException>(Install); }
+        else { await Install(); }
+
+        Assert.True(closed);
+        Assert.Equal(changedIdentity ? 0 : 1, applies);
+        Assert.Equal(changedIdentity ? 1 : 2, host.Sent(HostOps.Stop).Count);
+        Assert.Empty(processes.Started);
+        Assert.Empty(processes.Killed);
+    }
+
+    [Theory]
     [InlineData("machine")]
     [InlineData("account")]
     [InlineData("profile")]

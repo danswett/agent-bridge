@@ -17,7 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
-    - { pr: 6703, head: c47cc360d714af05f5f18301a3f1cd6975314de9, reason: "Owner 08:3x PT Dec 10 size ceiling <=1500 WHOLE (single consolidated ci.yml PR), 1170 WHOLE, exact head only, void on growth" }
+    - { pr: 6703, head: 555580e7cb459aecbe85df71869c1eaff00f62eb, reason: "Owner 08:3x PT Dec 10 size ceiling <=1500 WHOLE (single consolidated ci.yml PR), 1205 WHOLE, exact head only, void on growth" }
     - { pr: 6425, head: 4cf9435fdc162a84f56fe66122bbdf7dcd6cd0e4, reason: "Owner 07:3x PT Dec 10 size ceiling <=700 WHOLE (grantless native fleet launch, beta P0), 662 WHOLE, exact head only, void on growth" }
     - { pr: 6611, head: f81bbf6a7be77bb8e251091249734171bcbfdb2e, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE (updates interruption vs owner cancel), 650 WHOLE, exact head only, void on growth" }
     - { pr: 6458, head: 464ced156e87e6234d53d919e19565934b7deacb, reason: "Owner S45 Dec 9 size exception <=500 WHOLE re-pointed (setup registers MCP, beta P0 #5880), 498 WHOLE, exact head only, void on growth" }
@@ -117,7 +117,7 @@ codex_waiver:
 # Unknown failing steps, more than one failed step and missing/empty step data hold.
 # Cancellation needs proof tests never ran; a step that failed before it needs its own evidence.
 # A bare name covers a dynamic family: at least one entry, and every present instance green.
-# The required quality-gate excludes packaging; app tests below still hold main independently.
+# The required quality-gate excludes packaging; both producers and blocking app tests still hold main independently.
 # Installer, sign and publish jobs do not hold, but their results are printed by the evaluator.
 # A pull request with one of these labels is the fix, and skips this check alone: every
 # other requirement, the independent review included, still applies. Adding a label takes triage
@@ -133,6 +133,8 @@ main_green:
     - product-complete
     - ha-integration
     - light
+    - app-pack (win-x64)
+    - app-pack (win-arm64)
     - app (win-x64)
     - app (win-arm64)
   # Exact job or matrix-family name -> case-sensitive step globs. Never list tests or builds, or
@@ -150,6 +152,7 @@ main_green:
       - NuGet packages from main's cache
       - Save NuGet packages to main's cache
     ha-integration: *dotnet_infra
+    app-pack: *dotnet_infra
     app: *dotnet_infra
     light:
       - Set up job

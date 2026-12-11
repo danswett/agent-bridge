@@ -919,11 +919,10 @@ public sealed partial class HostManager
         var reached = false;
         try
         {
-            await using var ch = await connect(ct);
-            var hello = await ch.HelloAsync(ct);
-            var status = await ch.CallAsync<HostStatus>(HostOps.Status, ct: ct);
-            pid = status.ProcessId;
-            if (stoppingInstall is { } owner) { stoppingInstall = ObserveInstallHost(owner, hello, status); }
+            var status = await ReadUpdateStatusAsync(await connect(ct), connect, ct);
+            await using var ch = status.Channel;
+            pid = status.Status.ProcessId;
+            if (stoppingInstall is { } owner) { stoppingInstall = ObserveInstallHost(owner, status.Hello, status.Status); }
             var stopping = (Pid: pid.Value, Started: processes.StartedAt(pid.Value));
             using (var holding = CancellationTokenSource.CreateLinkedTokenSource(ct, hold))
             {
@@ -1091,6 +1090,49 @@ public sealed partial class HostManager
     internal static HashSet<int> HostsFromApp(string appFolder, IEnumerable<NativeHostProcesses.Observed> running) =>
         NativeHostProcesses.Serving(appFolder, running).Select(p => p.Pid).ToHashSet();
 
+    internal async Task<HostStatus> ReadStatusForUpdateAsync()
+    {
+        var status = await ReadUpdateStatusAsync(await connect(CancellationToken.None), connect);
+        await using var ch = status.Channel;
+        return status.Status;
+    }
+
+    // Only the read-only handshake/status may be repeated. The returned pipe also owns any
+    // following probe hold or stop: never reconnect and replay an ambiguously accepted command.
+    async Task<(LocalChannel Channel, HelloResult Hello, HostStatus Status)> ReadUpdateStatusAsync(
+        LocalChannel channel, Func<CancellationToken, Task<LocalChannel>> reconnect, CancellationToken ct = default)
+    {
+        using var limit = new CancellationTokenSource(ProbeCallTimeout, Time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+        for (var attempt = 0; ; attempt++)
+        {
+            var keep = false;
+            var connected = false;
+            try
+            {
+                if (attempt > 0) { channel = await reconnect(linked.Token); }
+                connected = true;
+                var hello = await channel.HelloAsync(linked.Token);
+                var status = await channel.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: linked.Token);
+                keep = true;
+                return (channel, hello, status);
+            }
+            catch (Exception e) when (connected && e is (IOException and not LocalRefusedException or TimeoutException))
+            {
+                if (attempt >= 2) { throw new HostBusyException("the host's status remained unreadable after reconnecting; nothing was stopped", e); }
+                Log($"update status: {e.GetType().Name}; reconnecting for read {attempt + 2}/3");
+            }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
+            {
+                throw new HostBusyException("the host's status could not be reconciled before the read deadline; nothing was stopped", e);
+            }
+            finally
+            {
+                if (!keep) { await channel.DisposeAsync(); }
+            }
+        }
+    }
+
     // Before an update (#238): Velopack ends every process in the package, the other profiles'
     // hosts too, so their usage probes are held and waited for as this profile's are. One that
     // cannot confirm stops the update. They are left running: the update ends them once this host
@@ -1145,8 +1187,9 @@ public sealed partial class HostManager
                 int pid;
                 try
                 {
-                    await ch.HelloAsync(ct);
-                    pid = (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: ct)).ProcessId;
+                    var status = await ReadUpdateStatusAsync(ch, token => ConnectTo(folder, token), ct);
+                    ch = status.Channel;
+                    pid = status.Status.ProcessId;
                 }
                 catch (Exception e) when (e is IOException or TimeoutException or HostErrorException)
                 {
