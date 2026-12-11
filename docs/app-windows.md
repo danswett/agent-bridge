@@ -1043,7 +1043,9 @@ controls consume that same contract; this extraction does not disable or remove 
     checked copy and `--background --profile <profile>` (above), whose new version
     starts the host again. The stop has a flushed, atomically replaced, profile-local
     `host.update.json` transaction bound to the Windows user, installation, profile,
-    machine and signed-in account. A replacement PID/instance is reidentified through the
+    machine and signed-in account when a host is present. The reservation and initial Stop
+    marker are captured before reading live identity; an unreadable identity refuses install
+    rather than being taken for an absent host. A replacement PID/instance is reidentified through the
     same user-checked profile pipe, with fresh executable/start-time evidence, and held
     and stopped again before another file scan. An unrelated or unidentifiable host,
     changed authority or a later Stop refuses apply. A Stop after the transaction

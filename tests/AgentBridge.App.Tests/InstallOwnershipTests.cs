@@ -213,6 +213,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
 
         Assert.Equal(0, applies);
         Assert.NotNull(failure);
+        if (missingIdentity == "status") { Assert.IsType<HostBusyException>(failure); }
         if (!failBeforeOwnStop && missingIdentity != "status") { Assert.IsAssignableFrom<OperationCanceledException>(failure); }
         Assert.NotNull(laterMarker);
         Assert.Equal(missingIdentity is null ? 1 : 0, host.Sent(HostOps.Stop).Count);

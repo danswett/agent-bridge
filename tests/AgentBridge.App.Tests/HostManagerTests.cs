@@ -2204,9 +2204,11 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(launcherFiles.Stopped());
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Starting_with_no_task_starts_no_launcher_when_the_stop_markers_lock_cannot_be_had()
+    public async Task A_stop_marker_lock_miss_starts_no_launcher_and_names_the_refused_operation(bool update)
     {
         var logged = new List<string>();
         var m = new HostManager(manager.Layout, tasks, processes, _ => throw new IOException("not listening"),
@@ -2222,10 +2224,14 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         using var held = HostLauncherContract.LockStopMarker(manager.Layout.ProfileFolder, TimeSpan.FromSeconds(1));
         Assert.NotNull(held);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => m.StartAsync());
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => update
+            ? m.StopAndApplyAsync(() => Assert.Fail("begin ran without the lock"), () => Assert.Fail("apply ran without the lock"))
+            : m.StartAsync());
 
         Assert.Empty(processes.Started);
-        Assert.Contains(logged, l => l.Contains("was not started", StringComparison.Ordinal));
+        var reason = update ? "was not updated" : "was not started";
+        Assert.Contains(logged, l => l.Contains(reason, StringComparison.Ordinal));
+        Assert.Contains(reason, failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]

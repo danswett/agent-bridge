@@ -426,13 +426,13 @@ public sealed partial class HostManager
         start();
     });
 
-    void WithStopMarkerLock(Action action)
+    void WithStopMarkerLock(Action action, string operation = "started")
     {
         using var held = HostLauncherContract.LockStopMarker(layout.ProfileFolder, StopMarkerLockWait);
         if (held is null)
         {
-            Log($"the host was not started: its stop marker's lock ({HostLauncherContract.StopMarkerLock}) was held for {StopMarkerLockWait.TotalSeconds:0} s");
-            throw new InvalidOperationException($"the host was not started: {HostLauncherContract.StopMarkerLock} was held by another process for {StopMarkerLockWait.TotalSeconds:0} s; try again");
+            Log($"the host was not {operation}: its stop marker's lock ({HostLauncherContract.StopMarkerLock}) was held for {StopMarkerLockWait.TotalSeconds:0} s");
+            throw new InvalidOperationException($"the host was not {operation}: {HostLauncherContract.StopMarkerLock} was held by another process for {StopMarkerLockWait.TotalSeconds:0} s; try again");
         }
         action();
     }
@@ -632,7 +632,7 @@ public sealed partial class HostManager
     Task? updateStop;
     Task? updateRestart;
     sealed record RecoveryStop(string? Marker, (int Pid, DateTimeOffset? Started)? Host, CancellationToken Cancellation);
-    sealed class UpdateRecovery { public RecoveryStop? Stopped; public InstallOwnership? Ownership; public bool Refused; }
+    sealed class UpdateRecovery { public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused; }
     UpdateRecovery? updateRecovery;
     bool installing;
     bool quitting;
@@ -668,7 +668,8 @@ public sealed partial class HostManager
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
-        var recovery = new UpdateRecovery { Ownership = await BeginInstallOwnershipAsync() };
+        var recovery = new UpdateRecovery { Ownership = new InstallOwnership(Guid.NewGuid().ToString("N"), userSid,
+            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null) };
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
@@ -676,14 +677,11 @@ public sealed partial class HostManager
             WithStopMarkerLock(() =>
             {
                 if (File.Exists(InstallOwnershipPath)) { throw new UpdateUnderWayException(); }
-                if (recovery.Ownership is { } owner)
-                {
-                    recovery.Ownership = owner with { PriorStopMarker = ReadInstallStopMarker() };
-                    WriteInstallOwnership(recovery.Ownership);
-                }
+                recovery.Ownership = recovery.Ownership with { PriorStopMarker = ReadInstallStopMarker() };
+                WriteInstallOwnership(recovery.Ownership);
                 try { begin(); }
                 catch { if (recovery.Ownership is { } begun) { ClearInstallOwnership(begun.Id); } throw; }
-            });
+            }, operation: "updated");
             installing = true;
             updateRecovery = recovery;
             updateRestart = null;
@@ -692,7 +690,8 @@ public sealed partial class HostManager
             var giveUp = quit.Token;
             updateStop = stop = Task.Run(async () =>
             {
-                var own = recovery.Ownership?.Host.Process;
+                await ReadInstallHostAsync(recovery);
+                var own = recovery.Ownership.Host?.Process;
                 await OthersDoneAsync(own, giveUp, abandonUsageProbes, recovery);
                 await StopAsync(abandonUsageProbes ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
@@ -718,7 +717,7 @@ public sealed partial class HostManager
                 {
                     throw new HostBusyException($"a host running from this installation (pid {arrived}) was not one held before the last file check, so nothing was installed; try again");
                 }
-                settled = await OthersDoneAsync(recovery.Ownership?.Host.Process, quit.Token, abandonUsageProbes, recovery);
+                settled = await OthersDoneAsync(recovery.Ownership.Host?.Process, quit.Token, abandonUsageProbes, recovery);
             }
             // Held while applying, so a Quit on another thread waits for it rather than finding the
             // host stopped and starting it under the update.
@@ -845,9 +844,9 @@ public sealed partial class HostManager
         }
         finally
         {
-            if (recovery is not null)
+            if (recovery is not null && stoppingInstall is { } owned)
             {
-                recovery.Ownership = stoppingInstall;
+                recovery.Ownership = owned;
                 recovery.Stopped = new(stoppedMarker ?? (recovery.Ownership is { Stopped: true } owner ? owner.Id : null),
                     stopPossiblyAccepted ? stoppingHost : null, generation);
             }
@@ -1163,7 +1162,7 @@ public sealed partial class HostManager
             if (recovery is not null)
             {
                 await ReconcileInstallHostAsync(recovery, deadline, ct, abandonUsageProbes);
-                own = recovery.Ownership?.Host.Process;
+                own = recovery.Ownership.Host?.Process;
             }
             var seen = await OthersHeldAsync(own?.Pid, deadline, ct, abandonUsageProbes);
             var package = PackageHosts();

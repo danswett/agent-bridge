@@ -13,7 +13,7 @@ public sealed partial class HostManager
     {
         [JsonIgnore] public (int Pid, DateTimeOffset? Started) Process => (Pid, Started);
     }
-    sealed record InstallOwnership(string Id, string User, string Installation, string ProfileFolder, InstallHost Host,
+    sealed record InstallOwnership(string Id, string User, string Installation, string ProfileFolder, InstallHost? Host,
         bool Stopped = false, string? PriorStopMarker = null);
     InstallOwnership? stoppingInstall;
     string InstallOwnershipPath => Path.Combine(layout.ProfileFolder, "host.update.json");
@@ -24,21 +24,25 @@ public sealed partial class HostManager
         processes.StartedAt(status.ProcessId), hello.Machine.Id, hello.Machine.Instance,
         status.Profile, status.Folder, status.Account?.AccountId, status.ReadOnly ?? hello.Machine.ReadOnly);
 
-    async Task<InstallOwnership?> BeginInstallOwnershipAsync()
+    async Task ReadInstallHostAsync(UpdateRecovery recovery)
     {
-        HelloResult hello;
-        HostStatus status;
         try
         {
-            var observed = await ReadUpdateStatusAsync(await connect(quit.Token), connect, quit.Token);
+            LocalChannel opened;
+            try { opened = await connect(quit.Token); } catch (IOException e) when (e is not LocalRefusedException) { return; }
+            var observed = await ReadUpdateStatusAsync(opened, connect, quit.Token);
             await using var ch = observed.Channel;
-            (hello, status) = (observed.Hello, observed.Status);
+            if (observed.Hello.Machine.Id != observed.Status.Machine.Id) { throw new HostBusyException("the installation host identity changed before the update"); }
+            recovery.Ownership = ObserveInstallHost(recovery.Ownership, observed.Hello, observed.Status);
         }
-        catch (LocalRefusedException e) { throw new HostRefusedException(e.Message); }
-        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException) { return null; }
-        if (hello.Machine.Id != status.Machine.Id) { throw new HostBusyException("the installation host identity changed before the update"); }
-        return new InstallOwnership(Guid.NewGuid().ToString("N"), userSid, Path.GetFullPath(layout.AppFolder),
-            Path.GetFullPath(layout.ProfileFolder), InstallSnapshot(hello, status));
+        catch (HostNotRunningException) { }
+        catch (LocalRefusedException e) { recovery.Refused = true; throw new HostRefusedException(e.Message); }
+        catch (HostErrorException e) when (TpmWaiting(e.Message)) { recovery.Refused = true; throw new HostRefusedException(e.Message); }
+        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or HostBusyException)
+        {
+            recovery.Refused = true;
+            throw new HostBusyException("the installation host identity could not be read; nothing was stopped", e);
+        }
     }
 
     InstallOwnership ReadInstallOwnership()
@@ -108,16 +112,16 @@ public sealed partial class HostManager
     {
         var next = InstallSnapshot(hello, status);
         var previous = owner.Host;
-        if (next.Machine != previous.Machine || status.Machine.Id != previous.Machine
+        if (previous is not null && (next.Machine != previous.Machine || status.Machine.Id != previous.Machine
             || next.Profile != previous.Profile || next.Folder != previous.Folder
-            || next.Account != previous.Account || next.ReadOnly != previous.ReadOnly)
+            || next.Account != previous.Account || next.ReadOnly != previous.ReadOnly))
         {
             throw new HostBusyException("the replacement host does not match the installation transaction's identity or authority");
         }
         if (next == previous) { return owner; }
-        if (next.Started is null || InstallHostImage(next.Pid) is not { } image
+        if (previous is not null && (next.Started is null || InstallHostImage(next.Pid) is not { } image
             || !string.Equals(Path.GetFullPath(image), Path.GetFullPath(layout.HostExe), StringComparison.OrdinalIgnoreCase)
-            || processes.StartedAt(next.Pid) != next.Started)
+            || processes.StartedAt(next.Pid) != next.Started))
         {
             throw new HostBusyException("the replacement host's installation and process generation could not be confirmed");
         }
@@ -129,9 +133,9 @@ public sealed partial class HostManager
     async Task<bool> ReconcileInstallHostAsync(UpdateRecovery recovery, DateTimeOffset deadline, CancellationToken ct, bool abandon)
     {
         ct.ThrowIfCancellationRequested();
-        if (recovery.Ownership is not { } owner) { return false; }
+        if (recovery.Ownership is not { Host: { } own } owner) { return false; }
         var package = PackageHosts();
-        if (package.Count == 0 || package.Contains(owner.Host.Pid) && processes.StartedAt(owner.Host.Pid) == owner.Host.Started) { return false; }
+        if (package.Count == 0 || package.Contains(own.Pid) && processes.StartedAt(own.Pid) == own.Started) { return false; }
         InstallOwnership observed;
         try
         {
@@ -148,7 +152,7 @@ public sealed partial class HostManager
         Log("update: reconciled the same installation host after its process changed");
         if (recovery.Stopped is not null)
         {
-            await StopAsync(abandon ? null : deadline - Time.GetUtcNow(), ct, ct, observed.Host.Process, recovery);
+            await StopAsync(abandon ? null : deadline - Time.GetUtcNow(), ct, ct, observed.Host?.Process, recovery);
         }
         return true;
     }
