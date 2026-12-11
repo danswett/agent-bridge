@@ -27,6 +27,7 @@ size_cap:
     - { pr: 6461, head: 494f587c90638ceb706cb1a5e115823de1626a5a, reason: "Owner 09:0x PT Dec 10 size ceiling <=1130 WHOLE (bound and recover transaction scratch) after merge-main, 1130 WHOLE, exact head only, void on growth" }
     - { pr: 6461, head: e9097f628ef86dda8f82a83e7979c3a6c45e606b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1113 WHOLE (bound and recover transaction scratch), exact head only, void on growth" }
     - { pr: 6611, head: a54c6cabb701695376901c8284db9e2903a4ae72, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE (updates interruption vs owner cancel), exact head only, void on growth" }
+    - { pr: 6606, head: 251628ffde3bf64fdeafbf91482e033c8b28ccf5, reason: "Owner standing size ceiling <=690 WHOLE (concurrent fleet end operations), 690 WHOLE, exact head only, void on growth" }
     - { pr: 6606, head: 47e6cce58e5a9e8c169cbcb63cfa11e569f2ae0d, reason: "Owner 06:5x PT Dec 10 size ceiling <=690 WHOLE (concurrent fleet end operations), exact head only, void on growth" }
     - { pr: 6426, head: b079e1b58305b6ad5654de4b627c02c64b5bec52, reason: "Owner 06:5x PT Dec 10 size ceiling <=527 WHOLE (inbox readers durable ingest log), exact head only, void on growth" }
     - { pr: 6190, head: fce994b7f638230a906a262d1ae2b9f7c4c06342, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (agent sender marks for busy prompts), exact head only, void on growth" }
@@ -206,6 +207,7 @@ sensitive_paths:
   - .github/**
   - quality/**
   - tools/AgentBridge.Quality/**
+  - src/AgentBridge.App.Core/SelfTestShard.cs
   - tools/AgentBridge.QualityBootstrap/**
   - tests/AgentBridge.Quality.Tests/**
   - build/**
