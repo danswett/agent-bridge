@@ -358,6 +358,7 @@ public sealed partial class MainViewModel : Observable
             Deselect(card);
             byId.Remove(id);
             owner.Remove(card);
+            keys.Remove(card);
             card.Detach();
             Sessions.Remove(card);
         }
@@ -568,19 +569,25 @@ public sealed partial class MainViewModel : Observable
         try
         {
             var fresh = false;
+            var was = card?.Session;
             if (known) { card!.Update(s); }
             else
             {
                 card = new SessionCardViewModel(s, m.Cards);
                 byId[key] = card;
                 owner[card] = m;
+                keys[card] = key;
                 Hook(card);
                 RefreshLabels();
                 fresh = live;
             }
-            if (fresh) { arriving.Add(card); }
-            try { Rearrange(); }
-            finally { arriving.Remove(card); }
+            if (known) { if (!Unmoved(m, card!, was!)) { RearrangeSoon(); } }
+            else
+            {
+                if (fresh) { arriving.Add(card); }
+                try { Rearrange(); }
+                finally { arriving.Remove(card); }
+            }
             if (m.Toasts is { } toasts)
             {
                 // The first list after connecting is a baseline, not news.
@@ -600,6 +607,7 @@ public sealed partial class MainViewModel : Observable
         if (!byId.Remove(CardKey(m.Key, id), out var card)) { return; }
         Deselect(card);
         owner.Remove(card);
+        keys.Remove(card);
         card.Detach();
         Sessions.Remove(card);
         Order.Ended(m.Key, card.Session);
