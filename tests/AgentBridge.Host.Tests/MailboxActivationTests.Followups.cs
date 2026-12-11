@@ -160,6 +160,23 @@ public sealed partial class MailboxActivationTests
         Assert.DoesNotContain("private words", opened.Replay(S, caller, "last").Text ?? "");
     }
 
+    [Fact]
+    public async Task Reader_proof_alone_does_not_dispatch_or_migrate_a_typed_only_backlog()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        laneBox = (false, true);
+        var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(item.Request, S, item.Sender, item.Body, () => true, durable: item).State);
+        await pump.WhenIdleAsync();
+        adverts.Read(First); await pump.WhenIdleAsync();
+        Assert.Empty(journal!.Mailbox(S));
+        Assert.Single(journal.PendingRecords(S));
+        source.Change(); await pump.WhenIdleAsync();
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+        Assert.Empty(typed.Sent); Assert.Empty(console.Sent);
+    }
+
     [Theory]
     [InlineData("off"), InlineData("not-fleet"), InlineData("unproven"), InlineData("old-process"), InlineData("revoked"), InlineData("stop")]
     public async Task Migration_keeps_typed_work_when_its_setting_reader_incarnation_authority_or_dispatch_gate_is_not_current(string why)
