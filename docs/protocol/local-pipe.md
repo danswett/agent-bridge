@@ -213,6 +213,13 @@ host also asks *which* process each request comes from, op by op:
 The `host.agents.fleetRoleLaunch` read exception above also applies to a live
 session read credential; it never permits an agent to change settings.
 
+`host.update.report` has a reporter-only exception: the canonical `AgentBridge.exe`
+beside this host may report over its own local connection even with agent ancestors
+or an incomplete parent chain. The pipe's same-user and same-elevation checks still
+apply, and the connecting process's own full executable path must be known and match; an app
+somewhere above another executable does not qualify. This never changes the caller's
+person classification or permits `host.update.depart`, management or Install presses.
+
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
 in the request. These records share the bounded refusal-audit window; if the audit

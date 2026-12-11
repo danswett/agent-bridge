@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Updates;
@@ -807,6 +808,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Equal(UpdateCode.ReleaseChanged, (await PressAsync(ch, stale)).Code);
         var taken = Press(phone);
         Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, taken)).Outcome);
+        updates.Report(app, new UpdateReport(Reported, [RequestOf(taken)], true));
 
         Compose();
         updates.Report(app, new UpdateReport(Reported with { Available = "0.4.9" }, null, true));
@@ -817,6 +819,144 @@ public sealed class UpdateNowTests : IAsyncLifetime
         // Taken before the restart, it is never handed to the app again.
         Assert.Equal(UpdateAck.Accepted, resent.Outcome);
         Assert.Empty(updates.Asks);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_unacknowledged_Update_now_is_dispatched_after_its_transport_lifetime_without_a_new_press(bool restart)
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        var request = RequestOf(press);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromHours(1));
+        if (restart) { Compose(); }
+        Assert.Equal(request, Assert.Single(updates.Asks).Request);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        Assert.Single(updates.Asks);
+
+        updates.Report(app, new UpdateReport(Reported, [request], true));
+        Compose();
+        Assert.Empty(updates.Asks);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+        Assert.Equal(UpdateDepartureOutcome.Refused, (await updates.DepartAsync(request)).Outcome);
+    }
+
+    [Fact]
+    public async Task An_Update_now_waits_for_a_capable_app_instead_of_losing_its_dispatch()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        updates.Report(app, new UpdateReport(Reported, null, false));
+        Assert.Empty(updates.Asks);
+
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromMinutes(1));
+        var changed = 0;
+        updates.AsksChanged += () => changed++;
+        updates.Report(app, new UpdateReport(Reported, null, true));
+
+        Assert.Equal(RequestOf(press), Assert.Single(updates.Asks).Request);
+        Assert.Equal(1, changed);
+    }
+
+    [Fact]
+    public async Task An_Update_now_is_not_accepted_when_its_durable_dispatch_cannot_be_written()
+    {
+        var (phone, ch) = await OpenAsync();
+        var previous = Press(phone);
+        var request = RequestOf(previous);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, previous)).Outcome);
+        updates.Report(app, new UpdateReport(Reported with
+        {
+            Phase = UpdatePhase.Waiting,
+            Request = request,
+            RequestNow = true,
+        }, [request], true));
+        sessions.OnSnapshot = () => BlockWrites("update-now.json");
+
+        var result = await PressAsync(ch, Press(phone));
+
+        Assert.Equal((UpdateAck.Refused, ManageReason.Unavailable), (result.Outcome, result.Code));
+        Assert.Empty(updates.Asks);
+        Assert.Contains(log, l => l.Contains("could not be written", StringComparison.Ordinal));
+        UnblockWrites("update-now.json");
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+    }
+
+    [Fact]
+    public async Task An_Update_now_acknowledgement_that_cannot_be_saved_keeps_its_dispatch_for_retry()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        var request = RequestOf(press);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        BlockWrites("update-now.json");
+
+        Assert.Throws<InvalidOperationException>(() => updates.Report(app, new UpdateReport(Reported, [request], true)));
+        Assert.Equal(request, Assert.Single(updates.Asks).Request);
+        UnblockWrites("update-now.json");
+        updates.Report(app, new UpdateReport(Reported, [request], true));
+        Compose();
+        Assert.Empty(updates.Asks);
+    }
+
+    [Fact]
+    public async Task Becoming_read_only_cancels_an_undispatched_Update_now_across_host_restart()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        readOnly = "read-only";
+        Assert.Empty(updates.Asks);
+
+        readOnly = null;
+        Compose();
+
+        Assert.Empty(updates.Asks);
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+    }
+
+    [Fact]
+    public async Task Read_only_status_withholds_dispatch_and_retries_a_cancellation_that_cannot_be_written()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        BlockWrites("update-now.json");
+        readOnly = "read-only";
+
+        Assert.Empty(updates.Asks);
+        Assert.Contains(log, l => l.Contains("could not be written", StringComparison.Ordinal));
+        UnblockWrites("update-now.json");
+        Assert.Empty(updates.Asks);
+        readOnly = null;
+        Compose();
+
+        Assert.Empty(updates.Asks);
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_retained_dispatch_with_a_changed_signature_or_request_is_not_handed_to_the_app(bool changedRequest)
+    {
+        var (phone, ch) = await OpenAsync();
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, Press(phone))).Outcome);
+        var path = Path.Combine(folder, "update-now.json");
+        var saved = JsonNode.Parse(File.ReadAllText(path))!;
+        var entry = saved["presses"]![0]!;
+        if (changedRequest) { entry["request"] = Id(3); }
+        else { entry["command"]!["mac"] = "invalid"; }
+        File.WriteAllText(path, saved.ToJsonString());
+
+        Compose();
+
+        Assert.Empty(updates.Asks);
+        Assert.Contains(log, l => l == "update now: a retained dispatch did not verify and was not handed to the app");
     }
 
     [Fact]

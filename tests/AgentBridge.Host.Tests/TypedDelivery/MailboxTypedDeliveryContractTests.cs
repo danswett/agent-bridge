@@ -15,7 +15,12 @@ public sealed partial class MailboxActivationTests
         if (then == "replaced") { source.Process = new(43, Started.AddMinutes(1)); source.Change(); }
         source.Activity = new() { UserMessage = then == "replaced" ? "a person's words" : null, TurnCount = 1 };
         await Send(lane, pump, "typed words");
-        if (then == "no-message") { Assert.Empty(typed.Sent); time.Advance(TimeSpan.FromSeconds(121)); await Send(lane, pump, "more typed words"); }
+        if (then == "no-message")
+        {
+            Assert.Empty(typed.Sent);
+            time.Advance(TimeSpan.FromSeconds(121)); await Send(lane, pump, "more typed words");
+            Assert.Equal("doorbell-parked", lane.ReadDeferral(S)?.Reason);
+        }
         Assert.Equal(then == "replaced" ? [S] : [], typed.Sent);
         Assert.Equal(2, console.Sent.Count);
     }
