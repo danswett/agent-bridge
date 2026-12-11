@@ -92,9 +92,8 @@ authority for a host principal. No designated machine or machine-specific keeper
 
 **Where state must live:** protected account-scoped product state behind the
 relay, independent of observer machines. The session registry, including the
-[staged Azure recovery checkpoint](../protocol/roster.md#session-registry-each-machines-sessions),
+[Azure recovery checkpoint](../protocol/roster.md#session-registry-each-machines-sessions),
 is NOT that store: it retains bounded session records, not incident/dedupe state.
-The checkpoint is a pending design, not shipped by this docs-only slice.
 Local caches cannot be the authoritative incident/dedupe
 ledger; OneDrive, shared folders and a Fleet checkout cannot substitute.
 

@@ -277,12 +277,15 @@ public sealed partial class MailboxActivationTests : IDisposable
     readonly Typed typed = new(); string mode = MessageDeliverySettings.All;
     int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
     bool fleet; Func<string, bool>? fleetProof; (bool? Idle, bool? Empty) laneBox = (true, true); InboxReaderAdverts adverts = null!;
+    InboxReadOps inbox = null!; ProvenReaderGate readerProof = null!;
         Action<string>? onLog; void Log(string line) { logs.Add(line); onLog?.Invoke(line); }
 
     (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false)
     {
         var profileFolder = Path.Combine(root, profile);
         gate = new DeliveryGate(time); adverts = new InboxReaderAdverts(source);
+        inbox = new InboxReadOps(() => opened, adverts);
+        readerProof = new(adverts);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
             new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,

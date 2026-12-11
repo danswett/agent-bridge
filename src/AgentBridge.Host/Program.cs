@@ -1488,10 +1488,20 @@ UsageProbes NewUsageProbes(string folder)
 {
     var locator = new AgentLocator();
     string LeaseFile(string key) => Path.Combine(Identity.DefaultRoot, "usage-probes", key + ".lock");
+    if (OperatingSystem.IsWindows())
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetCurrentProcess();
+            InstallationProbeOwnership.Register(Identity.DefaultRoot, AppContext.BaseDirectory, folder, process.Id, process.StartTime);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { Log($"usage: durable installation ownership unavailable ({e.GetType().Name}); updates retain probe holds"); }
+    }
     return new UsageProbes
     {
-        // On Windows a standalone Codex is started in a custodian's keeping (#6729), so an update
-        // ending this host neither ends its input mid-refresh nor lets go of its lease.
+        // Refresh-capable Claude and Codex probes use copied-runtime custody on Windows:
+        // ending this host neither ends Codex's input nor releases either account's lease.
         Launcher = OperatingSystem.IsWindows() ? ProbeLauncher.Custodied() : new ProbeLauncher(),
         Processes = new SystemProcessInspector(),
         Find = agent => Launchers.Find(agent.ToString().ToLowerInvariant()) is { } l ? locator.Find(l, settings.Launch.Agent(l.Id)) : null,
