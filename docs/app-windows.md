@@ -1252,6 +1252,12 @@ controls consume that same contract; this extraction does not disable or remove 
     that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
     Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
     not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
+    A logon task that races Start and reports an already-running instance is re-observed, then
+    its host must answer before recovery succeeds. A transient startup failure after the update's
+    Stop is logged and retried every three seconds while the app runs, including after the
+    reporting deadline; it never reapplies the update or nests another recovery operation.
+    Retry waits release the lifecycle turn so an ordinary Start can still report its own result.
+    Permission, elevation and host refusals remain terminal rather than being retried.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo
