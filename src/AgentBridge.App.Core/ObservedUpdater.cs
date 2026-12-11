@@ -350,6 +350,8 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     }
     int changes;
     public string Source => $"{changes}|{Bound()}";
+    // Persist only the stable feed identity, never its location or this process's change counter.
+    internal string SourceKey => UpdateDownloadTarget.SourceKey(Bound());
 
     // The inner updater's source as this last saw it (the feed, and Include pre-releases): when
     // feed.txt changes it, with no SourceChanged from the app, what the last check found and a
