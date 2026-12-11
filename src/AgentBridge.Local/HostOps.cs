@@ -110,7 +110,7 @@ public sealed record UpdateAsk(string Request, UpdateAskKind Kind, string By, Da
 
 // An Update now's terms, as the person signed them: the release they were shown, what they
 // confirmed it may go over (absent on a quiet machine), and the end of the press's life (15 minutes
-// from its signature), after which the app drops it expired.
+// from its signature), after which the host admits departure only at a quiet moment.
 public sealed record UpdateNowAsk(string Release, UpdateBusy? Accept, DateTimeOffset Until);
 
 // An unknown kind reads as Check, which changes nothing on the machine.

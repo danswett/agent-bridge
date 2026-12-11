@@ -558,8 +558,8 @@ public sealed class AutoUpdater
     // A press from another device (UpdateReporter): Check, or Install now. A newer press of the
     // same kind takes over from an older one, whose device then sees another request under way.
     // The tick it starts, which is already done if one was running (that one runs again for it).
-    // at: when the device pressed it, as the host says; one older than UpdateProtocol.Lapses has
-    // lapsed at the host, and is refused rather than carried out late.
+    // at: ordinary asks lapse after UpdateProtocol.Lapses. A signed Update now was already
+    // accepted durably; its age is checked by the host at departure, not by dispatch.
     // now: an Update now (#1159), with its terms; by: the device that pressed it, for the log.
     public Task Ask(UpdateAskKind kind, string request, DateTimeOffset? at = null, UpdateNowAsk? now = null, string? by = null)
     {
@@ -569,7 +569,7 @@ public sealed class AutoUpdater
         var taken = prefs().UpdateTaken ?? [];
         if (taken.Contains(request)) { return Task.CompletedTask; }
         save(prefs() with { UpdateTaken = [.. taken.Append(request).TakeLast(TakenKept)] });
-        if (at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
+        if (now is null && at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
         {
             log("update: a press that had lapsed was not carried out");
             Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired);
