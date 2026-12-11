@@ -2131,9 +2131,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   recovery, that entry's evaluation fails before its own write or any generator call rather than guess (a
   retained earlier entry published by the same detection is independent evidence and may already be recorded).
   Nothing here posts a status, check or label, so no merge verdict reads it.
-  Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests` and
-  `MainRedWorkflowTests`. The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1`
-  (catalog suite `main-red`) remain for separate removal.
+  Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests`, `MainRedWorkflowTests` and
+  `MainRedParityTests`, which pins the retired legacy script's behaviour on
+  `quality/fixtures/main-red-2026-11-23.json`. The legacy `quality/main-red.ps1` and its test are retired.
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
   `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
   (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no

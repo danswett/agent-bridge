@@ -97,14 +97,15 @@ Azure or production authority. `relay-probe` exists, but its source/caller
 retirement is separate; preserve HTTP, CORS, TLS, DNS and failure evidence.
 Do not move repo deployment policy into the generic host.
 
-### `quality`: repo automation, execution and regressions (37 at baseline; 32 retained)
+### `quality`: repo automation, execution and regressions (37 at baseline; 30 retained)
 
 `agent-bridge-quality main-red --run-id N --repository OWNER/REPO [--dry-run]`
 applies incident plans, classification and guarded quarantine using UTF-8 body files.
 Dry run writes nothing. The workflow builds trusted main's native Quality tool;
-the legacy `main-red.ps1` and its test remain for separate removal.
+native `MainRedParityTests` pin the legacy behaviour, so the legacy `main-red.ps1`
+and its test are deleted.
 
-Automation group: `ci-speed.ps1`, `main-red.ps1`,
+Automation group: `ci-speed.ps1`,
 `merge-rule-sweep.ps1`, `pages-candidate.ps1`,
 `post-receipt.ps1`, `red-minutes.ps1`, `rerun-known-flakes.ps1`,
 `revert-culprit.ps1`.
@@ -121,7 +122,6 @@ Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
 
 Regression group: `efficiency-active-session.Tests.ps1`,
 `test-ci-diagnostics.ps1`, `test-ci-speed.ps1`, `test-halts-upload.ps1`,
-`test-main-red.ps1`,
 `test-merge-rule-sweep.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
 `test-product-crash.ps1`, `test-product-retry.ps1`,

@@ -1794,10 +1794,6 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'rerun-known-flakes')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-rerun-known-flakes.ps1
-      - name: Main-red detection uses offline GitHub fixtures
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'main-red')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-main-red.ps1
       - name: The Merge rule sweep cancels only stuck Merge rule runs, offline
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
         shell: pwsh
