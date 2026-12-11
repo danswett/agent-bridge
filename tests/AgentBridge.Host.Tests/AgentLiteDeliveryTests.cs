@@ -2177,7 +2177,9 @@ public sealed class AgentLiteDeliveryTests
     public async Task An_accepted_busy_claude_send_holds_the_slot_and_a_second_is_refused_queueHeld_with_no_keys_not_busy()
     {
         var f = BusyClaude(ReplyStage.Queued); var lite = f.Build();
-        Assert.Equal(LiteKind.Queued, (await SendNew(lite)).Outcome);
+        // Claude's own queue is memory only (no host journal), so the ack is not durable and the sender keeps its custody.
+        var accepted = await SendNew(lite);
+        Assert.Equal((LiteKind.Queued, false), (accepted.Outcome, accepted.Durable));
         var held = Assert.Single(f.Store.Records());
         Assert.Equal((BusyQueueStore.Queued, true), (held.State, held.Held));
         Assert.Equal(new LiteDelivery(false, "queueHeld"), await SendNew(lite));

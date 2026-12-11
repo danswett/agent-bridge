@@ -17,7 +17,7 @@ public partial class AgentLiteSenderTests
     {
         public readonly Dictionary<Guid, LiteCustodyItem> Held = [];
         public string? Refuse;
-        public bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null)
+        public bool Hold(LiteCustodyItem item)
         {
             if (Refuse is { } code) { throw new LiteCustodyException(code); }
             // Like the outbox, a held request id never takes another message.
@@ -134,6 +134,30 @@ public partial class AgentLiteSenderTests
         Assert.Equal(answer switch { "offline" => LiteKind.Undeliverable, "other-request" or "lost" => LiteKind.Unconfirmed, "queued-durable" => LiteKind.Queued, "refused-rate" or "off" => LiteKind.Refused, _ => Enum.Parse<LiteKind>(answer, true) }, outcome.Kind);
     }
 
+    // The receiver's hub writes the ack with ProtocolJson.Options; RelayChannelDelivery reads it with the defaults.
+    // "durable": true survives the wire and releases; it is omitted when null, and an older receiver's queued keeps custody.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_durable_queued_survives_the_wire_and_an_older_receivers_queued_keeps_custody(bool durable)
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        rig.Link.Reply = (_, _) =>
+        {
+            var id = custody.Held.Keys.Single().ToString("D");
+            var wire = JsonSerializer.SerializeToNode(new LiteAck("queued", null, id, 0, Durable: durable ? true : null), ProtocolJson.Options)!.ToJsonString();
+            Assert.Equal(durable, wire.Contains("\"durable\":true", StringComparison.Ordinal));
+            Assert.Equal(durable, wire.Contains("durable", StringComparison.Ordinal));
+            var ack = JsonSerializer.Deserialize<LiteAck>(durable ? wire : $$"""{"status":"queued","code":null,"request":"{{id}}","killEpoch":0}""")!;
+            Assert.Equal(durable ? true : (bool?)null, ack.Durable);
+            return Task.FromResult(ack);
+        };
+
+        var outcome = await Custodial(rig, custody).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+
+        Assert.Equal((LiteKind.Queued, !durable), (outcome.Kind, custody.Held.ContainsKey(Guid.Parse(outcome.Request))));
+    }
     sealed class Faulting : ILiteDeliver
     {
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => throw new IOException("injector lost mid-typing");

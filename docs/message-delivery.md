@@ -428,7 +428,8 @@ caller-supplied request id instead of an empty one.
 `LiteSenderOutbox.ReadUsage` counts every retained `.bin` file and its on-disk bytes,
 including corrupt, unreadable, oversized and unrecognizable-name debt.
 `ReadAll` returns readable payloads only; skipped payloads still consume capacity.
-Admission rechecks disk usage and never deletes retained custody to make room.
+Admission rechecks disk usage and never deletes retained custody to make room; a temp file
+left by a crash mid-publish is deleted when the outbox is next opened.
 `host.status` `senderCustody`, shown on the app's Settings host line, tells a person
 what is held: `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine
 sends are refused` once full; absent when the outbox is empty.

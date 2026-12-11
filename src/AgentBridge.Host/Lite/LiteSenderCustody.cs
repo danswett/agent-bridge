@@ -23,7 +23,7 @@ public interface ILiteSenderCustody
 {
     // Throws LiteCustodyException when the item cannot be held; holding the same operation again is a no-op that returns false.
     // Only explicit release removes custody; an attempt's age never does.
-    bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null);
+    bool Hold(LiteCustodyItem item);
     void Release(Guid request);
 }
 
@@ -46,8 +46,8 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
     readonly Action<string> sync;
     readonly object gate = new();
     string? folder, ancestor;
-    // StatusLine's counts, dropped by Hold and Release: telling readable from unreadable decrypts every file.
-    (int Count, long Bytes, int Unreadable)? counted;
+    // StatusLine's last unreadable count, keyed on the cheap listing (count, bytes, names), so any change on disk recounts it.
+    ((int Count, long Bytes, int Names) Key, int Unreadable)? counted;
 
     // Keep the clock argument for existing callers; retention no longer depends on a clock.
     public LiteSenderOutbox(string profileFolder, TimeProvider? time = null, int maxItems = MaxItems, Action<string>? sync = null, long maxBytes = MaxBytes)
@@ -64,12 +64,14 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
         var path = Path.GetFullPath(Path.Combine(profileFolder, "lite-outbox")); ancestor ??= Path.GetDirectoryName(path);
         while (ancestor is not null && !Directory.Exists(ancestor)) { ancestor = Path.GetDirectoryName(ancestor); }
         PrivateFolder.Ensure(path, "the sender custody folder", "no cross-machine message is sent");
+        // A crash mid-publish leaves a temp file nothing counts. Only this host writes here, and Folder is first opened under the gate.
+        foreach (var temp in Directory.EnumerateFiles(path, "*.tmp")) { try { File.Delete(temp); } catch (Exception e) when (Unavailable(e)) { } }
         for (var dir = path; dir != ancestor && Path.GetDirectoryName(dir) is { } parent; dir = parent) { sync(parent); }
         return path;
     }
     string FileOf(Guid request) => Path.Combine(Folder, request.ToString("N") + ".bin");
 
-    public bool Hold(LiteCustodyItem item, Func<Guid, bool>? active = null)
+    public bool Hold(LiteCustodyItem item)
     {
         lock (gate)
         {
@@ -99,7 +101,7 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
                     }
                     finally { if (File.Exists(temp)) { File.Delete(temp); } }
                 }
-                finally { CryptographicOperations.ZeroMemory(plain); counted = null; }
+                finally { CryptographicOperations.ZeroMemory(plain); }
                 return true;
             }
             catch (Exception e) when (Unavailable(e)) { throw new LiteCustodyException(Unwritable); }
@@ -113,25 +115,31 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
         {
             try { File.Delete(FileOf(request)); }
             catch (Exception e) when (Unavailable(e)) { }
-            finally { counted = null; }
         }
     }
 
     // For a person (host status, Settings): what the outbox holds, including unreadable debt nothing releases. Null when empty.
     public string? StatusLine()
     {
+        (string Path, long Length)[] files;
+        (int Count, long Bytes, int Names) key;
         lock (gate)
         {
             if (folder is null && !Directory.Exists(Path.Combine(profileFolder, "lite-outbox"))) { return null; }
-            try
-            {
-                if (counted is null) { var (count, bytes) = ReadUsage(); counted = (count, bytes, count - ReadAll().Length); }
-                var (n, b, bad) = counted.Value;
-                return n == 0 ? null : $"Sender outbox: {n} held ({(b / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} MB), {bad} unreadable"
-                    + (n >= maxItems || b >= maxBytes ? "; full, cross-machine sends are refused" : "");
-            }
+            try { files = [.. new DirectoryInfo(Folder).EnumerateFiles("*.bin").Select(f => (f.FullName, f.Length))]; }
             catch (Exception e) when (Unavailable(e)) { return "Sender outbox: cannot be read"; }
+            key = (files.Length, files.Sum(f => f.Length), files.Aggregate(0, (h, f) => h ^ StringComparer.Ordinal.GetHashCode(f.Path)));
+            if (counted is { } known && known.Key == key) { return Line(key, known.Unreadable); }
         }
+        // Decrypting is slow, so it runs outside the gate: a send never waits on a status poll. A file released meanwhile changes the key.
+        var bad = files.Count(f => File.Exists(f.Path) && !Readable(f.Path));
+        lock (gate) { counted = (key, bad); }
+        return Line(key, bad);
+
+        static bool Readable(string path) { try { Read(path); return true; } catch (Exception e) when (Unavailable(e)) { return false; } }
+        string? Line((int Count, long Bytes, int) k, int bad) => k.Count == 0 ? null
+            : $"Sender outbox: {k.Count} held ({(k.Bytes / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} MB), {bad} unreadable"
+                + (k.Count >= maxItems || k.Bytes >= maxBytes ? "; full, cross-machine sends are refused" : "");
     }
 
     // Every retained file counts, including unreadable or oversized debt. Recheck disk rather than caching readable items.
@@ -168,7 +176,7 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
     {
         // Sized before anything is allocated: a damaged oversized file is skipped, never read whole.
         byte[] bytes;
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
         {
             if (stream.Length is < 1 or > MaxItemBytes + 4096) { throw new InvalidDataException("Invalid custody item size."); }
             bytes = new byte[(int)stream.Length];
@@ -220,7 +228,7 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         lock (flights)
         {
             // Custody keeps an id bound to its message until explicit settlement.
-            var fresh = custody.Hold(item, flights.ContainsKey);
+            var fresh = custody.Hold(item);
             if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh }; }
             flight.Out++;
         }

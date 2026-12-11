@@ -427,6 +427,16 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal((DeliveryOfferState.Queued, "Mailbox: queued.", false, null), (status.State, status.Reason, status.Overdue, status.Deferral));
     }
 
+    // #6809 A2: MailboxStore.Accept saves the payload, then journals `mailboxed`, before the route answers queued, so it is durable.
+    [Fact]
+    public void Filed_mail_answers_a_durable_queued_only_after_its_payload_and_journal_record_are_saved()
+    {
+        var rig = Open();
+        var id = Guid.NewGuid();
+        var status = Offer(rig, id: id);
+        Assert.Equal((DeliveryOfferState.Queued, true, true), (status.State, rig.Blobs.ContainsKey(id), rig.Journal.MailboxOwns(id)));
+        Assert.True(AgentBridge.Host.Lite.LiteDeliver.FromLane(status).Durable);
+    }
     [Fact]
     public void A_retry_of_filed_mail_is_answered_from_the_mailbox_after_the_proof_closes_and_a_changed_body_is_refused()
     {

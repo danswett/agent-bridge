@@ -140,4 +140,22 @@ public partial class AgentLiteSenderTests
         }
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
     }
-}
+
+    // A crash mid-publish leaves a temp file: the next open reclaims it, and it never counts toward the caps.
+    [Fact]
+    public void An_orphan_temp_file_is_reclaimed_on_open_and_never_counts()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            new LiteSenderOutbox(profile).ReadUsage();
+            var orphan = Path.Combine(profile, "lite-outbox", Guid.NewGuid().ToString("N") + ".bin." + Guid.NewGuid().ToString("N") + ".tmp");
+            File.WriteAllBytes(orphan, new byte[1024]);
+            var restarted = new LiteSenderOutbox(profile, maxItems: 1, maxBytes: 1024);
+
+            Assert.Equal((0, 0L), restarted.ReadUsage());
+            Assert.False(File.Exists(orphan));
+            Assert.Null(restarted.StatusLine());
+        }
+        finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }}
