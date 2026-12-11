@@ -1,39 +1,67 @@
-# CI Windows runner reservation
+# CI runner reservation and Linux overflow
 
-Until the owner sets repository variable `AB_CI_RUNNER_POOLS` to `true`, `ci.yml` keeps
-[#5177](https://github.com/danswett/agent-bridge/pull/5177)'s routing: main product pushes take
-`[self-hosted, windows, x64, ab-ci]`; same-repository PR shards 3-4 join them only while
-`AB_CI_PR_SHARDS` is `true`; PR shards 1-2, forks, manual runs, Linux, Arm64 and app jobs stay
+Windows main product pushes require `[self-hosted, windows, x64, ab-ci, ab-ci-main]`;
+same-repository PR shards 3-4 require the disjoint `ab-ci-pr` label only while
+`AB_CI_PR_SHARDS` is `true`; Windows PR shards 1-2, forks, manual runs, Arm64 and app jobs stay
 hosted; `AB_CI_SELF_HOSTED` not `true` sends everything hosted.
 
+Main push planning and Merge rule's main-sourced backstop also use `ab-ci-main`
+([control-plane priority](https://github.com/danswett/agent-bridge/issues/6146)), independently of
+`AB_CI_RUNNER_POOLS`, so hosted PR jobs cannot starve their admission. See
+[Quality's priority and trusted-main guard](../../quality/README.md#4-choosing-tests-from-what-changed).
+This does not preempt main product jobs or move Arm workloads.
+The privileged evaluator stays on fresh GitHub-hosted Ubuntu machines: pool labels are scheduling
+selectors, not access restrictions, so same-repository PR workflows can select the persistent runners.
+Main-only checkout and environment protection do not remove state left by an earlier job.
+Moving the evaluator requires enforced trusted-workflow runner access or fresh-machine isolation;
+its hosted-capacity starvation remains outside this reservation.
+Each reserved runner account must have GitHub CLI `gh` on PATH for planning/backstop API calls.
+The [smoke workflow](../../.github/workflows/ab-ci-smoke.yml) requires it; SRE qualifies the runners before enablement.
+Both control jobs isolate NuGet/.NET/MSBuild state under `RUNNER_TEMP` and bootstrap the
+existing strict self-hosted mirror before building. The native backstop keeps cleanup before
+the build, disables build servers, and exposes its read-only token only to the built command.
+
 With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswett/agent-bridge/issues/5034)),
-those same jobs also need a disjoint pool label: `ab-ci-main` for main, `ab-ci-pr` for PR shards 3-4.
-Never put both pool labels on one runner. Before turning it on, the owner/SRE must label the
-reserved runners `ab-ci-main` and the rest `ab-ci-pr`, and create repository secret
+product also checks idle capacity before admission. Never put both pool labels on one runner.
+Before enabling self-hosted routing, the owner/SRE must label the
+reserved runners `ab-ci-main` and the rest `ab-ci-pr`. Inventory admission additionally requires repository secret
 `AB_CI_AUTOMATION_APP_PRIVATE_KEY` with automation App 6005029's private key (its installation
 must grant administration read). This change does not alter runners, secrets or variables.
 
 The `runner-pool` job mints a repository-scoped, administration-read installation token from that
 secret and reads the runner inventory. It is its own hosted job with no checkout, no repository code
 and no `GITHUB_TOKEN` permissions: the token action keeps the token in its job until the post-job
-revoke, so it must never share a job with PR code. Only the shard list leaves the job.
+revoke, so it must never share a job with PR code. Only shard lists leave the job.
+Only with repository variable `AB_CI_LINUX_PRODUCT=true` does the same isolated inventory admit Ubuntu product shards to idle
+`[self-hosted, linux, x64, ab-ci-linux]` runners (#6147), independently of the Windows
+pool switches. It uses the existing master switch, same-repository/non-draft PR admission,
+and at most three idle runners for shards 2-4; overflow and unavailable inventory use `ubuntu-latest`.
+Shard 1 stays hosted because its relay-container checks leave a named Docker container
+and port binding behind; that state must not survive on a reused Linux host.
+The Linux switch defaults off: unset or any value other than `true` keeps every Ubuntu
+product shard hosted, without changing Windows routing. PR #6703's first routed Linux
+jobs failed during workspace isolation, so Linux routing is deferred behind this switch
+until SRE qualifies the pool. This source change does not set the variable, repair
+runners, provision credentials or enable routing. To roll Linux back, unset the variable
+or set it to `false`; already queued jobs retain their selected runner.
 
 `RunnerPoolPolicyTests` lints this boundary offline through `RunnerPoolPolicy`: the entire
 four-step hosted job and its inherited workflow environment are pinned, including
-credential admission, read-only token scope, bounded fail-open inventory and shards-only
+credential admission, read-only token scope, bounded fail-open inventory and shard-list
 output. Changes to the pool job or workflow environment deliberately update the reviewed
 policy contract too; comments, mapping order and step display names
 are not part of it. Mutation cases reject extra code, privileges, key references outside
 the pool job, weakened admission and capacity/fallback changes. This is a regression
 guard, not live runner or credential qualification.
 
-The final step writes one summary line with eligible `ab-ci-main` and `ab-ci-pr` counts
-and a fixed hosted-fallback reason. Unavailable inventory is `unknown`, not zero;
-disabled pools explicitly retain legacy routing. The summary runs after skipped/failed
+The final step writes separate Windows and Linux summary lines with eligible runner counts
+and fixed hosted-fallback reasons. Unavailable inventory is `unknown`, not zero.
+Disabling Windows inventory admission retains its pool labels without the idle snapshot
+("legacy routing" in the summary); Linux still requires an idle snapshot. The summary runs after skipped/failed
 credential, token or inventory steps, without receiving a token or exporting new job outputs.
 
 Only online, idle runners with every required label count. Product takes no more self-hosted shards
-than that snapshot permits; the rest use `windows-latest`. A missing secret (Dependabot runs too),
+than that snapshot permits; the rest keep their hosted OS. A missing secret (Dependabot runs too),
 token/API errors, timed-out checks, overlapping pools and zero eligible runners all select hosted,
 with warnings for unavailable inventory.
 
@@ -48,10 +76,11 @@ after the check can still cause a queue. GitHub cannot change a queued job's `ru
 too. A new push/reopen checks again. After three days, the CI owner measures main queue p95
 (<2 minutes) and verifies no PR Windows leg waited >10 minutes while hosted capacity was idle.
 
-To take a runner out of rotation, the owner/SRE removes its `ab-ci` label with
+To take a Windows runner out of rotation, the owner/SRE removes its `ab-ci` label with
 `DELETE /repos/danswett/agent-bridge/actions/runners/{runner_id}/labels/ab-ci`.
 Both the capacity check and job labels require it. Keep the pool labels disjoint
-when returning a runner. No machine is hardcoded; the inventory is GitHub's.
+when returning a runner. For Linux, remove `ab-ci-linux` instead.
+No machine is hardcoded; the inventory is GitHub's.
 
 ## Owner enablement and rollback checklist
 
@@ -127,10 +156,9 @@ claimed here.
 
 8. **Roll back through the owner, then verify new routing.** The owner sets
    `AB_CI_RUNNER_POOLS` to `false`, or removes it if the baseline was unset.
-   This restores legacy routing, not all-hosted routing: main uses `ab-ci`,
-   and PR shards 3-4 may still join it if `AB_CI_PR_SHARDS=true`. If PR shards
-   crowded main, the owner explicitly decides whether to disable
-   `AB_CI_PR_SHARDS`; disabling pools does not restore main's reservation. If all-hosted
+   This disables product's idle-capacity snapshot, not the pool reservation:
+   main still requires `ab-ci-main`, and opted-in PR shards 3-4 require `ab-ci-pr`.
+   Main planning and Merge rule's backstop keep their reserved control route; the evaluator stays hosted. If all-hosted
    operation is needed, the owner separately authorizes setting
    `AB_CI_SELF_HOSTED` to a value other than `true`. Leave other variables,
    labels and the secret unchanged unless separately authorized. Existing
