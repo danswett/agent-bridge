@@ -2237,8 +2237,8 @@ machine, online ones first, then the account's offline machines (#213):
 - **Inside the row, under its two lines, in its text column:** the machine's updates (what its
   app found, how the last update ended, Check and Install) and, for an offline machine, Forget.
   Its update line shows a "Needs you" line from the host (#800) in any phase, in the host's words.
-  After the six-hour reminder threshold for a question waiting (below), it reads exactly
-  "Update ready · waiting for a question to be answered", never "answer at the machine".
+  After the six-hour reminder threshold for a held update (below), it reads "Needs you: …".
+  Pending questions no longer hold automatic installation (#6530).
   Actions use small secondary buttons, except the primary Update now. Check for updates, for
   every machine at once, sits under the rows in the same column.
 - **Windows Host version (#5023):** a read-only detail inside the row, outside its two-fact
@@ -2291,12 +2291,11 @@ machine, online ones first, then the account's offline machines (#213):
     not set. A release downloads in the background and waits for the person's Restart to update
     (#516); after six hours it says "Needs you", at most daily.
   - **Install between turns**, *For a machine agents use*: the owner sets it on dev boxes and VMs
-    until #384's machine role exists. Running turns never hold automatic installation (#6500);
-    with a complete readable snapshot and no question waiting, it installs promptly, not at a
+    until #384's machine role exists. Running turns and pending questions never hold automatic
+    installation (#6500, #6530); with a complete readable snapshot, it installs promptly, not at a
     six-hour backstop. Idle snapshots still settle for five seconds, with no two-minute wait.
-    Questions and unread snapshots retain their separate hold (#6530). The six-hour threshold
-    governs reminders only: "Update ready · waiting for a question to be answered", and
-    "Needs you" in its log, at most daily.
+    Unread snapshots retain their separate hold. The six-hour threshold governs reminders only:
+    "Needs you: …" on the row and in its log, at most daily in the log.
   - Set in the Windows app's Settings for now. On the phone it is a row in that machine's Settings,
     the current choice in text2; tapping it opens the same two choices with their notes (#801).
 - **Who can sign Copilot in (#972 slice 2; Creative, 6700914747):** inside the row, under its two
