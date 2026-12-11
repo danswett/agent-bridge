@@ -49,6 +49,56 @@ public sealed class CiMainPathTests
     }
 
     [Fact]
+    public void Published_checks_use_isolated_shadow_shards_and_compare_same_run_sanitized_evidence()
+    {
+        var jobs = Jobs(Workflow);
+        var shards = (YamlMappingNode)jobs["app-shards"];
+        Assert.Equal(["app-pack"], Needs(shards));
+        Assert.Equal("!cancelled() && needs.app-pack.result == 'success'", shards["if"].ToString());
+        Assert.Equal("true", shards["continue-on-error"].ToString());
+        var matrix = (YamlMappingNode)shards["strategy"]["matrix"];
+        Assert.Equal(["1", "2", "3"], ((YamlSequenceNode)matrix["shard"]).Children.Select(s => s.ToString()));
+        Assert.Equal("${{ matrix.runner }}", shards["runs-on"].ToString());
+        var steps = ((YamlSequenceNode)shards["steps"]).Children.Cast<YamlMappingNode>().ToArray();
+        var source = Assert.Single(steps, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal));
+        Assert.Equal("${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}", source["with"]["name"].ToString());
+        Assert.False(((YamlMappingNode)source["with"]).Children.ContainsKey("run-id"));
+        var test = Assert.Single(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest");
+        Assert.Contains("-Shard '${{ matrix.shard }}/3'", test["run"].ToString());
+        var retry = Assert.Single(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest-retry");
+        Assert.Contains("-Shard '${{ matrix.shard }}/3'", retry["run"].ToString());
+        Assert.Contains("steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'", retry["if"].ToString());
+        var stage = Assert.Single(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "stage-shard");
+        Assert.Contains("steps.selftest-retry.outcome", stage["run"].ToString());
+        Assert.Contains("--stage-out", stage["run"].ToString());
+        var upload = Assert.Single(steps, s => s.Children.TryGetValue("with", out var value) &&
+            value is YamlMappingNode options && options.Children.TryGetValue("name", out var name) &&
+            name.ToString() == "app-shard-${{ github.run_attempt }}-${{ matrix.runtime }}-${{ matrix.shard }}");
+        Assert.Equal("steps.stage-shard.outcome == 'success'", upload["if"].ToString());
+        Assert.Equal("${{ runner.temp }}/shard-${{ matrix.shard }}.json", upload["with"]["path"].ToString());
+        var app = (YamlMappingNode)jobs["app"];
+        Assert.Equal(["app-pack", "plan"], Needs(app));
+        Assert.Contains(((YamlSequenceNode)app["steps"]).Children.Cast<YamlMappingNode>(), s =>
+            s.Children.TryGetValue("run", out var run) && run.ToString().StartsWith("./build/app-ci-self-test.ps1 ", StringComparison.Ordinal));
+        var comparison = (YamlMappingNode)jobs["app-shards-join"];
+        Assert.Equal(["app", "app-shards"], Needs(comparison));
+        Assert.Equal("true", comparison["continue-on-error"].ToString());
+        var joinSteps = ((YamlSequenceNode)comparison["steps"]).Children.Cast<YamlMappingNode>().ToArray();
+        var download = Assert.Single(joinSteps, s => s.Children.TryGetValue("uses", out var uses) &&
+            uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal) &&
+            ((YamlMappingNode)s["with"]).Children.ContainsKey("pattern"));
+        Assert.Equal("app-shard-${{ github.run_attempt }}-${{ matrix.runtime }}-*", download["with"]["pattern"].ToString());
+        Assert.False(((YamlMappingNode)download["with"]).Children.ContainsKey("run-id"));
+        var join = Assert.Single(joinSteps, s => s.Children.TryGetValue("run", out var run) &&
+            run.ToString().Contains("app-self-test-join", StringComparison.Ordinal));
+        Assert.Contains("--count 3", join["run"].ToString());
+        Assert.Contains("--count 1", join["run"].ToString());
+        Assert.Contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }", join["run"].ToString());
+        foreach (var index in Enumerable.Range(1, 3)) Assert.Contains($"shard-{index}.json", join["run"].ToString());
+    }
+
+    [Fact]
     public void Main_quality_finishes_without_packaging_but_PRs_and_releases_keep_both_gates()
     {
         var jobs = Jobs(Workflow);
@@ -63,6 +113,20 @@ public sealed class CiMainPathTests
         var publish = (YamlMappingNode)jobs["publish-gate"];
         Assert.Equal(["app-gate", "quality-gate"], Needs(publish));
         Assert.Contains("&& needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'", publish["if"].ToString());
+    }
+
+    [Theory]
+    [InlineData("app-shards")]
+    [InlineData("app-shards-join")]
+    public void Shadow_jobs_cannot_be_promoted_without_updating_the_parity_contract(string id)
+    {
+        var yaml = Workflow.ReplaceLineEndings("\n");
+        const string declaration = "    continue-on-error: true";
+        var at = yaml.IndexOf(declaration, yaml.IndexOf($"\n  {id}:\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        Assert.True(at >= 0);
+        yaml = yaml.Remove(at, declaration.Length).Insert(at, "    continue-on-error: false");
+        var catalog = Catalog.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "catalog.yml"));
+        Assert.Contains(CiPlan.Check(catalog, yaml), p => p.Message.Contains($"{id} must remain a nonblocking shadow", StringComparison.Ordinal));
     }
 
     [Theory]

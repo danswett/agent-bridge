@@ -610,6 +610,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
+     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     `app-shards-join` requires all three successful shard results and the unchanged whole `app` result from that run.
+     `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
+     and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
+     Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
+     either required gate. Quality must record three main-run comparisons for both architectures before a separate promotion.
+     No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,

@@ -15,6 +15,7 @@ static partial class CiPlan
     const string Plan = "plan";
     const string Gate = "quality-gate";
     const string AppGate = "app-gate";
+    static readonly string[] ShadowJobs = ["app-shards", "app-shards-join"];
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
@@ -133,6 +134,13 @@ static partial class CiPlan
         // A split packaging gate keeps PR checks and releases intact without putting packaging
         // on main's required quality path. Consolidated workflows use the same checks below.
         var appGateId = jobs.ContainsKey(AppGate) ? AppGate : Gate;
+        foreach (var id in ShadowJobs.Where(jobs.ContainsKey))
+        {
+            if (Scalar(jobs[id], "continue-on-error") != "true")
+                Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");
+            if (jobs.TryGetValue(appGateId, out var releaseGate) && Needs(releaseGate).Contains(id))
+                Add($"ci.yml {appGateId} must not wait on shadow job {id}");
+        }
 
         // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
@@ -167,7 +175,7 @@ static partial class CiPlan
             }
         }
         // product's Arm64 leg went to main before tiers did, pinned with its runners below (#1249).
-        foreach (var (id, job) in jobs.Where(j => j.Key != "product" && !pullRequestOff.Contains(j.Key)))
+        foreach (var (id, job) in jobs.Where(j => j.Key != "product" && !pullRequestOff.Contains(j.Key) && !ShadowJobs.Contains(j.Key)))
             if (Legs(id, job) is (var all, var onPullRequests))
                 foreach (var leg in all.Except(onPullRequests).Where(l => !postMerge.Contains(l)))
                     Add($"ci.yml job {id} leaves {leg} to main, but the catalog doesn't make it post-merge");
@@ -290,7 +298,7 @@ static partial class CiPlan
             // on main after the gate, stay out; a check placed
             // downstream of the gate (needs: quality-gate) could fail after it passed, so it's
             // reported too.
-            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key)
+            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key) && !ShadowJobs.Contains(j.Key)
                 && !(appGateId == AppGate && j.Key is "app-pack" or "app" or "app-installer")))
                 if (!gateNeeds.Contains(id))
                     Add($"ci.yml job {id} isn't in {Gate}'s needs, so its result wouldn't count (only {string.Join(", ", Delivery.Order(StringComparer.Ordinal))} may stay out)");
