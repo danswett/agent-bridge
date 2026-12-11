@@ -136,10 +136,13 @@ the window is ready and brought to the foreground (a background start stays hidd
 It waits while the configured sender's relay is not ready or another popup is open;
 if the dialog cannot open, the offer stays pending for the next ready foreground check.
 The recovery review starts expanded and shows the exact structured report; optional
-notes, screenshots and session turns are hidden. Send is an explicit press, never automatic;
-Close sends nothing. A clean run, demo or self-test does not offer a recovery report.
-The existing recipient-key, upload setting and accepting-relay checks remain: when unavailable,
-the prompt explains this and offers Close only, without collecting other feedback sources.
+notes, screenshots and session turns are hidden. With an available sender the report is
+sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
+that upload finish, and a failure offers Try again where permitted. A clean run, demo or
+self-test does not offer a recovery report. The existing recipient-key, upload setting and
+accepting-relay checks remain: when unavailable, the notice says the report was not sent and
+why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
+Close only, without collecting other feedback sources.
 Raw diagnostic text and machine/session identifiers remain excluded; production feedback
 recipient provisioning remains separate work.
 Ordinary feedback is available only with a configured recipient and accepting relay, and sends only after the person reviews the redacted bundle and presses Send.
@@ -183,6 +186,14 @@ if rows were already prepended, the owed correction retries once at low priority
 A second cycle drops the retry. `app.log` records each dropped correction.
 If the previous run still ended in a layout cycle, startup sets `<profile>-window.json`, `-reading.json` and
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
+An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
+`CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
+anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
+posted through the UI thread's synchronization context, host and peer events the app posts to its UI thread, and the
+posted callbacks that force layout (Settings announcements and focus, a session row's focus, Tab into the conversation,
+sign-in banner focus) run inside `UiCallbackGuard`. It writes each exception to `crash.log` and survives at most three
+in ten seconds, counted apart from `App.UnhandledException`'s allowance; past that, or in the self-test, the exception
+leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only.
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again
@@ -1280,6 +1291,17 @@ controls consume that same contract; this extraction does not disable or remove 
   takes these presses only through the relay, only from a device listed as a person's (`pwa` or
   `app`, never a machine), and none on a read-only machine (`delivery.readOnly`, or
   agent-ha-bridge running, G5): those rules are #112's for Home Assistant's Install button.
+  Package acquisition keeps its accepted release, source fingerprint, checksum and retry attempt
+  in `updateDownloadTarget` before downloading; preferences replace atomically, and a failed intent
+  write starts no download. Restart retains the ten-minute exponential hold (capped at four hours),
+  revalidates the target through normal discovery, and refuses a same-release checksum change,
+  including a cached Ready package. A normally discovered new release supersedes the old target
+  and hold; a changed source inherits no old hold. A completed journal keeps checksum custody
+  without a failed hold if the cache disappears. Completion-save failures are logged, not
+  reported as download failures; the independently verified download mark still proves Ready.
+  TLS failures name downloading or applying and retain the original exception chain in memory;
+  only exception types/HRESULTs persist, not certificate or endpoint text. Recovery neither
+  replays Install consent nor retries an apply handoff; TLS, halt, digest and handoff checks remain.
 * The host can start an update too: the Home Assistant connector's Install button
   ([ha-connector.md](ha-connector.md), stage 6) for a machine driven from the dashboard. It
   uses the same feed and the app's "Include pre-releases" for its profile
@@ -1342,9 +1364,9 @@ connector's Install button on a machine the dashboard drives.
   requests and pushes, so main's versions only rise, with gaps; a re-run keeps its number.
   Renaming or recreating `ci.yml` starts the count at 1 again, below every release, and no
   installed copy would ever take one: move the minor version up (`0.2.<n>`) in the same change.
-* **When:** after every check job CI selected on that commit has passed, the `app` jobs among
-  them: the `product` tests (Linux, Windows x64 and Windows on Arm), both `app` jobs (x64 and
-  Arm64: build, pack, self-test, install), and whichever PWA, Home Assistant, spike and light
+* **When:** after every check job CI selected on that commit has passed, the app jobs among
+  them: the `product` tests (Linux, Windows x64 and Windows on Arm), `app-pack`, `app` and
+  `app-installer` (x64 and Arm64: build, pack, self-test, install), and whichever PWA, Home Assistant, spike and light
   jobs ran, none of which may have failed or been cancelled. Main's CI plans from its last passed
   commit, so an app change whose own run was replaced while waiting is built by the next run.
   It runs for pushes to `danswett/agent-bridge`'s `main` only: never a pull
@@ -1386,8 +1408,8 @@ connector's Install button on a machine the dashboard drives.
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
   Only Quality runs it, on an owner or Chief call. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
-* **What:** `build/publish-prerelease.ps1` uploads the x64 app job's folder with `vpk upload github
-  --pre` as a draft, then the Arm64 job's into the same draft (`--merge`, its own channel), adds
+* **What:** `build/publish-prerelease.ps1` uploads `app-pack (win-x64)`'s folder with `vpk upload github
+  --pre` as a draft, then the Arm64 producer's into the same draft (`--merge`, its own channel), adds
   each `assets.<channel>.json` and the notes, and only then publishes it, creating the tag
   `v<version>` on the exact commit; a client never sees half a release, nor a release with one
   architecture (the script refuses to publish without both folders). Assets retain x64's original
@@ -1467,19 +1489,19 @@ connector's Install button on a machine the dashboard drives.
   through counts as done. Pruning that still fails, after the release is out, is a warning, not a
   red `main`; the next publish prunes again. A leftover draft that can't be deleted still stops the
   publish before anything is uploaded (#907).
-* **Pull requests** prove it without publishing: each app job runs the same script with
+* **Pull requests** prove it without publishing: each `app-pack` job runs the same script with
   `-DryRun` on its own folder, which checks the folder and its delta against the latest release
   as above, has vpk read it into a scratch feed (`vpk upload local`) that must list that
     channel's packages once each, with this pack id, version, type, size and hash, and nothing else,
   and prints what it would upload, publish and prune against the real releases (in the job
   summary too), writing nothing.
-* **Release builds only.** The app job packs with `pack-app.ps1 -Release` exactly when the run
+* **Release builds only.** The `app-pack` job packs with `pack-app.ps1 -Release` exactly when the run
   publishes (`APP_RELEASE`: a push to `danswett/agent-bridge`'s main), which builds the host with
   `-p:AgentBridgeRelease=true`, so it carries the assembly metadata `AgentBridgeRelease=true`.
   Every pull request and fork packs a dev host. Three checks hold that: `pack-app.ps1` reads the
   host it published with the native `host-build-identity` command and stops on reader failure
   or if it is not the build asked for; the
-  app job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
+  `app-pack` job uses `agent-bridge-quality host-build-identity --path FILE` to assert the packed host
   is a release build exactly when the run publishes, and that the property makes one;
   and `publish-prerelease.ps1` refuses to publish a package whose host
   is a dev build (a dry run only says so). What a release build changes, all keyed off the host's
@@ -1509,7 +1531,7 @@ connector's Install button on a machine the dashboard drives.
   each architecture) and records, in GitHub's attestation store, SLSA build provenance for each
   (the workflow run and commit that built it) and its architecture's CycloneDX SBOM (every
   NuGet package and project in the published folder, read from its `.deps.json` files by Trivy
-  in the `app` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
+  in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
@@ -1630,9 +1652,9 @@ downloaded `Setup.exe` then meets SmartScreen and, where it is on, Smart App Con
 
 **How it signs.** In a job of its own, `sign`, which runs only for the commit `main` is at, after
 every check has passed (`publish-gate`), and with signing on. Signing is kept out of the jobs
-that build and run the app: the `app` jobs publish, pack and self-test unsigned, with no
-OIDC token and no Azure session, and with signing on each uploads its publish folder as it
-published it, before anything runs the app from it. The `sign` job downloads both folders,
+that build and run the app: `app-pack` publishes and packs unsigned, and `app` self-tests
+those bytes, with no OIDC token and no Azure session. Each producer uploads its publish folder
+before anything runs the app from it, whether signing is on or off. The `sign` job downloads both folders,
 builds the repo-side `tools/AgentBridge.Quality` tool from the tested commit for notes and
 metadata checks, and runs its native
 `release-notes gather` and `release-notes render` commands before Azure sign-in. This is
@@ -1652,7 +1674,7 @@ hands it to `vpk pack`, which signs through signtool and the Artifact Signing pl
 one job (on x64, since signing only reads the Arm64 files), so a release is signed whole or not
 at all; a signing failure fails the job, and `publish`, which needs it, does not run. The job
 signs out of Azure after it, and `publish` takes the signed packages. With signing off, `sign`
-only notes that on Linux and `publish` takes the `app` jobs' unsigned packages, as before.
+only notes that on Linux and `publish` takes `app-pack`'s unsigned packages, as before.
 
 **What is checked, and where.** With signing on, nothing unsigned is published:
 
@@ -1970,7 +1992,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   host through the in-process relay with the host's account), toast plans and activation handling, background updates (`AutoUpdaterTests`: a release downloaded and waiting for Restart to update, a device's Install waiting for the sessions however long that takes, a read-only host beside agent-ha-bridge updating like any other, the other profiles it never stops, a lost link made again, "Needs you" past six hours, and the rate-limit hold), host lifecycle (`HostManagerTests`: failed-install recovery and its Quit bound) with a
   fake task scheduler and launcher, the Markdown model and the demo host. Platform-neutral,
   so they run on Linux too.
-* CI (`app` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
+* CI (`app-pack` jobs, one for x64 on `windows-latest` and one for Arm64 on `windows-11-arm`) runs on
   `main` always, and on a pull request only when it changes the app, its packaging inputs or the
   projects `pack-app.ps1` publishes (`app-package` and `app-package-host` in the quality catalog).
   Each runs
@@ -1978,7 +2000,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   and hook into one folder for that architecture, checks for the app's `.pri`, the executables
   (each built for that machine) and the bundled Slipgates Sans
   and Slipgates Mono collections with their licences (`Assets\Fonts`; licensed separately under SIL OFL 1.1, not this project's AGPL), and packs it
-  with `vpk` into that architecture's channel, with a delta from the latest release. It then starts the published
+  with `vpk` into that architecture's channel, with a delta from the latest release. The dependent `app` job starts the published
   app with `--self-test`, which runs the demo (on CI, on a screen made 1600×1000 or more for the pass, as a
   window is never wider than its screen), finds the rows by automation id, checks each row's two lines, opens sessions from
   the list and answers a
@@ -2035,12 +2057,13 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   over 200 items, 50 tool rows and a strip of 20 delegates, the finished ones unfolded), and writes p50, p95, the longest and how many frames went over
   16.7 and 33 ms into the result's `resize` and `result.resize.json`, the p95 in each width class in its log line, with a picture of where the drag ended. Through the heavy drag it checks that no piece of a flowing line is measured again (`FlowPanel`; the result's `flowLinesAtNewWidth` and `flowPiecesMeasuredAgain`): the conversation's delegate lines are in the list's footer, laid out at every new width even off screen, and a piece that fits its line is measured once, unconstrained, so only one wider than its line is measured at each width. Before the heavy drag it scrolls a block in the middle of the response to the top of the conversation and pictures the conversation (`result.resize.before.png`); after it, it checks that block is where it was in the layout (its top against the viewport within 0.5 DIP, the proof) and pictures it again (`result.resize.after.png`), which must be drawn alike across the reading column: no more than 4 pixels more than 8 apart in a channel, and none more than 96 apart (`PictureDifference`). So a renderer's noise between two renders (a single speck of a card's fill by its rounded corner, or an anti-aliased edge) doesn't count, while a block moved by a pixel, which differs along every edge of its text, does; the log gives the count and the largest difference either way. It then presses Page Down and Down for real on a link in the conversation (`SendInput` with the window in the foreground, else posted to the window with keyboard focus, as the keyboard sends them; the result's `keysPressedBy` says which) and checks the text scrolled with focus where it was and nothing selected; that Tab from the last link or Copy button drawn goes to the first in the next block with one, which it realises (the move made with `FocusManager.TryMoveFocus`, as Tab makes it, not an injected key), that Tab pressed for real onto the Copy button of a code block laid out across the conversation's bottom edge brings the block's start to the leading edge, and onto one wholly in view moves nothing (the result's `tabInViewProblem`), that Shift+Tab pressed for real onto the Copy button of a code block wholly in view, its top 3 DIP below the view's, where the focus manager's 20 DIP padding round a control would scroll it, move nothing (within 0.5 DIP; the result's `tabNearEdgeProblem`), that Tab pressed for real onto the first link of a block taller than the view (a quoted log of 44 lines just before the run of linked paragraphs) brings its start to the leading edge (within 1.5 DIP), and Shift+Tab onto its last link brings that link wholly into view (within 1.5 DIP) at the nearest edge, no further than WinUI's 20 DIP margin past it, the block's start above the view (the result's `tallTabProblem`), and that Tab, pressed for real (`SendInput`, else posted; the result's `linkTabPressedBy` says which) on the last link of the last block the list has realised, goes to the first link of the next block, which it hadn't, and brings that block in at the leading edge numbered in its set, each block found from its link (a link is a text element in its block's text, not a control; the heavy response ends with a run of 110 short linked paragraphs, more than twice the most the list was seen to realise from a view's top, so with the run's first block at the top of the view the last block realised and the next both fall in it wherever the list stops; the check fails with "setup: ..." rather than skips if they don't); that no block's container is a tab stop, selected, filled or drawn with chrome or a focus visual; that the last block, off screen and named as no other block is, is found by its name and brought into view through the peer the search found; and that a screen reader is given every block as a list item numbered 1 to N in a set of N, with the header and footer outside it. WinUI numbers an item only once it is realised, so the check walks the items as a screen reader does: the list's ItemContainer pattern finds each next item (`FindItemByProperty` with no property), and one not yet realised is realised through its VirtualizedItem pattern (`Realize`) before its numbers are read, none of them -1 (the result's `listRealisedByPeer` counts the realised ones, `listWalkSeconds` the walk). A capture of your message and its three-block reply is also taken in high contrast at 1440, 1200 and 400 (`result.yours.<width>.highcontrast.png`), beside the light and dark ones. The frame times are a report, not a
   bar: the runners draw in software, so they fail it only when it could not measure: when a sweep never reached all three width classes. The two sweeps share 30 s, a hang guard that keeps the self-test well inside its 360 s (180 s until #800's sign-in captures: the banner, the sheet and a Needs sign-in row in every state they can be in, in Light, Dark and high contrast; then 300 s until #600's progress gallery); a sweep cut short by it is reported (`lightFinished`, `heavyFinished` and the log), not failed. `build/app-self-test.ps1` runs it; when the app ends with anything but 0, or leaves a check unfinished (the result's `unfinished`, even with 0), it fails and prints the exit code as an NTSTATUS, the check it was in, the end of the app's log and the crash Windows recorded, faulting module and offset (#240). On CI it also has Windows Error Reporting keep a minidump of a crash beside the logs, and prints the crashing thread's stack from it with the runner's `cdb` (#242): for a fail fast the event names no module.
-  The `app-installer` job (#1766) downloads `app`'s tested unsigned package and notices for
+  The `app-installer` job (#1766) downloads `app-pack`'s unsigned package and notices for
   the same run, commit, version and architecture. Missing or foreign identity, notices or
   release bytes fail before Setup runs; there is no second pack or cross-run fallback.
   It runs that `Setup.exe` silently on the throwaway runner,
   checks the installed copy's channel and that its executables and `Update.exe` are for that
-  machine, and runs the same self-test from the installed copy. The `app` job, last, dry-runs publishing
+  machine, and runs the same self-test from the installed copy, in parallel with `app`'s published-copy
+  self-test. Both checks and `app-pack` must pass `app-gate` before publishing. The `app-pack` job dry-runs publishing
   the package (`build/publish-prerelease.ps1
   -DryRun`) and uploads `Setup.exe` and the packages as an artifact, which the `publish` job
   publishes for a push to main.
