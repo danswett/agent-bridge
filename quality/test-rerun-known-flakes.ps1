@@ -119,6 +119,8 @@ Assert (-not $x.Result.Rerun -and $x.Reran -eq 0) 'a red gate with no other fail
 $appGate = @{ id = 9; name = 'app-gate'; labels = @('ubuntu-latest'); conclusion = 'failure' }
 $x = Run-Scenario @{ jobName = 'app-installer (win-x64)'; extraJobs = @($appGate); extraLog = '' }
 Assert ($x.Result.Rerun -and $x.Reran -eq 1) 'a known installer flake explains app-gate'
+$x = Run-Scenario @{ jobName = 'app-pack (win-x64)'; extraJobs = @($appGate); extraLog = '' }
+Assert ($x.Result.Rerun -and $x.Reran -eq 1) 'a known package-producer flake explains app-gate'
 $x = Run-Scenario @{ gate = $true; jobName = 'app-installer (win-x64)'; extraJobs = @($appGate); extraLog = '' }
 Assert (-not $x.Result.Rerun -and $x.Reran -eq 0 -and $x.Comments -eq 0) 'packaging cannot explain an independent quality-gate failure'
 $complete = @{ id = 8; name = 'product-complete'; labels = @('ubuntu-latest'); conclusion = 'failure' }

@@ -125,27 +125,26 @@ public sealed partial class AutoUpdaterTests
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_kept_through_a_transient_discovery_hold_still_expires_at_its_original_deadline()
+    public async Task An_Update_now_kept_through_a_transient_discovery_hold_outlives_its_15_minutes()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         var retry = time.GetUtcNow() + TimeSpan.FromHours(1);
         updater.CheckFails = new ReleaseDiscoveryException("GitHub could not be reached to check for updates.", retry, false);
+        Departs(Committed);
         await NowAsync();
         Assert.Equal(Press, prefs.UpdateInstallAsked);
 
         time.Advance(UpdateProtocol.NowLife);
         await auto.TickAsync();
 
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press),
-            (auto.State.Last!.Outcome, auto.State.Last.Code, auto.State.Last.Request));
-        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.Null(auto.State.Last);
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
         Assert.Empty(Departed());
         Assert.Empty(host.Sent(HostOps.Stop));
         updater.CheckFails = null;
         time.Advance(retry - time.GetUtcNow());
         await auto.TickAsync();
-        Assert.Equal("0.2.0", auto.Pending);
-        Assert.Null(auto.State.Request);
-        Assert.False(updater.Applied);
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
     }
 }
