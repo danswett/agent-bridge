@@ -66,6 +66,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         public string? Ready { get; set; }
         public Exception? ApplyFails;
         public Exception? DownloadFails;
+        public PackageDigest? PendingDigest { get; set; }
         public Exception? CheckFails;
         // Held until released, as a check that takes its time.
         public TaskCompletionSource? CheckGate;
@@ -3763,7 +3764,6 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData(1, "the host refused this account")]
     [InlineData(2, null)]
     [InlineData(2, "the host refused this account")]
-    [InlineData(3, null)]
     public async Task Accepted_installs_retain_TPM_intent_at_each_async_boundary_without_replaying_departure(int boundary, string? permanentRefusal)
     {
         var permanent = permanentRefusal is not null;
@@ -3815,22 +3815,17 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.DoesNotContain(channel.Calls, op => op is HostOps.Stop or HostOps.UpdateDepart);
         if (!permanent)
         {
-            if (boundary == 3) { time.Advance(TimeSpan.FromMinutes(1)); }
-            else
-            {
-                refusal = null;
-                connection.Reconnect();
-                await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
-                if (boundary < 2) { await auto.TickAsync(); }
-                refusal = "the host refused this account";
-                connection.Reconnect();
-                await Wait.UntilAsync(() => connection.State == LinkState.Refused, "permanent denial after recovery");
-            }
+            refusal = null;
+            connection.Reconnect();
+            await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+            if (boundary < 2) { await auto.TickAsync(); }
+            refusal = "the host refused this account";
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.State == LinkState.Refused, "permanent denial after recovery");
             await auto.TickAsync();
         }
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
-        if (boundary == 3) { Assert.Equal(ManageReason.Expired, auto.State.Last.Code); }
     }
 
     Func<string?, Task> RefusableLink()
@@ -4068,31 +4063,20 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
     }
 
-    [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
+    [Fact]
     [Trait("Category", "Network")]
-    public async Task A_TPM_reconnect_deferral_does_not_outlive_its_request_or_original_expiry(bool expires, bool reconnect)
+    public async Task A_TPM_reconnect_deferral_does_not_outlive_its_request()
     {
-        var release = await HoldTpmReconnectAsync(updateNow: true, reconnect: reconnect);
-        if (!reconnect) { Assert.Equal(LinkState.Refused, connection.State); }
+        var release = await HoldTpmReconnectAsync(updateNow: true, reconnect: true);
         await auto.TickAsync();
         Assert.Equal(Press, prefs.UpdateInstallAsked);
         Assert.Null(auto.State.Last);
 
-        if (expires)
-        {
-            time.Advance(TimeSpan.FromMinutes(1));
-            await auto.TickAsync();
-        }
-        else { await auto.Ask(UpdateAskKind.Install, Again); }
+        await auto.Ask(UpdateAskKind.Install, Again);
 
         Assert.Null(prefs.UpdateInstallAsked);
-        Assert.Equal((UpdateOutcome.Refused, expires ? Press : Again),
-            (auto.State.Last!.Outcome, auto.State.Last.Request));
-        if (expires) { Assert.Equal(ManageReason.Expired, auto.State.Last.Code); }
-        else { Assert.Equal(AutoUpdater.HostGone, auto.State.Last.Reason); }
+        Assert.Equal((UpdateOutcome.Refused, Again), (auto.State.Last!.Outcome, auto.State.Last.Request));
+        Assert.Equal(AutoUpdater.HostGone, auto.State.Last.Reason);
         release.SetResult(null);
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the trusted link recovered");
         await TwoIdleTicksAsync();
@@ -5589,26 +5573,23 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_15_minutes_past_its_signature_is_dropped_expired_and_keeps_the_download_offered()
+    public async Task A_waiting_Update_now_15_minutes_past_its_signature_still_installs_at_the_next_quiet_moment_without_a_new_press()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        Departs(WaitingWith(UpdateWaitingCode.TurnRunning));
+        Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
         await NowAsync();
 
-        time.Advance(UpdateProtocol.NowLife);
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromHours(1));
         await auto.TickAsync();
 
         var state = auto.State;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (state.Last!.Outcome, state.Last.Code, state.Last.Request));
-        Assert.Equal(AutoUpdater.Expired, state.Last.Reason);
-        Assert.Equal(("0.2.0", (string?)null, false, (string?)null), (auto.Ready, state.Request, state.RequestNow, state.WaitingCode));
-        Assert.Equal(1, updater.Downloads);
-        // Gone quiet afterwards, nothing goes: a fresh press is needed.
+        Assert.Null(state.Last);
+        Assert.Equal((Press, true, UpdateWaitingCode.TurnRunning), (state.Request, state.RequestNow, state.WaitingCode));
         await GoIdleAsync("s1");
         time.Advance(AutoUpdater.SettleFor);
-        await TwoIdleTicksAsync();
-        Assert.False(updater.Applied);
-        Assert.Equal([Press], Departed());
+        await Wait.UntilAsync(() => updater.Applied, "the install at the quiet moment", TimeSpan.FromSeconds(5));
+        Assert.Equal(1, updater.Downloads);
+        Assert.Equal([Press, Press], Departed());
     }
 
     [Fact]
@@ -5683,7 +5664,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_whose_15_minutes_run_out_during_the_usage_check_wait_ends_expired_not_usage_check()
+    public async Task An_Update_now_whose_15_minutes_run_out_during_the_usage_check_wait_ends_usage_check_at_the_holds_end()
     {
         await StartAsync();
         host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
@@ -5693,9 +5674,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(life: UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
         time.Advance(UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
         await auto.TickAsync();
+        Assert.Equal((Press, UpdateWaitingCode.UsageCheck), (auto.State.Request, auto.State.WaitingCode));
+        time.Advance(auto.UsageCheckAtMost - (UpdateProtocol.NowLife - TimeSpan.FromMinutes(5)));
+        await auto.TickAsync();
 
         var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Press), (last.Outcome, last.Code, last.Request));
         Assert.Empty(Departed());
         Assert.Equal("0.2.0", auto.Ready);
     }
@@ -5755,7 +5739,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_whose_15_minutes_end_while_its_release_is_still_being_found_is_dropped_expired_then_and_the_download_still_kept()
+    public async Task An_Update_now_whose_15_minutes_end_while_its_release_is_still_being_found_goes_on_to_the_host()
     {
         await StartAsync();
         Departs(Committed);
@@ -5764,16 +5748,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => updater.Checks == 1, "the check under way");
 
         time.Advance(UpdateProtocol.NowLife);
-
-        // Dropped at once, not once the check and download are done.
-        var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Null(auto.State.Last);
         updater.CheckGate.SetResult();
         await asked;
-        Assert.Equal("0.2.0", auto.Ready);
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired), (auto.State.Last!.Outcome, auto.State.Last.Code));
-        Assert.Empty(Departed());
-        Assert.False(updater.Applied);
+
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
     }
 
     [Fact]
@@ -5949,7 +5929,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_whose_15_minutes_end_while_the_host_tries_its_lease_ends_expired_whatever_the_host_refuses_it_with()
+    public async Task An_Update_now_whose_15_minutes_end_while_the_host_tries_its_lease_ends_with_the_hosts_own_refusal()
     {
         await StartAsync();
         host.On(HostOps.UpdateDepart, d =>
@@ -5961,7 +5941,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await NowAsync();
 
         var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Equal((UpdateOutcome.Refused, ManageReason.NotQuiet, Press), (last.Outcome, last.Code, last.Request));
         Assert.Equal("0.2.0", auto.Ready);
         Assert.False(updater.Applied);
     }
