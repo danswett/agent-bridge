@@ -158,7 +158,21 @@ public sealed partial class SessionCardViewModel : Observable
     // What the card says about the session: ui.md §2.2's glyph and words (StatusRules); while its
     // machine is away, that it is offline (or reconnecting) instead, since what it last said may
     // no longer be so (#269).
-    public StatusLine Line => ctx.Away(ctx.Time.GetUtcNow()) ?? MovingLine ?? StatusRules.For(session);
+    public StatusLine Line => ctx.Away(ctx.Time.GetUtcNow()) ?? MovingLine ?? Rules;
+
+    // An upsert raises every property and a row binds a dozen that read Line, so the rules ran a
+    // dozen times or more per card per update on the UI thread (#6831). They depend only on the
+    // record (and its AuthState, attached before the upsert), so they run once for each record.
+    StatusLine Rules
+    {
+        get
+        {
+            if (!ReferenceEquals(rulesFor, session)) { rules = StatusRules.For(session); rulesFor = session; }
+            return rules!;
+        }
+    }
+    Session? rulesFor;
+    StatusLine? rules;
 
     StatusLine? MovingLine => move is { IsMoving: true } m ? new StatusLine(StatusRules.Moving, StatusGlyph.Working, "working", [m.RowText], StatusTone.Plain, false) : null;
     MoveProgressViewModel? move;
