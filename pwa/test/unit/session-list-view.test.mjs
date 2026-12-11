@@ -124,11 +124,12 @@ test('Fleet keeps unchanged controls while redrawing changed offline registry co
     store.upsert({ id, title: id, agent: 'copilot', status: 'idle', updatedAt, activity: {} });
   }
   const list = { querySelectorAll: () => [], replaceChildren(...rows) { this.children = rows; } };
-  let cached = '2 sessions \u00b7 stale \u00b7 unverified';
+  let cached = '2 sessions \u00b7 stale \u00b7 unverified', note = null;
   const draw = () => render(list, {
     presence: [{ id: 'host', name: 'Test machine', kind: 'host' }], current: 'host',
     known: [{ id: 'offline', name: 'Away', kind: 'host', lastSeen: '2026-11-12T20:00:00Z' }],
     facts: (id) => id === 'offline' ? { sessions: cached } : null,
+    updates: { state: () => null, stateOf: (id) => ({ note: id === 'offline' ? note : null }) },
     sessions: () => store.list(), onSelect() {},
   });
   draw();
@@ -144,6 +145,10 @@ test('Fleet keeps unchanged controls while redrawing changed offline registry co
   assert.ok(elements(list.children[1], 'span').some((el) => el.children.includes(cached)));
   cached = null; draw();
   assert.ok(!elements(list.children[1], 'span').some((el) => el.children.some((text) => typeof text === 'string' && text.includes('unverified'))));
+  note = 'Update could not finish'; draw();
+  assert.ok(elements(list.children[1], 'p').some((el) => el.children.includes(note)));
+  note = null; draw();
+  assert.ok(!elements(list.children[1], 'p').some((el) => el.children.includes('Update could not finish')));
 });
 
 for (const pinned of [false, true]) {
