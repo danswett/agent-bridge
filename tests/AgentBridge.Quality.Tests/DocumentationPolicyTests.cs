@@ -10,7 +10,7 @@ public class DocumentationPolicyTests
 
         Assert.Contains("`send_to_agent_session`", guide, StringComparison.Ordinal);
         Assert.Contains("Turning messaging on also asks for registration consent", guide, StringComparison.Ordinal);
-        Assert.Contains("not shipped here", guide, StringComparison.Ordinal);
+        Assert.Contains("**Claude Code / Codex:** confirm **Set up / Repair**", guide, StringComparison.Ordinal);
         Assert.Contains("no queue-clear control yet", guide, StringComparison.Ordinal);
         Assert.Contains("MCP `read_inbox` is not exposed yet", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("it currently refuses `unavailable`", guide, StringComparison.Ordinal);
