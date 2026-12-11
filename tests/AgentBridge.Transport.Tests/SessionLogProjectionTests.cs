@@ -156,10 +156,38 @@ public class SessionLogProjectionTests
     {
         var projection = Projection(rows: 1);
         projection.Apply(Key, Entry());
+        Assert.Equal("capacity", projection.Preview(Key, Entry(2, 2, session: "other")).Code);
         Assert.Equal("capacity", projection.Apply(Key, Entry(2, 2, session: "other")).Code);
         Assert.Equal(1, projection.Current.Offset);
         Assert.Equal("execution", Assert.Single(projection.Current.Rows).Session);
         Assert.Equal("capacity", Projection(bytes: 1).Apply(Key, Entry()).Code);
         Assert.Equal("invalid-checkpoint", Projection(bytes: 1).Restore(Save(projection.Current)).Code);
+    }
+
+    [Fact]
+    public void Clock_skew_never_orders_or_stalls_committed_fields()
+    {
+        var projection = Projection();
+        var future = Observed.AddHours(1);
+        var entry = Entry() with { Operation = Entry().Operation with
+        { Content = JsonSerializer.Serialize(new Change("start", future, ImmutableDictionary<string, string>.Empty.Add("state", "idle"))) } };
+        Assert.Equal("applied", projection.Apply(Key, entry).Code);
+        Assert.Equal(future, Assert.Single(projection.Current.Rows).Fields["state"].ObservedAt);
+        Assert.Equal("applied", projection.Apply(Key, Entry(2, kind: "fields")).Code);
+    }
+
+    [Fact]
+    public void Admission_preview_is_pure_and_a_full_row_budget_keeps_reserved_update_and_end_headroom()
+    {
+        var projection = Projection(signed: true, rows: 1);
+        Assert.Equal("applied", projection.Preview(Key, Entry()).Code);
+        Assert.Equal(0, projection.Current.Offset);
+        projection.Apply(Key, Entry());
+        Assert.Equal("applied", projection.Apply(Key, Entry(2, kind: "fields", value: new string('x', 4096))).Code);
+        Assert.Equal("applied", projection.Preview(Key, Entry(3, 2, kind: "end")).Code);
+        Assert.Null(Assert.Single(projection.Current.Rows).End);
+        Assert.Equal("applied", projection.Apply(Key, Entry(3, 2, kind: "end")).Code);
+        projection.Capture(Committed(projection, 2, 1));
+        Assert.Throws<InvalidOperationException>(() => projection.Capture(Committed(projection)));
     }
 }

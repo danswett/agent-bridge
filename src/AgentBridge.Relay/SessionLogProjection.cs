@@ -8,6 +8,8 @@ namespace AgentBridge.Relay;
 
 // Dark, last-known projection only. Ingress must authenticate/validate events before append;
 // the future checkpoint adapter must bind the digest to trusted, committed store metadata.
+// Admission must reserve update/end headroom and Preview inside the SAME fenced append
+// transaction. A refusal after commit holds an incomplete stream; never skip that entry.
 internal sealed class SessionLogProjection
 {
     internal sealed record Change(string Kind, DateTimeOffset ObservedAt,
@@ -44,7 +46,8 @@ internal sealed class SessionLogProjection
     internal Result Apply(Partition partition, CommittedEntry entry)
     {
         if (partition != Current.Partition || entry is null || !Valid(entry.Operation)
-            || entry.Operation.Producer != Current.Producer || Size(entry.Operation) > RosterFields.MaxRecordBytes)
+            || entry.Operation.Producer != Current.Producer || Size(entry.Operation) > RosterFields.MaxRecordBytes
+            || entry.At < DateTimeOffset.UnixEpoch)
         { return new("invalid-entry"); }
         var operation = entry.Operation;
         var highWater = operation.Class == EventClass.Lifecycle ? Current.LifecycleHighWater : Current.FieldHighWater;
@@ -71,11 +74,15 @@ internal sealed class SessionLogProjection
             LifecycleHighWater = operation.Class == EventClass.Lifecycle ? operation.Sequence : Current.LifecycleHighWater,
             FieldHighWater = operation.Class == EventClass.Field ? operation.Sequence : Current.FieldHighWater,
             Rows = index < 0 ? Current.Rows.Add(row) : Current.Rows.SetItem(index, row) };
-        if (next.Rows.Length > maxRows || row.Fields.Count > 64 || JsonSerializer.SerializeToUtf8Bytes(next).Length > maxBytes)
+        if (row.Fields.Count > 64 || !Fits(next))
         { return new("capacity"); }
         Current = next;
         return new("applied", entry.Offset);
     }
+
+    internal Result Preview(Partition partition, CommittedEntry entry) =>
+        new SessionLogProjection(Current.Partition, Current.Producer, verifyEnd, maxRows, maxBytes)
+        { Current = Current }.Apply(partition, entry);
 
     internal Checkpoint Capture(PartitionState committed)
     {
@@ -90,6 +97,7 @@ internal sealed class SessionLogProjection
         var bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot);
         if (!ValidSnapshot(snapshot) || bytes.Length > maxBytes)
         { throw new InvalidOperationException("Invalid checkpoint or projection capacity exceeded."); }
+        Current = snapshot;
         return new(bytes, Convert.ToHexString(SHA256.HashData(bytes)));
     }
 
@@ -133,8 +141,12 @@ internal sealed class SessionLogProjection
                 || Read(end)?.Kind != "end" || !verifyEnd(snapshot.Partition, end.Operation)
                 || row.Fields.Values.Any(f => f.Offset >= end.Offset))) { return false; }
         }
-        return true;
+        return Fits(snapshot);
     }
+
+    bool Fits(Snapshot snapshot) => snapshot.Rows.Length <= maxRows
+        && JsonSerializer.SerializeToUtf8Bytes(snapshot with { LifecycleRejectedThrough = long.MaxValue,
+            FieldRejectedThrough = long.MaxValue }).Length <= maxBytes;
 
     static Change? Read(CommittedEntry entry)
     {
@@ -142,7 +154,7 @@ internal sealed class SessionLogProjection
         try { change = JsonSerializer.Deserialize<Change>(entry.Operation.Content, Json); }
         catch (JsonException) { return null; }
         if (change is null || change.Fields is null || change.Fields.Count > 64
-            || change.ObservedAt < DateTimeOffset.UnixEpoch || change.ObservedAt > entry.At
+            || change.ObservedAt < DateTimeOffset.UnixEpoch || entry.At < DateTimeOffset.UnixEpoch
             || change.Fields.Any(f => !Text(f.Key, 128) || f.Value is null || f.Value.Length > 4096))
         { return null; }
         return change.Kind switch

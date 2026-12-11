@@ -28,6 +28,10 @@ bounded pure reducer and versioned checkpoint envelope for one bound partition/
 publisher. It merges per-field observations, retains offline rows and verified
 terminal evidence, checks contiguous offsets/class sequences and preserves
 high-water/rejection floors. All rows are last-known, never live/action authority.
+Host observation clocks never order or block replay. A pure admission preview must
+run inside the same future fenced append transaction, with update/end headroom
+reserved before admitting a session; a post-commit capacity refusal holds the view
+incomplete, never skips an entry. Checkpoint sizing reserves rejection-floor growth.
 Its internal start/fields/end JSON is not a negotiated wire schema or allow-list.
 The injected end verifier must authenticate the owning machine and exact operation;
 the checkpoint adapter must bind the SHA-256 digest to trusted committed metadata.
