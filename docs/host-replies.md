@@ -32,7 +32,10 @@ next verified safe point, even during a working turn. It does not wait for idle.
 Question/trust prompts, shell/vim modes, narrow or unreadable screens, edited
 drafts, changed process/authority and worker uncertainty still prevent submission.
 Normal/agent delivery and recovery after an uncertain or unrecorded Enter are
-unchanged; no text is resent and the owned Enter is attempted only once.
+unchanged; no text is resent. An owner-urgent recovery's proven zero-write
+NothingTyped refusal retains ownership for a fresh, fully fenced look; an unknown
+or partial write relinquishes it permanently. The recovery submit key is written
+at most once.
 Owner urgent always uses Enter, including when an agent's steer budget is spent;
 enqueue remains Ctrl+Q. A later owner message stays in the lane behind a parked
 handoff instead of mistaking its paste for a person's draft. When it is current,

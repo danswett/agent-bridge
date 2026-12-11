@@ -236,8 +236,9 @@ public sealed partial class ReplyService
                         new(footer + 1, ScreenCheck.BlankFrom, []),
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                     ])]) { Proceed = Fence, Final = Fence };
-                    owned = null;
+                    var unsent = owned; owned = null;
                     var sent = await injector.InjectAsync(session.ProcessId!.Value, plan);
+                    if (sent.Status == InjectionStatus.NothingTyped && workingSubmit) { owned = unsent; return Refuse("fence", keep: true); }
                     if (sent.Status != InjectionStatus.Typed) { return Refuse("fence"); }
                     log($"lane recovered {request.Request}");
                     return recorded() == true ? ReplyResult.ResumeDelivered : reason;

@@ -29,6 +29,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("budget-idle")]
     [InlineData("budget-fence")]
     [InlineData("budget-unknown")]
+    [InlineData("budget-partial")]
     [InlineData("budget-nonqueued")]
     public async Task An_owner_paste_waiting_for_a_redraw_submits_once_without_waiting_for_the_busy_turn(string mode)
     {
@@ -115,7 +116,8 @@ public sealed partial class DeliveryLaneSchedulerTests
                 console.Attached = null;
             };
         }
-        if (mode == "budget-unknown") { console.InterruptSubmit = true; console.SubmitUnknown = true; }
+        if (mode is "budget-unknown" or "budget-partial")
+        { console.InterruptSubmit = true; console.SubmitUnknown = mode == "budget-unknown"; }
         await source.RefreshAsync();
         await lane.Screens.RefreshAsync(id);
         var safe = mode is "busy" or "question" or "turn-end" or "budget-free" or "budget-spent" or "budget-idle" or "budget-nonqueued";
@@ -134,6 +136,19 @@ public sealed partial class DeliveryLaneSchedulerTests
         await lane.Screens.RefreshAsync(id);
         await scheduler.DeliverNextAsync(id);
         Assert.Equal(submits, console.Submits);
+        if (mode is "attach-question" or "attach-permission" or "budget-fence")
+        {
+            Fixture.Append(events, mode == "attach-question" ? Copilot.ToolDone("q", 7)
+                : Copilot.Event("permission.completed", new { requestId = "r", result = new { kind = "cancelled" } }, 7));
+            await source.RefreshAsync();
+            await lane.Screens.RefreshAsync(id);
+            await scheduler.DeliverNextAsync(id);
+            Assert.Equal((typed, 1, SubmitKey.Enter, 0), (console.Text, console.Submits, console.LastSubmit, replier.Steers.Count));
+            Assert.Equal(AnswerOutcome.Delivered, (await owner.OfferAsync(request, proof, () => true))!.Outcome);
+            await lane.Screens.RefreshAsync(id);
+            await scheduler.DeliverNextAsync(id);
+            Assert.Equal((typed, 1), (console.Text, console.Submits));
+        }
         worker.TrySetResult();
     }
 
@@ -154,10 +169,12 @@ public sealed partial class DeliveryLaneSchedulerTests
         const string id = "77777777-7777-4777-8777-777777777777";
         const string working = " Working \u00B7 Interactive \u00B7 esc interrupt";
         var events = fixture.CopilotSession(id, 100);
-        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        if (mode != "owner") { Fixture.Append(events, Copilot.TurnEnd(3)); }
         fixture.Processes.Run(AgentKind.Copilot, 100);
         await using var source = fixture.Source();
         await source.RefreshAsync();
+        if (mode == "owner") { Assert.Equal(SessionStatus.Working, source.GetForDelivery(id)!.Status); }
         var console = new BatchConsole(events, "", "") { Width = 300 };
         console.AfterPaste = () => console.Footer = "redrawing";
         if (mode == "partial") { console.InterruptPaste = true; }
