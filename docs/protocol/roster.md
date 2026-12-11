@@ -1,9 +1,5 @@
 # Roster: the account's machines, online or not
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 The relay remembers each account's hosts, so a device can list a machine that is offline,
 with when it was last seen, and a person can forget one that is gone (#50; agent-ha-bridge's
 status card did both through Home Assistant). Implemented by `AgentBridge.Relay`
@@ -218,12 +214,13 @@ than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
 proof grants nothing: a deliverer still reads the screen itself before typing.
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 96 KiB, or `pages` over 32), `bad-record`, `stale` (a sequence not above the
-  one held or arriving; a new `epoch` needs a later `at`) or `conflict` (a page that disagrees with its set).
+  `error` null, or `too-large` (over 96 KiB, or legacy `pages` over 32), `bad-record`, `stale` (a sequence not above the
+  one held or arriving; a new `epoch` needs a later `at`), `conflict` (a page that disagrees with its set) or
+  `backpressure` (the arriving set would pass the machine's 3 MiB cap; see [roster-views.md](roster-views.md#cut-3-envelope-first-carrier)).
   The socket stays open on every refusal.
   The transport raises a typed `RegistryPublicationRefusedException` for a refused put.
-  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale` or
-  `conflict`; any other text becomes `unknown`. Host publication status and logs report
+  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale`,
+  `conflict` or `backpressure`; any other text becomes `unknown`. Host publication status and logs report
   `refused:<reason>`, never raw relay text or record contents, with the existing retry backoff.
 * **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
   one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,

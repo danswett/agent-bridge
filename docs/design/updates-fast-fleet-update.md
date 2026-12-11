@@ -16,6 +16,16 @@ Citations are to `main` at 5226150 (no cited source changed since 0e17432). "App
 
 ## 1. Where things stand
 
+**Durable probe ownership (#6505).** Windows hosts using copied-runtime custody publish
+an atomic, per-process owner record beside the profiles. It binds the installation, profile,
+PID and process creation time. Refresh-capable Claude and standalone Codex probes retain
+their account and runtime leases outside the package; loss of the host or its pipe cannot
+release those leases or close Codex's input early. Installation therefore needs no live
+probe-hold RPC for a matching owner. Missing, unreadable, wrong-installation or reused-PID
+records retain the older live-hold refusal. Ordinary Stop still drains probes, and host-stop
+delivery fences, own-account, owner kill switch and package validation remain unchanged.
+This is local installation state on whichever machine runs that installation, not a fleet service.
+
 **Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:72),
 every 5 after a host failed an update (:75). Every check on a machine, app's and host's
 (src/AgentBridge.Host/HostUpdates.cs:27), goes through one cache, `ReleaseDiscovery`
@@ -47,8 +57,13 @@ but nothing in `src/` constructs them. The source takes the newest release and i
 from GitHub's HTTPS API (`?per_page=10`, no ETag, :80; was 100 until Nov 23, when it ran past the 4 MiB cap) and checks the body's SHA256 against it (:103-108).
 
 **Modes** (src/AgentBridge.App.Core/Stores.cs:80-106, per machine and profile): `AutoUpdate` (default
-on); `WhenUpdateReady` is `RestartToUpdate` (default, #516) or `InstallBetweenTurns` (#689, 6-hour
-backstop). Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice (docs/design/ui.md:1977-1991).
+on); `WhenUpdateReady` is `RestartToUpdate` (default, #516) or `InstallBetweenTurns` (#689).
+Since #6500 and #6530, running turns and pending questions never hold automatic installation:
+a complete readable snapshot admits it promptly, including after a prior refusal clears.
+Idle snapshots still settle for five seconds. Unread sessions retain their separate hold;
+six-hour waits and return grace are reminders only. The existing stop/apply/reconnect path
+leaves session consoles independent of the host; this does not wire the future slot coordinator.
+Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice (docs/design/ui.md:1977-1991).
 
 **Presses** (docs/protocol/v1-update.md; src/AgentBridge.Host/UpdateService.cs):
 - `update.check` and `update.install` come only over the relay's Noise channel, from a `pwa` or `app`
@@ -57,8 +72,15 @@ backstop). Unknown values read as `RestartToUpdate` (:84). The phone only shows 
 - Update now (#1159) is `update.install {now: SignedCommand}` through the `SignedPress` gate
   (src/AgentBridge.Host/SignedPress.cs:55-76): a person's device, not the app beside this host, not
   read-only, `remoteManage` on. **The signed command must reach the host within 120 seconds of signing**
-  (`ManageProtocol.MaxLifetime`, src/AgentBridge.Protocol/Manage.cs:42; SignedPress.cs:83-89). **The
-  work it starts lives 15 minutes** from the same signature (`NowLife`, Update.cs:33).
+  (`ManageProtocol.MaxLifetime`, src/AgentBridge.Protocol/Manage.cs:42; SignedPress.cs:83-89). **What
+  it confirmed covers the machine for 15 minutes** from the same signature (`NowLife`, Update.cs:33);
+  after that the accepted press waits on for a quiet machine (#6507).
+- An accepted signed Update now also outlives the ten-minute host-to-app dispatch bound (#6507).
+  Its existing durable record restores an unacknowledged request after host restart; disconnecting
+  the app or reporting an older app hides, rather than drops, it. App acknowledgment is persisted
+  before removing the dispatch. Replay keeps the same request and cannot duplicate departure.
+  Acceptance still authenticates a fresh signature; departure still enforces the kill switch,
+  release/integrity checks and the confirmation's original fifteen-minute bound.
 - A press spends its device's `NowKind` budget before it is decided (UpdateService.cs:407-419), so a
   press answered `confirm` (busier than accepted, :465-468) has spent one.
 - A second Update now is refused `busy` only while one is queued, carried or departing (:478, `UnderWay`
@@ -312,8 +334,8 @@ another's waits is the supersession above. A machine already `current` is not pi
 
 **Refused, and stays refused.** A press from a machine or agent (SignedPress.cs:73), the app beside the
 host (:74), a read-only machine (:75), `remoteManage` off, an app too old, a changed release, a halted
-release, an unreadable policy for a batch (§4), a command received more than 120 seconds after signing,
-work not done within 15 minutes. Owner-only presses wait for the roster (#55).
+release, an unreadable policy for a batch (§4), a command received more than 120 seconds after signing.
+Past 15 minutes an accepted press is not refused; it waits for a quiet machine (#6507). Owner-only presses wait for the roster (#55).
 
 **Limits a person meets (owner's rule: no allowance, rate-limit message or disabled button in ordinary use).**
 - **Check now leaves the card;** Check for updates stays in the card menu and Settings; Check all moves to the page menu.
@@ -336,7 +358,7 @@ work not done within 15 minutes. Owner-only presses wait for the roster (#55).
 | Label | Value | Behaviour |
 |---|---|---|
 | Restart to update (default) | `RestartToUpdate` | Downloads, shows `ready`, waits for a press. |
-| Install between turns | `InstallBetweenTurns` | As today: first gap, else the 6-hour backstop. |
+| Install between turns | `InstallBetweenTurns` | No running-turn or pending-question wait (#6500, #6530); idle snapshots settle briefly, unread snapshots still hold. |
 | Install as soon as available | `AsSoonAsReady` (new) | Installs once `ready`, through #805's lease (waits for typing or delivery in flight, not turns). Creative's pause warning sits under it. |
 
 - The third mode departs as Update now does (`DepartAsync`) with an automatic request and a planned
@@ -441,7 +463,7 @@ sends. Its follow-up must await the last state's actual send before stop, or lea
 
 **10.1 Fleet coordinator (owner-gated, fleet #22).** Product wants a run that outlives the phone, but
 not at the cost of security, so v1 stops. Today a phone cannot sign later waves in advance: a signed
-command must reach the host within 120 seconds, and the work it starts lives 15 minutes. A coordinator
+command must reach the host within 120 seconds, and what it confirmed covers the machine for 15 minutes. A coordinator
 therefore needs delegated signing. **Recommended owner answer:** a person signs one bounded *batch
 grant* naming the exact machines, release, wave size, each machine's `accept`, and an expiry of at most
 1 hour, with presence (WebAuthn where the device has it); it is carried by one of the owner's own hosts,

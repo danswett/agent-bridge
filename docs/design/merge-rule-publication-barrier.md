@@ -182,6 +182,20 @@ whole safe protocol does not fit the assigned 460-WHOLE change; this PR takes
 the authorized docs-only carve instead of leaving a partially wired barrier.
 
 Stage extraction and fake tests first, retaining today's global writer lock.
+The preparatory `MergeRuleManifest.cs` identity primitive binds canonical complete
+PR-to-SHA membership, deduplicated full targets, evaluator/config/main/generation,
+an observed authorized checkpoint ID/state, and run/attempt/mode. It rejects
+incomplete membership and synthetic checkpoints. It has no production caller:
+trusted main-owned planning, artifact transport/provenance, invalidation readback,
+publication admission and completion joins still need wiring and tests.
+The next primitive, `MergeRuleJoin.cs`, also has no production caller. It completes
+only with exactly one acknowledged (posted or unchanged) result per planned head
+from this manifest's run, attempt and generation, while membership, generation and
+the pending checkpoint ID are unchanged. The 12-09 fail-closed lead disposition of
+the still-current late POST above is applied: a cancelled delayed POST on a
+still-current SHA is treated as unpublished, keeps the barrier closed, and owes
+exactly one fresh POST; duplicates are ambiguous, never double-publish, and a
+moved PR is never redirected to its new head. It does not fence in-flight writes.
 Then wire the job boundaries and remove global head serialization only when every
 writer path uses the common SHA publisher. Each code PR stays within its own cap;
 an intermediate merge must retain the existing safe behavior, not activate half

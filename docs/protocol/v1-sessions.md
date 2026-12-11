@@ -1158,8 +1158,10 @@ its protected payload and journal are durable, but no typing is claimed. It wait
 in the existing typed lane for a verified-empty safe point and survives a host restart;
 the same UUID returns its current queue outcome without a second send.
 This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
-Older clients read this new outcome as `unconfirmed`. Attachments and signed clears
-keep their existing direct path; app/PWA wording follows in the second slice.
+The app and PWA show `queued, will type when the session is ready`, without a
+delivered check or an error. They remove only the accepted draft, preserving later
+edits; queued acceptance is not permission to resend it. Older clients read this
+outcome as `unconfirmed`. Attachments and signed clears keep their existing direct path.
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.

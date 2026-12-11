@@ -6,11 +6,15 @@ namespace AgentBridge.Host.Tests;
 public sealed class TpmStartupTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Not_ready_exposes_only_the_protocol_error_then_closes_the_listener_on_recovery_or_cancel(bool cancel)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Not_ready_exposes_only_the_protocol_error_then_closes_the_listener_on_recovery_or_cancel(bool cancel, bool pathWarning)
     {
         const string problem = "TPM not ready (0x80090030)";
+        var path = pathWarning ? "PATH overflow: process length 33000" : null;
+        var detail = path is null ? problem : problem + "; " + path;
         var root = Path.Combine(Path.GetTempPath(), $"tpm-startup-{Guid.NewGuid():N}");
         using var stop = new CancellationTokenSource();
         var ready = new TaskCompletionSource<Identity>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -23,14 +27,14 @@ public sealed class TpmStartupTests
             report(problem);
             report(problem);
             return ready.Task.WaitAsync(ct);
-        }, handler => { listens++; request = handler; return lease; }, logs.Add, stop.Token);
+        }, handler => { listens++; request = handler; return lease; }, logs.Add, stop.Token, path);
         try
         {
             Assert.False(loading.IsCompleted);
             Assert.False(lease.Disposed);
             Assert.Equal(1, listens);
-            Assert.Equal(new[] { problem, problem }, logs);
-            Assert.Equal(problem, (await Assert.ThrowsAsync<InvalidOperationException>(() => request!())).Message);
+            Assert.Equal(new[] { detail, detail }, logs);
+            Assert.Equal(detail, (await Assert.ThrowsAsync<InvalidOperationException>(() => request!())).Message);
             if (cancel)
             {
                 stop.Cancel();

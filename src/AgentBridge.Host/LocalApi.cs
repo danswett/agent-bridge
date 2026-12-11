@@ -265,7 +265,8 @@ public static class LocalApi
         if (op.StartsWith("host.", StringComparison.Ordinal))
         {
             if (!Reads.Contains(op) && callers.Classify(channel, fresh: true) is { Kind: not CallerKind.App } caller
-                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart))
+                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart)
+                && !(op == HostOps.UpdateReport && callers.IsUpdateReporter(channel)))
             {
                 throw Refuse(op, caller, op is HostOps.UpdateReport or HostOps.UpdateDepart
                     ? $"only the {Product.App} beside this host reports its updates, and takes other devices' presses of Install"
@@ -418,7 +419,7 @@ public static class LocalApi
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
-                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability } : [],
+                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },

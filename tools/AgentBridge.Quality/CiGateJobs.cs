@@ -9,7 +9,7 @@ static class CiGateJobs
         {
             if (new[] { "plan", "runner-pool", "product", "product-complete", "ha-integration", "light" }.Contains(name, comparer))
                 gates.Add("quality-gate");
-            if (new[] { "plan", "app", "app-installer" }.Contains(name, comparer))
+            if (new[] { "plan", "app-pack", "app", "app-installer" }.Contains(name, comparer))
                 gates.Add("app-gate");
         }
         return gates;

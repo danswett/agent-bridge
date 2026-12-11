@@ -23,8 +23,10 @@ hostw = `agent-bridge-hostw`; slot = immutable release folder (update-coordinato
 **Today one update restarts app, hostw, host and in-flight injectors under the install root.**
 `Platform.ApplyAndRestart` runs Velopack `Update.exe`, replaces `...\AgentBridgeApp\current`, then
 relaunches app/host (HostManager.cs:600; AutoUpdater.cs:1645). `UpdateWhenReady` (Stores.cs:133) waits
-for **Restart to update**, or **Install between turns** quiet (`SettleFor` 5 s, at most 6 h) inside
-02:00-05:00 PT (#4468). The target removes quiet waiting, not the schedule.
+for **Restart to update**, or applies automatically with **Install between turns** inside
+02:00-05:00 PT (#4468). Running turns and pending questions no longer hold automatic admission
+(#6500, #6530); idle snapshots still settle for 5 s, while unread snapshots retain their hold.
+The target removes the remaining session waits, not the schedule.
 Locked files block `current` replacement (DiagTrack's `mscordaccore.dll`, #3343; Restart Manager's
 10/20/40/60-minute wait is only a fallback); install needs the app (S5); host restart is not session-safe.
 Consoles outlive the host; instance ids hash machine/session/pid/process start (agent-principals.md:156, :321).
