@@ -3,7 +3,7 @@ using static AgentBridge.Quality.MergeRuleCommand;
 
 namespace AgentBridge.Quality.Tests;
 
-public class MergeRuleManifestTests
+public partial class MergeRuleManifestTests
 {
     const string A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const string B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

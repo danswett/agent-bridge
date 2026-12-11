@@ -1,9 +1,5 @@
 # Host-local fleet reads
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 Each authenticated host connection publishes immutable registry/presence views from the revisioned relay stream; queries do no I/O, reuse-timer waits or writer-cache locking.
 Presence reconciles known-only/offline names without inventing sessions or reviving expired records. Disconnect/gap refuses; account replacement clears history.
 An observed gap or publication failure permanently fences earlier captures from completion, even after the same connection and stream generation recover. Healthy ordinary delta/presence updates preserve usable immutable nonfresh captures; new captures after successful recovery work normally.
