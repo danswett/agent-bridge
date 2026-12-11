@@ -667,6 +667,86 @@ public sealed class LaunchPieceTests : IDisposable
         }
     }
 
+    [WindowsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Probe_runtime_survives_host_EOF_and_is_prunable_only_after_the_probe_exits(bool prematureExit)
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var old = runtime.Image.Get();
+        using (runtime.Image.Prepare()) { }
+        var clock = new FakeTimeProvider();
+        var probe = new CustodyProbe();
+        var leaseFile = Path.Combine(root, "probe.lock");
+        var acquired = 0;
+        var running = ProbeCustodian.RunAsync([leaseFile, "1000", "fake"], _ => probe,
+            new MemoryStream(), new MemoryStream(), clock, () => { acquired++; return runtime.Image.Prepare(); });
+        runtime.WriteManifest(includeObsolete: false);
+        var next = runtime.Image.Get();
+        SessionConsoleImage.Prune(next);
+        Assert.True(Directory.Exists(old.Folder));
+        Assert.Equal(1, acquired);
+        Assert.Null(new AgentBridge.Host.Core.DevBox.FileKeepAwakeLock(leaseFile).TryTake());
+        Assert.False(running.IsCompleted); // The fake's output already ended, but its process has not.
+        if (!prematureExit)
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            await probe.Closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            SessionConsoleImage.Prune(next);
+            Assert.True(Directory.Exists(old.Folder));
+            Assert.Null(new AgentBridge.Host.Core.DevBox.FileKeepAwakeLock(leaseFile).TryTake());
+        }
+        probe.Ended.SetResult(0);
+        Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(10)));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        using var released = new AgentBridge.Host.Core.DevBox.FileKeepAwakeLock(leaseFile).TryTake();
+        Assert.NotNull(released);
+        SessionConsoleImage.Prune(next);
+        Assert.False(Directory.Exists(old.Folder));
+        SessionConsoleImage.Prune(next);
+        Assert.Empty(Directory.GetDirectories(runtime.Cache));
+        Assert.Equal(1, probe.Disposals);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_refused_probe_or_runtime_lease_starts_nothing(bool probeLeaseLost)
+    {
+        var lease = Path.Combine(root, "probe.lock");
+        using var held = probeLeaseLost ? new AgentBridge.Host.Core.DevBox.FileKeepAwakeLock(lease).TryTake() : null;
+        Assert.Equal(probeLeaseLost ? 3 : 4, await ProbeCustodian.RunAsync([lease, "1000", "fake"], _ => throw new InvalidOperationException("probe started"),
+            new MemoryStream(), new MemoryStream(), new FakeTimeProvider(), () => throw new IOException("runtime lease busy")));
+    }
+
+    sealed class CustodyProbe : AgentBridge.Host.Core.Usage.IProbeProcess
+    {
+        public readonly TaskCompletionSource<int> Ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource Closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Disposals;
+        public int Id => 1;
+        public Task<int> Exited => Ended.Task;
+        public Task<string> Output => Task.FromResult("");
+        public Stream Input { get; } = new MemoryStream();
+        public Stream Reader { get; } = new MemoryStream();
+        public void CloseInput() => Closed.TrySetResult();
+        public void Dispose() { Disposals++; Input.Dispose(); Reader.Dispose(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_custodian_that_cannot_prepare_or_start_never_starts_the_probe_directly(bool prepareFails)
+    {
+        var launcher = new ProbeLauncher(() => prepareFails ? throw new NotSupportedException("fixture")
+            : (Path.Combine(root, "missing.exe"), [], null));
+        var custody = new AgentBridge.Host.Core.Usage.ProbeCustody(Path.Combine(root, "probe.lock"),
+            new MemoryStream(), TimeSpan.FromMinutes(1));
+        Assert.Null(launcher.Start(new AgentBridge.Host.Core.Usage.ProbeCommand(Echo, ["--args", Out("direct.json")],
+            root, new Dictionary<string, string?>(), Stdio: true, custody)));
+        Assert.False(File.Exists(Out("direct.json")));
+    }
+
     [WindowsFact]
     public void Runtime_pruning_preserves_live_leases_and_removes_only_idle_owned_versions_and_staging()
     {

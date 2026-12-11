@@ -300,12 +300,12 @@ live region named for its agent ("Copilot CLI: Setting up…") and raised again 
 once per status: a raise for a status the row has moved on from is skipped. A failure is in Danger. Successful changes refresh
 readiness evidence, and restart remains a separate person's action. No CLI sign-in, hook trust or workspace approval is implied.
 With messaging on, Copilot/Agency setup explicitly asks to register the packaged `slipgates`
-MCP server in the shared user-wide config, including cross-workspace read scope. Healthy
-non-migrated rows retain **Set up MCP** for explicit repair, independently of hook readiness. A prior config is backed up before changes;
+MCP server in the shared user-wide config, including cross-workspace read scope. Claude/Codex Set up/Repair asks the same consent for their user configs. Healthy
+non-migrated rows (also migrated Codex) retain **Set up MCP**, a separate Claude/Codex button, for explicit repair independently of hook readiness. A prior config is backed up before changes;
 structured results show the config/backup paths and any legacy-name migration, including
 partial setup failures after registration. Turning messaging on asks for the same consent;
-turning it off removes only an owned entry. Updates refresh existing consent only.
-An older host without `host.agents.setup.mcp` is never sent an MCP opt-in.
+turning it off removes only an owned Copilot entry. Updates refresh existing consent only. Removing a connection removes only owned Copilot MCP registration; Claude/Codex entries stay.
+MCP opt-in requires `host.agents.setup.mcp` for Copilot/Agency and `host.agents.setup.mcp.multi-agent` for Claude/Codex.
 **Sign in / Switch account** separately confirms opening the supported CLI's own browser/
 terminal login flow. It preserves the same agent home and Claude configuration mode as
 future sessions; the refreshed child PATH also includes newly installed runtimes.
@@ -1118,8 +1118,9 @@ controls consume that same contract; this extraction does not disable or remove 
   * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
     the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
-    Codex's allowance is still answering or in its grace: the app-server's input goes with the
-    host, and cutting it mid-refresh can sign Codex out. A host that cannot say, or is still busy
+    Codex's allowance is still answering or in its grace: cutting an app-server's input mid-refresh
+    can sign Codex out, which its custodian guards against when the host goes first (#6729). A host
+    that cannot say, or is still busy
     after 11 minutes, is neither stopped nor ended; the stop fails and says why.
     Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
     skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
