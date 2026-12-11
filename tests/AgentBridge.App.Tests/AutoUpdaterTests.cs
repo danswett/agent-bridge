@@ -5290,7 +5290,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
 
-        time.Advance(TimeSpan.FromMinutes(1));
+        time.Advance(TimeSpan.FromSeconds(59));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(TimeSpan.FromSeconds(1));
         await auto.TickAsync();
         await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 2 && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
 
@@ -5303,8 +5306,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there after another refusal");
 
-        // The delivery done: the next minute's tick installs it, with no press from the device.
+        // The delivery finishes during the second, longer backoff; no second press is needed.
         host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(betweenTurns ? null : Press, auto.State.Request);
         time.Advance(TimeSpan.FromMinutes(1));
         await auto.TickAsync();
         await Wait.UntilAsync(() => updater.Applied, "the install after delivery");
@@ -5315,22 +5322,16 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(true, false, HostStopRequest.DeliveryBusy)]
-    [InlineData(false, true, HostStopRequest.DeliveryBusy)]
-    [InlineData(false, false, "the host refused to stop for another reason")]
+    [InlineData(true, HostStopRequest.DeliveryBusy)]
+    [InlineData(false, "the host refused to stop for another reason")]
     [Trait("Category", "Network")]
-    public async Task A_delivery_hold_does_not_hide_a_local_departed_or_unrelated_stop_failure(bool local, bool departed, string refusal)
+    public async Task A_delivery_hold_does_not_hide_a_departed_or_unrelated_stop_failure(bool departed, string refusal)
     {
-        prefs = prefs with { AutoUpdate = local };
+        prefs = prefs with { AutoUpdate = false };
         await StartAsync();
         host.On(HostOps.Stop, _ => throw new InvalidOperationException(refusal));
 
-        if (local)
-        {
-            await auto.TickAsync();
-            Assert.Contains(refusal, await auto.RestartToUpdateAsync());
-        }
-        else if (departed)
+        if (departed)
         {
             Departs(Committed);
             await NowAsync();
@@ -5344,11 +5345,228 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
         var last = Assert.IsType<UpdateResult>(auto.State.Last);
-        Assert.Equal((UpdateOutcome.Failed, refusal, local ? null : Press),
+        Assert.Equal((UpdateOutcome.Failed, refusal, Press),
             (last.Outcome, last.Reason, last.Request));
         Assert.Null(auto.State.Request);
         Assert.NotNull(prefs.UpdateRetryAt);
         Assert.DoesNotContain(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+    }
+
+    [Theory]
+    [InlineData("none")]
+    [InlineData("source")]
+    [InlineData("profile")]
+    [InlineData("declined")]
+    [InlineData("busy")]
+    [Trait("Category", "Network")]
+    public async Task A_local_restart_pins_its_release_and_renews_confirmation_before_retrying_delivery(string changed)
+    {
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        var confirmations = 0;
+        var installing = auto.RestartToUpdateAsync(_ => { confirmations++; return Task.FromResult(changed != "declined" || confirmations == 1); });
+        await Wait.UntilAsync(() => installing.IsCompleted || auto.WaitingForDelivery,
+            "the local install waiting for delivery");
+        Assert.False(installing.IsCompleted);
+        Assert.Null(prefs.LastUpdate);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Contains("already", await auto.RestartToUpdateAsync(_ => throw new InvalidOperationException("second confirmation")));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the live host");
+        if (changed == "source") { updater.Source = "other-feed"; }
+        if (changed == "profile") { others = "another profile now runs from this installation"; }
+        if (changed == "busy")
+        {
+            await GoIdleAsync("s1");
+            var scans = 0;
+            preflight = () => { if (++scans == 2) { TestUi.ForTest.Invoke(() => connection.Sessions.Upsert(Make.Session("s2", SessionStatus.Working))); } return null; };
+        }
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromSeconds(59));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(TimeSpan.FromSeconds(1));
+        var result = await installing.WaitAsync(FakeHost.Patience);
+        Assert.Equal(changed == "none", updater.Applied);
+        Assert.Equal(2, confirmations);
+        if (changed == "declined") { Assert.Equal(AutoUpdater.NotNow, result); Assert.Single(host.Sent(HostOps.Stop)); }
+        else if (changed != "none") { Assert.Contains(changed == "source" ? "changed" : changed == "busy" ? "became busy" : "another profile", result); Assert.Single(host.Sent(HostOps.Stop)); }
+        else { Assert.Null(result); Assert.Equal(2, host.Sent(HostOps.Stop).Count); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_signed_Update_now_is_processed_during_a_local_delivery_wait_or_retry_dialog(bool dialog)
+    {
+        shared = new ObservedUpdater(updater, time);
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        var confirmation = new TaskCompletionSource<bool>();
+        var prompts = 0;
+        var installing = auto.RestartToUpdateAsync(_ => ++prompts == 1 ? Task.FromResult(true) : confirmation.Task);
+        await Wait.UntilAsync(() => prefs.UpdateDeliveryRetry is not null && auto.State.Phase != UpdatePhase.Installing, "the local delivery wait");
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host reconnected");
+        if (dialog)
+        {
+            time.Advance(TimeSpan.FromMinutes(5));
+            await Wait.UntilAsync(() => prompts == 2, "the unanswered retry dialog");
+        }
+        host.StopsWhenAsked();
+        Departs(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Cancelled));
+        try
+        {
+            await NowAsync(accept: OneTurn, life: TimeSpan.FromSeconds(30));
+            Assert.Equal([Press], Departed());
+            Assert.Equal((Press, UpdateOutcome.Refused), (auto.State.Last?.Request, auto.State.Last?.Outcome));
+            var checks = updater.Checks;
+            await shared.CheckAsync();
+            Assert.Equal(checks + 1, updater.Checks);
+            Assert.False(installing.IsCompleted);
+        }
+        finally
+        {
+            confirmation.TrySetResult(false);
+            time.Advance(TimeSpan.FromMinutes(5));
+            await installing.WaitAsync(FakeHost.Patience);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_local_delivery_wait_can_be_cancelled_and_ends_after_one_retry()
+    {
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        var banner = AppUpdateViewModel.For(auto);
+        auto.StateChanged += banner.Changed;
+        var confirmations = 0;
+        var installing = banner.RestartAsync(_ => Task.FromResult(++confirmations == 1));
+        await Wait.UntilAsync(() => auto.WaitingForDelivery, "the cancellable delivery wait");
+        updater.Ready = null;
+        Assert.True(banner.CanRestart);
+        Assert.Equal("Cancel restart", banner.ActionLabel);
+        Assert.Equal(AutoUpdater.NotNow, await banner.RestartAsync(null));
+        Assert.Equal(AutoUpdater.NotNow, await installing.WaitAsync(FakeHost.Patience));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.False(updater.Applied);
+        updater.Ready = "0.2.0";
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host");
+        installing = auto.RestartToUpdateAsync(_ => Task.FromResult(true));
+        await Wait.UntilAsync(() => auto.WaitingForDelivery, "another bounded local wait");
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host again");
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.Equal(AutoUpdater.DeliveryHold, await installing.WaitAsync(FakeHost.Patience));
+        Assert.Equal(3, host.Sent(HostOps.Stop).Count);
+        Assert.False(auto.WaitingForDelivery);
+        Assert.False(updater.Applied);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_delivery_retry_saves_no_private_feed_location_in_preferences()
+    {
+        updater.Source = "https://updates.example.test/private-feed?key=private-marker|True";
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        Assert.NotNull(prefs.UpdateDeliveryRetry);
+
+        var path = Path.Combine(app, "preferences.json");
+        prefs.Save(path);
+        var json = File.ReadAllText(path);
+        Assert.DoesNotContain("updates.example.test", json);
+        Assert.DoesNotContain("private-feed", json);
+        Assert.DoesNotContain("private-marker", json);
+        Assert.Equal(prefs.UpdateDeliveryRetry, AppPreferences.Load(path).UpdateDeliveryRetry);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_saved_delivery_retry_survives_a_restart_but_does_not_hold_a_different_feed(bool changed)
+    {
+        updater.Source = "feed-a|True";
+        shared = new ObservedUpdater(updater, time);
+        shared.SourceChanged();
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        var retry = Assert.IsType<UpdateDeliveryRetry>(prefs.UpdateDeliveryRetry);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host");
+        var path = Path.Combine(app, "preferences.json");
+        prefs.Save(path);
+        prefs = AppPreferences.Load(path);
+        if (changed) { updater.Source = "feed-b|True"; }
+        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time, updaterUi);
+        host.StopsWhenAsked();
+
+        time.Advance(TimeSpan.FromSeconds(59));
+        await auto.TickAsync();
+        Assert.Equal(changed, updater.Applied);
+        Assert.Equal(changed ? 2 : 1, host.Sent(HostOps.Stop).Count);
+        if (changed) { return; }
+        Assert.Equal(retry, prefs.UpdateDeliveryRetry);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+        Assert.Null(prefs.UpdateDeliveryRetry);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_kept_delivery_backoff_caps_clock_rollback_and_repeat_waits_at_five_minutes()
+    {
+        updaterUi = new Recording([]);
+        shared = new ObservedUpdater(updater, time);
+        prefs = prefs with
+        {
+            WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns,
+            UpdateDeliveryRetry = new("0.2.0", UpdateDownloadTarget.SourceKey(updater.Source), int.MaxValue, time.GetUtcNow().AddDays(1))
+        };
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        await auto.TickAsync();
+        var savedRetry = prefs.UpdateDeliveryRetry! with { RetryAt = time.GetUtcNow().AddDays(1) };
+        prefs = prefs with { UpdateDeliveryRetry = savedRetry };
+        var saves = 0;
+        saved = _ => saves++;
+        _ = auto.State;
+        _ = auto.State;
+        Assert.Equal(0, saves);
+        Assert.Equal(savedRetry, prefs.UpdateDeliveryRetry);
+        await auto.TickAsync();
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Contains("retrying at", auto.State.Waiting);
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(time.GetUtcNow().AddMinutes(5), prefs.UpdateDeliveryRetry?.RetryAt);
+        Assert.Null(prefs.UpdateRetryAt);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host");
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.True(updater.Applied);
+        Assert.Null(prefs.UpdateDeliveryRetry);
     }
 
     [Fact]
@@ -5423,6 +5641,20 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Equal(("0.1.0", Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
         Assert.Single(log, l => l == $"update now: pressed on {Phone}, going over 1 with a turn running and 0 with a question or approval waiting");
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_new_signed_Update_now_does_not_inherit_an_earlier_delivery_backoff()
+    {
+        shared = new ObservedUpdater(updater, time);
+        prefs = prefs with { UpdateDeliveryRetry = new("0.2.0", UpdateDownloadTarget.SourceKey(updater.Source), 4, time.GetUtcNow().AddMinutes(5)) };
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        Departs(Committed);
+        await NowAsync(accept: OneTurn, life: TimeSpan.FromSeconds(30));
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
+        Assert.Equal(Press, prefs.UpdateRequest);
     }
 
     [Fact]
