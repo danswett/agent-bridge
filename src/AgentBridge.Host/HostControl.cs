@@ -39,6 +39,7 @@ public sealed class HostControlOptions
     public required Action<SignInResult, Uri> SignedIn { get; init; }
     public required Action Stop { get; init; }
     public Action? AbandonUsageProbes { get; init; }
+    public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
@@ -296,6 +297,7 @@ public sealed class HostControl
             case HostOps.Stop:
                 log("stopping: asked by the app");
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
+                var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
                 var prepared = options.PrepareStop is { } prepare ? await prepare() : null;
                 if (options.PrepareStop is not null && prepared is null)
                 {
@@ -306,6 +308,7 @@ public sealed class HostControl
                 return new ChannelReply(new { stopping = true }, _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }
+                    if (replacement) { options.PrepareReplacement?.Invoke(); }
                     options.Stop(); return Task.CompletedTask;
                 }, RunsIfUnsent: true);
             case HostOps.Restart:
