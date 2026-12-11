@@ -552,6 +552,7 @@ Each row is a separately reviewable planned cut, **at most 360 WHOLE changed lin
 measured diffs or implementation admission. Split an oversized cut before coding.
 Coordinate existing [anchor implementation owners][anchor]; do not create a
 parallel engine or claim the rest of the epic is delivered by this document.
+Rows 1 and 14a wait on the [enrichment decisions](roster-enrichment-decisions.md) for owner ruling.
 
 | Order | Bounded cut (dependencies) | Required proof / deleted gap |
 |---|---|---|
