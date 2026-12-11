@@ -1283,11 +1283,11 @@ public sealed class AutoUpdater
         }
     }
 
-    // Why the host may not be stopped for the install yet, or null. Only an older host's "unknown
-    // op" counts as nothing to wait for: it runs no such probe. A refusal, or a host that does not
-    // answer, is waited for, not stopped under it.
+    // Durable owners keep probes alive without this RPC. Legacy hosts still need a hold; only an
+    // older host's "unknown op" counts as nothing to wait for because it runs no such probe.
     async Task<string?> ProbeBusyAsync()
     {
+        if (manager.InstallationOwnsProbes()) { return null; }
         try
         {
             var held = await host.CallAsync<ProbeHoldResult>(HostOps.ProbeHold, timeout: TimeSpan.FromSeconds(10));
