@@ -13,7 +13,8 @@ internal static class GateLaunchAudit
     internal static readonly string Ungranted = Guid.Empty.ToString("D");
     internal static async Task<LaunchResult> LaunchAsync(ISessionLauncher launcher, LaunchRequest request, string peer,
         AgentAuditLog audit, GateLaunchIngress ingress, CancellationToken ct = default, bool fleet = false, Func<string?>? refusal = null,
-        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null)
+        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null,
+        string[]? chain = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return Refused("request must be a UUID"); }
         Task<LaunchResult> Unaudited() => dispatch is null ? launcher.LaunchAsync(request, peer, ct) : launcher.LaunchAsync(request, peer, dispatch, ct);
@@ -67,7 +68,7 @@ internal static class GateLaunchAudit
             var gate = new GateAuditMetadata(1, operation, ingress.Run?.Run ?? Guid.Empty, 0, "intent",
                 ingress.Path, ingress.ActorKind, operation, "none", LaunchBinding: binding, CoordinatorRole: request.CoordinatorRole, AgentScope: request.AgentScope);
             var intent = new AgentAuditEntry(ingress.Path == "relay" ? "in" : "local", id.ToString(),
-                ingress.Principal, [], "session.launch", id.ToString(), "reserved", Gate: gate) { Grant = ingress.Grant ?? (fleet ? "fleet" : null) };
+                ingress.Principal, chain ?? [], "session.launch", id.ToString(), "reserved", Gate: gate) { Grant = ingress.Grant ?? (fleet ? "fleet" : null) };
             if (!audit.Append(intent))
             {
                 if (ingress.Path != "legacy-ha") { return null; }
@@ -93,7 +94,7 @@ internal static class GateLaunchAudit
         return denied is null ? outcome : Refused(denied);
     }
 
-    internal static StopTarget? Started(string folder, string request, string principal, string grant, string session)
+    internal static StopTarget? Started(string folder, string request, string principal, string grant, string? session)
     {
         long retained = 0;
         var adopted = false;
@@ -102,11 +103,11 @@ internal static class GateLaunchAudit
         if (!complete || adopted || matching.FirstOrDefault() is not { Gate: { Phase: "intent", Path: "local", ActorKind: "agent" } gate } first
             || first.Target != request || gate.Incarnation != gate.Operation || gate.LaunchBinding is null) { return null; }
         var report = GateAuditProjection.Project(rows, complete, gate.Run, gate.Operation, retainedThrough: retained);
-        var terminal = matching.FirstOrDefault(r => r.Gate?.Phase == "terminal" && r.Outcome == "started" && r.Target == session);
+        var terminal = matching.FirstOrDefault(r => r.Gate?.Phase == "terminal" && r.Outcome == "started" && (session is null || r.Target == session));
         return !report.Invalidated && !report.IncompleteReasons.Contains("sequence-break")
             && matching.All(r => r.Principal == principal && r.Grant == grant && r.Gate?.Operation == gate.Operation
                 && r.Gate.LaunchBinding == gate.LaunchBinding)
-            && terminal?.Gate?.LaunchProcess is { } process ? new(session, process) : null;
+            && terminal is { Target: { } target, Gate.LaunchProcess: { } process } ? new(target, process) : null;
     }
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);
