@@ -53,7 +53,8 @@ public static class FleetEndCommands
                     : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: op == FleetEndBatch.Op ? Timeout.InfiniteTimeSpan : null);
+                    : await channel!.CallAsync(op, data, timeout: op == FleetEndBatch.Op ? Timeout.InfiniteTimeSpan
+                        : op == FleetStopCommands.Op ? TimeSpan.FromSeconds(45) : null);
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;

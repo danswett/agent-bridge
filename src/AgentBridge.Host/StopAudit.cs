@@ -21,6 +21,8 @@ internal static class StopAudit
         var prior = rows.Where(r => r.Action == Ops.SessionStop && r.Request == key.ToString()).ToArray();
         if (prior.Any(r => r.Target != target.ToString() || r.Principal != principal || r.Gate is null))
         { return Refused("the stop request belongs to another operation"); }
+        // An intent voided with no key sent (a "cancelled" terminal) binds nothing, so its retry starts clean.
+        prior = prior.Where(r => !rows.Any(c => c.Request == r.Request && c.Gate is { Phase: "terminal", ReasonCode: "cancelled" } t && t.Operation == r.Gate!.Operation)).ToArray();
         var process = source.ProcessOf(request.Id);
         var incarnation = process is { StartedAt: { } started } ? Identity(target, process.Id, started) : (Guid?)null;
         var terminals = prior.Where(r => r.Gate!.Phase == "terminal").ToArray();
@@ -53,7 +55,9 @@ internal static class StopAudit
             return true;
         }
         var result = await stops.StopAuditedAsync(request, Prepare, ct,
-            principal: principal, onConflict: () => conflict = true, onReplay: () => replayed = true);
+            principal: principal, onConflict: () => conflict = true, onReplay: () => replayed = true,
+            // Proven to have sent no key: the intent closes with no effect; a failed write leaves it open, never a second terminal.
+            voidDispatch: () => { if (intent is { Gate: { } open }) { audit.Append(intent with { Outcome = "refused", Gate = open with { Phase = "terminal", ReasonCode = "cancelled" } }); intent = null; } });
         if (conflict || replayed) { return result; }
         var outcome = result.Outcome.ToString().ToLowerInvariant();
         if (intent is { Gate: { } gate })
