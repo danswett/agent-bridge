@@ -476,6 +476,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
         var outcome = "unavailable";
         using var pin = sessionId is not null ? RegistryReads.PinAccount() : null;
+        // A client that hangs up ends the wait: no further registry read or backoff runs for it (#6877).
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task UntilGone(Task work)
+        {
+            if (await Task.WhenAny(work, channel.Closed) != work) { gone.Cancel(); throw new OperationCanceledException(gone.Token); }
+            await work;
+        }
         try
         {
             for (var attempt = 0; ; attempt++)
@@ -485,7 +492,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 {
                     // A negative ID answer needs the current publication, not an earlier usable capture.
                     using var fresh = RegistryReads.Scope(sessionId is not null || IsFresh(data));
-                    var snapshot = sessionId is null ? await scoped.ReadScopedAsync(ct) : await scoped.ReadForIdAsync(sessionId, machine, ct);
+                    var read = sessionId is null ? scoped.ReadScopedAsync(gone.Token) : scoped.ReadForIdAsync(sessionId, machine, gone.Token);
+                    await UntilGone(read);
+                    var snapshot = await read;
                     if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
                     var pending = "found";
                     var found = discovery is null ? Find(snapshot, sessionId!, machine, out pending) : Discover(snapshot, discovery);
@@ -498,7 +507,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 {
                     if (attempt < 3)
                     {
-                        await LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), ct);
+                        await UntilGone(LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), gone.Token));
                         // A credential revoked or ended during backoff gets no further reads.
                         if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
@@ -517,6 +526,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 { throw new InvalidOperationException($"fleet.find registry-get: {e.Message}", e); }
             }
         }
+        catch (OperationCanceledException) when (gone.IsCancellationRequested) { outcome = "cancelled"; throw; }
         finally { if (sessionId is not null) { LogLookup("fleet.find outcome=" + outcome); } }
     }
 
