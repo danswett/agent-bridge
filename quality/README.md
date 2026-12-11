@@ -1055,7 +1055,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      original SHA. The next preparatory stage, `MergeRuleManifest.cs`, defines immutable
      manifest identity over complete membership and checkpoint/run/evaluator provenance;
      it has no production caller and does not authorize publication or completion.
-     Cross-job SHA serialization, trusted manifest transport, complete joins and safe cutover
+     `MergeRuleJoin.cs` then joins one acknowledged result per planned head; it also has no
+     caller. A cancelled POST counts as unpublished, keeps the drain open and owes one fresh
+     POST only to a still-current planned head; it is never redirected to a moved PR's head.
+     Cross-job SHA serialization, trusted manifest transport, join wiring and safe cutover
      remain unimplemented; global serialization stays in force. No concurrency gain is claimed.
    - CodeQL is judged here, not by a `code_scanning` rule: since #464 a pull request whose
      languages CodeQL skips uploads no results, and that rule would wait for them forever.
@@ -1202,7 +1205,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      --run-id ID [--now TIME]` reads the paginated queue and bounded cron history, emits escaped
      warnings on uncertainty, and prints `proceed=true|false`. The workflow builds main's
      command before exposing its read-only token, logs warnings and exports only the verdict.
-     It posts nothing; the retained PowerShell helper and offline tests remain as parity fixtures.
+     It posts nothing. The legacy PowerShell helper and fixture script are retired; native
+     fake-GitHub parity tests retain queue, pagination, uncertainty and bounded-history coverage.
      A scoped event cannot displace a sweep or another
      head; a newer sweep replaces only a pending sweep, and still judges every open PR. A scoped run that finds main not
      green judges every open pull request, as `--all` does, so a sweep displaced while main turns
