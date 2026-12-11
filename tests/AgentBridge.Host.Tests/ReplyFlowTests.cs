@@ -20,7 +20,7 @@ using Xunit;
 // writes the prompt the session would record. Real keys into a real console are in
 // InjectorIntegrationTests.
 [Trait("Category", "Network")]
-public sealed class ReplyFlowTests : IAsyncLifetime
+public sealed partial class ReplyFlowTests : IAsyncLifetime
 {
     const string Id = "99999999-9999-4999-8999-999999999999";
     static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
@@ -67,13 +67,14 @@ public sealed class ReplyFlowTests : IAsyncLifetime
     }
 
     ReplyService Replier(bool platform = true, IAgentHaBridgeProbe? g5 = null, TimeProvider? time = null, TranscriptWrites? writes = null,
-        TimeSpan? submitPatience = null) => new(source, f.Processes, g5 ?? probe, new NoGuard(), injector, new ReplyOptions
+        TimeSpan? submitPatience = null, IReplyHistory? history = null) => new(source, f.Processes, g5 ?? probe, new NoGuard(), injector, new ReplyOptions
     {
         CopilotHome = f.CopilotHome,
         PlatformSupported = platform,
         ConfirmTimeout = ReplyConfirmation,
         PollInterval = TimeSpan.FromMilliseconds(25),
         Time = time ?? TimeProvider.System,
+        History = history,
         Writes = writes,
         SubmitPatience = submitPatience ?? TimeSpan.FromSeconds(1),
         SubmitAfter = TimeSpan.FromMilliseconds(25),

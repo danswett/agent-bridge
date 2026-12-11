@@ -154,8 +154,12 @@ adapters must join the census. Command-side authorization, durable command
 replay and producer recovery remain separate; this test does not remove their
 journals or qualify them as consumer facts.
 
-The remaining census gaps are explicit: end CLI delegates to the command
-service; Reaper still acquires native `ISessionSource` evidence and deny-only
+The end CLI's authenticated pipe adapter now resolves each new target through
+`fleet.find`; recorded outcomes replay before that read, and unresolved batch
+targets refuse independently. The selected full identity comes only from the
+roster, with no HA or launch-ledger fallback.
+The remaining census gaps are explicit: end command-side safety still uses
+native evidence; Reaper still acquires native `ISessionSource` evidence and deny-only
 stop history; session-watch accepts snapshot/owner callbacks; busy-send watch
 still reads its delivery tracking store and transcript. These are existing
 [5319](https://github.com/danswett/agent-bridge/issues/5319) consumer-migration

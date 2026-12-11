@@ -811,7 +811,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     public async Task Ending_an_idle_session_types_exit_and_terminates_it_through_its_handle_only_if_it_does_not_exit(bool exits)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var echo = StartEcho(exits ? "/exit" : null);
+        var echo = StartEcho(exits ? "/exit" : null, CopilotIdle);
         using var f = new Fixture();
         const string Id = "44444444-4444-4444-8444-444444444444";
         // The lock is newer than the process, as a live CLI's is; an older one is a dead CLI's.

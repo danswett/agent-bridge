@@ -140,16 +140,17 @@ static class MainRedCommand
     }
     static bool Bot(string author) => new[] { "github-actions[bot]", "app/github-actions", "github-actions" }.Contains(author, StringComparer.OrdinalIgnoreCase);
     static Run EventRun(string json) { using var doc = JsonDocument.Parse(json); return MainRedEvidence.ParseRun(doc.RootElement.GetProperty("workflow_run")); }
-    static string Classify(Run run, Issue? issue, Comment[] comments, IReadOnlyList<Job> jobs, IReadOnlyList<Issue>? flakes,
+    internal static string Classify(Run run, Issue? issue, Comment[] comments, IReadOnlyList<Job> jobs, IReadOnlyList<Issue>? flakes,
         IReadOnlySet<string> previous, Run? recovery, Func<Run?> baseline, IGitHub github, string repo)
     {
         var earlier = MainRedEvidence.EntryBodies(issue, comments).Where(b => InStreak(b, recovery))
             .SelectMany(MainRedEvidence.EntryTests).GroupBy(t => t, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var rows = new List<(string Job, string Test, string Verdict, string Evidence)>();
         var open = (flakes ?? []).Select(f => new OpenIssue(f.Number, f.Title, f.Body, [], f.Author)).ToArray();
+        var echoes = CiGateJobs.Echoes(jobs.Select(j => j.Name), StringComparer.Ordinal);
         foreach (var job in jobs)
         {
-            if (job.Name == "quality-gate" || job.Name == "product-complete" && jobs.Any(j => Regex.IsMatch(j.Name, @"^product(?: \(|$)", RegexOptions.IgnoreCase)))
+            if (echoes.Contains(job.Name) || job.Name == "product-complete" && jobs.Any(j => Regex.IsMatch(j.Name, @"^product(?: \(|$)", RegexOptions.IgnoreCase)))
                 rows.Add((job.Name, "", "AGGREGATE", "sums the other jobs"));
             else if (!job.LogReadable) rows.Add((job.Name, "", "INFRA", "log unreadable"));
             else if (job.Tests.Count == 0) rows.Add((job.Name, "", "INFRA", "no test failed in its log (build, timeout or runner)"));
@@ -211,7 +212,8 @@ static class MainRedCommand
                     return "suspects: unavailable (pull request files incomplete)";
                 var paths = pr.ValueKind == JsonValueKind.Undefined ? [] : pr.GetProperty("files").GetProperty("nodes").EnumerateArray().Select(p => p.GetProperty("path").GetString()!).ToArray();
                 var score = 0; var why = "";
-                foreach (var f in tests.Select(MainRedEvidence.TestFamily).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase))
+                // Legacy Sort-Object -Unique: the alphabetically first touched family names the commit.
+                foreach (var f in tests.Select(MainRedEvidence.TestFamily).OfType<string>().Distinct(StringComparer.InvariantCultureIgnoreCase).Order(StringComparer.InvariantCultureIgnoreCase))
                 {
                     var stem = Regex.Replace(Regex.Replace(f, @"\.spec\.mjs$", ""), "Tests$", "");
                     if (score < 3 && paths.Any(p => p.Contains(f, StringComparison.OrdinalIgnoreCase))) { score = 3; why = $"touches {f}"; }

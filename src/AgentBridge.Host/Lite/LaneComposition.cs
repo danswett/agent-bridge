@@ -80,6 +80,10 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public TimeProvider Time { get; }
     internal Func<string?>? ReceivingAccount { get; init; }
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
+    // #5672: the same fence a restored item gets, so a relay offer is held to it at admission and drain too.
+    internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? Recovery => recovery;
+    // The same fence for the admission check only, where a displayed question queues the message; unset, it refuses.
+    internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? RelayAdmission { get; init; }
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
@@ -169,6 +173,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 priorityJournal = openPriority();
                 priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null && OwnerRecovery is null ? null : openQueue();
+                queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
                 { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
@@ -197,7 +202,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
         string? preview = null, DeliveryQueueItem? durable = null,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null)
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null,
+        Func<bool>? admissionCurrent = null)
     {
         var resolved = Resolve();
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
@@ -219,7 +225,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         try
         {
             status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit, recoverTyped: recoverTyped, mailing: mailing);
+                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit, recoverTyped: recoverTyped, mailing: mailing,
+                admissionCurrent: admissionCurrent is null ? null : () => Enabled() && admissionCurrent());
         }
         finally { NoteStop(); }
         if (stopped && status.State == DeliveryOfferState.Refused)
@@ -293,6 +300,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) => Built?.HasPending(session) == true;
+    internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
 
     internal QueueDeferral? ReadDeferral(string session)
@@ -363,6 +371,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     // Loads this run's lane journal even with lane delivery off, so a person reply's history outlives a restart into an off lane.
     internal bool Recall()
     { lock (sync) { try { return !disposed && refusal is null && (journal ??= open()) is not null; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } } }
+
+    internal DeliveryTerminalOutcome? Terminal(Guid request, string target, DeliverySender sender) =>
+        Recall() && Known() is { Uncertain: false } known ? known.Terminal(request, target, sender) : null;
 
     // Whether this run's lane journal knows the UUID, under any sender or route.
     internal bool Holds(Guid request) => Known() is { } known && (known.MailboxOwns(request) || known.Find(request) is not null);

@@ -50,6 +50,13 @@ internal sealed partial class DeliveryLaneScheduler
             foreach (var (id, saved) in unrecovered)
             {
                 if (routed.Contains(id) && journal.Terminal(id, saved.Target, saved.Sender)?.Outcome != "delivered") { continue; }
+                // Missing history is never proof of an orphan, even without a mailbox marker.
+                if (!journal.ScratchHistoryAvailable)
+                {
+                    journal.ProtectScratch(() => QueueStore?.Hold(id));
+                    continue;
+                }
+                if (QueueStore?.Held(id) == true) { continue; }
                 try { QueueStore?.Remove(id); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { journal.PayloadRemovalFailed(e); }
             }

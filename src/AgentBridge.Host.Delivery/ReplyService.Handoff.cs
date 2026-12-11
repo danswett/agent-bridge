@@ -92,15 +92,15 @@ public sealed partial class ReplyService
     // #6199 review: the whole words a full paste left, soft-wrapped over rows, each row read back exactly in order. A break
     // drops one space only where the next word could not fit, or cuts a word only on a full row with no space. A person's
     // hard newline exactly at a wrap point draws the same; Ctrl+U then leaves the rows above it, and the next look parks them.
-    static bool SoftWrapped(CopilotInputBoxState box, string words, bool initialSubmit = false)
+    internal static bool SoftWrapped(CopilotInputBoxState box, string words, bool initialSubmit = false)
     {
         var (rows, columns) = (box.Content.Split('\n'), box.Rows[^1].Text.TrimEnd().Length - 4);
         var framed = box.Rows[0].Text.TrimStart(' ').StartsWith('\u257B');
         if (rows.Length < 2 || rows.Length != box.Lines || columns <= 0
             || !framed && !initialSubmit
-            || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0)
+            || words.Length == 0 || char.IsWhiteSpace(words[0]) || char.IsWhiteSpace(words[^1]) || words.IndexOfAny(['\n', '\r']) >= 0 || Composer.Cells(words) < 0)
         { return false; }
-        static int Cells(ReadOnlySpan<char> text) { var cells = 0; foreach (var c in text) { cells += c < 0x80 ? 1 : 2; } return cells; }
+        static int Cells(ReadOnlySpan<char> text) => Composer.Cells(text.ToString());
         var rest = words.AsSpan();
         for (var i = 0; i < rows.Length; i++)
         {
@@ -115,7 +115,7 @@ public sealed partial class ReplyService
             rest = rest[spaces..];
             var word = rest.IndexOf(' ') is var end && end < 0 ? rest : rest[..end];
             // The cursor keeps a cell, so a word one cell short of the row still wraps.
-            if (word.IsEmpty || Cells(rows[i]) + spaces + Cells(word) < columns) { return false; }
+            if (word.IsEmpty || Cells(rows[i]) is var used && (used < 0 || used + spaces + Cells(word) < columns)) { return false; }
         }
         return false;
     }
@@ -151,6 +151,8 @@ public sealed partial class ReplyService
         return async () => recorded() is var seen && (seen == true || released) ? Observed(seen) : await Look(seen);
         async Task<string?> Look(bool? seen)
         {
+            using var admission = gate.TryEnterDelivery();
+            if (admission is null) { return Refuse("lifecycle", keep: true); }
             // Latched before any busy or claim return: an advance later truncated away still relinquishes.
             if (unrecorded is not null && (seen == false || !unrecorded())) { owned = null; }
             var key = Guid.Parse(request.Request);
@@ -188,6 +190,7 @@ public sealed partial class ReplyService
                     // Holds forgives wrap padding; the recovery Enter does not, so an unexact or ambiguous box fails closed.
                     if (unrecorded is not null && !Exact(box, owned)) { return Refuse("inexact"); }
                     if (unrecorded?.Invoke() == false) { return Refuse("recorded"); }
+                    if (request.RequireSoftWrap && box.Lines > 1 && !SoftWrapped(box, text)) { return Refuse("inexact"); }
                     // A lapse may keep ours owned, but never undo a keyless observation of replacement text.
                     if (!Current(false)) { return Refuse("authority", keep: true); }
                     var footer = box.Rows[^1].Row + 1;
@@ -241,11 +244,15 @@ public sealed partial class ReplyService
                     if (sent.Status == InjectionStatus.NothingTyped && workingSubmit) { owned = unsent; return Refuse("fence", keep: true); }
                     if (sent.Status != InjectionStatus.Typed) { return Refuse("fence"); }
                     log($"lane recovered {request.Request}");
-                    return recorded() == true ? ReplyResult.ResumeDelivered : reason;
                 }
                 finally { gate.DoneTyping(); }
             }
             finally { gate.Release(session.Id, key); }
+            // Await a late record keylessly, retaining admission but releasing typing and the claim.
+            var taken = recorded();
+            for (var entered = options.Time.GetTimestamp(); taken is null && options.Time.GetElapsedTime(entered) < options.ConfirmTimeout; taken = recorded())
+            { await Task.Delay(options.PollInterval, options.Time); }
+            return taken == true ? ReplyResult.ResumeDelivered : reason;
         }
     }
 
@@ -271,6 +278,8 @@ public sealed partial class ReplyService
             && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
         return async () =>
         {
+            using var admission = gate.TryEnterDelivery();
+            if (admission is null) { return reason; }
             if (!unrecorded()) { owned = null; }
             var key = Guid.Parse(requestId);
             if (!gate.TryClaim(session.Id, key)) { return reason; }

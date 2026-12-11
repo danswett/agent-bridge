@@ -31,7 +31,7 @@ public sealed partial class DeliveryJournal
 
     // The existing body MAC remains verifiable with a recovered payload. This second, domain-separated
     // MAC authenticates the terminal metadata (including that body MAC) without retaining the payload.
-    byte[] TerminalMac(DeliveryJournalRecord record) => Mac(record with { TerminalHmac = null }, "terminal-outcome-v1");
+    byte[] TerminalMac(DeliveryJournalRecord record) => Mac(record with { TerminalHmac = null, ScratchHmac = null }, "terminal-outcome-v1");
 
     void RememberTerminal(DeliveryJournalRecord record)
     {

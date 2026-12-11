@@ -1190,7 +1190,7 @@ public sealed class AutoUpdater
         // The presses this check answers; any that come while it runs get a check of their own.
         var check = Asked(UpdateAskKind.Check);
         var install = Asked(UpdateAskKind.Install);
-        var waitingForDiscovery = false;
+        var waitingForFeed = false;
         string? found;
         try
         {
@@ -1205,7 +1205,7 @@ public sealed class AutoUpdater
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at))
                 {
-                    waitingForDiscovery = discoveryHeld;
+                    waitingForFeed = checksHeldUntil is { } held && now < held;
                     throw new InvalidOperationException(failed);
                 }
                 found = updater.Found;
@@ -1215,7 +1215,7 @@ public sealed class AutoUpdater
                 // A changed relay may refresh its list; discovery still enforces GitHub's shared backoff.
                 if (!relayChanged && checksHeldUntil is { } until && now < until)
                 {
-                    waitingForDiscovery = discoveryHeld;
+                    waitingForFeed = true;
                     throw new InvalidOperationException(checksHeld);
                 }
                 var from = updater.Source;
@@ -1231,7 +1231,7 @@ public sealed class AutoUpdater
                     if (CheckHeld(e, out var retryAt, out var limited))
                     {
                         relayChanged = false;
-                        waitingForDiscovery = !limited;
+                        waitingForFeed = true;
                         var held = HoldChecks(now, retryAt, e.Message, limited);
                         (lastCheckAt, lastCheckFailed, lastCheckSource) = (now, held, from);
                         throw new InvalidOperationException(held, e);
@@ -1251,7 +1251,7 @@ public sealed class AutoUpdater
         {
             var outcome = checksHeldUntil is { } until && now < until && KnownCurrent(prefs().LastUpdate) ? UpdateOutcome.Refused : UpdateOutcome.Failed;
             Finish(ref checkRequest, check, outcome, e.Message);
-            if (!waitingForDiscovery) { Finish(ref installRequest, install, outcome, e.Message); }
+            if (!waitingForFeed) { Finish(ref installRequest, install, outcome, e.Message); }
             throw;
         }
         if (found is not null) { Downloaded(found); }
@@ -1889,7 +1889,8 @@ public sealed class AutoUpdater
             {
                 fileBudget ??= await WaitForFilesAsync();
                 var nonFileWork = time.GetTimestamp();
-                if (!local && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return NotNow; }
+                // Manual recovery may have no app link; HostManager still holds any live host it finds.
+                if ((!local || host.State == LinkState.Connected) && await ProbeBusyAsync() is { } probe) { lastProbe = probe; Changed(); return local ? probe : NotNow; }
                 lastProbe = null;
                 var vetted = await VetAsync(asked, local);
                 if (vetted.Why is { } why) { throw new InstallRefusedException(why, vetted.Code); }
@@ -1912,7 +1913,8 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
-            if (local) { log("auto-update: abandoning usage probes for the manual install"); }
+            var abandonProbes = manager.InstallationOwnsProbes();
+            if (abandonProbes) { log("auto-update: detaching verified usage probe waits for the install"); }
             // The same budget, so the entry check reuses the clear scan just made; the last scan
             // runs after the stop's waits, right before the handoff (#2884 review).
             await manager.StopAndApplyAsync(() =>
@@ -1931,7 +1933,7 @@ public sealed class AutoUpdater
                 beforeHandoff?.Invoke();
                 save(prefs() with { UpdateDeliveryRetry = null });
                 updater.ApplyAndRestart(to, HandedOver(prefs, save));
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: local);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What

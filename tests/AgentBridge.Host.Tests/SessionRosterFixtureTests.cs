@@ -323,7 +323,7 @@ public sealed class SessionRosterFixtureTests
     }
 
     [Fact]
-    public async Task A_full_roster_holds_overflow_and_admits_it_when_an_ended_session_frees_a_slot()
+    public async Task A_roster_beyond_the_old_ceiling_keeps_every_live_session_and_removes_only_ended_rows()
     {
         using var fixture = new Fixture();
         var ids = Enumerable.Range(0, 251).Select(i => $"{i:D8}-0000-4000-8000-000000000000").ToArray();
@@ -334,15 +334,14 @@ public sealed class SessionRosterFixtureTests
         }
         await using var source = new SessionSource(fixture.Options(), fixture.Processes, fixture.Time, hostId: "host-id");
         await source.RefreshAsync();
-        Assert.Equal(250, source.Snapshot().Count);
-        Assert.Contains("250-session roster limit", source.Held!.Reason);
-        var omitted = Assert.Single(ids.Except(source.Snapshot().Select(s => s.Id)));
+        Assert.Equal(ids.Order(), source.Snapshot().Select(s => s.Id).Order());
+        Assert.Null(source.Held);
         var ended = source.Snapshot()[0].Id;
         fixture.CodexRegistration(ended, 1000 + Array.IndexOf(ids, ended), null, status: "ended", ended: true);
         await source.RefreshAsync();
         Assert.Equal(250, source.Snapshot().Count);
         Assert.Null(source.Get(ended));
-        Assert.NotNull(source.Get(omitted));
+        Assert.Equal(ids.Except([ended]).Order(), source.Snapshot().Select(s => s.Id).Order());
         Assert.Null(source.Held);
         using var subscription = source.Subscribe();
         Assert.Equal(250, subscription.Result.Count);
@@ -388,7 +387,7 @@ public sealed class SessionRosterFixtureTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Overflow_is_held_before_mid_pass_reads_and_old_holds_survive_until_admission_completes(bool previousHold)
+    public async Task Passing_the_old_ceiling_keeps_real_discovery_holds_until_admission_completes(bool previousHold)
     {
         using var fixture = new Fixture();
         var admissionPatience = TimeSpan.FromSeconds(30);
@@ -430,26 +429,26 @@ public sealed class SessionRosterFixtureTests
             try { await entered.Task.WaitAsync(admissionPatience); inspect(); }
             finally { entered = null; proceed.Set(); await pass.WaitAsync(admissionPatience); }
         }
-        void AssertHeld()
+        void AssertPreviousHold()
         {
-            Assert.Contains(AgentKind.Codex, Assert.IsType<DiscoveryHeld>(source.Held).Agents);
-            Assert.Contains(AgentKind.Codex, source.List().DiscoveryHeld!.Agents);
+            var agents = previousHold ? new[] { AgentKind.Claude } : [];
+            Assert.Equal(agents, source.Held?.Agents ?? []);
+            Assert.Equal(agents, source.List().DiscoveryHeld?.Agents ?? []);
             Assert.Null(source.Get(ids[250]));
             using var subscription = source.Subscribe();
             SessionEvent? last = null;
             while (subscription.Events.TryRead(out var change)) { last = change; }
-            Assert.Contains(AgentKind.Codex, Assert.IsType<SessionsSynced>(last!.Data).DiscoveryHeld!.Agents);
+            Assert.Equal(agents, Assert.IsType<SessionsSynced>(last!.Data).DiscoveryHeld?.Agents ?? []);
         }
         await DuringAdmission(() =>
         {
-            AssertHeld();
-            Assert.Contains("250-session roster limit", source.Held!.Reason);
-            if (previousHold) { Assert.Contains(AgentKind.Claude, source.Held.Agents); }
+            AssertPreviousHold();
         });
-        Assert.Equal([AgentKind.Codex], source.Held!.Agents);
+        Assert.Null(source.Held);
+        Assert.Equal(251, source.Snapshot().Count);
         var ended = source.Snapshot()[0].Id;
         fixture.CodexRegistration(ended, 1000 + Array.IndexOf(ids, ended), null, status: "ended", ended: true);
-        await DuringAdmission(() => { AssertHeld(); Assert.Null(source.Get(ended)); });
+        await DuringAdmission(() => { Assert.Null(source.Held); Assert.Null(source.Get(ended)); });
         Assert.NotNull(source.Get(ids[250]));
         Assert.Null(source.Held);
         Assert.Equal(250, source.Snapshot().Count);
@@ -549,10 +548,10 @@ public sealed class SessionRosterFixtureTests
     [InlineData(true)]
     [InlineData(false, false)]
     [InlineData(true, false)]
-    public async Task An_overflowed_runtime_keeps_its_resume_guard_while_it_runs_across_passes_and_restarts(bool restart, bool dated = true)
+    public async Task A_persisted_omitted_runtime_keeps_its_resume_guard_across_passes_and_restarts(bool restart, bool dated = true)
     {
         using var f = new Fixture();
-        var ids = Enumerable.Range(0, 251).Select(i => $"{i:D8}-0000-4000-8000-000000000000").ToArray();
+        var ids = new[] { Id };
         for (var i = 0; i < ids.Length; i++)
         {
             f.CopilotSession(ids[i], null);
@@ -560,11 +559,23 @@ public sealed class SessionRosterFixtureTests
             if (dated) { f.Processes.Run(AgentKind.Copilot, 1000 + i, line); } else { f.Processes.RunUndated(AgentKind.Copilot, 1000 + i, line); }
         }
         var options = f.Options(stateFile: Path.Combine(f.Root, "sessions-listed.json"));
+        File.WriteAllText(options.StateFile!, JsonSerializer.Serialize(new
+        {
+            sessions = new[]
+            {
+                new
+                {
+                    id = Id, agent = "copilot", pid = 1000, omitted = true,
+                    processStartedAt = f.Processes.GetAgentProcesses(AgentKind.Copilot).Single().StartedAt,
+                }
+            }
+        }));
         var source = new SessionSource(options, f.Processes, f.Time, hostId: "host-id");
         try
         {
             await source.RefreshAsync();
-            var pid = 1000 + Array.IndexOf(ids, Assert.Single(ids.Except(source.Snapshot().Select(s => s.Id))));
+            Assert.Equal(Id, Assert.Single(source.Snapshot()).Id);
+            const int pid = 1000;
             f.Processes.Unidentify(AgentKind.Copilot, pid);
             if (restart) { await source.DisposeAsync(); source = new SessionSource(options, f.Processes, f.Time, hostId: "host-id"); }
             await source.RefreshAsync();

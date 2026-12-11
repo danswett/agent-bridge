@@ -48,24 +48,28 @@ public sealed class LiteLaunchLogTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task An_in_process_resume_preserves_ask_mode_without_inventing_isolation_proof(bool restart)
+    public async Task An_in_process_resume_keeps_ask_mode_and_receipt_without_inventing_isolation_proof(bool restart)
     {
         var launches = Open(); Launch(launches);
         active = "22222222-2222-2222-2222-222222222222";
         if (restart) { launches = Open(); }
         Assert.Equal(LaunchProtocol.Ask, launches.PermissionsOf(active));
         Assert.Equal(GateDecision.Refuse("forcedAskUnproven"), await new ForcedAskGate(launches).CheckAsync(null!, active));
-        Assert.False(LiteComposition.TargetFence(launches, () => Enabled, () => true)(active)());
+        Assert.True(LiteComposition.TargetFence(launches, () => Enabled, () => true)(active)());
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void The_production_target_fence_never_promotes_an_ask_record_into_isolation_proof(bool restart)
+    public void An_ask_launch_receives_under_the_same_grants_and_fences_as_allow_all_even_after_restart(bool restart)
     {
         var launches = Open(); Launch(launches);
         if (restart) { launches = Open(); }
-        Assert.False(LiteComposition.TargetFence(launches, () => Enabled, () => true)(Id)());
+        bool Fence(AgentMessagingSettings s, bool on = true) => LiteComposition.TargetFence(launches, () => s, () => on)(Id)();
+        Assert.True(Fence(Enabled));
+        Assert.False(Fence(Enabled, on: false));
+        Assert.False(Fence(Enabled with { Remote = AgentMessagingSettings.Off }));
+        Assert.False(Fence(Enabled with { AllowAllLaunchedTargets = false }));
     }
 
     [Theory]
@@ -169,7 +173,8 @@ public sealed class LiteLaunchLogTests : IDisposable
         Assert.True(resumedFence());
         Assert.False(oldFence());
         Assert.Equal(mode, launches.PermissionsOf(Id));
-        Assert.Equal(mode == LaunchProtocol.AllowAll, (await All(launches, settings)).Allowed);
+        // An ask launch receives under the same grants as allow-all (#6159).
+        Assert.True((await All(launches, settings)).Allowed);
         ended = true; launches.Prune();
         Assert.Null(Reopen().Capture(resumed));
         Assert.Equal(mode, Reopen().PermissionsOf(Id));
@@ -212,10 +217,12 @@ public sealed class LiteLaunchLogTests : IDisposable
         Assert.False((await new ForcedAskGate(Open()).CheckAsync(null!, Id)).Allowed);
     }
 
-    [Fact]
-    public async Task The_all_launched_switch_survives_restart_requires_remote_and_leaves_the_exact_list_path_unchanged()
+    [Theory]
+    [InlineData(LaunchProtocol.AllowAll)]
+    [InlineData(LaunchProtocol.Ask)]
+    public async Task The_all_launched_switch_survives_restart_requires_remote_and_leaves_the_exact_list_path_unchanged(string mode)
     {
-        Launch(Open(), LaunchProtocol.AllowAll);
+        Launch(Open(), mode);
         var launches = Open();
         Assert.True((await All(launches, Enabled)).Allowed);
         Assert.False((await All(launches, Enabled with { Remote = AgentMessagingSettings.Off })).Allowed);
@@ -251,7 +258,7 @@ public sealed class LiteLaunchLogTests : IDisposable
 
     // #5884: a fresh install seeds scope same-person and nothing else, so a session this host launched receives with no hand-set grant.
     [Fact]
-    public async Task A_launched_session_receives_by_default_while_hand_started_ask_or_killed_targets_do_not()
+    public async Task A_launched_session_in_any_mode_receives_by_default_while_hand_started_or_killed_targets_do_not()
     {
         Assert.Equal(0, ConfigCommands.Run(["config", "set", "agentMessaging.scope", "same-person"], root, TextWriter.Null, TextWriter.Null));
         var launches = Open(); Launch(launches, LaunchProtocol.AllowAll);
@@ -261,7 +268,7 @@ public sealed class LiteLaunchLogTests : IDisposable
         Assert.False((await gate.CheckAsync(null!, "22222222-2222-2222-2222-222222222222")).Allowed);
 
         var ask = Open(); Launch(ask);
-        Assert.False(LiteComposition.TargetFence(ask, () => HostSettings.CurrentAgentMessaging(root), () => true)(Id)());
+        Assert.True(LiteComposition.TargetFence(ask, () => HostSettings.CurrentAgentMessaging(root), () => true)(Id)());
 
         Launch(launches, LaunchProtocol.AllowAll);
         Assert.True((await gate.CheckAsync(null!, Id)).Allowed);

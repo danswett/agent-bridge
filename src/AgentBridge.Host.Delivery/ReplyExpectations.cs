@@ -49,15 +49,8 @@ internal sealed class ReplyExpectations : IDisposable
         ownership = new FileStream(path + ".lock", options);
         try
         {
-            // The exclusive lock proves no other writer is mid-commit, so any temp file left here is from a crash.
-            foreach (var temp in Directory.EnumerateFiles(folder, "markers.json.*.tmp"))
-            {
-                var name = Path.GetFileName(temp);
-                var guid = name.Length == "markers.json.".Length + 32 + ".tmp".Length ? name["markers.json.".Length..^".tmp".Length] : "";
-                if (name.StartsWith("markers.json.", StringComparison.Ordinal) && name.EndsWith(".tmp", StringComparison.Ordinal) &&
-                    guid.All(char.IsAsciiHexDigitLower) && Guid.TryParseExact(guid, "N", out _)) { File.Delete(temp); }
-            }
             entries = Read();
+            TransactionScratch.Collect(folder, target => target == "markers.json", message => throw new IOException(message));
             var live = Live();
             if (live.Count != entries.Count) { Commit(live); }
         }
@@ -222,14 +215,8 @@ internal sealed class ReplyExpectations : IDisposable
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new Snapshot(next.Values.Any(e => e.Claim is not null) ? 2 : 1, [.. next.Values]), Json);
         if (bytes.Length > maxBytes) { throw new IOException("Reply marker state is full; existing markers are retained."); }
-        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            using (var stream = PrivateFolder.CreateNew(temp)) { stream.Write(bytes); stream.Flush(true); }
-            File.Move(temp, path, overwrite: true);
-            entries = next;
-        }
-        finally { if (File.Exists(temp)) { File.Delete(temp); } }
+        TransactionScratch.Write(path, bytes, maxBytes + 4096);
+        entries = next;
     }
 
     void Ready() => ObjectDisposedException.ThrowIf(disposed, this);

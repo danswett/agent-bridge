@@ -45,6 +45,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
     public RateCap Rates { get; } = new(time ?? TimeProvider.System);
     readonly RateCap receiptRates = new(time ?? TimeProvider.System);
+    internal Action<LiteChannel, VerifiedEnvelope>? AuthenticatedActivity { get; set; }
     internal Func<VerifiedEnvelope, Guid, bool, string?>? ClaimReply { get; init; }
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
@@ -128,6 +129,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         }
         long rateToken = 0;
         if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, generation, Stopped(Refuse(Rate, body.Request))); }
+        if (!replay) { AuthenticatedActivity?.Invoke(channel, verified); }
         LiteDelivery result; try
         {
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)

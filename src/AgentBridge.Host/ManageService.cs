@@ -23,9 +23,8 @@ namespace AgentBridge.Host;
 //     when the lease cannot be had, never forced; a restart is never carried out later (owner, Q-O7);
 //     an update a person asks for now (#1159, owner 2026-11-07) waits for its download, up to 11
 //     minutes for a Codex usage check and up to a minute for the lease, and goes over no busy
-//     session its confirmation didn't cover (and none at all past 15 minutes from its signature,
-//     #6507): if the machine became busier meanwhile it keeps the download and installs at the next
-//     quiet moment (Product and the security review, #1161);
+//     session past 15 minutes from its signature (#6507); before then, later activity does not
+//     defer durable acceptance (#6513). After that it keeps the download for the next quiet moment;
 //   * at most 2 committed restarts per machine every 6 hours until the signed roster (#55), counted
 //     together with Update now's, which has an allowance of its own (1 in 6 hours) it spends first;
 //   * a repair only for an agent this installation set up (its ownership record names this
