@@ -179,7 +179,7 @@ static class RedMinutesCommand
         var fresh = new Dictionary<string, Cached>();
         var runs = new List<JsonElement>();
         var started = clock.GetTimestamp();
-        var cutoff = now.ToUnixTimeSeconds();
+        var cutoff = now < DateTimeOffset.UnixEpoch ? throw new ArgumentException("Repository clock precedes Unix epoch.") : now.ToUnixTimeSeconds();
         var day = cutoff - cutoff % 86400;
         var pending = new Stack<(long From, long To)>();
         pending.Push((0, DateTimeOffset.MaxValue.ToUnixTimeSeconds()));
@@ -212,7 +212,7 @@ static class RedMinutesCommand
                 int Budget(string name) => int.TryParse(Regex.Match(parts[0], $@"(?im)^{name}:\s*(\d+)").Groups[1].Value,
                     NumberStyles.None, Inv, out var value) ? value : 0;
                 var limit = Budget("X-RateLimit-Limit");
-                if (limit <= 0 || Budget("X-RateLimit-Remaining") <= limit * .1)
+                if (status != "304" && (limit <= 0 || Budget("X-RateLimit-Remaining") <= limit * .1))
                     throw new InvalidOperationException("Run read quota unavailable.");
                 string body;
                 if (status == "304" && saved is not null) body = saved.body;

@@ -6,7 +6,7 @@ public class RedMinutesCommandTests : IDisposable
 {
     const string Now = "2026-11-09T08:00:00Z";
     readonly string cache = Path.Combine(Path.GetTempPath(), $"red-minutes-{Guid.NewGuid():N}.json");
-    string[] Args(string now = Now) => ["--repository", "owner/repo", "--now", now, "--cache-file", cache];
+    string[] Args(string now = Now, string repository = "owner/repo") => ["--repository", repository, "--now", now, "--cache-file", cache];
     sealed class AcquisitionClock(Func<TimeSpan> elapsed) : TimeProvider
     {
         public override long GetTimestamp() => elapsed().Ticks;
@@ -40,11 +40,11 @@ public class RedMinutesCommandTests : IDisposable
     static double Number(string report, string name) => Number(JsonSerializer.Deserialize<JsonElement>(report), name);
 
     [Fact]
-    public void Dot_only_repository_segments_are_rejected_before_transport()
+    public void Invalid_repository_inputs_are_rejected_before_transport()
     {
         using var output = new StringWriter();
-        foreach (var repository in new[] { "../..", "./repo", "owner/.", "owner/.." })
-            Assert.Equal(2, RedMinutesCommand.Run(["--repository", repository], output, (_, _) => throw new Xunit.Sdk.XunitException("Invalid repository reached transport.")));
+        foreach (var (repository, now) in new[] { ("../..", Now), ("./repo", Now), ("owner/.", Now), ("owner/..", Now), ("owner/repo", "1969-12-31T23:59:59Z") })
+            Assert.Equal(2, RedMinutesCommand.Run(Args(now, repository), output, (_, _) => throw new Xunit.Sdk.XunitException("Invalid repository input reached transport.")));
     }
 
     [Fact]
@@ -110,7 +110,7 @@ public class RedMinutesCommandTests : IDisposable
             {
                 hits++;
                 Assert.Equal(second ? "\"p2\"" : "\"v1\"", etag);
-                return "HTTP/2 304 Not Modified\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 4999\r\n\r\n";
+                return "HTTP/2 304 Not Modified\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: 0\r\n\r\n";
             }
             Assert.Contains("&per_page=100&page=", path);
             var range = path.Split("created=")[1].Split('&')[0].Split("..");
