@@ -23,11 +23,13 @@ public sealed class RunMarker : IDisposable
     bool completed, disposed;
 
     public PreviousRun Previous { get; }
+    public RecoveryReportStore Reports { get; }
     public IReadOnlyList<string> RecoveryWarnings { get; } = [];
 
     RunMarker(string dir, string version, TimeProvider clock)
     {
         this.clock = clock;
+        Reports = new(dir, clock);
         path = Path.Combine(dir, $"run-marker.{Guid.NewGuid():N}.json");
         current = new(true, FeedbackRedactor.Redact(version), clock.GetUtcNow());
         Directory.CreateDirectory(dir);
@@ -37,10 +39,13 @@ public sealed class RunMarker : IDisposable
         try
         {
             Previous = ReadPrevious(dir, recoveredLeases, out var recovered);
+            List<string> warnings = [];
+            Reports.Report = outcome => warnings.Add($"Recovery report: {outcome}");
+            RecoveryWarnings = warnings.AsReadOnly();
+            var retained = recovered is null || Reports.Capture(Previous, recovered) != RecoveryCustodyOutcome.Unavailable;
             Save();
-            if (recovered is not null)
+            if (recovered is not null && retained)
             {
-                List<string> warnings = [];
                 foreach (var lease in recoveredLeases)
                 {
                     try { File.Delete(lease.Path); }
@@ -49,7 +54,6 @@ public sealed class RunMarker : IDisposable
                         warnings.Add($"Recovered run marker not removed: {error.GetType().Name}");
                     }
                 }
-                RecoveryWarnings = warnings.AsReadOnly();
             }
             saved = true;
         }

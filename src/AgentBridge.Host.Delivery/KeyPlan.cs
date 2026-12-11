@@ -87,6 +87,10 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
     // fence that must still hold when the key lands goes here too (#5993). The worker types only on the host's "go".
     public Func<string?>? Final { get; init; }
 
+    // Hold the recognized composer and its safety checks, not unrelated output or animated footer text.
+    public KeyPlan Pinned(AgentReplies.Composer box) => this with
+        { Sends = [.. Sends.Select(s => s with { Expect = box.Rows, Checks = box.Checks })] };
+
     public const string Up = "\u001b[A";
     public const string Down = "\u001b[B";
     // A lone escape: the key itself, which a CLI tells from an arrow by nothing following it.

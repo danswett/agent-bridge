@@ -3,14 +3,40 @@
 Part of https://github.com/danswett/agent-bridge/issues/6406.
 Part of https://github.com/danswett/agent-bridge/issues/6362.
 
-**Design only, Dec 9, 2026 PT.** The owner selected #6406's **Option A**:
+**Target design, Dec 9, 2026 PT.** The owner selected #6406's **Option A**:
 a durable partitioned lifecycle/field log and current-state checkpoints behind
 replicated serving relays. A host-held outbox with volatile relay rows is NOT
 equivalent: it cannot recover an offline host's rows after all relay memory dies.
 This is not Option A (sticky routing) in [relay scale-out](relay-scale-out.md).
-No product code, resource, setting, replica count or deployment changes here.
+No ingress, resource, setting, replica count or deployment changes here.
 Until the implementation and rollout gates below land, the relay stays
 single-replica. Phase 1 adds no grants, pins or new approval dependency.
+
+**Slice 1 foundation:** `AgentBridge.Relay/FencedSessionLog.cs` provides an internal,
+dark append core and atomic store-transition contract, exercised only by fake-store
+tests. It checks writer/producer fences, ordered sequences, immutable retries and
+separate bounded lifecycle/field results with atomic rejection-floor retirement.
+Retirement uses an adapter-sized transaction budget; `pending` commits only bounded
+retirement, not the requested append. Pending/unknown retries keep the same operation
+identity, including cancellation or exceptions after transaction submission.
+No durable adapter or ingress invokes it. Authentication, event allow-list/signature
+validation, lease acquisition, backend feasibility and all later slices remain
+required; the fake store proves no replicated durability or deployed recovery.
+
+**Slice 2 foundation:** `AgentBridge.Relay/SessionLogProjection.cs` adds a dark,
+bounded pure reducer and versioned checkpoint envelope for one bound partition/
+publisher. It merges per-field observations, retains offline rows and verified
+terminal evidence, checks contiguous offsets/class sequences and preserves
+high-water/rejection floors. All rows are last-known, never live/action authority.
+Host observation clocks never order or block replay. A pure admission preview must
+run inside the same future fenced append transaction, with update/end headroom
+reserved before admitting a session; a post-commit capacity refusal holds the view
+incomplete, never skips an entry. Checkpoint sizing reserves rejection-floor growth.
+Its internal start/fields/end JSON is not a negotiated wire schema or allow-list.
+The injected end verifier must authenticate the owning machine and exact operation;
+the checkpoint adapter must bind the SHA-256 digest to trusted committed metadata.
+Neither exists in production here. Backend persistence/compaction, membership or
+publisher migration, live confirmation, ingress and activation remain later work.
 
 ## 1. Scope and existing boundaries
 

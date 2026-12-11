@@ -133,7 +133,7 @@ internal sealed class CodexUsageProbe(UsageOptions options, UsageProbes probes, 
         IProbeProcess? process = null;
         try
         {
-            await ConverseStandaloneAsync(exe, reported, answered, released, p => process = p);
+            await ConverseStandaloneAsync(exe, reported, answered, released, lease, p => process = p);
         }
         finally
         {
@@ -156,12 +156,14 @@ internal sealed class CodexUsageProbe(UsageOptions options, UsageProbes probes, 
         }
     }
 
-    async Task ConverseStandaloneAsync(string exe, TaskCompletionSource<CodexProbeOutcome> reported, TaskCompletionSource answered, TaskCompletionSource released, Action<IProbeProcess> onStart)
+    async Task ConverseStandaloneAsync(string exe, TaskCompletionSource<CodexProbeOutcome> reported, TaskCompletionSource answered, TaskCompletionSource released, IDisposable lease, Action<IProbeProcess> onStart)
     {
         var started = clock.GetUtcNow();
         var environment = ProbeEnvironment.Home("CODEX_HOME", options.CodexHome, ".codex")!;
         Directory.CreateDirectory(probes.WorkingDirectory);
-        var process = probes.Launcher.Start(new ProbeCommand(exe, ["app-server"], probes.WorkingDirectory, environment, Stdio: true));
+        // Letting go of a lease a custodian has taken over again, when the process ends, changes nothing.
+        var custody = probes.LeaseFile is { } file ? new ProbeCustody(file(UsageProbes.LeaseKey(AgentKind.Codex, options.CodexHome)), lease, options.CodexCeiling) : null;
+        var process = probes.Launcher.Start(new ProbeCommand(exe, ["app-server"], probes.WorkingDirectory, environment, Stdio: true, custody));
         if (process is not null) { onStart(process); }
         if (process is null || process.Input is null || process.Reader is null)
         {

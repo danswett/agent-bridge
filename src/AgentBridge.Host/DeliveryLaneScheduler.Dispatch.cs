@@ -51,7 +51,8 @@ internal sealed partial class DeliveryLaneScheduler
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
-        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null)
+        AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null,
+        Func<bool>? admissionCurrent = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -95,7 +96,9 @@ internal sealed partial class DeliveryLaneScheduler
                 finally { LatchJournalUncertainty(); }
                 return new(DeliveryOfferState.Refused, $"Target {target}: {reason}.", code);
             }
-            if (Dispatch is null || Revoked() || !current())
+            // Admission may queue behind a question; only the full current fence is retained for reads and drain.
+            var admission = admissionCurrent ?? current;
+            if (Dispatch is null || Revoked() || !admission())
             { return Refuse("no dispatcher or revoked authority", Dispatch is null ? "noDispatcher" : revokedProof.Seen ? "revokedAuthority" : "authorityChanged"); }
             if (admitting?.Invoke() == false)
             { return Refuse("not accepting new offers", Lite.LiteCodes.LaneStopped); }
@@ -140,7 +143,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (chosen.Route == MessageRoute.Mailbox) { mailing?.Invoke(); }
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
-                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code);
+                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission);
                     if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!); } }
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
@@ -308,6 +311,14 @@ internal sealed partial class DeliveryLaneScheduler
             (bool? Idle, bool? Empty) seen;
             using (BeginFence?.Invoke()) { seen = screen(session); }
             try { ringing.Settle(session, TargetFailure?.Invoke(session) is not null, seen.Idle, seen.Empty, () => Fenced(() => true)); }
+            finally { lock (sync) { LatchJournalUncertainty(); } }
+        }
+        // #6415: an ended target's unread mail is dropped as target-ended, as its typed queue is below; never retargeted.
+        // Under sync, so no offer files mail between the end proof and the drop.
+        if (Mailbox is { } ended && !cancellation.IsCancellationRequested)
+        {
+            try { lock (sync) { using (BeginFence?.Invoke()) { if (TargetFailure?.Invoke(session) is not null) { ended.End(session); } } } }
+            catch (Exception x) when (x is InvalidOperationException or IOException) { }
             finally { lock (sync) { LatchJournalUncertainty(); } }
         }
         if (CanResume(session)) { return await ResumeParkedAsync(session); }

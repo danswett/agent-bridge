@@ -79,6 +79,7 @@ global_triggers:
   - tools/AgentBridge.Quality/**
   - tools/AgentBridge.QualityBootstrap/**
   - src/AgentBridge.Transport/ProfileFolders.cs # linked selector source; cannot select its own tests
+  - src/AgentBridge.App.Core/SelfTestShard.cs # linked self-test stage plan; cannot select its own tests
   - tests/AgentBridge.Quality.Tests/**
 
 no_test_paths:
@@ -820,7 +821,7 @@ suites:
     # host's own closure.
     triggers: [src/AgentBridge.App/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Injector/**, src/AgentBridge.Hook/**, build/pack-app.ps1, build/app-*.ps1, build/host-identity.ps1, build/publish-prerelease.ps1, build/notices/**, LICENSE, design/**]
     command: see ci.yml app-pack, app and app-installer jobs; app-full.yml is an uncalled additive definition
-    where: ci.yml app-pack, app, app-installer; app-full.yml verify, app, app-installer
+    where: ci.yml app-pack, app, app-installer, app-shards, app-shards-join; app-full.yml verify, app, app-installer
     # Arm64 packaging and both installers run after merge (#3208); app (win-x64) blocks.
     tier: post-merge
     tier_jobs: [app (win-arm64), app-installer (win-x64), app-installer (win-arm64)]
@@ -1016,7 +1017,7 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
-    triggers: [pwa/tools/**, pwa/index.html, .github/workflows/pages.yml, quality/test-pages-workflow.ps1, quality/test-pages-gate.ps1, quality/pages-gate.ps1]
+    triggers: [pwa/tools/**, pwa/index.html, .github/workflows/pages.yml, quality/test-pages-workflow.ps1]
     command: see ci.yml light "The Pages build accepts the live relay and its blob store, and refuses bad ones"
     where: ci.yml light
     status: exists
@@ -1060,9 +1061,9 @@ suites:
     # names the relay and blob store, publishes it to GitHub Pages: built in one job, with no
     # install scripts and no token that can publish, and deployed by another (#650), which then
     # checks the live config.js and sw.js against the build's sha256 (#1313). Offline,
-    # quality/test-pages-workflow.ps1 and test-pages-gate.ps1 fail if the deploy stops waiting for
+    # quality/test-pages-workflow.ps1 fails if the deploy stops waiting for
     # green main CI, or skips the newest green commit. PagesRollbackCommandTests covers the
-    # native manual rollback fence used by the gate's existing Quality build.
+    # native manual rollback fence; PagesGateCommandTests covers the native deploy/skip evaluator.
     platforms: [linux-x64]
     runner: hosted
     triggers: ['spikes/**/web/**', pwa/**, design/fonts/**, .github/workflows/pages.yml]
@@ -1077,7 +1078,7 @@ suites:
     select: affected
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [.github/workflows/halts-upload.yml, quality/test-halts-upload.ps1, build/validate-halt-list.ps1, ops/halts.json]
+    triggers: [.github/workflows/halts-upload.yml, quality/test-halts-upload.ps1, tools/AgentBridge.Quality/ValidateHaltListCommand.cs, tests/AgentBridge.Quality.Tests/HaltsUploadWorkflowTests.cs, ops/halts.json]
     command: pwsh -NoProfile -File quality/test-halts-upload.ps1
     where: ci.yml light
     status: exists
@@ -1090,7 +1091,7 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [ops/halts.json, .github/workflows/halts-upload.yml]
-    command: see halts-upload.yml (main policy pushes or manual dispatch from main; no build)
+    command: see halts-upload.yml (main policy pushes or manual dispatch from main; native Quality build)
     where: halts-upload.yml upload
     status: exists
 
