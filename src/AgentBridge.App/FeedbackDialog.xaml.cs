@@ -14,11 +14,13 @@ public sealed partial class FeedbackDialog : ContentDialog
     readonly FeedbackSendViewModel? send;
     readonly Func<Task<byte[]?>>? pickScreenshot;
     readonly bool recovery;
+    readonly FeedbackAvailability availability;
     readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     bool closed;
 
     internal FeedbackDialog(IFeedbackBundleSource? source = null, IFeedbackSender? sender = null,
-        string? sessionId = null, string? sessionTitle = null, Func<Task<byte[]?>>? pickScreenshot = null, PreviousRun? recovery = null)
+        string? sessionId = null, string? sessionTitle = null, Func<Task<byte[]?>>? pickScreenshot = null, PreviousRun? recovery = null,
+        FeedbackAvailability availability = FeedbackAvailability.NoRelay)
     {
         this.pickScreenshot = pickScreenshot;
         this.recovery = recovery is not null;
@@ -26,9 +28,7 @@ public sealed partial class FeedbackDialog : ContentDialog
         if (this.recovery)
         {
             Title = "Report the previous app run";
-            RecoveryNotice.Text = source is not null && sender is not null
-                ? "The app did not close cleanly. Review the report below, then choose Send or Close. Nothing is sent automatically."
-                : "The app did not close cleanly. No report was collected or sent.";
+            this.availability = source is not null && sender is not null ? FeedbackAvailability.Available : availability;
             RecoveryNotice.Visibility = Visibility.Visible;
         }
         if (source is not null && sender is not null)
@@ -62,12 +62,13 @@ public sealed partial class FeedbackDialog : ContentDialog
 
     void Draw()
     {
-        Unavailable.Text = review is null ? FeedbackSenderFactory.UnavailableText : "";
+        Unavailable.Text = review is null && !recovery ? FeedbackSenderFactory.UnavailableText : "";
+        if (recovery) { RecoveryNotice.Text = RecoveryOffer.Notice(send is { Failed: false }, availability); }
         ReviewControls.Visibility = Ui.Show(review is not null);
         var editable = !recovery && send is { IsSending: false, State: not FeedbackSendState.Sent };
         Note.Visibility = Screenshot.Visibility = Turns.Visibility = Ui.Show(!recovery);
         Note.IsEnabled = RemoveScreenshot.IsEnabled = editable;
-        Send.Visibility = Ui.Show(send is not null && send.State is FeedbackSendState.Gathering or FeedbackSendState.Ready);
+        Send.Visibility = Ui.Show(!recovery && send is not null && send.State is FeedbackSendState.Gathering or FeedbackSendState.Ready);
         Send.IsEnabled = send?.CanSend == true;
         Retry.Visibility = Ui.Show(send is { State: FeedbackSendState.Failed } && (send.CanRetry || send.RetryAt is not null));
         Retry.IsEnabled = send?.CanRetry == true;

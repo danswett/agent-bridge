@@ -1733,8 +1733,8 @@ since a restart cancels a pending sign-in (Connection, Q-C8). The owner's 2026-1
 temporary downtime of an update") supersedes "never carried out later" for an update a person
 presses **Update now** for, and for nothing else: that press waits for its download and up to a
 minute for the same lease, checks consent before durable acceptance and does not defer for
-later session activity (#6513), lives at most 15 minutes from its signature (then it is dropped, spending no
-restart and cancelling no sign-in), is still never forced past the lease, and has its own
+later session activity within its 15-minute consent window (#6513); after that it is kept but
+leaves only a quiet machine (#6507), is still never forced past the lease, and has its own
 allowance of 1 restart in 6 hours (owner, #1161), spent first, then counts against the same cap
 below ([v1-update.md](v1-update.md#update-now-1159); the host's half built, the app's not yet).
 At most **2 committed restarts

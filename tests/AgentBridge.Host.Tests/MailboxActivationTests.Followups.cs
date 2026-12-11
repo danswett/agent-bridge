@@ -45,10 +45,11 @@ public sealed partial class MailboxActivationTests
         time.Advance(TimeSpan.FromSeconds(30)); // the mail falls due between sweep minutes
         var store = new MailboxStore(folder, journal!, new DeliveryQueueStore(folder), logs.Add, time);
         var mail = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "older mail", "account", source.Process!, time.GetUtcNow());
-        Assert.Equal(MailboxAdmission.Queued, store.Accept(mail, "agent", "normal"));
-        await Send(lane, pump, "typed backlog");
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(mail, "agent", "fyi"));
+        await Send(lane, pump, "typed backlog", priority: "fyi");
         // The fake clock runs the minute sweep at the end of an advance; the last step crosses no sweep, so the migration expires the mail.
-        time.Advance(TimeSpan.FromHours(4) - TimeSpan.FromSeconds(1)); time.Advance(TimeSpan.FromSeconds(2)); adverts.Read(First);
+        // #6415: the 240-minute setting is only a ceiling; an fyi notice is due at 30 minutes.
+        time.Advance(TimeSpan.FromMinutes(30) - TimeSpan.FromSeconds(1)); time.Advance(TimeSpan.FromSeconds(2)); adverts.Read(First);
         Assert.DoesNotContain(logs, l => l.StartsWith("mailbox expiry:", StringComparison.Ordinal));
         pump.Start(); await pump.WhenIdleAsync();
         Assert.Single(journal!.PendingRecords(S));
@@ -92,14 +93,14 @@ public sealed partial class MailboxActivationTests
     }
 
     [Theory, InlineData(false), InlineData(true)]
-    public async Task Migration_preserves_live_revocation_and_expires_overdue_agents_in_its_batch(bool overdue)
+    public async Task Migration_preserves_live_revocation_and_expires_overdue_fyi_notices_in_its_batch(bool overdue)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         laneBox = (false, false); ttl = 1;
         var (lane, pump) = Open(reader: false, held: true); using var owned = lane; await using var pumping = pump;
         var revoked = false;
         var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", source.Process!, time.GetUtcNow());
-        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(item.Request, S, item.Sender, item.Body, () => true, () => revoked, durable: item).State);
+        Assert.Equal(DeliveryOfferState.Queued,         lane.Offer(item.Request, S, item.Sender, item.Body, () => true, () => revoked, priority: new("fyi"), durable: item).State);
         if (overdue) { time.Advance(TimeSpan.FromMinutes(2)); }
         adverts.Read(First); pump.Start(); await pump.WhenIdleAsync();
         var mail = Assert.Single(journal!.Mailbox(S));

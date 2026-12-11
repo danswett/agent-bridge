@@ -15,10 +15,12 @@ public sealed class UpdateAcceptanceTests
     const string Release = "0.5.0";
 
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    public async Task Acceptance_is_durable_before_acknowledgement_and_new_turns_do_not_undo_it(bool duringDeparture, bool writable)
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task Acceptance_is_durable_before_acknowledgement_and_new_turns_do_not_undo_it(bool duringDeparture, bool writable, bool consentExpires)
     {
         using var f = new Fixture();
         using var host = P256KeyPair.Generate();
@@ -54,6 +56,7 @@ public sealed class UpdateAcceptanceTests
             Fixture.Append(transcript, Copilot.User("continue", 1), Copilot.Assistant(session.Activity!.Response!, 2));
             f.Processes.Run(AgentKind.Copilot, 100);
             sessions.Set(session);
+            if (consentExpires) { time.Advance(UpdateProtocol.NowLife); }
         }
         var delivery = new DeliveryGate(time);
         var accepted = false;
@@ -105,6 +108,16 @@ public sealed class UpdateAcceptanceTests
 
         var result = await updates.DepartAsync(request);
 
+        if (consentExpires)
+        {
+            Assert.Equal(UpdateDepartureOutcome.Waiting, result.Outcome);
+            Assert.Equal(UpdateWaitingCode.TurnRunning, result.Code);
+            Assert.Equal(SessionStatus.Working, session.Status);
+            Assert.False(new UpdateNowRecord(f.Root, time.GetUtcNow(), _ => { }).Find(request, time.GetUtcNow())!.Done);
+            sessions.Set(session with { Status = SessionStatus.Idle });
+            Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+            return;
+        }
         Assert.Equal(UpdateDepartureOutcome.Committed, result.Outcome);
         Assert.NotNull(result.Transition);
         Assert.Same(session, Assert.Single(sessions.Snapshot()));
@@ -120,21 +133,34 @@ public sealed class UpdateAcceptanceTests
         Assert.Equal(ManageReason.Changed, (await updates.DepartAsync(request)).Code);
     }
 
-    [Fact]
-    public void A_failed_acceptance_write_does_not_keep_an_accepted_press_in_memory()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_failed_acceptance_write_does_not_keep_an_accepted_press_in_memory(bool replacing)
     {
         using var f = new Fixture();
         var request = Guid.NewGuid().ToString();
         var log = new List<string>();
         var record = new UpdateNowRecord(f.Root, Now, log.Add);
+        var prior = Guid.NewGuid().ToString();
+        var command = new SignedCommand { Body = "record-only", By = "record-only", Mac = "record-only" };
+        if (replacing) { Assert.True(record.Add(new(prior, Now, "pwa test", Outcome: "accepted", Command: command), Now)); }
         Assert.True(record.Add(new(request, Now, "pwa test"), Now));
         Directory.CreateDirectory(Path.Combine(f.Root, UpdateNowRecord.FileName + ".tmp"));
 
-        Assert.False(record.Answer(request, "accepted", null, null));
+        Assert.False(record.Answer(request, "accepted", null, null, replacing ? command : null));
 
         Assert.Null(record.Find(request, Now)!.Outcome);
         Assert.Null(new UpdateNowRecord(f.Root, Now, log.Add).Find(request, Now)!.Outcome);
         Assert.Contains(log, line => line.Contains("could not be written", StringComparison.Ordinal));
+        if (replacing)
+        {
+            Assert.False(record.Find(prior, Now)!.Done);
+            Assert.False(new UpdateNowRecord(f.Root, Now, log.Add).Find(prior, Now)!.Done);
+            Directory.Delete(Path.Combine(f.Root, UpdateNowRecord.FileName + ".tmp"));
+            Assert.True(record.Answer(request, "accepted", null, null, command));
+            Assert.True(new UpdateNowRecord(f.Root, Now, log.Add).Find(prior, Now)!.Done);
+        }
     }
 
     sealed class Sessions : ISessionSource

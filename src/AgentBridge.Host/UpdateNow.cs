@@ -71,7 +71,7 @@ public sealed class UpdateBusyView
 }
 
 // How an Update now's departure ended (UpdateService.DepartAsync): committed (the host is fenced
-// until it exits, and the app stops it and installs), waiting (older hosts' session-activity hold), or
+// until it exits, and the app stops it and installs), waiting (past the consent window, or older hosts), or
 // refused (Code is why, and the host serves on).
 public enum UpdateDepartureOutcome { Committed, Waiting, Refused }
 
@@ -175,10 +175,10 @@ public static class UpdateNowRules
 
 // The presses of Update now this host has verified (docs/protocol/v1-update.md, "Replay, durably"):
 // update-now.json in the profile folder, each written through before its ask is handed to the app,
-// and kept for the press's longest life, 15 minutes from issuedAt plus Skew, across the host's own
-// restart. A request recorded is the same press: it gets that press's answer and is never acted on
-// again. An accepted press keeps its signed command, which its departure verifies again (by a host
-// that has restarted since, too). Each attempt to depart spends it first (Consume, flushed) and
+// and kept 15 minutes from issuedAt plus Skew (an accepted press until it departs or is replaced,
+// #6507), across the host's own restart. A request recorded is the same press: it gets that press's
+// answer and is never acted on again. An accepted press keeps its signed command, which its
+// departure verifies again (by a host that has restarted since, too). Each attempt to depart spends it first (Consume, flushed) and
 // gives it back only when sent back to waiting (Restore), so a press never departs twice, whatever
 // write fails or wherever the host stops. The
 // app's record of its last 32 is a second line, not the authority.
@@ -237,6 +237,16 @@ sealed class UpdateNowRecord
 
     static DateTimeOffset Until(DateTimeOffset issued) => issued + UpdateProtocol.NowLife + ManageService.Skew;
 
+    // An accepted press not yet gone outlives its life (#6507): it is kept for its departure until
+    // it leaves, is refused there, or a newer accepted press replaces it (Answer).
+    static bool Live(Entry e) => e is { Outcome: "accepted", Command: not null, Done: false };
+
+    // The press spent for the departure under way (Consume) is not Live, but stays until Restore
+    // or the next departure; a replay read meanwhile must not prune what Restore gives back.
+    string? leaving;
+
+    bool Gone(Entry e, DateTimeOffset now) => Until(e.IssuedAt) < now && !Live(e) && e.Request != leaving;
+
     // Its own lock, held only around its list and file: the departure consumes a press under
     // ManageService's lock (Consume), so this must never be held while taking any other.
     readonly Lock sync = new();
@@ -245,7 +255,7 @@ sealed class UpdateNowRecord
     {
         lock (sync)
         {
-            entries.RemoveAll(e => Until(e.IssuedAt) < now);
+            entries.RemoveAll(e => Gone(e, now));
             return entries.FirstOrDefault(e => e.Request == request);
         }
     }
@@ -262,7 +272,7 @@ sealed class UpdateNowRecord
     {
         lock (sync)
         {
-            entries.RemoveAll(x => Until(x.IssuedAt) < now || x.Request == e.Request);
+            entries.RemoveAll(x => Gone(x, now) || x.Request == e.Request);
             if (entries.Count >= Kept)
             {
                 log($"update now: {FileName} holds {Kept} presses inside their life already; this one is refused");
@@ -275,18 +285,22 @@ sealed class UpdateNowRecord
         }
     }
 
-    // Acceptance must reach disk before the app is asked. Other answers stay in memory on a
-    // failed write; the original press is already recorded, so it is never acted on twice.
+    // Acceptance and replacement of an earlier press must reach disk before the app is asked.
+    // Other answers stay in memory on a failed write; the original press is already recorded.
     public bool Answer(string request, string outcome, string? code, string? reason, SignedCommand? command = null)
     {
         lock (sync)
         {
             var i = entries.FindIndex(e => e.Request == request);
             if (i < 0) { return false; }
-            var was = entries[i];
-            entries[i] = was with { Outcome = outcome, Code = code, Reason = reason, Command = command ?? was.Command };
+            var was = outcome == "accepted" ? entries.ToArray() : null;
+            if (outcome == "accepted" && command is not null)
+            {
+                for (var j = 0; j < entries.Count; j++) { if (j != i && Live(entries[j])) { entries[j] = entries[j] with { Done = true }; } }
+            }
+            entries[i] = entries[i] with { Outcome = outcome, Code = code, Reason = reason, Command = command ?? entries[i].Command };
             if (Write()) { return true; }
-            if (outcome == "accepted") { entries[i] = was; }
+            if (was is not null) { entries.Clear(); entries.AddRange(was); }
             return false;
         }
     }
@@ -305,8 +319,11 @@ sealed class UpdateNowRecord
     {
         lock (sync)
         {
+            leaving = done ? request : null;
             var i = entries.FindIndex(e => e.Request == request);
             if (i < 0) { return false; }
+            // A press replaced while it was trying to leave stays spent (Answer).
+            if (!done && entries.Exists(e => e.Request != request && Live(e))) { return false; }
             var was = entries[i];
             entries[i] = was with { Done = done };
             if (Write()) { return true; }

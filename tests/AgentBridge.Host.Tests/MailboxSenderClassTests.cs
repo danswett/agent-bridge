@@ -48,10 +48,10 @@ public sealed class MailboxSenderClassTests : IDisposable
         new(Guid.NewGuid(), S, S, sender, body, "account", new(42, started), time.GetUtcNow());
 
     // As ingress files it: the class is the typed route's, from the authenticated sender, never from its words.
-    DeliveryQueueItem Offer(DeliverySender sender, string body, DeliveryClass? notice = null)
+    DeliveryQueueItem Offer(DeliverySender sender, string body, DeliveryClass? notice = null, string priority = "normal")
     {
         var item = Item(sender, body);
-        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, notice ?? MailboxSenderClass.Of(item.Sender), "normal"));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, notice ??         MailboxSenderClass.Of(item.Sender), priority));
         return item;
     }
 
@@ -100,10 +100,10 @@ public sealed class MailboxSenderClassTests : IDisposable
     }
 
     [Fact]
-    public void Owner_mail_never_expires_and_its_doorbell_re_rings_after_10_30_60_minutes_then_hourly_after_other_mail_expires()
+    public void Owner_and_system_mail_never_expire_and_the_doorbell_re_rings_after_10_30_60_minutes_then_hourly_after_an_fyi_expires()
     {
         var owner = Offer(new("me", Owner: true), "owner words, never dropped");
-        Offer(new("peer"), "agent words");
+        Offer(new("peer"), "agent words", priority: "fyi");
         Offer(new("host"), "system words", DeliveryClass.System);
         Assert.Equal("rung", Ring());
         void ReRings(params int[] minutes)
@@ -116,12 +116,12 @@ public sealed class MailboxSenderClassTests : IDisposable
         }
         ReRings(10, 30);
         time.Advance(TimeSpan.FromMinutes(20));
-        // At the 60-minute TTL the agent and system rows expire; the owner row stays and keeps its backoff.
-        Assert.Equal(2, store.Sweep());
-        Assert.Equal(["mailboxed", "dropped", "dropped"], journal.Mailbox(S).Select(e => e.State));
+        // #6415: the agent's fyi notice is past its 30 minutes; the owner and system rows stay and keep their backoff.
+        Assert.Equal(1, store.Sweep());
+        Assert.Equal(["mailboxed", "dropped", "mailboxed"], journal.Mailbox(S).Select(e => e.State));
         time.Advance(TimeSpan.FromMinutes(40) - TimeSpan.FromSeconds(1)); Assert.Equal("doorbell-waiting", Ring());
         time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal("rung", Ring());
-        Assert.Equal(Doorbell.Format(new(3, 1, 1, 1, S)), typed[^1]);
+        Assert.Equal(Doorbell.Format(new(3, 2, 1, 3, S)), typed[^1]);
         ReRings(60, 60, 60);
         time.Advance(TimeSpan.FromDays(7));
         Assert.Equal(0, store.Sweep());

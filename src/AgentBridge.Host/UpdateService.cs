@@ -521,7 +521,7 @@ public sealed class UpdateService
         {
             return RefusedNow(peer, blocked, blocked == "halted" ? "this release has been halted" : "bad-release protection is stale or unreadable");
         }
-        // Consent is checked before acceptance. Once accepted durably, later activity must not
+        // Consent is checked before acceptance. Within its 15 minutes, later activity must not
         // turn this press into a wait for a quiet moment.
         if (!whenIdle && Busy(parts).CoveredBy(args.Accept) != UpdateBusyView.Cover.Covered)
         {
@@ -568,14 +568,14 @@ public sealed class UpdateService
     // app-only op host.update.depart ({ request }, DepartForAppAsync) calls it once the download
     // is checked; #870's lane owns that step's contract, wired here minimally to the design's. The press must be one this host, or one before it,
     // verified and handed to the app (its signed command, from UpdateNowRecord, verified again),
-    // within its 15 minutes, and not gone already. #805's lease is taken as purpose Update, with the person's
+    // not gone already nor replaced by a newer press. #805's lease is taken as purpose Update, with the person's
     // press (so it may announce the old way, Legacy, as a remote restart does), waiting DepartWait,
     // up to DepartTries times while an answer, reply or stop is typed or delivered, never cutting
-    // one; then, with the lease held, announces without rechecking session activity and reads
-    // the life again; the Update purpose's
+    // one; then, with the lease held, checks for quiet before announcing and committing only
+    // past its 15-minute consent window; the Update purpose's
     // registered conditions are read again; and the commit spends Update now's own slot or a shared
-    // one under ManageService's lock. Anything failing ends it refused with a code, the host
-    // serving on. The lease adds no idle test; accepted presses survive session churn.
+    // one under ManageService's lock. A busy machine past the consent window returns waiting;
+    // other failures return refused. The lease adds no idle test.
     public async Task<UpdateDeparture> DepartAsync(string request, CancellationToken cancellationToken = default)
     {
         if (now is not { } parts || record is null) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
@@ -638,10 +638,9 @@ public sealed class UpdateService
 
     async Task<UpdateDeparture> LeaveAsync(UpdateNowParts parts, NowPress press, CancellationToken cancellationToken)
     {
+        // Past its 15 minutes the press is not dropped (#6507): it no longer covers what the person
+        // confirmed, so it leaves only a quiet machine.
         var ends = press.Signed.IssuedAt + UpdateProtocol.NowLife;
-        bool Lapsed() => time.GetUtcNow() >= ends;
-        // Its 15 minutes over: dropped before any lease, cap slot or sign-in is touched.
-        if (Lapsed()) { return UpdateDeparture.Refused(ManageReason.Expired); }
         var protection = await RefreshPolicyAsync(cancellationToken);
         if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } blocked) { return UpdateDeparture.Refused(blocked); }
         UpdateState state;
@@ -651,7 +650,6 @@ public sealed class UpdateService
         QuietLease? lease = null;
         for (var i = 0; i < DepartTries && lease is null; i++)
         {
-            if (Lapsed()) { return UpdateDeparture.Refused(ManageReason.Expired); }
             var quiet = await parts.Lifecycle.TryAcquireQuiet(DepartWait, DeparturePurpose.Update, press.Signed, cancellationToken);
             lease = quiet.Value;
             // Only something being typed or delivered is waited out; anything else ends it now.
@@ -664,6 +662,10 @@ public sealed class UpdateService
         var committed = false;
         try
         {
+            if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var before and not UpdateBusyView.Cover.Covered)
+            {
+                return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(before));
+            }
             var receipt = await parts.Lifecycle.AnnouncePlanned(held, cancellationToken);
             if (receipt.Value is null) { return UpdateDeparture.Refused(ManageService.Reason(receipt.Reason)); }
             // Outside the fence: read-only may probe processes, and other profiles' hosts are listed.
@@ -674,10 +676,10 @@ public sealed class UpdateService
             UpdateDeparture? late = null;
             var (departure, own, recorded) = parts.Manage.CommitUpdateNow(() =>
             {
-                // Under the cap's lock: an expired press commits nothing and spends no slot.
-                if (Lapsed())
+                // Under the cap's lock: a busy machine past the consent window spends no slot.
+                if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var after and not UpdateBusyView.Cover.Covered)
                 {
-                    late = UpdateDeparture.Refused(ManageReason.Expired);
+                    late = UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(after));
                     return null;
                 }
                 BeforeCommit?.Invoke();
