@@ -18,7 +18,11 @@ public sealed record LiteAck(
     // Optional and informational (audit item 5): set when the receiver's host stopped lane delivery. Older senders ignore it.
     [property: JsonPropertyName("attention"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Attention = null,
     [property: JsonPropertyName("at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null,
-    [property: JsonPropertyName("replyTo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ReplyTo = null);
+    [property: JsonPropertyName("replyTo"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ReplyTo = null)
+{
+    [JsonPropertyName("dataSha256"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DataSha256 { get; init; }
+}
 
 // What the receiver needs to know about the channel a request came in on (read from the SecureChannel and the relay).
 public sealed record LiteChannel(string PeerId, string PeerKind, byte[]? PeerStatic, string Self, string Account, bool InPresence)
@@ -99,13 +103,16 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (body.Target.Machine != channel.Self) { return Refuse(Target, body.Request); }
         // Verification is the acceptance boundary: a kill before it refuses; an accepted delivery may finish.
         if (!mode.On) { return Refuse(Off, body.Request); }
-        var key = channel.PeerId + "/" + body.Request;
+        var key = body.Account + "/" + channel.PeerId + "/" + body.Request;
+        // The journal answers only the same principal about the same target session: a reused id never reports another session's attempt (#3891).
+        var owner = body.Principal.SenderId + ">" + body.Target.Session;
         // A receipt lookup (#3875): what the first attempt of this id became, for the peer that made it. Never delivery, never added.
         if (probe)
         {
             if (!receiptRates.Allow(channel.PeerId, body.Request)) { return Stopped(Refuse(Rate, body.Request)); }
-            return Replays.Peek(key, body.Principal.SenderId) is { } o ? new LiteAck("receipt", o.State == "refused" ? o.State + ":" + o.Code : o.State, body.Request, mode.KillEpoch)
-                : new LiteAck("unknown", null, body.Request, mode.KillEpoch);
+            // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
+            return Replays.Peek(key, owner) is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)
+                : new LiteAck(o.State == "refused" ? "receipt-refused" : "receipt", o.State == "refused" ? o.Code : o.State, body.Request, mode.KillEpoch) { DataSha256 = o.DataSha256 };
         }
         DeliveryPriorityRequest priority;
         try { priority = DeliveryPriorityRequest.Read(data); }
@@ -119,19 +126,22 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         }
         var query = deliver as ILiteReplayQuery;
         var replay = false;
-        switch (Replays.Add(key, out var generation, body.Principal.SenderId))
+        switch (Replays.Add(key, out var generation, owner, body.DataSha256))
         {
             case ReplayStore.Result.Seen:
                 if (query is null) { return Stopped(Refuse(Replay, body.Request)); }
                 replay = true; break;
+            // Another sender or other text reusing an id is not a replay: refuse it before any query, so it can never answer for or advance the first receipt.
+            case ReplayStore.Result.Conflict: return Stopped(Refuse(Replay, body.Request));
             case ReplayStore.Result.Full: return Stopped(Refuse(Busy, body.Request, LiteRefusalCause.ReplayFull));
         }
         long rateToken = 0;
-        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, generation, Stopped(Refuse(Rate, body.Request))); }
+        // Before reading durable history, a refusal (rate, or a reply marker used before a restart) cannot certify that an earlier attempt never typed.
+        if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { Replays.Record(key, generation, "unconfirmed", Rate); return Stopped(Refuse(Rate, body.Request)); }
         LiteDelivery result; try
         {
             if (replyTo is { } marker && (ClaimReply is { } claim ? claim(verified, marker, replay) : "replyUnavailable") is { } refused)
-            { return replay ? Refuse(refused, body.Request) : Done(key, generation, Refuse(refused, body.Request)); }
+            { if (!replay) { Replays.Record(key, generation, "unconfirmed", refused); } return Refuse(refused, body.Request); }
             result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct);
         }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
@@ -139,7 +149,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         catch (Exception x) when (x is not OperationCanceledException || !ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } return Stopped(Refuse(DeliveryFailed, body.Request)); }
         // The budget counts deliveries that may have typed. A plain refusal typed nothing (busy, notReplyTarget, composerNotEmpty, ...), so it gives the hit back:
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
-        if (!replay && !result.Typed && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
+        if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         var attention = (deliver as ILiteAttention)?.Attention;
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
         { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo)); }
@@ -147,6 +157,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime(), ReplyTo: replyTo)
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
         // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
+        if (!replay && (result.MayHaveTyped || query is not null && result.Outcome is null) && ack.Status == "refused") { Replays.Record(key, generation, "unconfirmed", ack.Code); return ack; }
         return replay && ack.Status == "refused" ? ack : Done(key, generation, ack);
 
         // Past the identity checks, every answer says when this host stopped lane delivery.
@@ -166,32 +177,36 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
 // At most Max ids; only expired ones are dropped, so a full table refuses rather than forgets.
 public sealed class ReplayStore(TimeProvider time)
 {
-    public enum Result { Added, Seen, Full }
+    public enum Result { Added, Seen, Conflict, Full }
     public const int Max = 4096;
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(150);
 
     // What the first attempt became (docs/protocol/agent-lite.md "Receipt lookup", #3875): a state and nothing else, never the text.
-    public readonly record struct Outcome(string State, string? Code);
+    public readonly record struct Outcome(string State, string? Code, string? DataSha256 = null);
     // The signed principal of the original request (a session, or a script's identity) keeps one sender from reading another's outcome on the same host.
     readonly record struct Entry(DateTimeOffset Until, Outcome Outcome, string Principal, long Generation);
     readonly Dictionary<string, Entry> ids = new(StringComparer.Ordinal);
     readonly object gate = new();
     long nextGeneration;
     public int Count { get { lock (gate) { return ids.Count; } } }
-    public Result Add(string key, out long generation, string principal = "")
+    public Result Add(string key, out long generation, string principal = "", string? dataSha256 = null)
     {
         generation = 0;
         lock (gate)
         {
             var now = time.GetUtcNow();
-            if (ids.TryGetValue(key, out var seen) && seen.Until > now) { generation = seen.Generation; return Result.Seen; }
+            if (ids.TryGetValue(key, out var seen) && seen.Until > now)
+            {
+                generation = seen.Generation;
+                return string.Equals(seen.Principal, principal, StringComparison.Ordinal) && string.Equals(seen.Outcome.DataSha256, dataSha256, StringComparison.Ordinal) ? Result.Seen : Result.Conflict;
+            }
             if (ids.Count >= Max)
             {
                 foreach (var k in ids.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList()) { ids.Remove(k); }
                 if (ids.Count >= Max) { return Result.Full; }
             }
             generation = ++nextGeneration;
-            ids[key] = new(now + Lifetime, new Outcome("in-flight", null), principal, generation);
+            ids[key] = new(now + Lifetime, new Outcome("in-flight", null, dataSha256), principal, generation);
             return Result.Added;
         }
     }
@@ -199,7 +214,7 @@ public sealed class ReplayStore(TimeProvider time)
     // Fence expired attempts from a replacement entry; delivered stays terminal within its own generation.
     public void Record(string key, long generation, string state, string? code)
     {
-        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = new(state, code) }; } }
+        lock (gate) { if (ids.TryGetValue(key, out var e) && e.Generation == generation && e.Until > time.GetUtcNow() && e.Outcome.State != "delivered") { ids[key] = e with { Outcome = e.Outcome with { State = state, Code = code } }; } }
     }
 
     // Looks an id up without adding it: null when it is unknown, expired, or was made by another principal.

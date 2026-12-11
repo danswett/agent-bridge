@@ -5,7 +5,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | Operation | Scope | What it does |
 | --- | --- | --- |
 | `agent.send` | read+reply | Sends text to one session; see [local-pipe.md](local-pipe.md#agentsend-ap5-lite). |
-| `agent.receipt` | agent.send caller rules; no scripts | Pipe foundation only; sender B is not yet built. Prospective own-unconfirmed-send lookup without text; see [local-pipe.md](local-pipe.md#agentreceipt-ap5-lite). |
+| `agent.receipt` | agent.send caller rules; no scripts | Looks up an own uncertain send without text, within the original account and in-memory lifetime; see [local-pipe.md](local-pipe.md#agentreceipt-ap5-lite). |
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
 | `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
 

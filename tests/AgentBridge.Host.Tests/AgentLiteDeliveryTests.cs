@@ -999,6 +999,8 @@ public sealed class AgentLiteDeliveryTests
         Assert.False(result.Typed);
         Assert.True(result.Outcome is null or LiteKind.Refused);
         Assert.Equal("laneStopped", result.Code);
+        Assert.Null(result.Outcome);
+        Assert.False(result.MayHaveTyped);
         Assert.Equal(before, writes);
         Assert.Equal(built ? 2 : 0, opens);
         Assert.Empty(f.Typed);
@@ -1028,7 +1030,8 @@ public sealed class AgentLiteDeliveryTests
             openQueue: () => { queueOpens++; throw new InvalidDataException("no queue"); });
         await using var pump = new DeliveryDispatchPump(lane, f, f.Log.Add);
         var deliver = f.Build(composition: lane);
-        Assert.Equal(LiteCodes.Busy, (await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Code);
+        var journalRefused = await deliver.DeliverAsync(Envelope("hi"), "hi", default);
+        Assert.Equal((LiteCodes.Busy, (LiteKind?)null), (journalRefused.Code, journalRefused.Outcome));
         pump.BeginStop(); f.Asking = true; f.Log.Clear();
         var refused = await deliver.DeliverAsync(Envelope("hi", Guid.NewGuid().ToString("D")), "hi", default);
         Assert.False(refused.Typed);
@@ -1345,7 +1348,7 @@ public sealed class AgentLiteDeliveryTests
             Assert.Equal(LiteKind.Refused, answer.Outcome);
             Assert.DoesNotContain("dropped id=", answer.Code);
         });
-        Assert.Contains("UUID belongs", sent.Code);
+        Assert.All([replayed, sent], answer => Assert.Equal("requestReused", answer.Code)); // canonical, so a receipt lookup can carry it
         Assert.Empty(f.Typed);
     }
     sealed class LaneRig : IDisposable
@@ -1555,6 +1558,44 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(handedOff ? LiteKind.Unconfirmed : LiteKind.Refused, result.Outcome);
         await restarted.Lane.DeliverNextAsync(Target);
         Assert.Equal(handedOff ? 1 : 0, f.Typed.Count);
+    }
+
+    sealed class ReceiptMode : ILiteMode
+    {
+        public bool On => true; public long KillEpoch => 0;
+        public void TurnOff(string why) => throw new InvalidOperationException(why);
+        public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected kill");
+    }
+    [Theory, InlineData("rate"), InlineData("busy"), InlineData("queueHeld")]
+    public async Task A_refused_reoffer_after_receiver_restart_cannot_certify_a_delivered_or_queued_request_refused(string refusal)
+    {
+        var f = new Fixture { Account = new string('a', 32) }; f.Launch(LaunchProtocol.Ask);
+        using var r = new LaneRig(f);
+        if (refusal == "queueHeld") { f.Agent = AgentKind.Claude; f.Rows = ClaudeBox; f.Status = SessionStatus.Working; f.BusyQueue = true; f.Stage = ReplyStage.Queued; }
+        var deliver = refusal == "rate" ? r.Deliver : f.Build();
+        byte[] stat = new byte[32]; var peer = AgentBridge.Transport.Wire.DeviceId(stat);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256); var q = key.ExportParameters(false).Q;
+        var sender = new LiteSender(f.Account, peer, AgentBridge.Roster.Codec.Base64Url(SHA256.HashData(stat)), "sess-9",
+            AgentBridge.Roster.Codec.Base64Url(new byte[12]), AgentBridge.Roster.Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
+        var target = new LiteTarget("22222222222222222222222222222222", Target, AgentBridge.Roster.Codec.Base64Url(new byte[12]));
+        JsonElement Request(string id, bool probe = false) => JsonSerializer.SerializeToElement(new
+        {
+            envelope = AgentBridge.Roster.Codec.Base64Url(probe ? LiteProfile.SealReceipt(sender, target, id, f.Clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key)) :
+                LiteProfile.Seal(sender, target, id, Encoding.UTF8.GetBytes("hi"), f.Clock.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(key))),
+            text = probe ? "" : "hi", signPoint = AgentBridge.Roster.Codec.Base64Url([0x04, .. q.X!, .. q.Y!])
+        });
+        var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
+        Assert.Equal(refusal == "rate" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
+        if (refusal == "rate") { Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target)); }
+        else if (refusal == "busy") { f.Status = SessionStatus.Working; }
+        receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
+        if (refusal == "rate")
+        { for (var i = 0; i < RateCap.PerMinute; i++) { Assert.Equal("pending", (await receiver.ReceiveAsync(channel, Request(Guid.NewGuid().ToString("D")), default)).Status); } }
+        var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
+        Assert.Equal(("refused", refusal), (refused.Status, refused.Code));
+        var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
+        Assert.Equal(("receipt", "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
+        Assert.Single(f.Typed);
     }
 
     [Fact]
@@ -2635,10 +2676,19 @@ public sealed class AgentLiteDeliveryTests
     public async Task A_replier_that_does_not_deliver_is_reported_with_its_own_refusal_code(AnswerOutcome outcome, ReplyRefusal refusal, string code)
     {
         var f = new Fixture { Outcome = outcome, Refusal = refusal }; f.Launch(LaunchProtocol.Ask);
-        Assert.Equal(new LiteDelivery(false, code), await Send(f));
+        Assert.Equal(new LiteDelivery(false, code) { MayHaveTyped = true }, await Send(f)); // the fixture's keys go, so this refusal may have typed (#3891)
         if (code == LiteCodes.Busy)
         { Assert.Contains(f.Log, l => l.EndsWith("cause=" + (refusal == ReplyRefusal.Asking ? "Question" : "State"), StringComparison.Ordinal)); }
     }
+    // A refusal keeps its wire code, but only proven NoKeysSent permits a definitive refused receipt.
+    [Theory, InlineData(true, false, true)]
+    [InlineData(false, false, false), InlineData(true, true, false)]
+    public async Task A_refusal_is_marked_may_have_typed_unless_the_replier_proves_no_keys_were_sent(bool keysGo, bool injectorStops, bool mayHaveTyped)
+    {
+        var f = new Fixture { Outcome = AnswerOutcome.Busy, KeysGo = keysGo, InjectorStops = injectorStops }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, LiteCodes.Busy) { MayHaveTyped = mayHaveTyped }, await Send(f));
+    }
+
     [Fact]
     public async Task A_seventh_message_inside_a_minute_is_refused_and_the_window_then_reopens()
     {

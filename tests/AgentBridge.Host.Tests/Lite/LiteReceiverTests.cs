@@ -50,9 +50,9 @@ public class LiteReceiverTests
 
         public byte[] Point { get { var q = Key.ExportParameters(false).Q; return [0x04, .. q.X!, .. q.Y!]; } }
         public void Dispose() => Key.Dispose();
-        public JsonElement Request(string text = "hello", string? id = null, string? machine = null, string? add = null, string? target = null, string? signedText = null, byte[]? point = null, long killEpoch = 0, string? session = null, string targetSession = "agent-b2")
+        public JsonElement Request(string text = "hello", string? id = null, string? machine = null, string? add = null, string? target = null, string? signedText = null, byte[]? point = null, long killEpoch = 0, string? session = null, string account = Account, string targetSession = "agent-b2")
         {
-            var sender = new LiteSender(Account, machine ?? Peer, add ?? Codec.Base64Url(SHA256.HashData(PeerStatic)), session ?? "agent-a1",
+            var sender = new LiteSender(account, machine ?? Peer, add ?? Codec.Base64Url(SHA256.HashData(PeerStatic)), session ?? "agent-a1",
                 Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
             var sealedBytes = LiteProfile.Seal(sender, new LiteTarget(target ?? Self, targetSession, Codec.Base64Url(new byte[12])), id ?? Id("1"),
                 Encoding.UTF8.GetBytes(signedText ?? text), Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
@@ -62,18 +62,32 @@ public class LiteReceiverTests
         public Task<LiteAck> Send(JsonElement data) => Receiver.ReceiveAsync(Channel, data, default);
 
         // A receipt lookup (#3875): a signed lite session.read envelope for an earlier request id, empty data.
-        public JsonElement Probe(string? id = null, byte[]? peerStatic = null, string text = "", string? session = null)
+        public JsonElement Probe(string? id = null, byte[]? peerStatic = null, string text = "", string? session = null, string account = Account, string targetSession = "agent-b2")
         {
             var stat = peerStatic ?? PeerStatic;
-            var sender = new LiteSender(Account, Wire.DeviceId(stat), Codec.Base64Url(SHA256.HashData(stat)), session ?? "agent-a1",
+            var sender = new LiteSender(account, Wire.DeviceId(stat), Codec.Base64Url(SHA256.HashData(stat)), session ?? "agent-a1",
                 Codec.Base64Url(new byte[12]), Codec.Base64Url(new byte[16]), "copilot", "agent-bridge");
-            var sealedBytes = LiteProfile.SealReceipt(sender, new LiteTarget(Self, "agent-b2", Codec.Base64Url(new byte[12])), id ?? Id("1"),
+            var sealedBytes = LiteProfile.SealReceipt(sender, new LiteTarget(Self, targetSession, Codec.Base64Url(new byte[12])), id ?? Id("1"),
                 Time.GetUtcNow().ToUnixTimeSeconds(), new EcdsaEnvelopeSigner(Key));
             return JsonSerializer.SerializeToElement(new { envelope = Codec.Base64Url(sealedBytes), text, killEpoch = 0, signPoint = Codec.Base64Url(Point) });
         }
     }
 
     static string Id(string n) => new Guid(int.Parse(n), 0, 0, new byte[8]).ToString("D");
+
+    [Fact]
+    public async Task A_new_account_cannot_read_or_replay_the_previous_accounts_receipt()
+    {
+        using var r = new Rig();
+        Assert.Equal("delivered", (await r.Send(r.Request())).Status);
+        r.Channel = r.Channel with { Account = Self };
+        Assert.Equal("unknown", (await r.Send(r.Probe(account: Self))).Status);
+        Assert.Equal("delivered", (await r.Send(r.Request(account: Self))).Status);
+        Receipt(await r.Send(r.Probe(account: Self)), "delivered", Id("1"));
+        r.Channel = r.Channel with { Account = Account };
+        Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
+        Assert.Equal(2, r.Deliver.Calls);
+    }
 
     const string Asker = "11111111-2222-4333-8444-555555555555", Answerer = "01234567-89ab-cdef-0123-456789abcdef";
     static readonly SessionProcess AskerProcess = new(42, Start);
@@ -181,6 +195,7 @@ public class LiteReceiverTests
         using var r = new Rig();
         if (untrusted) { r.Channel = r.Channel with { InPresence = false }; }
         Refused(await r.Send(ReplyTo(r.Request(), Guid.NewGuid())), code);
+        if (!untrusted) { Receipt(await r.Send(r.Probe()), "unconfirmed", Id("1")); } // a marker refusal precedes lane history, like rate
         Assert.Equal(0, r.Deliver.Calls);
     }
 
@@ -208,7 +223,7 @@ public class LiteReceiverTests
             var request = r.Request(session: Answerer, targetSession: HaContract.NodeId(Asker));
             Assert.Equal(outcome.ToString().ToLowerInvariant(), (await r.Send(ReplyTo(request, marker))).Status);
             Refused(await r.Send(ReplyTo(request, Guid.NewGuid())), "replyMarkerUnknown");
-            Receipt(await r.Send(r.Probe(session: Answerer)), outcome.ToString().ToLowerInvariant(), Id("1"));
+            Receipt(await r.Send(r.Probe(session: Answerer, targetSession: HaContract.NodeId(Asker))), outcome.ToString().ToLowerInvariant(), Id("1"));
             Assert.Equal((1, 0), (delivery.Offers, delivery.Queries));
         }
         finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
@@ -641,10 +656,12 @@ public class LiteReceiverTests
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) { Calls++; return Gate.Task; }
     }
 
+    // A refusal answers its own status (#3891), so a sender never reads an older receiver's may-have-typed refusal as refused.
     static void Receipt(LiteAck ack, string outcome, string request)
     {
-        Assert.Equal("receipt", ack.Status);
-        Assert.Equal(outcome, ack.Code);
+        var refused = outcome.StartsWith("refused:", StringComparison.Ordinal);
+        Assert.Equal(refused ? "receipt-refused" : "receipt", ack.Status);
+        Assert.Equal(refused ? outcome["refused:".Length..] : outcome, ack.Code);
         Assert.Equal(request, ack.Request);
         Assert.Equal(7, ack.KillEpoch);
     }
@@ -656,6 +673,15 @@ public class LiteReceiverTests
         Assert.Equal("delivered", (await r.Send(r.Request())).Status);
         Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
         Assert.Equal(1, r.Deliver.Calls);
+    }
+
+    // A restart forgets receiver history; a refusal before reading lane history refunds rate, but cannot certify the first attempt.
+    [Theory, InlineData("laneStopped"), InlineData("busy")]
+    public async Task A_restart_reoffer_refused_before_lane_history_was_read_leaves_the_receipt_unconfirmed(string code)
+    {
+        using var r = new Rig(custom: new RefusingQuery(first: Task.FromResult(new LiteDelivery(false, code))));
+        for (var i = 1; i <= RateCap.PerMinute + 1; i++) { Refused(await r.Send(r.Request(id: Id(i.ToString()))), code); }
+        Receipt(await r.Send(r.Probe(id: Id("1"))), "unconfirmed", Id("1"));
     }
 
     sealed class OverlappingReceipt(Task<LiteDelivery> older, bool replay) : ILiteDeliver, ILiteReplayQuery
@@ -734,7 +760,7 @@ public class LiteReceiverTests
         finally
         {
             older.TrySetResult(new LiteDelivery(true, null));
-            replacement.SetResult(new LiteDelivery(false, "busy"));
+            replacement.SetResult(new LiteDelivery(false, "busy") { Outcome = LiteKind.Refused });
             await current;
         }
         Refused(await current, "busy");
@@ -793,6 +819,34 @@ public class LiteReceiverTests
         else { Refused(await r.Send(request), LiteReceiver.DeliveryFailed); }
         Receipt(await r.Send(r.Probe()), "delivered", Id("1"));
         Assert.Equal((1, 1), (delivery.Offers, delivery.Queries));
+    }
+
+    // A durable lane that answers delivered for any id it is asked about.
+    sealed class DeliveredHistory : ILiteDeliver, ILiteReplayQuery
+    {
+        public int Offers, Queries;
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        { Offers++; return Task.FromResult(new LiteDelivery(false, null) { Outcome = LiteKind.Pending }); }
+        public Task<LiteDelivery> QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
+        { Queries++; return Task.FromResult(new LiteDelivery(true, null)); }
+    }
+
+    [Theory]
+    [InlineData("agent-c3", "hello")]
+    [InlineData("agent-a1", "changed")]
+    public async Task A_reused_id_from_another_sender_or_with_other_text_is_refused_and_leaves_the_first_receipt(string session, string text)
+    {
+        var delivery = new DeliveredHistory();
+        using var r = new Rig(custom: delivery);
+        Assert.Equal("pending", (await r.Send(r.Request())).Status);
+        var before = await r.Send(r.Probe());
+        Refused(await r.Send(r.Request(text: text, session: session)), LiteReceiver.Replay);
+        var after = await r.Send(r.Probe());
+        Receipt(after, "pending", Id("1"));
+        Assert.NotNull(after.DataSha256);
+        Assert.Equal(before.DataSha256, after.DataSha256);
+        if (session != "agent-a1") { Assert.Equal("unknown", (await r.Send(r.Probe(session: session))).Status); }
+        Assert.Equal((1, 0), (delivery.Offers, delivery.Queries));
     }
 
     [Theory]
