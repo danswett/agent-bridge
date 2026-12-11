@@ -44,6 +44,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
     public ReplayStore Replays { get; } = new(time ?? TimeProvider.System);
     public RateCap Rates { get; } = new(time ?? TimeProvider.System);
     readonly RateCap receiptRates = new(time ?? TimeProvider.System);
+    internal Action<LiteChannel, VerifiedEnvelope>? AuthenticatedActivity { get; set; }
 
     public async Task<object?> ServeAsync(SecureChannel channel, JsonElement data, CancellationToken ct)
     {
@@ -119,6 +120,7 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         }
         long rateToken = 0;
         if (!replay && !Rates.TryAllow(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, out rateToken)) { return Done(key, generation, Stopped(Refuse(Rate, body.Request))); }
+        if (!replay) { AuthenticatedActivity?.Invoke(channel, verified); }
         LiteDelivery result; try { result = replay ? await query!.QueryAsync(verified, text, ct) : await deliver.DeliverAsync(verified, text, ct); }
         // Keys may have gone before it failed or was cancelled, so the journal says unconfirmed, never refused (#3875).
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { if (!replay) { Replays.Record(key, generation, "unconfirmed", DeliveryFailed); } throw; }

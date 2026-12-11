@@ -577,7 +577,27 @@ resolved machine/node, never a node ID typed by a person.
 -> { "result": "notFound",   "fleetScope": "<account id>", "basis": "coverage|terminal" }
 ```
 
-**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves only from live roster rows; full UUIDs require the published node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. In the staged exact-ID contract, a fresh, complete trusted registry with no live match reports `notFound` (`basis` `coverage` or `terminal`), including an ended ID; unknown coverage refuses with `coverageUnknown`, a matching row that is stale, not ended or cached offline with `targetUnreachable`, a registry outage with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the protocol](../protocol/agent-operations.md#fleetfind) and its pending-implementation notice. Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+**ID-first supersedes the legacy name/replacement rules below** ([#3607](https://github.com/danswett/agent-bridge/issues/3607), owner Nov 19, 2026, 12:10/12:12 PT). The exclusive `sessionId` resolves from live roster rows or the authenticated recent activity below; full UUIDs require a matching node binding. `name`/`machineName` selectors refuse, and `machine` pins only an exact device ID. In the staged exact-ID contract, a fresh, complete trusted registry with no live match reports `notFound` (`basis` `coverage` or `terminal`), including an ended ID; unknown coverage refuses with `coverageUnknown`, a matching row that is stale, not ended or cached offline with `targetUnreachable`, a registry outage with `lookupUnavailable`, and exhausted publication lag with `registryIncomplete`. Trust, completeness, account, kill and final-effect fences stay unchanged. See [the protocol](../protocol/agent-operations.md#fleetfind) and its pending-implementation notice. Names are display only. Canonical successor-stable role-ID/presentation binding and role-addressed routing are unpaused by the [Dec 1 18:42 PT decision](../owner-decisions.md#dec-1-2026), but remain later slices, not implemented here; holder authority, grants and autonomous succession remain paused.
+
+### Authenticated recent activity (6764, slice 1)
+
+An accepted, authenticated incoming agent message is also local routing evidence
+for its sender for **15 minutes**, measured by `RecentFleetActivity.Window` on the
+monotonic clock. Scripts, receipt probes, rejected authentication and duplicate
+envelopes do not create or renew this evidence. It is held in the receiving host's
+memory, cleared on an observed account change, and lost on host restart; it adds
+no transport, background worker, shared state or identity-bearing log lines.
+
+An exact-ID lookup with no live registry match may use this evidence while the
+sender's host remains present on the same account, even during a registry-stream
+gap. Such a `found` row says `state: "recentlyActive"` and `trust: "own-account"`;
+it does not assert an idle input box or roster verification. Exact machine pins,
+account and kill checks, fresh send rechecks and receiver delivery fences remain.
+A live registry match keeps its existing fields, including execution start time.
+Once the activity expires, normal typed `notFound`, `coverageUnknown`,
+`targetUnreachable` and `lookupUnavailable` rules apply; registry failure is never
+converted into proof of absence. Durable lookup-pending queue admission and its
+CLI/MCP integration are later slices, not implemented here.
 
 Every `session` and candidate holds typed fields only; **the session name is never echoed back**.
 Where a reply includes a machine object, session or candidate, it may also carry `machineName`

@@ -8,7 +8,8 @@ internal sealed record LiteFleetConnection(string Account, IReadOnlyList<Presenc
     Func<CancellationToken, Task<FleetRosterSnapshot>> ReadAsync, Func<bool> Current,
     Func<string, string?, CancellationToken, Task<FleetRosterSnapshot>>? ReadForIdAsync = null);
 
-internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILiteMode mode, Func<string?> identityAccount, object accountGate) : IScopedFleetRoster
+internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILiteMode mode, Func<string?> identityAccount, object accountGate,
+    RecentFleetActivity? activity = null) : IScopedFleetRoster
 {
     public const string Trust = "own-account";
     // No usable relay connection (a reconnect, a host update or no sign-in): never evidence of another account (#5897).
@@ -48,6 +49,13 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
         CheckLookupAccount(captured.Account);
         FleetRosterSnapshot snapshot;
         try { snapshot = await (id is not null && captured.ReadForIdAsync is { } find ? find(id, machine, ct) : captured.ReadAsync(ct)); }
+        catch (Exception e) when (id is not null && activity is not null && FleetList.TransientLookup(e))
+        {
+            var remembered = activity.Read(captured.Account, id, machine)
+                .Where(m => captured.Presence.Any(p => p.Kind == "host" && p.Id == m.Id)).ToList();
+            if (remembered.Count == 0) { throw; }
+            snapshot = new(captured.Account, remembered);
+        }
         finally { CheckOn(); CheckAccount(captured, mayRetry); }
         var hosts = captured.Presence.Where(p => p.Kind == "host").Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
         var machines = snapshot.Machines.Select(m => m with
@@ -61,6 +69,12 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
             CheckOn();
             CheckAccount(captured, mayRetry, final: true);
             if (snapshot.FleetScope != captured.Account) { throw Mismatch(captured.Account, snapshot.FleetScope, "its fleet registry answered for"); }
+            // A current registry match keeps its exact execution metadata. Activity fills only a routing miss.
+            if (id is not null && !machines.Any(m => m.Online && FleetSessionIndex.Find(m.Sessions, id).Any())
+                && activity?.Read(captured.Account, id, machine).Where(m => hosts.Contains(m.Id)).ToList() is { Count: > 0 } recent)
+            {
+                machines = machines.Where(m => !recent.Any(r => r.Id == m.Id)).Concat(recent).ToList();
+            }
             return snapshot with
             {
                 // The registry snapshot's own completion guard refuses a sign-in change without naming accounts, so this host's account check
