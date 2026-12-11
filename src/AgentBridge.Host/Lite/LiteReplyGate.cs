@@ -92,7 +92,7 @@ public static class LiteComposition
     static string MailboxMode(string folder, Func<MessageDeliverySettings> settings, Func<string?>? readOnly) =>
         Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "default" && readOnly?.Invoke() is null ? settings().Mailbox : MessageDeliverySettings.Off;
 
-    // #5865: the lane's mailbox; a proven reader's inbox.read succeeded (InboxReaderAdverts), and reads before the journal opens are unavailable.
+    // The lane's mailbox uses CLI-read and live MCP evidence; reads before the journal opens are unavailable.
     // A read-only host (settings or G5) mailboxes, serves and types nothing; a mailbox that fails to open leaves the lane typed.
     internal static Func<DeliveryJournal, Func<bool>, MailboxDelivery?> Mailbox(ISessionSource source, IConsoleInjector injector, string folder, Func<MessageDeliverySettings> settings,
         Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, Func<string?> account, DeliveryGate gate,

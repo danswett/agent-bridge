@@ -438,6 +438,15 @@ Evidence ends with the
 incarnation or when the registered MCP connection closes; already-mailboxed messages stay. No
 evidence: typed route.
 
+The live lane combines successful CLI reads with `inbox.register` evidence. Multiple registered
+pipes keep an incarnation proven until the last closes; closing MCP does not revoke a successful
+CLI read. Reads through a registered MCP pipe stay connection-scoped; they never become CLI
+read evidence that survives its close. A pipe that attempts `inbox.register` never contributes
+CLI read evidence, even if registration is refused. A changed or unknown session incarnation clears both
+kinds of evidence. A registration alone is enough: the session does not have to call `read_inbox` first.
+Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
+proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
+
 **Route once.** Each UUID's route is chosen at acceptance and journaled, for every sender class.
 The typed route is chosen
 when the setting is off, the session lacks a proven reader, or only the mailbox-specific parts are
