@@ -85,6 +85,45 @@ public sealed class RelayRegistryCacheTests
     }
 
     [Fact]
+    public void Page_sets_replace_a_machine_only_when_whole_and_gaps_resync()
+    {
+        static string Page(int page, int seq = 2) => $$$"""{"machine":"M","online":true,"record":{"epoch":"e","seq":{{{seq}}},"at":"t","truncated":false,"page":{{{page}}},"pages":2,"sig":"s","sessions":[{"node":"n{{{page}}}"}]}}""";
+        var cache = Current();
+        cache.ApplyChanged(Delta(11, Page(0)));
+        Assert.Equal(0, cache.Snapshot!.Frames.Single(f => f.GetProperty("machine").GetString() == "M").GetProperty("record").GetProperty("sessions").GetArrayLength());
+        cache.ApplyChanged(Delta(12, Page(1)));
+        var record = cache.Snapshot!.Frames.Single(f => f.GetProperty("machine").GetString() == "M").GetProperty("record");
+        Assert.Equal(["n0", "n1"], record.GetProperty("sessions").EnumerateArray().Select(s => s.GetProperty("node").GetString()));
+        Assert.False(record.TryGetProperty("pages", out _));
+        Assert.Equal(0, record.GetProperty("head").GetProperty("page").GetInt32());
+        var signals = 0;
+        cache.ResyncNeeded += () => signals++;
+        cache.ApplyChanged(Delta(13, Page(1, 3)));
+        Assert.Equal(1, signals);
+        var cut = new RelayRegistryCache();
+        Assert.False(cut.CompleteBaseline(cut.BeginBaseline(), [Envelope(Page(0)[..^1] + ""","part":1,"of":1}"""), End()]));
+    }
+
+    [Theory, InlineData("head"), InlineData("pages"), InlineData("pending"), InlineData("bytes")]
+    public void Live_page_sets_refuse_a_relay_head_and_unbounded_staging(string attack)
+    {
+        static string Page(string machine, int pages) => $$$"""{"machine":"{{{machine}}}","online":true,"record":{"epoch":"e","seq":2,"at":"t","page":0,"pages":{{{pages}}},"sig":"s","sessions":[]}}""";
+        var cache = Current();
+        var signals = 0;
+        cache.ResyncNeeded += () => signals++;
+        if (attack == "head") { cache.ApplyChanged(Delta(11, """{"machine":"M","online":true,"record":{"epoch":"e","seq":3,"at":"t","sessions":[],"head":{"epoch":"e","seq":1}}}""")); }
+        else if (attack == "pages") { cache.ApplyChanged(Delta(11, Page("M", 33))); }
+        else if (attack == "pending") { for (var i = 0; i < 300 && signals == 0; i++) { cache.ApplyChanged(Delta(11 + i, Page($"M{i}", 2))); } }
+        else
+        {
+            // UTF-8 bytes, not characters: 100 pages of 40,000 three-byte characters are 12 MB in 4 M characters.
+            var label = new string('\u4e00', 40_000);
+            for (var i = 0; i < 100 && signals == 0; i++) { cache.ApplyChanged(Delta(11 + i, Page($"M{i}", 2).Replace("\"sessions\":[]", $"\"label\":\"{label}\",\"sessions\":[]"))); }
+        }
+        Assert.Equal(1, signals);
+    }
+
+    [Fact]
     public void Buffered_deltas_discard_covered_revisions_and_publish_newer_revisions_in_order()
     {
         var cache = new RelayRegistryCache();

@@ -233,22 +233,24 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   Partial sets expire 60 seconds after their first page is received, without retries extending that
   deadline. Reads, sweeps and later puts erase expired payloads but retain the revision watermark;
   that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
-  The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. Until readers can
-  assemble sets, a read or stream that would show a multi-page set refuses with `update-needed`
-  rather than show one page. **Production page publication stays dark pending reader
-  assembly**, even when `registryPagesV1` is advertised. Production keeps publishing
-  the newest fitting subset, at most 64 rows, with `truncated`/`total`; over-cap inventories
-  do not refuse or stop heartbeats. The unwired publisher retains all usable rows and fields,
+  The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. A reader
+  that assembles sets says `registry: { pages: true }` in `hello` (#6394): its `registry` read gets one frame per
+  page, in page order, and a committed set reaches its stream as one `registry-changed` frame per page, on
+  consecutive revisions. It keeps the machine's previous row until the last page arrives, then replaces it with one
+  record of every page's rows; a gap, reorder or mixed revision resyncs. Any other reader's read or stream that would
+  show a multi-page set refuses with `update-needed` rather than show one page. **Production page publication stays
+  dark** even when `registryPagesV1` is advertised (design/roster-scale.md lists the conditions, #6394); production keeps the newest fitting
+  subset, at most 64 rows, with `truncated`/`total`; over-cap inventories do not refuse or stop heartbeats. The page publisher retains all usable rows and fields,
   packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
   All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
   a newer revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
   before any put. Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
-  legacy resume guards remain. Field-group producers, reader assembly, unchanged-heartbeat
+  legacy resume guards remain. Field-group producers, unchanged-heartbeat
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
-  10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record, `{ machine,
+  10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record (per page for a page-set reader), `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
