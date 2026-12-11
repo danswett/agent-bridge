@@ -35,14 +35,14 @@ public sealed class FeedbackSenderFactory(Func<AppPreferences> preferences, Func
     public bool IsAvailable => Availability == FeedbackAvailability.Available;
 
     // The sender for the relay as it is now, or null when Availability is not Available.
-    public IFeedbackSender? TryCreate() => Evaluate().Sender;
+    public FeedbackSender? TryCreate() => Evaluate().Sender;
 
     // The settings are a staging override: used only when both are set, otherwise the compiled-in key.
     static bool Overridden(AppPreferences p) => !string.IsNullOrWhiteSpace(p.FeedbackKeyId) && !string.IsNullOrWhiteSpace(p.FeedbackPublicKey);
     static string? KeyId(AppPreferences p) => Overridden(p) ? p.FeedbackKeyId : ProductionKeyId;
     static string? PublicKey(AppPreferences p) => Overridden(p) ? p.FeedbackPublicKey : ProductionPublicKey;
 
-    (FeedbackAvailability Availability, IFeedbackSender? Sender) Evaluate()
+    (FeedbackAvailability Availability, FeedbackSender? Sender) Evaluate()
     {
         var prefs = preferences();
         if (!prefs.FeedbackUpload) { return (FeedbackAvailability.UploadOff, null); }

@@ -90,7 +90,8 @@ bounded to 16 exceptions and 8192 characters total; no exception messages are re
 Each profile keeps owned `runs/<profile>/run-marker.<id>.json` records under `Paths.AppData`
 (the demo uses `runs/demo`). A per-record lifetime file lease spans Windows sessions;
 startup captures only the latest abandoned run in `RunMarker.Previous`, never a running
-copy's evidence. All abandoned records are reclaimed only after the new marker is durable.
+copy's evidence. All abandoned records are reclaimed only after the new marker and
+the selected run's strict recovery report are durable; failed report storage preserves the markers.
 Recovery leases span selection, replacement and cleanup. Cleanup failures are returned
 as `RecoveryWarnings` and written to `app.log`; the new marker stays owned and usable.
 Empty/corrupt records count as unclean. Marker writes flush a
@@ -138,8 +139,9 @@ if the dialog cannot open, the offer stays pending for the next ready foreground
 The recovery review starts expanded and shows the exact structured report; optional
 notes, screenshots and session turns are hidden. With an available sender the report is
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
-that upload finish, and a failure offers Try again where permitted. A clean run, demo or
-self-test does not offer a recovery report. The existing recipient-key, upload setting and
+that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
+uploads are retained without automatic replay. A clean run can offer retained pending
+custody; demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
 accepting-relay checks remain: when unavailable, the notice says the report was not sent and
 why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
 Close only, without collecting other feedback sources.
@@ -914,12 +916,12 @@ controls consume that same contract; this extraction does not disable or remove 
     and its own "Restart to update now?" dialog (the phone's confirmation stands in), but nothing
     else: another profile running, a build folder, the probes' hold and the checked package copy
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
-    while an answer or reply is being typed. Once confirmed, turns, questions and approvals never
-    hold the update, even if the snapshot changes (owner correction, 2026-11-30 in the protocol).
+    while an answer or reply is being typed. Once durably accepted, turns, questions and approvals never
+    hold the update within its consent window, even after a quiet-machine press without a dialog (#6513 in the protocol).
     What was confirmed covers the machine for 15 minutes from its signature; after that the press is kept and installs only at a quiet moment (#6507). A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
-    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
-    question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
+    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a Codex usage
+    check, held at most 11 minutes; older hosts may also report session-activity holds), and
     how it ended as one too (`last.code`), which they word themselves; the app's log names the
     device that pressed it and what it went over.
     On this app's Machines page, another machine reporting `installing` with `requestNow`
