@@ -136,6 +136,9 @@ static partial class CiPlan
         var appGateId = jobs.ContainsKey(AppGate) ? AppGate : Gate;
         foreach (var id in ShadowJobs.Where(jobs.ContainsKey))
         {
+            if (id == "app-shards" && (!Needs(jobs[id]).ToHashSet().SetEquals(["plan", "app-pack"]) ||
+                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'"))
+                Add("ci.yml app-shards must follow app-pack and run only when the plan selects app");
             if (Scalar(jobs[id], "continue-on-error") != "true")
                 Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");
             if (Steps(jobs[id]).Any(step => Scalar(step, "continue-on-error") != "true"))
@@ -186,7 +189,7 @@ static partial class CiPlan
         // shape, so the whole ring runs it whatever the plan says, and quality-gate can tell from
         // the job's own output whether it had to run.
         var gated = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (id, job) in jobs)
+        foreach (var (id, job) in jobs.Where(j => !ShadowJobs.Contains(j.Key)))
         {
             var condition = Expression(Scalar(job, "if") ?? "");
             if (!ReadsPlan().IsMatch(condition))

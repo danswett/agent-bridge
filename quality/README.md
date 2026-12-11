@@ -619,6 +619,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
      do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
      Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
+     Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
+     this first-stage join validates both complete stage sets independently, not check-count equality.
      No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that

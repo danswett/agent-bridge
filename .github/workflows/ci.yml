@@ -1061,8 +1061,8 @@ jobs:
 
   app-shards:
     name: app-shard (${{ matrix.runtime }}, ${{ matrix.shard }}/3)
-    needs: app-pack
-    if: "!cancelled() && needs.app-pack.result == 'success'"
+    needs: [plan, app-pack]
+    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'"
     # Shadow proof only: the unchanged whole app job still decides every release.
     continue-on-error: true
     strategy:
@@ -1263,6 +1263,7 @@ jobs:
           name: app-whole-${{ github.run_attempt }}-${{ matrix.runtime }}
           path: ${{ runner.temp }}/whole
       - name: Every shard and the unchanged whole run must pass
+        id: compare
         if: "!cancelled() && !contains(steps.*.outcome, 'failure')"
         continue-on-error: true
         shell: pwsh
@@ -1272,6 +1273,13 @@ jobs:
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 1 --results "$env:RUNNER_TEMP/whole/whole.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "All eight stages passed both sharded and whole on this architecture and run. Shadow only; no speedup or promotion claimed." | Add-Content $env:GITHUB_STEP_SUMMARY
+      - name: Record an incomplete shadow comparison
+        if: "!cancelled() && steps.compare.outcome != 'success'"
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Write-Output "::warning::Shadow comparison incomplete; this run does not count toward promotion."
+          "Shadow comparison incomplete; this run does not count toward promotion." | Add-Content $env:GITHUB_STEP_SUMMARY
 
   app-installer:
     # Reuse app-pack's unsigned pack without waiting for the published self-test (#6369).

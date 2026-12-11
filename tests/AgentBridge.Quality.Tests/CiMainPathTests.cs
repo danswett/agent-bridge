@@ -53,8 +53,8 @@ public sealed class CiMainPathTests
     {
         var jobs = Jobs(Workflow);
         var shards = (YamlMappingNode)jobs["app-shards"];
-        Assert.Equal(["app-pack"], Needs(shards));
-        Assert.Equal("!cancelled() && needs.app-pack.result == 'success'", shards["if"].ToString());
+        Assert.Equal(["app-pack", "plan"], Needs(shards));
+        Assert.Equal("!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'", shards["if"].ToString());
         Assert.Equal("true", shards["continue-on-error"].ToString());
         var matrix = (YamlMappingNode)shards["strategy"]["matrix"];
         Assert.Equal(["1", "2", "3"], ((YamlSequenceNode)matrix["shard"]).Children.Select(s => s.ToString()));
@@ -102,6 +102,11 @@ public sealed class CiMainPathTests
         Assert.Contains("--count 1", join["run"].ToString());
         Assert.Contains("if ($LASTEXITCODE) { exit $LASTEXITCODE }", join["run"].ToString());
         foreach (var index in Enumerable.Range(1, 3)) Assert.Contains($"shard-{index}.json", join["run"].ToString());
+        Assert.Equal("compare", join["id"].ToString());
+        var incomplete = Assert.Single(joinSteps, s => s.Children.TryGetValue("name", out var name) && name.ToString() == "Record an incomplete shadow comparison");
+        Assert.Equal("!cancelled() && steps.compare.outcome != 'success'", incomplete["if"].ToString());
+        Assert.Contains("does not count toward promotion", incomplete["run"].ToString());
+        Assert.Contains("Add-Content $env:GITHUB_STEP_SUMMARY", incomplete["run"].ToString());
     }
 
     [Fact]
@@ -138,6 +143,7 @@ public sealed class CiMainPathTests
     }
 
     [Theory]
+    [InlineData("needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'", "needs.app-pack.result == 'success'")]
     [InlineData("needs: [plan, app-pack, app, app-installer]", "needs: [plan, app-pack, app]")]
     [InlineData("needs: [plan, app-pack, app, app-installer]", "needs: [plan, app, app-installer]")]
     [InlineData("needs: [plan, app-pack, app, app-installer]", "needs: [plan, app-pack, app-installer]")]
