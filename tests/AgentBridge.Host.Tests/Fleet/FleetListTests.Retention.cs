@@ -28,6 +28,8 @@ public sealed partial class FleetListTests
         reader.AttachRegistry(new LocalFleetRegistryTests.Connection { RegistrySnapshot = null });
         await Retained();
         await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(caller, Body("""{"fresh":true}""")));
+        var display = await reader.ReadDisplayAsync(default);
+        using (RegistryReads.Scope(true)) { Assert.Throws<InvalidOperationException>(() => display.CompleteRead(() => new object())); }
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadForIdAsync("aaaaaaaaaaaaaaaa", null, default));
         account = "other";
         await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(caller, Body("{}")));
@@ -104,6 +106,27 @@ public sealed partial class FleetListTests
         Assert.Equal(2, stale.Order!.Value.Seq);
         replay.RegistrySnapshot = source.RegistrySnapshot;
         replay.Registry();
+        Assert.True(Assert.Single(await reader.ReadAsync(default)).HasRegistryRecord);
+        await reader.FlushCheckpointAsync();
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Restart_keeps_relay_rehydration_and_rows_above_64_sessions(bool large)
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-11-30T00:00:00Z"));
+        var path = Path.Combine(root, "checkpoint.json");
+        var source = new LocalFleetRegistryTests.Connection();
+        var frame = System.Text.Json.Nodes.JsonNode.Parse(source.RegistrySnapshot!.Frames[0].GetRawText())!;
+        var sessions = frame["record"]!["sessions"]!.AsArray();
+        for (var i = 1; large && i <= 64; i++) { sessions.Add(System.Text.Json.Nodes.JsonNode.Parse(sessions[0]!.ToJsonString().Replace("aaaaaaaaaaaaaaaa", $"{i:x16}"))); }
+        if (!large) { frame["stale"] = true; frame["record"]!["seq"] = 50; }
+        source.RegistrySnapshot = source.RegistrySnapshot with { Frames = [JsonSerializer.SerializeToElement(frame)] };
+        var original = new RelayFleetRoster(time: clock, currentAccount: () => "account", checkpointPath: path);
+        original.AttachRegistry(source);
+        await original.FlushCheckpointAsync();
+        var reader = new RelayFleetRoster(time: clock, currentAccount: () => "account", checkpointPath: path);
+        Assert.Equal(large ? 65 : 1, Assert.Single((await reader.ReadDisplayAsync(default)).Machines).Sessions.Count);
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection());
         Assert.True(Assert.Single(await reader.ReadAsync(default)).HasRegistryRecord);
         await reader.FlushCheckpointAsync();
     }

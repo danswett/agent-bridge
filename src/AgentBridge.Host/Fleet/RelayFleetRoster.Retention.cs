@@ -9,7 +9,8 @@ public sealed partial class RelayFleetRoster
 {
     const int CheckpointBytes = 8 * 1024 * 1024;
     sealed record RetainedOrder(string Epoch, long Seq, DateTimeOffset At);
-    sealed record RetainedRow(FleetMachine Machine, DateTimeOffset Expires, RetainedOrder? Order);
+    // Rehydrated is JSON-ignored on FleetMachine, so the checkpoint carries it: a relay-rehydrated order is no replay barrier.
+    sealed record RetainedRow(FleetMachine Machine, DateTimeOffset Expires, RetainedOrder? Order, bool Rehydrated = false);
     sealed record RetainedView(string Account, string Generation, long Revision, DateTimeOffset CapturedAt, ImmutableArray<RetainedRow> Rows);
     sealed record RetainedState(RetainedView View, long Captured);
     readonly string? checkpointPath;
@@ -34,7 +35,7 @@ public sealed partial class RelayFleetRoster
         var stamp = clock.GetTimestamp();
         var rows = machines.Where(m => seen.ContainsKey(m.Id))
             .Select(m => new RetainedRow(DisplayOnly(m), now + CacheAge - clock.GetElapsedTime(seen[m.Id], stamp),
-                m.Order is { } order ? new(order.Epoch, order.Seq, order.At) : null))
+                m.Order is { } order ? new(order.Epoch, order.Seq, order.At) : null, m.Rehydrated))
             .Where(r => r.Expires > now).ToImmutableArray();
         var view = new RetainedView(account, registry.Generation, registry.Revision, now, rows);
         Volatile.Write(ref retained, new(view, stamp));
@@ -90,7 +91,7 @@ public sealed partial class RelayFleetRoster
             if (view.Account != account) { return; }
             if (view.CapturedAt > now || view.Rows.IsDefault || view.Rows.Length > 256
                 || view.Rows.Any(r => r is null || r.Machine is null || r.Machine.Sessions is null
-                    || string.IsNullOrWhiteSpace(r.Machine.Id) || r.Machine.Sessions.Count > 64
+                    || string.IsNullOrWhiteSpace(r.Machine.Id)
                     || r.Machine.Sessions.Any(s => s is null || string.IsNullOrWhiteSpace(s.Node))
                     || r.Expires > view.CapturedAt + CacheAge
                     || r.Order is { } order && (order.Epoch is not { Length: 16 } || order.Seq < 1))
@@ -99,7 +100,7 @@ public sealed partial class RelayFleetRoster
             var rows = view.Rows.Where(r => r.Expires > now).Select(r => r with
             { Machine = DisplayOnly(r.Machine) with { Order = r.Order is { } o ? (o.Epoch, o.Seq, o.At) : null } }).ToImmutableArray();
             foreach (var row in rows)
-            { cache[row.Machine.Id] = (row.Machine with { ConnectionUnavailable = false }, clock.GetTimestamp() - (long)((CacheAge - (row.Expires - now)).TotalSeconds * clock.TimestampFrequency)); }
+            { cache[row.Machine.Id] = (row.Machine with { ConnectionUnavailable = false, Rehydrated = row.Rehydrated }, clock.GetTimestamp() - (long)((CacheAge - (row.Expires - now)).TotalSeconds * clock.TimestampFrequency)); }
             previousRegistry = new(view.Generation, view.Revision,
                 rows.Select(r => JsonSerializer.SerializeToElement(new { machine = r.Machine.Id })).ToImmutableArray());
             Volatile.Write(ref retained, new(view with { CapturedAt = now, Rows = rows }, clock.GetTimestamp()));
@@ -119,7 +120,8 @@ public sealed partial class RelayFleetRoster
         {
             var connection = Volatile.Read(ref relay);
             var account = currentAccount is null ? connection?.AccountId : currentAccount();
-            if (string.IsNullOrWhiteSpace(account) || account != held.View.Account
+            // A fresh page continuation completes here too, and never consumes retained history.
+            if (RegistryReads.FreshRequested || string.IsNullOrWhiteSpace(account) || account != held.View.Account
                 || connection is not null && connection.AccountId != account || epoch != Volatile.Read(ref connectionEpoch)
                 || !ReferenceEquals(held, Volatile.Read(ref retained)) || Volatile.Read(ref published) is not null)
             { throw new InvalidOperationException("refused: retained fleet account or publication changed"); }
