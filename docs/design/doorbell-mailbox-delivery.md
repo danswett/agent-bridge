@@ -41,6 +41,17 @@ boundary with an explicit, shrinking allow-list of legacy callers tracked to the
 the existing `from` classification, unchanged: `owner` (the owner's HA user or paired device),
 `system` (the host) and `agent` (agent token or Lite principal). Being authenticated or allowed
 to send never promotes a sender to `owner`. Typed delivery remains only as the fallback (section 5).
+A person's own `session.reply` (the app, the host CLI or a current person pin, without attachments or
+a clear) is offered as `owner`, bound to the session's incarnation and the signed-in account (#5874).
+A read-only host (`delivery.readOnly`, G5) refuses it before filing and holds earlier mail unannounced until it may type.
+A wired lane that cannot choose a route (refused, stopped, journal in doubt) refuses it and types nothing; a
+mailbox-off setting does not bypass that refusal. A same-device repeat with other words or a different signed-in
+account is refused; a matching shared-store refusal retains its saved reason. Typed-route reservations expire before
+the first retry after 24 hours is routed again. After a restart a wired lane loads its journal before it looks at the
+UUID, so a retry of mail filed earlier is never typed, even with the mailbox since turned off or no reader proven yet;
+if it cannot load the journal, every reply is refused and nothing is typed.
+With lane delivery off the journal is still loaded, so that retry is refused and nothing is typed.
+The host does not file person replies yet: the mailbox reader still checks owner mail against a Lite grant, so #5865 wires it.
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.
