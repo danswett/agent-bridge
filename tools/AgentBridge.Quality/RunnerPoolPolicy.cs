@@ -19,15 +19,16 @@ static class RunnerPoolPolicy
         permissions: {}
         outputs:
           shards: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}
+          ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
         steps:
           - id: pool-credentials
-            if: vars.AB_CI_RUNNER_POOLS == 'true' && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && vars.AB_CI_PR_SHARDS == 'true' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
+            if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
             shell: pwsh
             env:
               HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
             run: |
               "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
-              if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; using hosted Windows runners' }
+              if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; inventory-admitted shards stay hosted' }
           - id: pool-token
             if: steps.pool-credentials.outputs.available == 'true'
             continue-on-error: true
@@ -48,6 +49,7 @@ static class RunnerPoolPolicy
               EVENT: ${{ github.event_name }}
             run: |
               $shards = @()
+              $ubuntu = @()
               $counts = @{}
               $reason = 'runner inventory unavailable'
               try {
@@ -62,12 +64,20 @@ static class RunnerPoolPolicy
                   }).Count
                 }
                 if (@($pages.runners | Where-Object { 'ab-ci-main' -in $_.labels.name -and 'ab-ci-pr' -in $_.labels.name }).Count) { $reason = 'overlapping runner pools'; throw 'overlapping runner pools' }
+                $counts['ab-ci-linux'] = @($pages.runners | Where-Object {
+                  $labels = @($_.labels.name)
+                  $_.status -eq 'online' -and $_.busy -eq $false -and
+                    @('self-hosted', 'linux', 'x64', 'ab-ci-linux').Where({ $_ -notin $labels }).Count -eq 0
+                }).Count
+                $ubuntu = @(2..4 | Select-Object -First $counts['ab-ci-linux'])
                 $pool = if ($env:EVENT -eq 'push') { 'ab-ci-main' } else { 'ab-ci-pr' }
                 $eligible = if ($env:EVENT -eq 'push') { @(1, 2, 3, 4) } else { @(3, 4) }
                 $shards = @($eligible | Select-Object -First $counts[$pool])
                 $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
-              } catch { '::warning title=runner pool::Runner inventory unavailable; using hosted Windows runners' }
+              } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
               "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+              "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
+              "linux=$($counts['ab-ci-linux'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
               "main=$($counts['ab-ci-main'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
               "pr=$($counts['ab-ci-pr'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
               "reason=$reason" >> $env:GITHUB_OUTPUT
@@ -78,12 +88,15 @@ static class RunnerPoolPolicy
             env:
               POOLS_ENABLED: ${{ vars.AB_CI_RUNNER_POOLS }}
               SELF_HOSTED: ${{ vars.AB_CI_SELF_HOSTED }}
+              LINUX_PRODUCT: ${{ vars.AB_CI_LINUX_PRODUCT }}
               CREDENTIALS: ${{ steps.pool-credentials.outcome }}
               KEY_AVAILABLE: ${{ steps.pool-credentials.outputs.available }}
               TOKEN: ${{ steps.pool-token.outcome }}
               INVENTORY: ${{ steps.runner-pool.outcome }}
               MAIN_COUNT: ${{ steps.runner-pool.outputs.main }}
               PR_COUNT: ${{ steps.runner-pool.outputs.pr }}
+              LINUX_COUNT: ${{ steps.runner-pool.outputs.linux }}
+              UBUNTU_SHARDS: ${{ steps.runner-pool.outputs.ubuntu-product }}
               REASON: ${{ steps.runner-pool.outputs.reason }}
             run: |
               $main = $pr = 'unknown'
@@ -95,6 +108,15 @@ static class RunnerPoolPolicy
                 elseif ($env:INVENTORY -ne 'success') { 'runner inventory unavailable' }
                 else { $main = $env:MAIN_COUNT; $pr = $env:PR_COUNT; $env:REASON }
               "Runner pool: ab-ci-main=$main; ab-ci-pr=$pr; hosted fallback reason: $reason" >> $env:GITHUB_STEP_SUMMARY
+              $linux = 'unknown'
+              $linuxReason = if ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
+                elseif ($env:LINUX_PRODUCT -ne 'true') { 'Linux product routing disabled' }
+                elseif ($env:CREDENTIALS -eq 'skipped') { 'event not eligible for Linux pool' }
+                elseif ($env:KEY_AVAILABLE -ne 'true') { 'pool key absent' }
+                elseif ($env:TOKEN -ne 'success') { 'token unavailable' }
+                elseif ($env:INVENTORY -ne 'success' -or $env:LINUX_COUNT -eq 'unknown' -or !$env:LINUX_COUNT) { 'runner inventory unavailable' }
+                else { $linux = $env:LINUX_COUNT; if ($linux -eq '0') { 'no eligible runners' } elseif (@($env:UBUNTU_SHARDS | ConvertFrom-Json).Count -lt 3) { 'insufficient eligible runners' } else { 'none' } }
+              "Linux pool: ab-ci-linux=$linux; hosted fallback reason: $linuxReason" >> $env:GITHUB_STEP_SUMMARY
         """;
 
     public static IReadOnlyList<string> Violations(string yaml)

@@ -274,6 +274,12 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    has its own cancellation source, and an overrun or caller cancellation reaches
    each through an independent `CancelAsync`, so a blocking callback cannot hold
    another read, the tick or the caller.
+   An interrupted tick or stopped loop invalidates the published snapshot's
+   currentness, preserving last-known kinds and verification times rather than
+   reporting sessions ended. No age is available while evidence is Unknown.
+   Failed discovery and cancellation still propagate to the caller; invalidation
+   does not advance the last successful tick or its timestamp. A later successful
+   tick can establish Current evidence again.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live
