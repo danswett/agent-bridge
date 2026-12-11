@@ -476,7 +476,7 @@ public sealed class DevBoxTests : IDisposable
         if (outcome == KeepAwakeResult.Failed) { Assert.Contains("tenant token owner check exit=0 class=tenant-mismatch", result.Detail); }
     }
 
-    // #6836: az 2.94.1 (VM5, Dec 11) prints a JWE, five parts, whose claims only Dev Center can read. Values redacted.
+    // #6836: az 2.94.1 (a fleet Dev Box, Dec 11) prints a JWE, five parts, whose claims only Dev Center can read. Values redacted.
     static readonly string Encrypted = Part(new { alg = "RSA-OAEP", enc = "A128CBC-HS256", zip = "DEF" }) + ".key.iv.ciphertext.tag";
 
     [Fact]
