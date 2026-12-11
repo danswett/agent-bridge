@@ -176,6 +176,28 @@ public sealed class RosterSnapshotJobTests : IDisposable
     }
 
     [Fact]
+    public async Task Cancellation_before_admission_is_audited_and_a_later_cycle_recovers()
+    {
+        await using var job = Job();
+        using var stop = new CancellationTokenSource();
+        File.WriteAllText(Target, "previous");
+        stop.Cancel();
+
+        await job.CycleAsync(stop.Token);
+
+        Assert.Equal(0, roster.Reads);
+        Assert.Equal("previous", File.ReadAllText(Target));
+        Assert.Contains("roster snapshot: refused (OperationCanceledException); no immediate retry", log);
+        Assert.DoesNotContain("roster snapshot: attempted", log);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+
+        await job.CycleAsync();
+        Assert.Equal(1, roster.Reads);
+        Assert.Contains("roster snapshot: published", log);
+        Assert.NotEqual("previous", File.ReadAllText(Target));
+    }
+
+    [Fact]
     public async Task Overlap_cancellation_and_late_reads_never_publish_or_start_another_read()
     {
         roster.Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
