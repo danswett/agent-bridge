@@ -179,7 +179,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/product-test-retry.ps1` | Classify TRX and select one bounded retry | CI/product shard executor | TRX primitive [PR 5112][p5112]; orchestration/fixture cutover remains | [4956][i4956] | not started |
 | `quality/product-test-shards.ps1` | Execute selected shard and record outcome | Product jobs in `ci.yml` | QA native shard executor; filter/command primitives are not whole parity | [4956][i4956] | not started |
 | `quality/red-minutes.ps1` | Fetch runs and calculate red spells | Revert helper, catalog, fixtures | `red-minutes` [PR 5004][p5004]; caller/removal remain | [4956][i4956] | not started |
-| `quality/rerun-known-flakes.ps1` | Rerun once only known-flake failures | `rerun-known-flakes.yml`, `test-product-shards.ps1` | `rerun-known-flakes` [PR 5172][p5172]; wrappers remain | [4956][i4956] | not started |
+| `quality/rerun-known-flakes.ps1` (retired) | Rerun once only known-flake failures | Native caller in `rerun-known-flakes.yml` | `rerun-known-flakes` [PR 5172][p5172]; workflow caller [PR 5359](https://github.com/danswett/agent-bridge/pull/5359) | [4956][i4956] | source deleted in [5808](https://github.com/danswett/agent-bridge/issues/5808); merged receipt pending |
 | `quality/revert-culprit.ps1` | Open one guarded revert PR or issue | `revert-culprit.yml` | `revert-culprit` [PR 5169][p5169]; script/workflow cutover remains | [4956][i4956] | not started |
 | `quality/run.ps1` | Select and execute local ring suites | Contributor workflow, CI installer-input suite | QA native ring runner; preserve suite/platform safety | [4956][i4956] | not started |
 | `quality/stage-ci-diagnostics.ps1` | Rebuild public coverage/self-test artifacts | `ci.yml` | QA native allow-listed staging; linked predicates are preparatory only | [4956][i4956] | in flight ([PR 5264][p5264], predicates only) |
@@ -198,7 +198,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/test-product-shards.ps1` | Fake child-process shard executor cases | Retry fixtures, Quality catalog | QA native shard-executor tests | [4956][i4956] | not started |
 | `quality/test-public-results.ps1` | Public-artifact allow-list and identity cases | `CiPublicResultsTests` | QA native reconstruction parity tests | [4956][i4956] | not started |
 | `quality/test-red-minutes.ps1` | Offline run-list red-spell cases | CI and Quality catalog | Native red-spell tests [PR 5004][p5004]; script removal remains | [4956][i4956] | not started |
-| `quality/test-rerun-known-flakes.ps1` | Fake API refuses real failures/repeated retries | CI and Quality catalog | Native rerun tests [PR 5172][p5172]; fixture removal remains | [4956][i4956] | not started |
+| `quality/test-rerun-known-flakes.ps1` (retired) | Fake API refuses real failures/repeated retries | Native `RerunKnownFlakesTests` | Native fake-gh tests [PR 5172][p5172], including the typed-delivery contract hold `test-product-shards.ps1` used to check | [4956][i4956] | source deleted in [5808](https://github.com/danswett/agent-bridge/issues/5808); merged receipt pending |
 | `quality/test-revert-culprit.ps1` | Fake Git/API culprit and revert effects | CI and Quality catalog | Native revert tests [PR 5169][p5169]; fixture removal remains | [4956][i4956] | not started |
 | `quality/watchdog.ps1` | Distinguish inactivity kill from crash evidence | `product-test-retry.ps1` and retry fixtures | QA native classifier; public-result stager separately restates fixed wording and needs parity | [4956][i4956] | not started |
 
@@ -316,9 +316,10 @@ unit, not deletion of either workflow.
 After the pinned inventory cut, `rerun-known-flakes.yml` now builds and calls the
 native `rerun-known-flakes` command with bash, without a PowerShell wrapper.
 Its existing trigger, permissions, concurrency and workflow-token scope remain;
-build and command failures still fail the job. This is a caller-only cutover,
-not deletion of `quality/rerun-known-flakes.ps1`: its legacy test and
-`quality/test-product-shards.ps1` still use it. The snapshot counts above and source-retirement rows
+build and command failures still fail the job. The legacy
+`quality/rerun-known-flakes.ps1` and its test are deleted in
+[5808](https://github.com/danswett/agent-bridge/issues/5808); native
+`RerunKnownFlakesTests` keep their cases. The snapshot counts above and source-retirement rows
 remain open until reconciled with merged-PR evidence.
 
 The `main-red.yml` caller now builds trusted main's Quality source and invokes

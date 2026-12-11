@@ -735,9 +735,10 @@ suites:
     # issues and every refusal, against a stand-in for gh. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [quality/rerun-known-flakes.ps1, quality/test-rerun-known-flakes.ps1, .github/workflows/rerun-known-flakes.yml]
-    command: pwsh -NoProfile -File quality/test-rerun-known-flakes.ps1
-    where: ci.yml light; rerun-known-flakes.yml rerun
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/RerunKnownFlakesCommand.cs, tests/AgentBridge.Quality.Tests/RerunKnownFlakesTests.cs, .github/workflows/rerun-known-flakes.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RerunKnownFlakesTests"
+    where: ci.yml product; rerun-known-flakes.yml rerun
     status: exists
 
   - id: main-red

@@ -1789,11 +1789,6 @@ jobs:
         # A fixed run list: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes')) }}
         run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~RedMinutesCommandTests
-      - name: Known-flake re-runs refuse real failures
-        # Against a stand-in for gh: nothing reaches GitHub.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'rerun-known-flakes')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-rerun-known-flakes.ps1
       - name: The Merge rule sweep cancels only stuck Merge rule runs, offline
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
         shell: pwsh

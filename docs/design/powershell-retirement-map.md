@@ -97,7 +97,7 @@ Azure or production authority. `relay-probe` exists, but its source/caller
 retirement is separate; preserve HTTP, CORS, TLS, DNS and failure evidence.
 Do not move repo deployment policy into the generic host.
 
-### `quality`: repo automation, execution and regressions (37 at baseline; 30 retained)
+### `quality`: repo automation, execution and regressions (37 at baseline; 28 retained)
 
 `agent-bridge-quality main-red --run-id N --repository OWNER/REPO [--dry-run]`
 applies incident plans, classification and guarded quarantine using UTF-8 body files.
@@ -107,7 +107,7 @@ and its test are deleted.
 
 Automation group: `ci-speed.ps1`,
 `merge-rule-sweep.ps1`, `pages-candidate.ps1`,
-`post-receipt.ps1`, `red-minutes.ps1`, `rerun-known-flakes.ps1`,
+`post-receipt.ps1`, `red-minutes.ps1`,
 `revert-culprit.ps1`.
 
 Execution/evidence group: `efficiency-active-session.ps1`,
@@ -126,7 +126,7 @@ Regression group: `efficiency-active-session.Tests.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
 `test-product-crash.ps1`, `test-product-retry.ps1`,
 `test-product-shards.ps1`, `test-public-results.ps1`,
-`test-red-minutes.ps1`, `test-rerun-known-flakes.ps1`,
+`test-red-minutes.ps1`,
 `test-revert-culprit.ps1`.
 
 Owner: native quality/CI parity, [4956][i4956]; approved receipt publisher
@@ -154,8 +154,8 @@ retain its configuration/signature assertions and Quality/bootstrap byte parity.
 The signed-tool delivery boundary is unchanged.
 The allow-listed environment input keeps the source in memory and avoids stdin
 encoding/newline changes; its value is never a command-line argument.
-[PR 5359][p5359] owns the known-flake workflow caller, not deletion of its
-retained script/tests. [PR 5264][p5264] owns preparatory public-result predicates,
+[PR 5359][p5359] owns the known-flake workflow caller; the retained script and
+its test are deleted in [5808](https://github.com/danswett/agent-bridge/issues/5808). [PR 5264][p5264] owns preparatory public-result predicates,
 not the whole stager. Proposed remaining work: native runners, adapters,
 allow-listed artifact reconstruction and fixtures; preserve crash/timeout
 classification and refusal of incomplete evidence. Receipt ownership and
