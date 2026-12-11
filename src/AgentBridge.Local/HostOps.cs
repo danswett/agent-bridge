@@ -54,7 +54,8 @@ public static class HostOps
     public const string RelayAccount = "host.relay.account";
     // The app tells its host what its updater is doing, for the host to serve to the account's
     // other devices (update.*, docs/protocol/v1-update.md), and which of the host's asks
-    // (HostStatus.UpdateAsks) it has taken on. For the app alone, like every management op.
+    // (HostStatus.UpdateAsks) it has taken on. The canonical app may report regardless of ancestry;
+    // this does not give it person-only management authority.
     public const string UpdateReport = "host.update.report";
     // The app is about to stop the host, or replace it with an update (#238): the host starts no
     // usage probe whose process would go with it for the next while, and says whether one is still

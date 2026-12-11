@@ -1057,6 +1057,14 @@ app is not running. For an Update now the app also sends `host.update.depart` wi
 `request` once it is ready to go ([Going](#going-the-lease-and-the-departure), step 3); only the
 app may send that either.
 
+For reporting alone, the host identifies the canonical out-of-process app beside it
+by the local peer's own executable, after the existing same-account/elevation checks.
+Incidental agent ancestors or unreadable parents do not hide its progress. This
+does not classify the reporter as the person: departure, Install authorization,
+owner kill switches and signature/integrity/input/privacy checks are unchanged.
+Reports reuse the existing status and update streams; there is no new credential
+or person-press path.
+
 An unacknowledged progress report lost to a transport error is retried after five seconds,
 using the updater's latest phase and its already-persisted outcome, even without another
 state change. Reconnection still sends the current state at once. A host refusal is not a
