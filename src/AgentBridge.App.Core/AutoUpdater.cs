@@ -65,9 +65,9 @@ namespace AgentBridge.App.Core;
 // (usage-check, at most UsageCheckAtMost), but never for IdleFor; then the host is
 // asked to leave (host.update.depart), which takes #805's quiet lease and compares what is busy with
 // the confirmation. Sent back by it, the download is kept and the press waits for the next quiet
-// moment (SettleFor). It lives 15 minutes from its signature, then is dropped expired, the release
-// still offered. How it ended carries a code (UpdateResult.Code), and why it waits one too
-// (UpdateState.WaitingCode). UpdateReporter tells the host this app carries it.
+// moment (SettleFor), however long that takes: the host alone reads its 15 minutes (#6507). How it
+// ended carries a code (UpdateResult.Code), and why it waits one too (UpdateState.WaitingCode).
+// UpdateReporter tells the host this app carries it.
 public sealed class AutoUpdater
 {
     public static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(30);
@@ -253,11 +253,6 @@ public sealed class AutoUpdater
     // The host's waiting code while an Update now waits for a quiet moment, which a usage-check
     // hold under it gives way to and returns to.
     string? quietCode;
-    ITimer? expiry;
-    // The Update now the host is being asked to leave for, or has left for: it ends by the host's
-    // answer and the install, never dropped expired meanwhile (the host reads its life itself, and
-    // one it committed within it is carried out).
-    string? departing;
 
     // How long an Update now waits for a Codex usage check on the host to end (#238, settled Q5):
     // HostManager.ProbeWait, the wait every install gives one.
@@ -592,12 +587,6 @@ public sealed class AutoUpdater
             Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired);
             return Task.CompletedTask;
         }
-        if (now is { } terms && time.GetUtcNow() >= terms.Until)
-        {
-            log("update: an Update now past its 15 minutes was not carried out");
-            Remember(UpdateOutcome.Refused, Expired, null, request, ManageReason.Expired);
-            return Task.CompletedTask;
-        }
         lock (asks)
         {
             if (kind == UpdateAskKind.Install)
@@ -615,8 +604,6 @@ public sealed class AutoUpdater
             }
             else { checkRequest = request; }
         }
-        // Dropped expired at the end of its life wherever it is, a download under way included.
-        if (now is not null) { Expire(now.Until); }
         Keep();
         log($"update: {(now is not null ? "update now" : kind == UpdateAskKind.Install ? "install" : "check")} asked for");
         checkNow = true;
@@ -624,8 +611,9 @@ public sealed class AutoUpdater
         return TickAsync();
     }
 
-    // How an Update now ends that passed its life (15 minutes from its signature), its download
-    // kept and offered as before; and one a Codex usage check held past UsageCheckAtMost.
+    // How an Update now ends that an older host refused past its life (15 minutes from its
+    // signature), its download kept and offered as before; and one a Codex usage check held past
+    // UsageCheckAtMost. A press is no longer dropped here for its age (#6507).
     public const string Expired = "this Update now was not carried out within 15 minutes of the press; press it again";
     public const string UsageCheckHeld = "a Codex usage check on this machine was still running after 11 minutes, and installing would cut it off; press it again";
 
@@ -673,32 +661,6 @@ public sealed class AutoUpdater
             LastUpdate = new UpdateResult { Outcome = outcome, From = from ?? updater.InstalledVersion, To = to, Reason = reason, Request = request, Code = code, Step = step, At = time.GetUtcNow() },
         });
         Changed();
-    }
-
-    // The Update now being carried out, past its 15 minutes: dropped expired, wherever it is
-    // (downloading, held for a usage check, waiting for a quiet moment), its download kept.
-    bool DropExpired()
-    {
-        UpdateNowAsk? terms;
-        string? request;
-        bool leaving;
-        lock (asks) { (terms, request, leaving) = (installNow, installRequest, installRequest is not null && installRequest == departing); }
-        if (terms is null || request is null || leaving || time.GetUtcNow() < terms.Until) { return false; }
-        Finish(ref installRequest, request, UpdateOutcome.Refused, Expired, code: ManageReason.Expired);
-        return true;
-    }
-
-    // At an Update now's end of life: dropped then, on the UI thread, even while a tick is held by a
-    // download (the download goes on, and is kept); the tick drops it too, whichever comes first.
-    void Expire(DateTimeOffset until)
-    {
-        var left = until - time.GetUtcNow();
-        lock (settleGate)
-        {
-            expiry?.Dispose();
-            expiry = time.CreateTimer(_ => ui.Post(() => DropExpired()), null,
-                left > TimeSpan.Zero ? left : TimeSpan.Zero, Timeout.InfiniteTimeSpan);
-        }
     }
 
     // A waiting Update now no longer held by a usage check (the check over, or the machine busy
@@ -975,7 +937,6 @@ public sealed class AutoUpdater
                 Finish(ref installRequest, Asked(UpdateAskKind.Install), UpdateOutcome.Refused, NotInstalled, code: ManageReason.Unavailable);
                 Finish(ref checkRequest, Asked(UpdateAskKind.Check), UpdateOutcome.Refused, NotInstalled);
             }
-            DropExpired();
             // An install asked for is refused now, rather than after the download and the wait,
             // if it could never go ahead: the host gone, or another profile running from here.
             string? install;
@@ -1056,8 +1017,6 @@ public sealed class AutoUpdater
             // Not an Update now: the host compares what is busy with the confirmation when it acts,
             // and a machine it can't read sends the press back to wait (unknown).
             if (why is null && asked && !NowPress && Pending is not null && !host.Sessions.Complete) { why = SessionsUnread; }
-            // A download can take minutes: an Update now past its life by then goes no further.
-            if (DropExpired()) { asked = Asked(UpdateAskKind.Install) is not null; }
             now = time.GetUtcNow();
             if (Held is null) { foundAt = null; }
             else { foundAt ??= now; }
@@ -1115,9 +1074,8 @@ public sealed class AutoUpdater
                 lastProbe = probe;
                 // An Update now waits in usage-check, a hold of its own that spends no restart slot
                 // and touches no lease, for at most UsageCheckAtMost from when it began (a new press
-                // replacing it there keeps that start), then ends refused usage-check; or expired,
-                // should its own life end first.
-                if (NowPress && !DropExpired())
+                // replacing it there keeps that start), then ends refused usage-check.
+                if (NowPress)
                 {
                     var at = time.GetUtcNow();
                     string? request;
@@ -1760,7 +1718,7 @@ public sealed class AutoUpdater
     // (host.update.depart), which takes #805's lease, compares what is busy with the confirmation,
     // announces and commits. Committed, the host is stopped and the release installed, as every
     // install is. Waiting, the download is kept and the press waits for the next quiet moment.
-    // Refused, it ends refused with the host's code (or expired, its life having ended meanwhile),
+    // Refused, it ends refused with the host's code,
     // the release still offered. A host that can't be asked, or doesn't answer, ends it refused
     // unavailable and nothing is installed: one that committed unseen is restarted by its own
     // watchdog (departure-stuck).
@@ -1769,7 +1727,7 @@ public sealed class AutoUpdater
         UpdateNowAsk? terms;
         string? request, by;
         lock (asks) { (terms, request, by) = (installNow, installRequest, installBy); }
-        if (terms is null || request is null || DropExpired()) { return; }
+        if (terms is null || request is null) { return; }
         if (Pending != terms.Release)
         {
             Finish(ref installRequest, request, UpdateOutcome.Refused, $"the release ready here ({Pending}) is not the one the person was shown ({terms.Release})",
@@ -1780,35 +1738,29 @@ public sealed class AutoUpdater
         try { fileBudget = await WaitForFilesAsync(); }
         catch (UpdateBlockedException e)
         {
-            if (DropExpired()) { return; }
             Finish(ref installRequest, request, UpdateOutcome.Refused, e.Message, code: ManageReason.Unavailable);
             return;
         }
-        if (DropExpired()) { return; }
         if (Pending != terms.Release)
         {
             Finish(ref installRequest, request, UpdateOutcome.Refused, "the release ready changed while waiting for installation files", code: UpdateCode.ReleaseChanged);
             return;
         }
-        // Replaced, or dropped expired, while that was asked: the press the person made last is
+        // Replaced while that was asked: the press the person made last is
         // the one carried out, by the tick queued for it. Otherwise it is departing from here on,
         // and only the host's answer, then the install, ends it.
         lock (asks)
         {
             if (installRequest != request || installNow != terms) { return; }
             if (DeferInstallForTpm(request)) { Refused(HostGone); return; }
-            departing = request;
         }
         UpdateDepartResult left;
         try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request), timeout: DepartWait); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
-            Undepart();
-            if (DropExpired()) { return; }
             Finish(ref installRequest, request, UpdateOutcome.Refused, $"the host could not be asked to leave for the update: {e.Message}", code: ManageReason.Unavailable);
             return;
         }
-        if (left.Outcome != UpdateDepartOutcome.Committed) { Undepart(); }
         switch (left.Outcome)
         {
             case UpdateDepartOutcome.Committed:
@@ -1832,18 +1784,12 @@ public sealed class AutoUpdater
                 Gap();
                 log($"update now: the host found the machine busier than confirmed ({code}); it installs at the next quiet moment");
                 Changed();
-                // Its life may have ended while the host was asked.
-                DropExpired();
                 return;
             default:
-                // Its life ended while the host was asked: that is how it ended, wherever it was.
-                if (DropExpired()) { return; }
                 var refused = UpdateProtocol.IsCode(left.Code) ? left.Code! : ManageReason.Unavailable;
                 Finish(ref installRequest, request, UpdateOutcome.Refused, refused == ManageReason.Expired ? Expired : $"the host did not leave for the update: {refused}", code: refused);
                 return;
         }
-
-        void Undepart() { lock (asks) { if (departing == request) { departing = null; } } }
     }
 
     // The person, warned what a restart would interrupt, chose not to: nothing to report.
