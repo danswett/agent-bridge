@@ -1220,8 +1220,8 @@ controls consume that same contract; this extraction does not disable or remove 
     durable retry deadline too, not a second 30-minute schedule. A queued Install and its
     downloaded target stay queued while discovery retries; nothing installs on the strength
     of the failed recheck. A successful fresh check resumes the ordinary download and install
-    guards, and a source change drops the old source's hold. Update now keeps its original
-    expiry, and an app restart still refuses an unfinished press rather than replaying it.
+    guards, and a source change drops the old source's hold. An accepted Update now stays queued
+    past its 15 minutes; an app restart still refuses an unfinished press rather than replaying it.
     Rate-limit refusals still answer a device's Check immediately, as above. Discovery's
     existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
