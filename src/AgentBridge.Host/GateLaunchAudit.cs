@@ -13,7 +13,8 @@ internal static class GateLaunchAudit
     internal static readonly string Ungranted = Guid.Empty.ToString("D");
     internal static async Task<LaunchResult> LaunchAsync(ISessionLauncher launcher, LaunchRequest request, string peer,
         AgentAuditLog audit, GateLaunchIngress ingress, CancellationToken ct = default, bool fleet = false, Func<string?>? refusal = null,
-        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null)
+        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null,
+        string[]? chain = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return Refused("request must be a UUID"); }
         Task<LaunchResult> Unaudited() => dispatch is null ? launcher.LaunchAsync(request, peer, ct) : launcher.LaunchAsync(request, peer, dispatch, ct);
@@ -67,7 +68,7 @@ internal static class GateLaunchAudit
             var gate = new GateAuditMetadata(1, operation, ingress.Run?.Run ?? Guid.Empty, 0, "intent",
                 ingress.Path, ingress.ActorKind, operation, "none", LaunchBinding: binding, CoordinatorRole: request.CoordinatorRole, AgentScope: request.AgentScope);
             var intent = new AgentAuditEntry(ingress.Path == "relay" ? "in" : "local", id.ToString(),
-                ingress.Principal, [], "session.launch", id.ToString(), "reserved", Gate: gate) { Grant = ingress.Grant ?? (fleet ? "fleet" : null) };
+                ingress.Principal, chain ?? [], "session.launch", id.ToString(), "reserved", Gate: gate) { Grant = ingress.Grant ?? (fleet ? "fleet" : null) };
             if (!audit.Append(intent))
             {
                 if (ingress.Path != "legacy-ha") { return null; }

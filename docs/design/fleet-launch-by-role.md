@@ -60,6 +60,15 @@ covering the 16-MiB launch history, must land before activation (resetting is no
 still add authorization, `GateLaunchAudit`, dispatch rechecks and exact no-start/exit evidence before any ingress; no
 flag, grant, key, ACL, seat or succession policy changes.
 
+`FleetRoleLaunchAdapter` composes that core with the existing audited agent launcher, but is deliberately
+not registered with any ingress. Its local factory re-captures the live credential's recorded lead provenance
+and reads host policy on admission and dispatch; machine membership comes from a trusted host-side provider.
+It reserves before dispatch, returns recorded duplicates, keeps uncertain/follower-timeout reservations,
+confirms only process-bound terminal launch evidence, and reconciles exact exits without refunding hourly spend.
+Proven launcher failures or pre-start refusals release pending reservations. Launch audit rows retain caller chains.
+This dormant receiver-local adapter does not supply account-wide spend, account-policy ingress, rollback binding
+or compaction/replay horizons; all existing activation prerequisites above remain.
+
 ## Contract
 
 The person selects "Leads may launch and end builders and reviewers on fleet VMs".
