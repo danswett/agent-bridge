@@ -165,7 +165,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
             if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             try
             {
-                journal = open();
+                journal ??= open();
                 priorityJournal = openPriority();
                 priorityJournal.ReceivingAccount = ReceivingAccount;
                 var queue = recovery is null && OwnerRecovery is null ? null : openQueue();
@@ -197,7 +197,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public DeliveryOfferStatus Offer(Guid request, string target, DeliverySender sender, string body, Func<bool> current,
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null,
         string? preview = null, DeliveryQueueItem? durable = null,
-        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, Func<string, bool>? composerFit = null)
+        Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null, AgentPrincipal? verifiedPrincipal = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null)
     {
         var resolved = Resolve();
         if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
@@ -219,7 +219,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         try
         {
             status = lane.Offer(request, target, sender, body, () => Enabled() && current(), revoked, priority, receiver,
-                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit);
+                preview: preview, durable: durable, dispatch: gated, verifiedPrincipal: verifiedPrincipal, admitting: Admit, composerFit: composerFit, recoverTyped: recoverTyped, mailing: mailing);
         }
         finally { NoteStop(); }
         if (stopped && status.State == DeliveryOfferState.Refused)
@@ -307,6 +307,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     public bool JournalUncertain { get { lock (sync) { return journal?.Uncertain == true || priorityJournal?.Uncertain == true; } } }
 
     public bool Uncertain => gate.HasUncertainWorker || JournalUncertain || Built?.Uncertain == true;
+    internal IDisposable? TryEnterDelivery() => gate.TryEnterDelivery();
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
     internal DeliveryOfferStatus? Replay(Guid request, string target, DeliverySender sender, string body) =>
@@ -356,6 +357,25 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
             _ => MessageRoute.Typed,
         };
     }
+
+    DeliveryJournal? Known() { lock (sync) { return journal; } }
+
+    // Loads this run's lane journal even with lane delivery off, so a person reply's history outlives a restart into an off lane.
+    internal bool Recall()
+    { lock (sync) { try { return !disposed && refusal is null && (journal ??= open()) is not null; } catch (Exception e) when (e is not OutOfMemoryException) { return false; } } }
+
+    // Whether this run's lane journal knows the UUID, under any sender or route.
+    internal bool Holds(Guid request) => Known() is { } known && (known.MailboxOwns(request) || known.Find(request) is not null);
+
+    // Whether the UUID's record in this run's lane journal carries this normalized body: a repeat with other words is not it.
+    internal bool SameBody(Guid request, string body) => Known() is { } known &&
+        (known.Find(request) is { } record ? known.MatchesOffer(record, body) : known.MailboxOwns(request) && known.MailboxBody(request, body));
+
+    internal bool SameMail(DeliveryQueueItem item) => Known()?.SameOffer(item, "owner", evenHeld: true) == true;
+
+    // Whether the UUID was filed as mail, rather than queued to type.
+    internal bool Mailed(Guid request) => Known()?.MailboxOwns(request) == true;
+    internal Func<bool> MailedProbe(Guid request) { var known = Known(); return () => known?.MailboxOwns(request) == true; }
 
     // The scheduler can raise a notice while it holds its own lock, so subscribers are never called here.
     void Capture(LaneNotice notice)

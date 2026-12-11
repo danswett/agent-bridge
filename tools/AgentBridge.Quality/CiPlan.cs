@@ -89,13 +89,13 @@ static partial class CiPlan
     // App and installer use their own plan outputs, on main too (#1910); manual whole-ring
     // plans still select both. Other jobs keep the selector-independent whole-ring bypass.
     // A job whose every leg the catalog makes post-merge skips pull requests (#3209).
-    static string GatedJobIf(string id, bool postMerge)
+    static string GatedJobIf(string id, bool postMerge, bool usesPack)
     {
-        var selected = id is "app" or "app-installer"
+        var selected = id is "app-pack" or "app" or "app-installer"
             ? $"needs.plan.outputs.{id} == 'true'"
             : $"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'";
-        // A selected installer must fail on unavailable input, not inherit app's implicit skip.
-        var guards = (id == "app-installer" ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "");
+        // Consumers fail on unavailable input rather than inheriting the producer's implicit skip.
+        var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "");
         return guards.Length == 0 ? selected : $"{guards}({selected})";
     }
 
@@ -145,9 +145,9 @@ static partial class CiPlan
             if (id != "publish" && Child(job, "concurrency") is YamlMappingNode jobConcurrency && Child(jobConcurrency, "queue") is not null)
                 Add($"ci.yml job {id}'s concurrency sets queue, but only publish's may");
 
-        // Post-merge legs, by the job that runs them: a pull request mustn't run one, and main
-        // must not be left a blocking one. A job of only post-merge legs skips pull requests whole.
-        var postMerge = catalog.PostMergeJobs();
+        // Scheduling-only names can stay main-only without granting a main-green exemption.
+        // A job of only post-merge legs skips pull requests whole.
+        var postMerge = catalog.ScheduledPostMergeJobs();
         var pullRequestOff = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var group in postMerge.GroupBy(leg => leg.Split(" (")[0], StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal))
         {
@@ -182,7 +182,7 @@ static partial class CiPlan
             if (!ReadsPlan().IsMatch(condition))
                 continue;
             gated.Add(id);
-            var expected = GatedJobIf(id, pullRequestOff.Contains(id));
+            var expected = GatedJobIf(id, pullRequestOff.Contains(id), Needs(job).Contains("app-pack"));
             if (condition != expected)
                 Add($"ci.yml job {id} is gated on the plan, but its if: isn't exactly: {expected}");
         }
@@ -291,21 +291,21 @@ static partial class CiPlan
             // downstream of the gate (needs: quality-gate) could fail after it passed, so it's
             // reported too.
             foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key)
-                && !(appGateId == AppGate && j.Key is "app" or "app-installer")))
+                && !(appGateId == AppGate && j.Key is "app-pack" or "app" or "app-installer")))
                 if (!gateNeeds.Contains(id))
                     Add($"ci.yml job {id} isn't in {Gate}'s needs, so its result wouldn't count (only {string.Join(", ", Delivery.Order(StringComparer.Ordinal))} may stay out)");
             var appResultGate = gate;
             if (appGateId == AppGate)
             {
                 appResultGate = jobs[AppGate];
-                var expected = new[] { Plan, "app", "app-installer" }.Where(jobs.ContainsKey).ToHashSet(StringComparer.Ordinal);
+                var expected = new[] { Plan, "app-pack", "app", "app-installer" }.Where(jobs.ContainsKey).ToHashSet(StringComparer.Ordinal);
                 if (!Needs(appResultGate).SetEquals(expected))
                     Add($"ci.yml {AppGate} must need exactly [{string.Join(", ", expected)}]");
                 if (Expression(Scalar(appResultGate, "if") ?? "") != "always()")
                     Add($"ci.yml {AppGate}'s if: must be always(), so failed or skipped packaging cannot pass");
                 if (Child(appResultGate, "continue-on-error") is not null)
                     Add($"ci.yml {AppGate} must not continue on error");
-                if (gateNeeds.Overlaps([AppGate, "app", "app-installer"]))
+                if (gateNeeds.Overlaps([AppGate, "app-pack", "app", "app-installer"]))
                     Add($"ci.yml {Gate} must not wait on packaging; {AppGate} checks it separately");
                 if (Child(gate, "steps") is not YamlSequenceNode gateSteps ||
                     Child(appResultGate, "steps") is not YamlSequenceNode appSteps || !gateSteps.Equals(appSteps))

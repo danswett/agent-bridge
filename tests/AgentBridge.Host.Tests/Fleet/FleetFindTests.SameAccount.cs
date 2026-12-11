@@ -136,6 +136,45 @@ public sealed partial class FleetFindTests
         Assert.Equal(["fleet.find outcome=found"], lines);
     }
 
+    // Only the reconnect gap itself is worth waiting out: a sign-out, kill, revocation or unsupported relay seen after a
+    // backoff ends the lookup at once, and a sign-out reads as no connection, never as another account.
+    [Theory, InlineData("sign-out"), InlineData("kill"), InlineData("unsupported"), InlineData("revoke")]
+    public async Task Reconnect_backoff_does_not_retry_permanent_authority_or_capability_refusals(string fence)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (connected, reads, delays) = (false, 0, 0);
+        string? who = AccountA;
+        var mode = new LiteKill(root);
+        var link = new LiteLink { Account = AccountA };
+        var frames = new FrameRoster(new RelayFleetRoster(), LiteFrame(), AccountA)
+        { Reading = () => { reads++; throw new InvalidOperationException("refused: local fleet registry unavailable: unsupported"); } };
+        var own = new LiteFleetRoster(() => connected ? link.Capture(frames) : null, mode, () => who, new());
+        var op = new FleetList(store, new Roster(), audit: new AgentAuditLog(root), messagingRoster: own)
+        {
+            LogLookup = _ => { },
+            LookupRetryDelay = (_, _) =>
+            {
+                delays++;
+                if (fence == "sign-out") { who = null; }
+                else if (fence == "kill") { mode.Kill(); }
+                else if (fence == "revoke") { store.RevokeSession("sess-1", "test"); }
+                else { connected = true; }
+                return Task.CompletedTask;
+            },
+        };
+        var message = await Refusal(op, find: true);
+        Assert.StartsWith(fence switch
+        {
+            "sign-out" => "refused: notConnected:",
+            "kill" => "refused: off:",
+            "revoke" => "refused: the credential is no longer live",
+            _ => "refused: local fleet registry unavailable: unsupported",
+        }, message);
+        if (fence == "sign-out") { Assert.Contains("(not signed in)", message); }
+        Assert.Equal(1, delays);
+        Assert.Equal(fence == "unsupported" ? 1 : 0, reads);
+    }
+
     [Theory, InlineData(true), InlineData(false)]
     public async Task A_sign_in_change_after_the_read_refuses_naming_both_before_the_registry_completion_guard(bool find)
     {
