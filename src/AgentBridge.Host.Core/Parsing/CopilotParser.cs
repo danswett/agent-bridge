@@ -232,7 +232,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                         break;
                     }
                     NewTurn();
-                    Prompted(text, from, label, Json.Str(e, "id"));
+                    Prompted(text, from, label, Json.Str(e, "id"), Json.Str(data, "content"));
                     OwnerPrompted();
                     S.Prompt(Json.Time(e, "timestamp"));
                     S.UncountedTurn = false;
@@ -537,7 +537,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                         // Memory, a skill's context or a notice is no prompt: a turn it starts
                         // writes its own turn_start.
                         if (!injected) { NewTurn(); }
-                        UserPrompt(text, at, from: from, label: label, injected: injected, key: Json.Str(e, "id"), notice: injected && Notice(data));
+                        UserPrompt(text, at, from: from, label: label, injected: injected, key: Json.Str(e, "id"), notice: injected && Notice(data), rawText: Json.Str(data, "content"));
                         if (!injected) { OwnerPrompted(); }
                     }
                     _turnAskedForTools = false;

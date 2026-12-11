@@ -135,12 +135,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
         // Under the gate.
-        public readonly Dictionary<string, string?> AgentTurns = new(StringComparer.Ordinal);
+        public readonly Dictionary<string, (string? Label, long? Generation)> AgentTurns = new(StringComparer.Ordinal);
         public readonly Queue<string> AgentTurnOrder = new();
 
-        public void AgentTurn(string turn, string? label)
+        public void AgentTurn(string turn, string? label, long? generation)
         {
-            if (!AgentTurns.TryAdd(turn, label)) { return; }
+            if (!AgentTurns.TryAdd(turn, (label, generation))) { return; }
             AgentTurnOrder.Enqueue(turn);
             if (AgentTurnOrder.Count > HistoryLimits.Kept) { AgentTurns.Remove(AgentTurnOrder.Dequeue()); }
         }
@@ -161,6 +161,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             _drivers.SourceObserves = true;
             _drivers.Changed += OnDriverChanged;
+            _drivers.PromptRejected += OnPromptRejected;
         }
         _dispatch = Task.Run(DispatchAsync);
     }
@@ -315,20 +316,25 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
-    // Off the pass and its lock: it reads only the transcript, which the agent keeps writing, and
+    // Seed under the pass (a rejected arm drops its turns there), read off it: the transcript and
     // the main agent's delegates as of the session's last update.
     public async Task<HistoryResult> HistoryAsync(string id, string? before, int limit, CancellationToken cancellationToken = default)
     {
         AgentKind agent;
         string? transcript;
         Conversation.HistorySeed seed;
-        lock (_gate)
+        await _pass.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (!_entries.TryGetValue(id, out var e)) { return HistoryResult.Gone; }
-            agent = e.Tracker.Discovered.Agent;
-            transcript = e.Tracker.Discovered.TranscriptPath;
-            seed = e.Tracker.MainDelegates with { AgentTurns = new Dictionary<string, string?>(e.AgentTurns, StringComparer.Ordinal) };
+            lock (_gate)
+            {
+                if (!_entries.TryGetValue(id, out var e)) { return HistoryResult.Gone; }
+                agent = e.Tracker.Discovered.Agent;
+                transcript = e.Tracker.Discovered.TranscriptPath;
+                seed = e.Tracker.MainDelegates with { AgentTurns = e.AgentTurns.ToDictionary(p => p.Key, p => p.Value.Label, StringComparer.Ordinal) };
+            }
         }
+        finally { _pass.Release(); }
         var reader = HistoryReader();
         await _historyReads.WaitAsync(cancellationToken).ConfigureAwait(false);
         try { return await Task.Run(() => reader.Read(id, agent, transcript, before, limit, seed, _options.CopilotRemoteApproval, cancellationToken), cancellationToken).ConfigureAwait(false); }
@@ -521,7 +527,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // first, a reader saw it neither listed nor held, and a resume started a second CLI on its transcript.
                 replaced.UnionWith(gone.Where(live.Contains));
                 gone.RemoveAll(replaced.Contains);
-                // Admissions before row changes: readers and launch skip _pass, so an omitted live session already holds.
+                // Admissions before row changes: roster readers and launch skip _pass, so an omitted live session already holds.
                 var listed = _entries.Keys.Except(gone).ToHashSet(StringComparer.Ordinal);
                 var slots = MaxSessions - listed.Count;
                 var admitted = new List<DiscoveredSession>();
@@ -1257,6 +1263,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // A press armed a session's driver: shown at once, as the ending override is, and dated, since
     // it is something a client shows.
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
+    void OnPromptRejected(string id, SessionDriver driver, long generation) => _ = RecommitDriverAsync(id, generation, driver);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
@@ -1354,7 +1361,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         _ = Task.Run(() => RecommitDriverAsync(id));
     }
 
-    async Task RecommitDriverAsync(string id)
+    async Task RecommitDriverAsync(string id, long? rejectedGeneration = null, SessionDriver? rejectingDriver = null)
     {
         try
         {
@@ -1367,6 +1374,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             lock (_gate)
             {
                 if (!_entries.TryGetValue(id, out entry)) { return; }
+                if (rejectedGeneration is { } rejected)
+                {
+                    if (!ReferenceEquals(_drivers?.For(id), rejectingDriver)) { return; }
+                    foreach (var turn in entry.AgentTurns.Where(p => p.Value.Generation == rejected).Select(p => p.Key).ToArray())
+                    { entry.AgentTurns.Remove(turn); }
+                    var kept = entry.AgentTurnOrder.Where(entry.AgentTurns.ContainsKey).ToArray();
+                    entry.AgentTurnOrder.Clear();
+                    foreach (var turn in kept) { entry.AgentTurnOrder.Enqueue(turn); }
+                }
                 entry.Touched = _time.GetUtcNow();
             }
             Commit(entry, entry.Full);
@@ -1429,13 +1445,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         (DriverKind? Kind, string? Principal) driver = (null, null);
         var agentsPrompt = false;
         string? agentLabel = null;
+        long? agentGeneration = null;
         if (_drivers is not null)
         {
             // From what the transcript says, not the ending override: a new turn decides who drives it.
             // Every pass, changed or not: an arm runs out with time.
-            _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts);
+            _drivers.For(full.Id).Observe(full, _time.GetUtcNow(), _drivers.Arm, entry.Tracker.PromptKey, entry.Tracker.Prompts, entry.Tracker.RawPrompt);
             driver = _drivers.Shown(full.Id);
-            (agentsPrompt, agentLabel) = _drivers.For(full.Id).PromptSender;
+            (agentsPrompt, agentLabel, agentGeneration) = _drivers.For(full.Id).PromptAttribution;
         }
         // The restore mark too (#780), and what its boundary decides below: the mark is held, cleared
         // and taken away apart from the transcript, so an unchanged session with a changed mark is
@@ -1511,7 +1528,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (shown.Activity is { UserMessage: not null, UserMessageFrom: null or UserMessageFrom.Agent } activity && agentsPrompt)
             {
                 shown = shown with { Activity = activity with { UserMessageFrom = UserMessageFrom.Agent, UserMessageLabel = agentLabel } };
-                if (activity.Turn is { } agentTurn) { lock (_gate) { entry.AgentTurn(agentTurn, agentLabel); } }
+                if (activity.Turn is { } agentTurn) { lock (_gate) { entry.AgentTurn(agentTurn, agentLabel, agentGeneration); } }
             }
         }
         Commits++;
@@ -1703,7 +1720,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     public async ValueTask DisposeAsync()
     {
-        if (_drivers is not null) { _drivers.Changed -= OnDriverChanged; }
+        if (_drivers is not null)
+        {
+            _drivers.Changed -= OnDriverChanged;
+            _drivers.PromptRejected -= OnPromptRejected;
+        }
         await _stop.CancelAsync().ConfigureAwait(false);
         if (_loop is not null) { await _loop.ConfigureAwait(false); }
         List<SessionSubscription> subscribers;

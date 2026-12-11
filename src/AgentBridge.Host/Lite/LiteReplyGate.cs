@@ -55,7 +55,8 @@ public interface ILiteLaunches
 // the routine never names a gate itself.
 public static class LiteComposition
 {
-    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null)
+    public static LiteDeliver Create(ISessionSource source, ISessionReplier replier, IConsoleInjector injector, Func<AgentMessagingSettings> currentSettings, Func<bool> modeOn, Func<string?> account, LaunchService launcher, string folder, P256KeyPair key, Action<string> log, SessionDrivers? drivers = null, DeliveryGate? gate = null, Func<string?>? readOnly = null, string? copilotHome = null, ITargetGuard? guard = null, IProcessInspector? processes = null,
+        Func<Func<AgentMessagingSettings, bool>>? captureMode = null)
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
@@ -65,10 +66,11 @@ public static class LiteComposition
         // wakes on the composition's Offered event, and S6 owns stopping it.
         LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
-        // #6392: restrictions come from the fence's one settings snapshot, not a config.json read per member.
         Func<bool> open = () => fenceSettings().RestrictionsOff;
         gates = [.. gates, new RestrictionsOffGate(open, currentSettings)];
-        var targetFence = TargetFence(launches, fenceSettings, modeOn, open);
+        // #6392: restrictions come from the fence's one settings snapshot, not a config.json read per member.
+        var targetFence = TargetFence(launches, fenceSettings, modeOn,
+            () => lane is null ? captureMode?.Invoke() ?? (_ => modeOn()) : lane.ReadMode(), snapshot => snapshot.RestrictionsOff);
         InboxReadOps? inbox = null;
         if (gate is not null)
         {
@@ -78,7 +80,7 @@ public static class LiteComposition
             inbox = new InboxReadOps(() => reader, adverts);
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
-                recovery: recovery) { ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
+                recovery: recovery, captureMode: captureMode) { ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, recovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
                     id => launcher.IsFleetWorker(id, source.ProcessOf(id))) };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
@@ -198,16 +200,22 @@ public static class LiteComposition
         return (Current, Revoked);
     };
 
-    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn, Func<bool>? open = null)
+    internal static Func<string, Func<bool>> TargetFence(LiteLaunchLog launches, Func<AgentMessagingSettings> settings, Func<bool> modeOn,
+        Func<Func<AgentMessagingSettings, bool>>? captureMode = null, Func<AgentMessagingSettings, bool>? open = null)
     {
         var ask = new ForcedAskGate(launches);
         var all = new AllowlistedAllTargetsGate(launches, settings);
         return id =>
         {
             var admitted = launches.Capture(id);
-            // Phase 1 (#6382): with agents.restrictions off any session is a target; the kill switch and the messaging switch still hold.
-            return () => modeOn() && settings().RemoteEnabled && (open?.Invoke() == true
-                || admitted is not null && launches.Capture(id) == admitted && (ask.Allows(id) || all.Allows(id)));
+            return () =>
+            {
+                var mode = captureMode?.Invoke() ?? (_ => modeOn());
+                var snapshot = settings();
+                // Phase 1 (#6382): with agents.restrictions off any session is a target; the kill switch and the messaging switch still hold.
+                return mode(snapshot) && snapshot.RemoteEnabled && (open?.Invoke(snapshot) == true
+                    || admitted is not null && launches.Capture(id) == admitted && (ask.Allows(id) || all.Allows(id, snapshot)));
+            };
         };
     }
 
@@ -250,9 +258,10 @@ public sealed class AllowlistedAllTargetsGate(ILiteLaunches launches, Func<Agent
     public Task<GateDecision> CheckAsync(VerifiedEnvelope env, string targetSession)
         => Task.FromResult(Allows(targetSession) ? GateDecision.Allow() : GateDecision.Refuse("the allow-all session is not a live launch here with an enabled grant"));
 
-    internal bool Allows(string targetSession)
+    internal bool Allows(string targetSession) => Allows(targetSession, currentSettings());
+
+    internal bool Allows(string targetSession, AgentMessagingSettings settings)
     {
-        var settings = currentSettings();
         return launches.PermissionsOf(targetSession) == LaunchProtocol.AllowAll
             && settings.RemoteEnabled
             && (settings.AllowAllLaunchedTargets || (settings.AllowAllTargets

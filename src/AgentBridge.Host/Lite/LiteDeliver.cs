@@ -305,7 +305,9 @@ public sealed class LiteDeliver(
             {
                 if (driver is not null)
                 {
-                    var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(peer, Limits.DriverPrincipal), framed, SenderLabel(from));
+                    // #5406 review: the arm is the words the agent's own plan types; Codex trims them.
+                    var typed = source.GetForDelivery(request.Id)?.Agent == AgentKind.Codex ? AgentReply.Codex(framed, [])!.Words : InjectableText.Collapse(framed);
+                    var (saved, generation) = driver.ArmAgent(time.GetUtcNow(), Limits.KeepStart(peer, Limits.DriverPrincipal), typed, SenderLabel(from));
                     armed = new DriverArm(saved, generation);
                 }
                 request.KeysGoing?.Invoke();
@@ -335,7 +337,7 @@ public sealed class LiteDeliver(
             { _ = ArmKeeper?.Start(envelope.Body.Request, () => driver.KeepArm(time.GetUtcNow(), arm.Generation), principal: peer); }
             return true;
         }
-        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
+        void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation, rejectConsumedPrompt: true); } }
     }
 
     static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
