@@ -122,6 +122,16 @@ public sealed class RecentFleetActivityTests : IDisposable
     }
 
     [Fact]
+    public async Task An_older_message_arriving_later_cannot_erase_newer_activity_evidence()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Incoming();
+        await Incoming(senderClockOffset: -4);
+        machines = [new(Peer, true, [new(Node, null, "ended", clock.GetUtcNow().AddSeconds(-2), SessionId: Uuid)], HasRegistryRecord: true)];
+        Assert.Equal("found", (await Find()).GetProperty("result").GetString());
+    }
+
+    [Fact]
     public async Task Activity_does_not_override_an_exact_machine_pin_or_another_full_id_with_the_same_node_prefix()
     {
         if (!OperatingSystem.IsWindows()) { return; }

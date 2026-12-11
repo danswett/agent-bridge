@@ -598,6 +598,7 @@ On the same machine, a current trusted `ended`/`dead` row wins if its state
 timestamp is newer than the signed message's issuance time. Both are from the
 sender's clock, compared at whole-second precision; equal timestamps do not prove
 order. This ordering does not use the receiver's wall clock or change the expiry.
+Reordered arrivals cannot move the retained signed activity time backwards.
 Once the activity expires, normal typed `notFound`, `coverageUnknown`,
 `targetUnreachable` and `lookupUnavailable` rules apply; registry failure is never
 converted into proof of absence. Durable lookup-pending queue admission and its

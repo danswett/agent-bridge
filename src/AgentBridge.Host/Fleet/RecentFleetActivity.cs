@@ -31,7 +31,10 @@ internal sealed class RecentFleetActivity(Func<string?> identityAccount, object 
             var full = FleetSessionId.IsCanonical(principal.Session) ? principal.Session : null;
             var node = full is not null ? "agent_bridge_" + full.Replace("-", "")[..16]
                 : principal.Session.Length == 16 ? "agent_bridge_" + principal.Session : principal.Session;
-            seen[(from.PeerId, node)] = (new(node, null, State, DateTimeOffset.FromUnixTimeSeconds(envelope.Body.IssuedAt), SessionId: full), clock.GetTimestamp());
+            var since = DateTimeOffset.FromUnixTimeSeconds(envelope.Body.IssuedAt);
+            if (seen.TryGetValue((from.PeerId, node), out var prior) && prior.Session.SessionId == full && prior.Session.Since > since)
+            { since = prior.Session.Since; }
+            seen[(from.PeerId, node)] = (new(node, null, State, since, SessionId: full), clock.GetTimestamp());
         }
     }
 
