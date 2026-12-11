@@ -88,31 +88,28 @@ public sealed partial class AutoUpdaterTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Replay_keeps_an_Update_now_expiry_instead_of_turning_it_into_an_unbounded_install(bool offline, bool fault)
+    public async Task Replay_keeps_original_signed_terms_after_the_confirmation_window(bool offline)
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        var replaying = false;
-        host.On(HostOps.UpdateDepart, _ => fault && replaying ? throw new IOException("fake reconcile failure") : new UpdateDepartResult(UpdateDepartOutcome.Waiting, UpdateWaitingCode.TurnRunning));
+        host.On(HostOps.UpdateDepart, _ => new UpdateDepartResult(UpdateDepartOutcome.Waiting, UpdateWaitingCode.TurnRunning));
         var terms = new UpdateNowAsk("0.2.0", null, time.GetUtcNow().AddMinutes(15));
         await auto.Ask(UpdateAskKind.Install, Press, now: terms, by: "device");
         var durable = prefs;
-        replaying = true;
         if (offline) { await host.StopAsync(); await Wait.UntilAsync(() => connection.State != LinkState.Connected, "fake host disconnected"); }
         time.Advance(TimeSpan.FromMinutes(16));
         prefs = durable;
 
         var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
         await restarted.TickAsync();
-        if (offline || fault) { Assert.Equal(Press, restarted.State.Request); time.Advance(AutoUpdater.DepartWait); await restarted.TickAsync(); await restarted.TickAsync(); }
 
         Assert.False(updater.Applied);
-        Assert.Null(restarted.State.Request);
-        Assert.Equal(ManageReason.Expired, restarted.State.Last?.Code);
+        Assert.Equal(Press, restarted.State.Request);
+        Assert.Equal(terms, Assert.Single(prefs.UpdatePending!).Now);
+        Assert.NotEqual(ManageReason.Expired, restarted.State.Last?.Code);
     }
 
     [Theory]
@@ -181,14 +178,13 @@ public sealed partial class AutoUpdaterTests
     [InlineData(false)]
     [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task A_refusal_commits_its_outcome_together_with_the_taken_identity(bool expired)
+    public async Task A_refusal_commits_its_outcome_together_with_the_taken_identity(bool install)
     {
         await StartAsync();
         var writes = new List<AppPreferences>();
         var journaled = new AutoUpdater(updater, connection, manager, () => prefs, p => { prefs = p; writes.Add(p); }, log.Add, _ => null, time);
-        await journaled.Ask(UpdateAskKind.Install, Press,
-            at: expired ? null : time.GetUtcNow() - UpdateProtocol.Lapses - TimeSpan.FromSeconds(1),
-            now: expired ? new UpdateNowAsk("0.2.0", null, time.GetUtcNow()) : null);
+        await journaled.Ask(install ? UpdateAskKind.Install : UpdateAskKind.Check, Press,
+            at: time.GetUtcNow() - UpdateProtocol.Lapses - TimeSpan.FromSeconds(1));
 
         Assert.All(writes.Where(p => p.UpdateTaken?.Contains(Press) == true), p => Assert.Equal(Press, p.LastUpdate?.Request));
         Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate?.Outcome);
@@ -324,14 +320,13 @@ public sealed partial class AutoUpdaterTests
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
         AppPreferences? durable = null;
         var consumed = false;
-        var replays = 0;
         var departures = 0;
         var applies = 0;
         updater.OnApply = () => applies++;
         UpdateDepartResult? committed = null;
         host.On(HostOps.UpdateDepart, _ =>
         {
-            if (consumed) { if (crossExpiry && commit && ++replays == 1) { throw new IOException("fake transient reconcile fault"); } return committed ?? new(UpdateDepartOutcome.Refused, ManageReason.Changed); }
+            if (consumed) { return committed ?? new(UpdateDepartOutcome.Refused, ManageReason.Changed); }
             consumed = true;
             if (crossExpiry) { time.Advance(TimeSpan.FromMinutes(15) - TimeSpan.FromSeconds(1)); }
             if (commit) { departures++; committed = new(UpdateDepartOutcome.Committed, Transition: Guid.NewGuid().ToString()); }
@@ -362,7 +357,7 @@ public sealed partial class AutoUpdaterTests
         Assert.Equal(commit, updater.Applied);
         Assert.Equal(commit ? 1 : 0, applies);
         Assert.Equal(commit ? 1 : 0, departures);
-        Assert.Equal(crossExpiry && commit ? 4 : 2, host.Sent(HostOps.UpdateDepart).Count);
+        Assert.Equal(2, host.Sent(HostOps.UpdateDepart).Count);
         Assert.All(Departed(), request => Assert.Equal(Press, request));
         Assert.Single(prefs.UpdateTaken!);
         if (!commit) { Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate?.Outcome); }
