@@ -1,0 +1,83 @@
+using System.Text;
+using System.Text.Json;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+
+namespace AgentBridge.Host.Fleet;
+
+public sealed partial class FleetPublisher
+{
+    // Legacy page sets have 32 slots; together with the negotiated 96 KiB record cap this
+    // stays within the relay's 3 MiB arriving-set budget. Refuse rather than trim any fields.
+    const int MaxPublicationPages = 32;
+
+    IReadOnlyList<JsonElement> PublicationPages(object[] sessions, JsonElement? launch, MachineHealth? health,
+        long seq, DateTimeOffset at, bool truncated, int budget, bool relaySupportsPages)
+    {
+        var held = truncated;
+        int? total = null;
+        JsonElement Record(IEnumerable<object> rows, int? page = null, int? pages = null) =>
+            JsonSerializer.SerializeToElement(new
+            {
+                v = 1, machine, epoch, seq, at, truncated, total, sessions = rows, launch, health, page, pages,
+            }, ProtocolJson.Options);
+        static int Bytes(JsonElement record) => Encoding.UTF8.GetByteCount(record.GetRawText());
+        var signatureReserve = sign is null ? 0 : 105;
+        if (!relaySupportsPages)
+        {
+            // Keep the legacy partial snapshot available while production paging is dark.
+            var published = sessions.Take(64).ToList();
+            truncated |= sessions.Length > 64;
+            total = sessions.Length > 64 && !held ? sessions.Length : null;
+            JsonElement record;
+            while (true)
+            {
+                record = Record(published);
+                if (Bytes(record) + signatureReserve <= budget) { break; }
+                if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
+                if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {budget / 1024} KiB record limit"); }
+                published.RemoveAt(published.Count - 1);
+                truncated = true;
+                total = held ? null : sessions.Length;
+            }
+            record = sign?.Invoke(record) ?? record;
+            if (Bytes(record) > budget) { throw new InvalidDataException("signed registry publication exceeds the record limit"); }
+            return [record];
+        }
+        var sizes = sessions.Select(s => JsonSerializer.SerializeToUtf8Bytes(s, ProtocolJson.Options).Length).ToArray();
+        var rows = signatureReserve + sizes.Sum(s => (long)s) + Math.Max(0, sessions.Length - 1);
+        var wholeBytes = Bytes(Record([])) + rows;
+        List<JsonElement> records;
+        if (wholeBytes <= budget) { records = [Record(sessions)]; }
+        else
+        {
+            // Reserve maximum-width page counters before packing; signatures cover the final counters.
+            var room = budget - Bytes(Record([], MaxPublicationPages - 1, MaxPublicationPages)) - signatureReserve;
+            if (room < 0) { throw new InvalidDataException("registry publication header exceeds the record limit"); }
+            List<List<object>> pages = [[]];
+            var used = 0;
+            for (var i = 0; i < sessions.Length; i++)
+            {
+                var size = sizes[i];
+                if (size > room) { throw new InvalidDataException("registry publication session exceeds the record limit"); }
+                var current = pages[^1];
+                if (used + size + (current.Count == 0 ? 0 : 1) > room)
+                {
+                    if (pages.Count == MaxPublicationPages) { throw new RegistryPublicationRefusedException("backpressure"); }
+                    pages.Add(current = []);
+                    used = 0;
+                }
+                used += size + (current.Count == 0 ? 0 : 1);
+                current.Add(sessions[i]);
+            }
+            records = pages.Select((rows, page) => Record(rows, page, pages.Count)).ToList();
+        }
+        // Validate every final signed page before any I/O. Failed puts never advance the caller's success cache.
+        for (var i = 0; i < records.Count; i++)
+        {
+            records[i] = sign?.Invoke(records[i]) ?? records[i];
+            if (Bytes(records[i]) > budget) { throw new InvalidDataException("signed registry publication exceeds the record limit"); }
+        }
+        return records;
+    }
+}
