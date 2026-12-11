@@ -32,7 +32,7 @@ public sealed class InboxReaderRegistrationTests : IDisposable
 
     ProcessAncestry Under(int pid) => new([new(900, started, "pwsh.exe"), new PeerProcess(pid, started, "node.exe")], true);
 
-    static LocalChannel Pipe(ProcessAncestry ancestry)
+    internal static LocalChannel Pipe(ProcessAncestry ancestry)
     {
         var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single();
         var local = (LocalChannel)constructor.Invoke([Stream.Null, "fixture", "fixture", "local", null, ProtocolJson.Options, 8]);

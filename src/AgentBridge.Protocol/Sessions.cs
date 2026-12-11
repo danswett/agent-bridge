@@ -334,7 +334,7 @@ public enum FieldType { Choice, Multi, Boolean, Text, Number }
 // An outcome a client does not know reads as Unconfirmed: never as Delivered, and never as
 // a reason to answer again.
 [UnknownAs(Unconfirmed)]
-public enum AnswerOutcome { Delivered, Unconfirmed, Stale, Busy, Refused }
+public enum AnswerOutcome { Delivered, Unconfirmed, Stale, Busy, Refused, Queued }
 
 // session.attention.kind (#800). A kind a client does not know is shown as an error: something
 // is wrong, and the agent's own message says what.

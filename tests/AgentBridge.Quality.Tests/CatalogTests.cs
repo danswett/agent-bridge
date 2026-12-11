@@ -175,6 +175,19 @@ public class CatalogTests
         ], catalog.Validate(_ => 1).Select(p => $"{p.Kind}: {p.Message}"));
     }
 
+    [Theory]
+    [InlineData("unrelated")]
+    [InlineData("null")]
+    [InlineData("''")]
+    public void Scheduling_only_names_must_belong_to_the_suites_ci_jobs_and_never_grant_exemptions(string invalid)
+    {
+        var catalog = Catalog.Parse(Fixture.CatalogYaml.Replace("where: ci.yml ha-integration",
+            $"where: ci.yml ha-integration\n    schedule_after_merge: [ha-integration, {invalid}]", StringComparison.Ordinal));
+        Assert.Empty(catalog.PostMergeJobs());
+        Assert.Contains(catalog.Validate(_ => 1), p => p.Kind == "schema"
+            && p.Message.Contains("schedule_after_merge job '", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void A_catalog_that_lists_a_suite_twice_is_refused()
     {

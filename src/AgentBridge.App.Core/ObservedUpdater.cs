@@ -24,6 +24,26 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     // until RetryAt, except for one explicit Install retry. Checks and background work keep
     // the hold, including a download waiting above.
     (string? Release, DateTimeOffset At, int Times)? failed;
+    UpdateDownloadTarget? acceptedTarget;
+    Action<UpdateDownloadTarget?>? persistTarget;
+    Action<string>? targetLog;
+
+    internal void PersistDownloads(UpdateDownloadTarget? target, Action<UpdateDownloadTarget?> save, Action<string> log)
+    {
+        persistTarget = save;
+        targetLog = log;
+        if (target is null || string.IsNullOrWhiteSpace(target.Release) || target.Source != UpdateDownloadTarget.SourceKey(Bound())
+            || target.Release == InstalledVersion) { return; }
+        acceptedTarget = target;
+        if (target.Complete || (target.Release == Ready && target.SameDigest(PendingDigest))) { return; }
+        failed = (target.Release, target.At > time.GetUtcNow() ? time.GetUtcNow() : target.At, Math.Clamp(target.Attempts, 1, 16));
+    }
+
+    void SaveTarget(UpdateDownloadTarget? target)
+    {
+        persistTarget?.Invoke(target);
+        acceptedTarget = target;
+    }
     int checks;
     int downloads;
     // Installs claimed, from the choice of a release to the end of its install (Applying).
@@ -63,6 +83,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     string? found;
     public string? Found { get => Offered(found); private set => found = value; }
     public DateTimeOffset? CheckedAt { get; private set; }
+    internal DateTimeOffset? CheckedAsOf { get; private set; }
     // As of when Found is known: the feed's own answer may be older than the check that read it,
     // from the machine's shared copy (#530), and the devices are told how old it really is.
     public DateTimeOffset? FoundAsOf { get; private set; }
@@ -79,7 +100,16 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
 
     public string? InstalledVersion => inner.InstalledVersion;
     public string? PendingNotes => inner.PendingNotes;
-    public string? Ready => Offered(inner.Ready);
+    public PackageDigest? PendingDigest => inner.PendingDigest;
+    public string? Ready
+    {
+        get
+        {
+            Bound();
+            var ready = Offered(inner.Ready);
+            return acceptedTarget is { } accepted && accepted.Release == ready && !accepted.SameDigest(PendingDigest) ? null : ready;
+        }
+    }
 
     string? Offered(string? release) =>
         release is not null && HaltPolicy?.Policy?.Halted?.Contains(release, StringComparer.Ordinal) == true ? null : release;
@@ -103,15 +133,24 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             if (Busy) { deferred = true; return Offered(this.found); }
             // Attempted, whatever comes of it: a feed that fails is asked at the next check, not at every tick.
             deferred = false;
+            confirmable = false;
             var from = Bound();
             var found = await inner.CheckAsync(pressed);
             // A check that finished after its source changed answers for the old one.
             if (Bound() != from) { return Offered(found); }
+            if (acceptedTarget is { } accepted && found != accepted.Release)
+            {
+                SaveTarget(null);
+                failed = null;
+            }
             if (Found != found) { (Bytes, Total) = (null, null); }
             Found = found;
             CheckedAt = time.GetUtcNow();
-            FoundAsOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
+            var asOf = CheckedAsOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
+            // A check answered from the kept copy a probe has confirmed since keeps that confirmation.
+            FoundAsOf = confirmed is { } seen && seen.Kept == inner.DiscoveredAt && seen.AsOf > asOf && seen.AsOf <= CheckedAt ? seen.AsOf : asOf;
             CheckSource = inner.CheckSource;
+            confirmable = true;
             return Offered(found);
         }
         finally
@@ -123,6 +162,30 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     }
 
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, retryRelease: null);
+
+    bool confirmable;
+    internal bool CheckIncomplete => !confirmable;
+    (DateTimeOffset? Kept, DateTimeOffset AsOf)? confirmed;
+
+    // A matching probe advances display freshness, never successful-check freshness or holds (#6366).
+    public async Task<ReleaseProbe?> ProbeAsync()
+    {
+        if (Busy || !checking.Wait(0)) { return null; }
+        try
+        {
+            var from = Bound();
+            var probe = await inner.ProbeAsync();
+            if (Bound() != from) { return null; }
+            if (probe is { Changed: false, CurrentAsOf: { } asOf } && confirmable && asOf > FoundAsOf && asOf <= time.GetUtcNow())
+            {
+                FoundAsOf = asOf;
+                confirmed = (inner.DiscoveredAt, asOf);
+                Raise();
+            }
+            return probe;
+        }
+        finally { checking.Release(); }
+    }
 
     internal async Task DownloadAsync(Action<int> progress, string? retryRelease)
     {
@@ -144,13 +207,22 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             RefuseHalted(found);
             RefuseHalted(inner.Ready);
             var from = Source;
+            var source = Bound();
             var release = Found;
             if (retryRelease is not null && retryRelease != release)
             {
                 throw new InvalidOperationException($"the update to {retryRelease} changed; check for updates again");
             }
+            if (acceptedTarget is { } accepted && accepted.Release == release && !accepted.SameDigest(PendingDigest))
+            {
+                throw new PackageMismatchException("the accepted update checksum changed; nothing was downloaded");
+            }
             // The one waited for downloaded the release the last check found: nothing to do.
-            if (inner.Ready is not null) { return; }
+            if (inner.Ready is not null)
+            {
+                if (Ready is null) { throw new PackageMismatchException("the accepted update cached package changed; nothing was downloaded"); }
+                return;
+            }
             (Bytes, Total) = (null, null);
             var now = time.GetUtcNow();
             if (retryRelease is null && failed is { } f && f.Release == release && now - f.At < HoldAfter(f.Times))
@@ -159,6 +231,10 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             }
             var reporting = true;
             var reportsDownloadFacts = inner.ReportsDownloadFacts;
+            var attempts = failed is { } previous && previous.Release == release ? Math.Clamp(previous.Times, 0, 15) + 1 : 1;
+            var target = release is null ? null : new UpdateDownloadTarget(release, UpdateDownloadTarget.SourceKey(source), PendingDigest, now, attempts);
+            if (Source != from) { throw new PackageMismatchException("the accepted update source changed; nothing was downloaded"); }
+            if (target is not null) { SaveTarget(target); }
             try
             {
                 await inner.DownloadAsync(p =>
@@ -176,11 +252,32 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
                 // Held against this source only: one that changed meanwhile owes it nothing.
-                if (Source == from) { failed = (release, time.GetUtcNow(), failed is { } before && before.Release == release ? before.Times + 1 : 1); }
+                var failure = UpdatePackageTlsException.IsTls(e) ? new UpdatePackageTlsException("downloading", e) : e;
+                if (Source == from)
+                {
+                    failed = (release, time.GetUtcNow(), attempts);
+                    if (target is not null)
+                    {
+                        try { SaveTarget(target with { At = time.GetUtcNow(), Failure = UpdatePackageTlsException.Provenance(e) }); }
+                        catch (Exception store) when (store is IOException or UnauthorizedAccessException)
+                        {
+                            throw new IOException("the package failed and its retry state could not be saved", new AggregateException(failure, store));
+                        }
+                    }
+                }
+                if (!ReferenceEquals(failure, e)) { throw failure; }
                 throw;
             }
             finally { Volatile.Write(ref reporting, false); }
             failed = null;
+            if (Source == from && inner.Ready == release && target is not null)
+            {
+                try { SaveTarget(target with { Complete = true }); }
+                catch (Exception store) when (store is IOException or UnauthorizedAccessException)
+                {
+                    targetLog?.Invoke($"update: downloaded package completion not saved ({store.GetType().Name}); the verified package remains ready");
+                }
+            }
         }
         finally
         {
@@ -194,7 +291,8 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public void ApplyAndRestart(string version, Action? handedOver = null)
     {
         RefuseHalted(version);
-        inner.ApplyAndRestart(version, handedOver);
+        try { inner.ApplyAndRestart(version, handedOver); }
+        catch (Exception e) when (UpdatePackageTlsException.IsTls(e)) { throw new UpdatePackageTlsException("applying", e); }
     }
 
     // An install claimed, from the choice of its release to its end: no check or other download replaces the package
@@ -240,16 +338,20 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public void SourceChanged()
     {
         changes++;
+        (confirmable, confirmed, CheckedAsOf) = (false, null, null);
         Found = null;
         CheckedAt = null;
         FoundAsOf = null;
         CheckSource = null;
         failed = null;
+        acceptedTarget = null;
         (Bytes, Total) = (null, null);
         Raise();
     }
     int changes;
     public string Source => $"{changes}|{Bound()}";
+    // Persist only the stable feed identity, never its location or this process's change counter.
+    internal string SourceKey => UpdateDownloadTarget.SourceKey(Bound());
 
     // The inner updater's source as this last saw it (the feed, and Include pre-releases): when
     // feed.txt changes it, with no SourceChanged from the app, what the last check found and a
@@ -259,7 +361,11 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     string Bound()
     {
         var now = inner.Source;
-        if (bound is not null && bound != now) { (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total) = (null, null, null, null, null, null, null); }
+        if (bound is not null && bound != now)
+        {
+            (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total, confirmable, confirmed, CheckedAsOf) = (null, null, null, null, null, null, null, false, null, null);
+            acceptedTarget = null;
+        }
         bound = now;
         return now;
     }

@@ -1,9 +1,5 @@
 # Roster: the account's machines, online or not
 
-**Pending split implementation:** Registry recovery, incremental reduction and
-authoritative exact-ID lookup changes below are staged from
-[PR 6605](https://github.com/danswett/agent-bridge/pull/6605), not shipped by this docs-only slice.
-
 The relay remembers each account's hosts, so a device can list a machine that is offline,
 with when it was last seen, and a person can forget one that is gone (#50; agent-ha-bridge's
 status card did both through Home Assistant). Implemented by `AgentBridge.Relay`
@@ -167,6 +163,13 @@ listed again and its notifications resume.
 
 ## Session registry: each machine's sessions
 
+**Future contract amendment, Dec 9:** [Durable partitioned session
+log](../design/durable-partitioned-session-log.md) specifies #6406's chosen
+service-side lifecycle/field history and offline recovery. It replaces the
+memory-only recovery target, not the wire/runtime rules below: existing Azure
+snapshots remain best effort until durable-commit admission and negotiated
+cursors land. This docs-only change enables nothing; serving stays single-replica.
+
 A host also tells the relay its sessions so one read gives an agent the whole account's picture
 (design: [fleet-session-registry.md](../design/fleet-session-registry.md)).
 
@@ -211,9 +214,14 @@ than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
 proof grants nothing: a deliverer still reads the screen itself before typing.
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 96 KiB, or `pages` over 32), `bad-record`, `stale` (a sequence not above the
-  one held or arriving; a new `epoch` needs a later `at`) or `conflict` (a page that disagrees with its set).
+  `error` null, or `too-large` (over 96 KiB, or legacy `pages` over 32), `bad-record`, `stale` (a sequence not above the
+  one held or arriving; a new `epoch` needs a later `at`), `conflict` (a page that disagrees with its set) or
+  `backpressure` (the arriving set would pass the machine's 3 MiB cap; see [roster-views.md](roster-views.md#cut-3-envelope-first-carrier)).
   The socket stays open on every refusal.
+  The transport raises a typed `RegistryPublicationRefusedException` for a refused put.
+  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale`,
+  `conflict` or `backpressure`; any other text becomes `unknown`. Host publication status and logs report
+  `refused:<reason>`, never raw relay text or record contents, with the existing retry backoff.
 * **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
   one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,
   same `at`) carrying `page` (0-based) and `pages` (1 to 32), together or not at all. The
@@ -259,7 +267,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   ID/name matching also treats it as live, and optional roster snapshots preserve it.
   Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
   older reader hosts can omit unfamiliar states from their ID/name matching.
-  Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
+  `errored` remains a valid published state, but a host publishes it only to a relay advertising `registryLaneErrors`; otherwise it is published as `waiting`. A parked delivery lane never produces `errored` (#6566): the session publishes its actual state, and a relay advertising `registryLaneErrors` additionally receives the independent `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}` metadata. A relay without that capability receives the actual state and no error. Lane error metadata is delivery evidence only: it never implies the session failed or grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
   binding again before returning `fleet.find`'s `found.session.sessionId`
@@ -388,6 +396,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   retries, and neither blocks a put; memory and off backends keep the registry volatile. The
   blob holds account ids and records at rest; at-rest controls are
   [#6406](https://github.com/danswett/agent-bridge/issues/6406).
+  This is today's best-effort recovery; the [durable-log amendment](../design/durable-partitioned-session-log.md#3-projection-freshness-and-replica-failover)
+  replaces quiet-minute session loss only after its cutover gates.
   On an expired read or sweep, relay memory erases session JSON but retains ordering,
   last-seen and completeness metadata; an internal `truncated`-only projection keeps public
   counts conservative. Erased records stay offline until replaced; projections never go on wire.
@@ -426,6 +436,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   not local queries; local parallel read/cache wiring is a separate host change.
   This is additive for old clients. A new revisioned reader requires the advertised capability,
   rather than silently treating an older relay's unordered events as a complete stream.
+  These process-local cursors remain current until the [durable-log cursor contract](../design/durable-partitioned-session-log.md#3-projection-freshness-and-replica-failover)
+  and separately negotiated capability are implemented and activated.
 
 The host subscribes to source events before its first snapshot on each authenticated connection,
 then coalesces source-observed changes, removals, discovery clear and committed host-name/launch-role
@@ -477,6 +489,9 @@ again as they reconnect). With `Relay:Roster:Backend` `azure` the relay keeps on
 per account in its own storage account (`infra/modules/roster-store.bicep`; see
 [relay-deploy.md](../relay-deploy.md#machine-roster)), reached by the app's managed identity
 with no key.
+
+This machine-roster storage is distinct from the proposed [durable session log](../design/durable-partitioned-session-log.md);
+the amendment does not change this backend's current defaults or restart behavior.
 
 * **Names.** `v1/<hex>.json`, where `<hex>` is an HMAC-SHA256 of the account id under a key
   derived from `Relay:TokenKey`, so a name says nothing about whose roster it is. A stored
