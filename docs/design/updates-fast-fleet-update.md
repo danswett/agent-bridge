@@ -16,6 +16,16 @@ Citations are to `main` at 5226150 (no cited source changed since 0e17432). "App
 
 ## 1. Where things stand
 
+**Durable probe ownership (#6505).** Windows hosts using copied-runtime custody publish
+an atomic, per-process owner record beside the profiles. It binds the installation, profile,
+PID and process creation time. Refresh-capable Claude and standalone Codex probes retain
+their account and runtime leases outside the package; loss of the host or its pipe cannot
+release those leases or close Codex's input early. Installation therefore needs no live
+probe-hold RPC for a matching owner. Missing, unreadable, wrong-installation or reused-PID
+records retain the older live-hold refusal. Ordinary Stop still drains probes, and host-stop
+delivery fences, own-account, owner kill switch and package validation remain unchanged.
+This is local installation state on whichever machine runs that installation, not a fleet service.
+
 **Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:72),
 every 5 after a host failed an update (:75). Every check on a machine, app's and host's
 (src/AgentBridge.Host/HostUpdates.cs:27), goes through one cache, `ReleaseDiscovery`
