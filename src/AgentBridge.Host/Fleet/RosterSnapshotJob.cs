@@ -62,6 +62,7 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             using var fresh = RegistryReads.Scope(true);
             pendingRead = Task.Run(() =>
             {
+                if (!Allowed()) { throw new InvalidOperationException("disabled before read"); }
                 CheckDeadline();
                 return roster.ReadScopedAsync(token);
             }, token);
