@@ -616,6 +616,14 @@ controls consume that same contract; this extraction does not disable or remove 
 * Pack id `AgentBridgeApp`, installed in `%LOCALAPPDATA%\AgentBridgeApp`. Not
   `%LOCALAPPDATA%\AgentBridge`: that is the host's data root (device keys, accounts,
   config, logs), and Velopack deletes its install folder on uninstall.
+  Install and update hooks add the stable `current` directory to the per-user PATH,
+  so `agent-bridge-host` works in a new terminal without admin rights. Reinstalling
+  does not duplicate it; the default installed app also checks it on startup to
+  repair older installs. Uninstall removes only that installation's entries.
+  Other PATH entries and expandable values are preserved. Windows is notified
+  after a change; already-open terminals may retain their inherited PATH.
+  Portable copies never register PATH.
+  Agent-session lifecycle refusals apply, and registration failures are logged.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
   update the app starts has stopped the host already, but local Restart to update can skip
@@ -633,7 +641,8 @@ controls consume that same contract; this extraction does not disable or remove 
   Codex happens to be refreshing its sign-in, the person may have to sign in to Codex again.
   Keeping the probe alive across those is #974. The same holds for uninstall, whose hook has
   30 s, and which then goes on.
-  There is no `OnAfterUpdateFastCallback` (#497, #1167). It used to start the host through its
+  `OnAfterUpdateFastCallback` only registers PATH, never starts the host (#497, #1167).
+  It used to start the host through its
   logon task and wait up to 10 s for it, but Velopack 1.2.161 ends every process in the package
   as soon as a hook exits (`run_hook` in its `windows/util.rs`), so that host never survived.
   Observed in Velopack's own log on one machine (`velopack_AgentBridgeApp.log`, 49 updates), that
