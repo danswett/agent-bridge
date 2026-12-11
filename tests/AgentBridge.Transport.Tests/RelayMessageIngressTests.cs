@@ -196,7 +196,7 @@ public class RelayMessageIngressTests
     [Theory]
     [InlineData("H")]
     [InlineData("T")]
-    public async Task Failed_storage_invalid_capsules_and_unsupported_delivery_controls_never_accept(string revoked)
+    public async Task Failed_storage_invalid_capsules_and_misdirected_acks_never_accept(string revoked)
     {
         var store = new Store { Fail = true }; await using var app = await App(store);
         await using var socket = await Socket.Open(app);
@@ -205,13 +205,39 @@ public class RelayMessageIngressTests
         Assert.Empty(store.Inner.Names);
         store.Fail = false;
         Refused(await socket.Ask(Put(request, capsule: "AQID")), "bad-request");
-        foreach (var t in new[] { "message-subscribe", "message-ack" })
-        { Refused(await socket.Ask(JsonSerializer.SerializeToElement(new { t, request, host = World.Id("T"), session = "a" })), "unsupported"); }
+        Assert.Null((await socket.Ask(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }))).GetProperty("error").GetString());
+        Refused(await socket.Ask(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = World.Id("T"), session = "a" })), "not-target");
         Assert.Empty(store.Inner.Names);
         Assert.Equal("queued", (await socket.Ask(put)).GetProperty("state").GetString());
         World.Remove("remove" + revoked, "G", revoked, "T");
         await app.Services.GetRequiredService<DeviceRoster>().AppendAsync("7", [World.Entry("remove" + revoked).Canonical()]);
         Refused(await socket.Ask(Put(Guid.NewGuid())), "not-approved");
+    }
+
+    // X1 (#5660): the hub attaches each connection to message custody, so an admitted put reaches only
+    // its target's own connection, and a target that is not connected leaves it queued, not refused.
+    [Fact]
+    public async Task Hub_routes_an_admitted_message_only_to_its_target_connection_and_holds_it_while_the_target_is_away()
+    {
+        var store = new Store(); await using var app = await App(store);
+        await using var sender = await Socket.Open(app);
+        await using var other = await Socket.Open(app, "G");
+        var request = Guid.NewGuid();
+        var queued = await sender.Ask(Put(request));
+        Assert.Equal("queued", queued.GetProperty("state").GetString());
+        Assert.Null(queued.GetProperty("error").GetString());
+        foreach (var bystander in new[] { sender, other })
+        { Assert.Null((await bystander.Ask(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }))).GetProperty("error").GetString()); }
+        Assert.Equal(request, Assert.Single(await Queue(store).PendingAsync("7", World.Id("T"))).Message.Request);
+        await using var target = await Socket.Open(app, "T");
+        Assert.Null((await target.Ask(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }))).GetProperty("error").GetString());
+        var deliver = await target.Delivered();
+        Assert.Equal(request, deliver.GetProperty("request").GetGuid());
+        Assert.Equal(World.Id("T"), deliver.GetProperty("host").GetString());
+        Assert.True(sender.NothingDelivered && other.NothingDelivered);
+        var ack = await target.Ask(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = World.Id("T"), session = "a" }));
+        Assert.Equal(RelayMessageQueue.DeliveredToHost, ack.GetProperty("state").GetString());
+        Assert.Empty(await Queue(store).PendingAsync("7", World.Id("T")));
     }
 
     [Theory]
@@ -522,6 +548,9 @@ public class RelayMessageIngressTests
         P256KeyPair KeyPair => key;
         readonly Channel<byte[]> incoming = Channel.CreateUnbounded<byte[]>();
         readonly Channel<JsonElement> replies = Channel.CreateUnbounded<JsonElement>();
+        readonly Channel<JsonElement> deliveries = Channel.CreateUnbounded<JsonElement>();
+        public Task<JsonElement> Delivered() => deliveries.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        public bool NothingDelivered => !deliveries.Reader.TryPeek(out _);
         readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly CancellationTokenSource lifetime = new();
         Task run = Task.CompletedTask;
@@ -560,6 +589,7 @@ public class RelayMessageIngressTests
                     Abort(); Lost.TrySetResult(m);
                     throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely);
                 case "message-result": replies.Writer.TryWrite(m); break;
+                case "message-deliver": deliveries.Writer.TryWrite(m); break;
             }
             return Task.CompletedTask;
         }

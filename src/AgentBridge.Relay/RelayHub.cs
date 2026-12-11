@@ -10,7 +10,7 @@ namespace AgentBridge.Relay;
 
 // Routes opaque frames between the devices of one account. It sees routing ids, sizes and
 // timing, and nothing a session says: payloads are Noise ciphertext end to end.
-public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageIngress messages, LaunchClaimService claims)
+public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageSockets messages, LaunchClaimService claims)
 {
     static readonly HashSet<string> Kinds = ["host", "app", "pwa", "phone", "test"];
     // WebSocket 1013, try again later: a registry subscriber that stopped reading.
@@ -208,6 +208,18 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
     }
 
+    // A connection as message custody sees it: the proven account and device, and approval as the
+    // roster re-tags it, so a device that goes pending is offered nothing more.
+    sealed class MessagePeer(Connection conn, CancellationToken disconnected) : IRelayMessagePeer
+    {
+        public string Account => conn.Account.Id;
+        public string Device => conn.DeviceId;
+        public string Kind => conn.Kind;
+        public CancellationToken Disconnected => disconnected;
+        public Task<bool> ApprovedAsync(CancellationToken ct) => Task.FromResult(!conn.Pending);
+        public Task SendAsync(object control, CancellationToken ct) => conn.SendJsonAsync(control);
+    }
+
     // early: the device asked for the challenge with the WebSocket's opening (?admit=1).
     public async Task RunAsync(WebSocket ws, CancellationToken aborted, bool early = false, string? host = null)
     {
@@ -275,14 +287,20 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
 
         string end = "closed";
         Exception? endedBy = null;
+        // This socket's message custody: its worker offers only this device's own queued messages, and
+        // the socket's end cancels and awaits it.
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+        var messageSocket = messages.Attach(new MessagePeer(conn, gone.Token));
         try
         {
             using var hints = conn.ReleaseHint ? await releaseHints.SubscribeAsync(data => conn.SendAsync(data, WebSocketMessageType.Text)) : null;
-            end = await ForwardAsync(conn, devices, aborted);
+            end = await ForwardAsync(conn, devices, messageSocket, aborted);
         }
         catch (Exception e) when (e is WebSocketException or OperationCanceledException) { end = "dropped"; endedBy = e; }
         finally
         {
+            gone.Cancel();
+            await messageSocket.DisposeAsync();
             // Update roster bookkeeping before removing the slot, under the broadcast lock.
             // Only remove this connection: a replacement may already hold the slot.
             lock (devices)
@@ -338,7 +356,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello));
     }
 
-    async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, CancellationToken aborted)
+    async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
     {
         var ws = conn.Socket;
         while (ws.State == WebSocketState.Open)
@@ -389,7 +407,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
                     && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack")
                 {
-                    await conn.SendJsonAsync(await messages.HandleAsync(conn.Account.Id, conn.DeviceId, conn.Kind == "host" && !conn.Pending, m, aborted));
+                    await messageSocket.HandleAsync(data, aborted);
                     continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var claimType)
