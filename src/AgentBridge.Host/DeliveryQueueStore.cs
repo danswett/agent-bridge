@@ -11,6 +11,8 @@ internal sealed record DeliveryQueueItem(Guid Request, string Target, string Add
     string Body, string Account, SessionProcess Process, DateTimeOffset At)
 {
     public OwnerReplyAuthority? Owner { get; init; }
+    // #5672: a relay store-and-forward message; its recovery fence is relay trust, never launch records.
+    public bool? Relay { get; init; }
 }
 
 // Payload recovery is separate from the metadata journal: a payload alone never authorizes keys.
