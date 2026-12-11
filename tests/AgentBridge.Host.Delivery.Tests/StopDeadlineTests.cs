@@ -50,6 +50,30 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
     public async Task Stop_during_a_committed_departure_is_busy_and_opens_nothing() =>
         await CheckDeadlineAsync(false, departureBlocked: true, committed: true);
 
+    [Theory, InlineData("draft"), InlineData("handoff"), InlineData("unreadable"), InlineData("late")]
+    public async Task An_occupied_or_unverified_input_box_voids_the_stop_without_keys_and_the_next_stop_ends(string composer)
+    {
+        foreach (var person in new[] { true, false })
+        {
+            using var f = new Fixture();
+            Fixture.Append(f.CopilotSession(Id, Pid), Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+            f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+            await using var source = f.Source();
+            await source.RefreshAsync();
+            var injector = new StalledInjector { Keys = true, Screen = composer == "unreadable" ? null : composer == "draft" ? StalledInjector.Draft : StalledInjector.Empty, Worker = composer == "handoff" ? StalledInjector.Draft : null };
+            var (gate, control, calls, voids) = (new DeliveryGate(), new Control(f), 0, 0);
+            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound });
+            Task<StopResult> Stop() => stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) =>
+            { if (++calls == (person ? 1 : 2) && composer == "late") { injector.Screen = StalledInjector.Draft; } return true; }, personConfirmation: person, voidDispatch: () => voids++);
+            var refused = await Stop();
+            Assert.Equal((StopOutcome.Refused, StopService.ComposerRefusal, 1), (refused.Outcome, refused.Reason, voids));
+            Assert.Equal((0, 0, 0, SessionStatus.Idle), (injector.Writes, control.Terminations, control.Handles, source.Get(Id)!.Status));
+            using (var quiet = gate.TryExclude(TimeSpan.FromSeconds(30), out _)) { Assert.NotNull(quiet); }
+            (injector.Screen, injector.Worker, injector.Exit) = (StalledInjector.Empty, null, () => { control.Exited = true; f.Processes.Exit(AgentKind.Copilot, Pid); });
+            Assert.Equal((StopOutcome.Ended, 1, 0, 1), ((await Stop()).Outcome, injector.Writes, control.Terminations, voids));
+        }
+    }
+
     async Task CheckDeadlineAsync(bool agentError, bool? faultedProof = null, bool typingBusy = false, string? otherWorker = null,
         bool unknownException = false, bool departureBlocked = false, bool committed = false, bool queued = false)
     {
@@ -214,6 +238,10 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
 
     sealed class StalledInjector : IConsoleInjector
     {
+        public static readonly string[] Empty = [new('\u2500', 80), "\u276F ", new('\u2500', 80), "/ commands"], Draft = [Empty[0], "\u276F person's draft", Empty[2], "@ files"];
+        public string[]? Screen = Empty, Worker;
+        public bool Keys; public int Writes;
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Screen, null));
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task WorkerExited { get; set; } = Task.CompletedTask;
@@ -222,6 +250,10 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
 
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
+            if (Keys && (plan.Proceed?.Invoke() ?? plan.Final?.Invoke()) is { } stop) { return new(InjectionStatus.NothingTyped, stop); }
+            if (Keys && plan.Sends.Any(s => s.Expect!.Any(r => (Worker ?? Screen)![r.Row] != r.Text) || s.Checks!.Any(c => !c.Passes(Worker ?? Screen!))))
+            { return new(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged); }
+            if (Keys) { Writes++; Exit?.Invoke(); return new(InjectionStatus.Typed, "fixture wrote keys"); }
             Entered.TrySetResult();
             try { await Release.Task.WaitAsync(cancellationToken); }
             catch (OperationCanceledException e)

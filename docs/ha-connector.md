@@ -770,7 +770,9 @@ card keeps while it asks (`Get-DaemonCardSummary`).
 * What the button holds when the connector first reads it is not a press; a session asking a
   question can be ended like any other.
 
-The graceful budget covers typing admission and `/exit`; a blocked typing slot or provisional
+Typing admission has its own budget and the graceful budget covers `/exit`. A blocked typing slot
+refuses without termination; an occupied or unverified input box refuses without typing, and a
+refusal proven to have sent no key closes its intent as `cancelled` and releases any recovery hold it set. A provisional
 departure exclusion skips typing and forces termination, while a committing or committed departure
 answers Busy. While any failed injector worker (this stop's or an earlier delivery's) is not proven
 exited, a stop never terminates or reports ended: it returns Failed and keeps the PID handle, and its

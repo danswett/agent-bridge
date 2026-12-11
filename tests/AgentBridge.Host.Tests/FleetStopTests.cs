@@ -1218,6 +1218,24 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal("ended", (await End(restarted, request)).Outcome);
         Assert.Equal(1, injector.Calls);
     }
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Recovery_into_an_occupied_input_box_cancels_its_intent_and_only_its_own_hold_so_the_same_request_ends_after_restart(bool earlier)
+    {
+        Own(); Hung();
+        var (request, store) = (Guid.NewGuid(), new GrantStore(Folder, key, new(Folder), grant.Scope));
+        Assert.True(!earlier || store.Transaction(state => (GrantStore.Next(GrantCounters.HoldTree(state, Target, true, DateTimeOffset.UtcNow), grant.Id, "grant.update"), new(GrantStoreProblem.None)), allowNew: false).Usable);
+        injector.Screen = [Injector.Empty[0], "\u276F person's draft", Injector.Empty[2], "@ files"];
+        var receipt = await End(Recorded("grant"), request);
+        Assert.Equal(("refused", "person-required", 0, 0), (receipt.Outcome, receipt.Reason, injector.Calls, control.Terminations));
+        Assert.Equal(["intent", "cancelled"], GateAuditProjection.Load(Folder).Rows.Where(row => row.Request == request.ToString()).Select(row => row.Gate!.Phase == "intent" ? "intent" : row.Gate.ReasonCode));
+        Assert.True(store.Transaction(state => { Assert.Equal(earlier, state.Counters!.RecoveryTargets?.Contains(Target) == true); return (null, new(GrantStoreProblem.None)); }, allowNew: false).Usable);
+        if (earlier) { return; }
+        new LaunchProvenance(ProvenancePath, _ => { }).Preparing(launch, id, "fleet", agentOrigin: true);
+        injector.Screen = Injector.Empty;
+        var restarted = Recorded("grant", stopper: new StopService(deliveryGate, source, f.Processes, probe, injector, control,
+            new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = TimeSpan.FromMilliseconds(10) }));
+        Assert.Equal(("ended", 1), ((await End(restarted, request)).Outcome, injector.Calls));
+    }
     [Fact]
     public async Task A_recovery_provenance_save_failure_is_explicitly_audit_unavailable()
     {
@@ -1528,6 +1546,9 @@ public sealed partial class FleetStopTests : IDisposable
     }
     sealed class Injector(Control control) : IConsoleInjector
     {
+        public static readonly string[] Empty = [new('\u2500', 80), "\u276F ", new('\u2500', 80), "/ commands"];
+        public string[] Screen = Empty;
+        public Task<ConsoleScreen> ReadScreenAsync(int pid, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Screen, null));
         public int Calls;
         public Exception? Failure;
         public Func<Task>? BeforeSlot;

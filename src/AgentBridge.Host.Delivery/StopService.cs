@@ -96,6 +96,7 @@ public sealed class StopOptions
 public sealed class StopService : ISessionStopper
 {
     static readonly KeyPlan ExitKeys = new([new KeySend("/exit", true, CopilotPlanner.ReplyEnterDelayMs, 0)]);
+    public const string ComposerRefusal = "the input box is occupied or could not be verified; clear it at the machine; the session was not ended";
 
     readonly ISessionSource source;
     readonly IProcessInspector processes;
@@ -147,12 +148,12 @@ public sealed class StopService : ISessionStopper
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
         Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
         if (fleetRecovery && (personConfirmation || beforeDispatch is null)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch), result =>
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -162,7 +163,7 @@ public sealed class StopService : ISessionStopper
     }
 
     async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch)
     {
         Session session;
         int processId;
@@ -226,7 +227,7 @@ public sealed class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -264,7 +265,7 @@ public sealed class StopService : ISessionStopper
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch)
     {
         StopResult? CheckAgent(bool rootExited = false, bool authorizeDispatch = true)
         {
@@ -341,6 +342,12 @@ public sealed class StopService : ISessionStopper
                 {
                     InjectionResult typing;
                     StopResult? fenceRefusal = null;
+                    // Enter would submit a person's draft. Authorization has run, so a refusal proven to have sent no key voids its intent and hold.
+                    StopResult Void() { voidDispatch?.Invoke(); return Refused(ComposerRefusal); }
+                    ConsoleScreen screen;
+                    try { screen = await injector.ReadScreenAsync(pid, deadline.Token); }
+                    catch (Exception e) { log($"end of {Short(session.Id)} could not verify its input box: {e.GetType().Name}"); return Void(); }
+                    if (screen.Rows is not { } rows || SubmitGuard.Read(now, rows).Empty != true) { return Void(); }
                     string? Proceed()
                     {
                         fenceRefusal = CheckAgent();
@@ -350,7 +357,7 @@ public sealed class StopService : ISessionStopper
                         return fenceRefusal is null ? null : "agent-stop-refused";
                     }
                     // Screen reads share the injector's slot, so the earlier check can be stale.
-                    var plan = personConfirmation ? ExitKeys : ExitKeys with { Proceed = Proceed };
+                    var plan = personConfirmation ? ExitKeys.Pinned(rows) : ExitKeys.Pinned(rows) with { Proceed = Proceed };
                     try { typing = await injector.InjectAsync(pid, plan, deadline.Token); }
                     catch (InjectorWorkerException e) when (e.Exited.IsCompletedSuccessfully)
                     { typing = new InjectionResult(InjectionStatus.Interrupted, e.Message); }
@@ -362,6 +369,8 @@ public sealed class StopService : ISessionStopper
                         typing = new InjectionResult(InjectionStatus.Interrupted, e.Message);
                     }
                     if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
+                    if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
+                    { return Void(); }
                     typed = pendingWorker is null && typing.Status != InjectionStatus.NothingTyped;
                     log($"typed /exit into {Short(session.Id)} (pid {pid}) -> {typing.Status} {typing.Detail}");
                 }
