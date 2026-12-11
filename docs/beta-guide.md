@@ -235,8 +235,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    `read_agent_session` result, not just a saved entry. Missing command/server: report the
    CLI/app version; never install fleet tools or bypass trust to compensate.
    MCP reads are local-only. `reply_to_agent_session` is not offered (#6401);
-   `launch_agent_session` supplies no grant and is refused; `end_agent_session` has only
-   the narrow agent-started target route below. Registration cannot fix those missing routes.
+   `launch_agent_session` uses the native Phase 1 grantless path in step 4 below.
+   `end_agent_session` has only the narrow agent-started target route below.
+   Registration does not restore legacy reply or widen the end route.
 
    **See or clear messages:** inspect received text in the target CLI and its app/phone
    conversation. Windows session rows can show a queued-count badge, but there is
@@ -268,38 +269,31 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    Workspace approval and Allow all do not imply this opt-in. To stop new person launches,
    run `& $bridge config set launch.enabled false` and restart the host; use `true` to restore.
 
-4. **Let an agent start agents only deliberately.** This is an advanced, grant-bound path,
-   off by default: `agents.enabled: false` and `agents.launch.enabled: false`.
-   There is no general app policy switch or `config set` for these launch-policy keys.
-   At your PC, merge your choices into `%LOCALAPPDATA%\AgentBridge\default\config.json`.
-   Both switches must be true, with all four `agents.limits` values explicitly stated:
-   `launchesPerOriginPerHour: 3`, `launchesPerMachinePerHour: 10`, `liveAgentLaunched: 6`,
-   `agentLaunchedIdleHours: 2` are the defaults (ceilings 60, 60, 60 and 24).
-   Missing/invalid required limits refuse launch. The idle-hours value is not an automatic
-   ending timer in this build. Policy checks reload without restarting; hourly/live caps apply.
+4. **Agent launches use the native Phase 1 path.** With `agents.restrictions` off
+   (the Phase 1 default), a live agent can start a session without a receiver grant or
+   grant pin, including from an agent-started session. The .NET MCP `launch_agent_session`
+   uses that same path, not Home Assistant. The signed-in own-account boundary,
+   workspace/provider/trust checks, exclusions and launch kill switches still apply.
+   `agents.enabled` and `agents.launch.enabled` default off. Before using agent launches,
+   the owner must personally set both to `true` in the existing `agents` object of
+   `config.json` on that machine; `config set` cannot change these keys. Agents must not
+   make this opt-in themselves. `launch.enabled` defaults on but must stay enabled;
+   read-only mode also refuses launches. Never widen policy or retry around a refusal.
 
-   These switches are **not sufficient**. The receiving host needs an
-   `agents.inbound.local.launch` grant for approved **isolated** workspaces
-   (`workspace add <new Git folder> --label IsolatedProject --isolate`), approved agent IDs and
-   `permissions: ask`. Keep `allowAllLaunch` false: agent launches here are Ask-only.
-   The folder picker above approves without isolation; adding that same path with
-   `--isolate` refuses as `already-approved`, not an upgrade. Choose a distinct,
-   not-yet-approved Git workspace and an unused label for the `--isolate` approval;
-   use that label in the grant. Then restart the receiving host when safe and reload
-   launch choices; preserve unrelated settings.
-   On a fresh supported Windows launch, tick **May start agents (the session can start more
-   sessions)** when offered; it is not a phone control, and is hidden for Codex/resume/transfer.
-   That person-started session gets depth-zero `read+reply+launch`; adopted sessions and
-   agent-started children cannot launch further children.
+   Select `agent` and `workspace` from `get_launch_options`; both are required by the
+   .NET tool. An optional `name` labels the new session. Legacy `role` and `resume`
+   arguments are rejected, not silently dropped. The result preserves the native
+   `started`, `refused` or `unconfirmed` outcome, registration and refusal reason.
+   `request` is the MCP lookup key; `launch_request` is the native UUID accepted by
+   `wait_for_launch` when that tool is available (`read+reply+launch` scope).
+   Other accepted scopes can use `read_launch_result` for this server's remembered result.
+   An unconfirmed launch may have started: do not retry with a new key.
+   The older Node MCP server still uses its legacy launch request, not this native path.
 
-   You must also issue a subject-bound receiver grant with explicit scope, caps and lifetime:
-   `& $bridge grants issue <grant-file>` asks you to confirm its exact displayed digest.
-   The agent uses `fleet launch --grant <grant-ID> --request <new-UUID> ...` under that grant;
-   the shipped MCP `launch_agent_session` supplies no grant and is refused, even with the tick.
-   The [host policy reference](host-config.md) describes the intersecting limits/exclusions.
-   Turn `agents.launch.enabled` false to stop new agent grant launches; `agents.enabled: false`
-   also stops agent ending/resume. Revoke a grant with
-   `& $bridge grants revoke <grant-ID> <generation>`; never widen or retry around a refusal.
+   Grants and hourly/live grant caps belong to the restrictions-on path (Phase 2,
+   #6381); this tool never mints a grant or falls back to another launch route.
+   Allow all still needs the owner's explicit `allowAllLaunch` opt-in.
+   The [host policy reference](host-config.md) describes the policy settings.
 
 5. **End a session, not the host.** Choose **End session** on its Windows or phone card.
    If it is not idle, read the warning and press again in the confirmation window.

@@ -19,13 +19,19 @@ node src/server.mjs        # stdio; started by the agent as a child of its sessi
   subscription, refresh, configuration or write path is exposed.
 - Replies and launches are refused by the host until agent scopes allow them (AP4/AP5); the
   server reports that as `outcome: "refused"`.
-- MCP launches with an omitted role now send `default`: direct Copilot workers keep no MCP
+- The legacy Node MCP launches with an omitted role send `default`: direct Copilot workers keep no MCP
   servers unless `launch.workerMcp.default` lists them. Coordinators that relied on full MCP
   must request an explicit role listed in `launch.workerMcp`. Explicit roles are unchanged;
   null, empty and whitespace-only roles are rejected before the pipe call. Person-started
   launches are unchanged. This is a cost/context control, not a security boundary; Claude
   and Codex workers are still not narrowed, and Agency still uses its profile. Caller-supplied
   origin fields are ignored and never forwarded; this does not grant launch authority.
+- The .NET `launch_agent_session` instead uses the native Phase 1 grantless envelope.
+  Supply `agent` and `workspace` from `get_launch_options`, with optional display `name`.
+  It rejects legacy `role`/`resume` arguments. Account, identity, trust and kill-switch
+  checks remain; no HA fallback or retries. Results contain `request` (MCP lookup key),
+  `launch_request` (native UUID for `wait_for_launch`), native `started`/`refused`/`unconfirmed`,
+  `registered`, and any reason/session. Unconfirmed may have started: never retry with a new key.
 - `end_agent_session {session_id, request?}` is a thin wrapper over the host's `fleet.end` with the
   all-zero grant id (host-launch.md, #2741). Contract, for any port of this server: `session_id` is the
   full UUID (shortened ids are refused locally); `request` is an optional UUID, fresh by default; the call
@@ -51,9 +57,12 @@ with `sessions.reply`, and every legacy reply call must return an unknown-tool e
 no structured success and zero host operations. The default Node run retains its legacy
 reply listings and call expectations until its separate retirement slice.
 The JSON's `tools` and `expect` fields state the retired-tool contract directly;
-`nodeTools` and `nodeExpect` preserve only the legacy Node differences.
+`nodeTools` and `nodeExpect` preserve the legacy Node reply differences. For launch,
+`nativeArgs`, `nativeExpect` and host `nativeReplies` describe the .NET envelope/receipt;
+the fake host echoes the sent native request UUID into that receipt.
 Custom-command runs otherwise require the same shared tools and permit only the .NET
-`send_to_agent_session` extension, only for an accepted agent principal; missing other
+`send_to_agent_session` extension and, with `sessions.launch`, `resume_agent_session` and
+`wait_for_launch`, only for an accepted agent principal; missing other
 shared tools, other extras and unattributed send access still fail. This does not establish
 .NET runtime parity. The fake host accepts `agent.hello` only with the runner's synthetic
 contract token, so dropping or changing the forwarded credential fails the contract.

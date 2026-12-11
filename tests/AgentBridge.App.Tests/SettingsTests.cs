@@ -1750,6 +1750,21 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(AppPreferences.Load(file).GuidePending);
     }
 
+    [Fact]
+    public void Saving_preferences_replaces_the_file_without_rewriting_a_readers_open_snapshot()
+    {
+        var file = Path.Combine(app, "atomic-settings.json");
+        prefs.Save(file);
+        var before = File.ReadAllText(file);
+        using var snapshot = new StreamReader(new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete));
+
+        (prefs with { AutoUpdate = false }).Save(file);
+
+        Assert.False(AppPreferences.Load(file).AutoUpdate);
+        Assert.Equal(before, snapshot.ReadToEnd());
+        Assert.Empty(Directory.GetFiles(app, "*.tmp"));
+    }
+
     [Theory]
     [InlineData("set up and not tested yet")]
     [InlineData("setup that did not finish")]
