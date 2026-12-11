@@ -206,6 +206,7 @@ sensitive_paths:
   - .github/**
   - quality/**
   - tools/AgentBridge.Quality/**
+  - src/AgentBridge.App.Core/SelfTestShard.cs
   - tools/AgentBridge.QualityBootstrap/**
   - tests/AgentBridge.Quality.Tests/**
   - build/**
