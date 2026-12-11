@@ -13,6 +13,7 @@ public sealed partial class AutoUpdaterTests
     public async Task Recovery_uses_fresh_authority_and_rechecks_policy_without_departing(bool policyRefused, bool revoked, string? readOnly)
     {
         await MemoryUpdaterAsync(recovery: true, eligible: false, readOnly: readOnly == "stale");
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromSeconds(1));
         recoveryChannel.Status = recoveryChannel.Status with { UpdateRecoveryEligible = true, ReadOnly = null };
         recoveryChannel.RecoveryCode = policyRefused ? UpdateCode.PolicyUnreadable : null;
         var path = Path.Combine(app, "recovery-terms.json");
@@ -63,17 +64,17 @@ public sealed partial class AutoUpdaterTests
         await connection.WhenConnectedAsync();
         await auto.TickAsync();
         Assert.Equal(Press, auto.State.Request);
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromSeconds(1));
+        await auto.TickAsync();
+        Assert.Equal(Press, prefs.UpdateInstallAsked);
+        Assert.NotNull(prefs.UpdateDeparture);
+        Assert.Null(prefs.LastUpdate);
         connection.Sessions.BeginSnapshot();
         connection.Sessions.EndSnapshot();
         await auto.TickAsync();
         Assert.Equal(eligible == true ? Press : null, auto.State.Request);
         if (eligible is null) { Assert.Equal(0, recoveryChannel.RecoveryChecks); }
         Assert.False(updater.Applied);
-        if (eligible != true) { return; }
-        time.Advance(UpdateProtocol.NowLife);
-        await auto.TickAsync();
-        Assert.Null(prefs.UpdateDeparture);
-        Assert.Equal(ManageReason.Expired, prefs.LastUpdate?.Code);
     }
 
     UpdateReporterTests.ReportChannel recoveryChannel = null!;
@@ -251,7 +252,7 @@ public sealed partial class AutoUpdaterTests
     [InlineData("expired-after-stop", true)]
     [InlineData("expired", true)]
     [Trait("Category", "Network")]
-    public async Task A_recovered_signed_install_rechecks_its_release_read_only_and_lifetime(string changed, bool restart)
+    public async Task A_recovered_signed_install_rechecks_authority_but_does_not_expire(string changed, bool restart)
     {
         await InterruptSignedAsync(restart, life: AutoUpdater.IdleFor + TimeSpan.FromMinutes(1));
         if (changed == "release") { updater.Found = updater.Ready = "0.3.0"; }
@@ -270,18 +271,21 @@ public sealed partial class AutoUpdaterTests
 
         await TwoIdleTicksAsync();
 
+        if (changed is "expired" or "expired-after-stop")
+        {
+            Assert.True(updater.Applied, string.Join(Environment.NewLine, log));
+            Assert.Equal(Press, prefs.UpdateRequest);
+            Assert.Equal([Press], Departed());
+            Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+            return;
+        }
         Assert.False(updater.Applied);
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Null(prefs.UpdateRequest);
         Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate!.Outcome);
-        Assert.Equal(changed switch
-        {
-            "release" => UpdateCode.ReleaseChanged,
-            "read-only" => ManageReason.ReadOnly,
-            _ => ManageReason.Expired,
-        }, prefs.LastUpdate.Code);
+        Assert.Equal(changed == "release" ? UpdateCode.ReleaseChanged : ManageReason.ReadOnly, prefs.LastUpdate.Code);
         Assert.Equal([Press], Departed());
-        Assert.Equal(changed == "expired-after-stop" ? 2 : 1, host.Sent(HostOps.Stop).Count);
+        Assert.Single(host.Sent(HostOps.Stop));
     }
 
     [Theory]

@@ -32,7 +32,7 @@ public sealed class RemoteRestartEligibilityTests
         enabled = true; signingIn = true; Assert.False(CanRecover());
         signingIn = false; readOnly = true; Assert.False(CanRecover());
         readOnly = false; Assert.True(CanRecover());
-        var terms = new UpdateNowAsk("0.2.0", null, DateTimeOffset.UtcNow + TimeSpan.FromMinutes(15), batch, uncheckedPolicy);
+        var terms = new UpdateNowAsk("0.2.0", null, DateTimeOffset.UtcNow - TimeSpan.FromMinutes(1), batch, uncheckedPolicy);
         HaltPolicySnapshot protection = new(new(1, "{}", []), DateTimeOffset.UtcNow, true);
         var policyUpdates = new UpdateService("0.1.0")
         {

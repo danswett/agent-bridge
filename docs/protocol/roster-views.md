@@ -6,8 +6,8 @@ Cut 1's [metadata groups and observations](fleet-registry-extension.md) remain
 unchanged. Cut 2 added no capability advertisement, relay admission/store, stream,
 publisher, consumer, authorization or deployment. The partial admission below is a subsequent cut.
 A precursor to cut 3 ([issue 6127](https://github.com/danswett/agent-bridge/issues/6127)) admits pages
-as whole signed records of one revision ([roster.md](roster.md) page sets); it does not yet admit
-the complete incremental byte-split store, tracked in [issue 6463](https://github.com/danswett/agent-bridge/issues/6463).
+as whole signed records of one revision ([roster.md](roster.md) page sets); with the cut-3 carrier
+below it admits byte-split field-group pages into a bounded incremental store ([issue 6463](https://github.com/danswett/agent-bridge/issues/6463)).
 
 ## Cut-3 envelope-first carrier
 
@@ -30,10 +30,16 @@ declared shards. Same-generation/scope revisions must rise independently of tran
 sequence, including while staging and after expiry; recovery permits confirmation of
 the same revision, not rollback. A shard watermark cannot be replaced by a legacy row.
 
-This reuses the existing account/machine staging and its 32-page ceiling, not a second
-store. It does NOT establish assembled group validity, full part/group coverage, minted
-projection cursors, unbounded logical snapshots or incremental backpressure. Those
-remain the next #6463 slice; a retained envelope is not an admitted cut-1 roster row.
+This reuses the existing account/machine staging, not a second store. Staging is
+incremental: pages are kept as they arrive and charged by their bytes, never allocated by
+the advertised count, so a shard set has no fixed page count (legacy sets keep 32 pages).
+Each account and machine has a hard cap of 3 MiB (32 x 96 KiB) for its arriving set,
+alongside at most one committed set that passed the same cap. A page that would pass it is
+refused with `backpressure`: arrived pages stay, nothing is trimmed or dropped to fit,
+the committed set stays visible and the host must publish a smaller revision. One
+account's machine never spends another's budget, even with the same machine ID.
+It does NOT establish assembled group validity, full part/group coverage or minted
+projection cursors; a retained envelope is not an admitted cut-1 roster row.
 Until cut 4 supplies shard-aware readers, reads and streams refuse with `update-needed`
 even for a single shard page. No shard capability is advertised and sharing defaults
 are unchanged. The unrestricted logical contract and vectors below remain the target.
