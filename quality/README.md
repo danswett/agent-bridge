@@ -25,7 +25,10 @@ to 3. One shard prints an empty line; invalid numbers or an empty multi-shard fi
 `HostShardsTests` ports the offline coverage, uniqueness, stability and balance checks
 to the existing quality-tool product tests, without a PowerShell process or workflow change.
 
-`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2); this additive port preserves `build/validate-halt-list.ps1` and all workflow/publisher callers unchanged.
+`agent-bridge-quality validate-halt-list --path ops/halts.json` validates the release halt schema offline (silent success 0, invalid/unreadable policy 1, invalid arguments 2).
+`halts-upload.yml` builds and runs this command from the same current-main checkout as the policy.
+The offline upload suite needs a Release Quality build and exercises that native validator with fake GitHub calls.
+`build/validate-halt-list.ps1` remains for the publisher and its regression caller; this cut does not retire them.
 
 ### PowerShell retirement ratchet
 
@@ -610,6 +613,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
+     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
+     `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
+     and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
+     Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
+     either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
+     do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
+     Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
+     Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
+     this first-stage join validates both complete stage sets independently, not check-count equality.
+     No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
      distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,

@@ -6,7 +6,7 @@ using Xunit;
 
 // #5865 (docs/design/doorbell-mailbox-delivery.md, sections 1 and 5): the route-once decision in live lane delivery
 // behind messageDelivery.mailbox, one doorbell per idle safe point for every unread message, and the re-ring.
-public sealed class MailboxDeliveryTests : IDisposable
+public sealed partial class MailboxDeliveryTests : IDisposable
 {
     const string S = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-mailbox-delivery-" + Guid.NewGuid().ToString("N"));
