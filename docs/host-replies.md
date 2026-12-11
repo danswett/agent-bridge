@@ -37,7 +37,10 @@ NothingTyped refusal retains ownership for a fresh, fully fenced look; an unknow
 or partial write relinquishes it permanently. The recovery submit key is written
 at most once.
 Owner urgent always uses Enter, including when an agent's steer budget is spent;
-enqueue remains Ctrl+Q. A later owner message stays in the lane behind a parked
+enqueue remains Ctrl+Q. A person's queue-mode reply (`mode: "queue"`) is recorded
+normal, keeps that through restart and lane order, and joins Copilot's native queue
+with Ctrl+Q while busy where `copilotBusyQueue` allows; otherwise it waits for idle.
+A later owner message stays in the lane behind a parked
 handoff instead of mistaking its paste for a person's draft. When it is current,
 recovery may clear only native-proven unsent bridge text to free the busy composer;
 the interrupted normal message stays unconfirmed and is never resent. A person's

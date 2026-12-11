@@ -82,7 +82,9 @@ internal sealed class OwnerReplyQueue
         var fence = Recovery(saved);
         var accepting = true;
         bool Current() => fence.Current() && (!accepting || ingress());
-        try { return Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved)); }
+        // #6805: a queue-mode reply stays normal, so a busy session takes it into its native queue, not as a steer.
+        try { return Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked,
+            priority: request.Mode == ReplyMode.Queue ? new() : null, durable: saved)); }
         finally { accepting = false; }
     }
 

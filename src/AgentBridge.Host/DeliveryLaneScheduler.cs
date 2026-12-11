@@ -41,14 +41,16 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         Enqueue(session, header, body, sender, null);
 
     // Only Offer passes a grant, after the journal decided it; a caller-supplied agent "urgent" stays normal.
-    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, string? preview = null, string? topic = null)
+    // queued: a person's queue-mode reply, recorded normal so restart restores it to the queueable lane.
+    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, string? preview = null, string? topic = null,
+        bool queued = false)
     {
         lock (sync)
         {
             if (uncertain) { throw new InvalidOperationException($"Target {session}: delivery journal uncertain."); }
             if (!Enum.IsDefined(sender)) { throw new ArgumentException($"Target {session}: unknown sender class."); }
             if (journal.State(session, header.Id) is not null) { return true; }
-            var urgent = sender != DeliveryClass.Agent || granted is not null && header.Priority == "urgent";
+            var urgent = sender != DeliveryClass.Agent && !queued || granted is not null && header.Priority == "urgent";
             var offered = preview ?? body;
             var newline = offered.IndexOfAny(['\r', '\n']);
             preview = Limits.KeepStart(DeliveryEnvelope.NormalizeBody(newline < 0 ? offered : offered[..newline]), 160)!;

@@ -262,6 +262,59 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(1, replier.Steers.Count);
     }
 
+    [Theory]
+    [InlineData(ReplyMode.Queue)]
+    [InlineData(null)]
+    public async Task A_busy_session_takes_an_owners_queue_mode_reply_with_CtrlQ_and_an_urgent_one_with_Enter(ReplyMode? replyMode)
+    {
+        using var fixture = new Fixture();
+        const string id = "77777777-7777-4777-8777-777777777777";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { Width = 300, Footer = " Working \u00B7 Interactive \u00B7 esc interrupt" };
+        var gate = new DeliveryGate();
+        var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero, Time = fixture.Time });
+        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true, CopilotBusyQueue = true },
+            () => true, gate, replier, LaneScreens.Create(source, console, fixture.Time),
+            Path.Combine(fixture.Root, "profile"), _ => { }, fixture.Time);
+        var owner = new OwnerReplyQueue(lane, source, replier, console, () => "account", _ => true, () => null, _ => null);
+        var proof = new OwnerReplyAuthority("person", Local: true);
+        var request = new ReplyRequest
+        { Id = id, Request = Guid.NewGuid().ToString(), Text = "owner words", Mode = replyMode, IntentSource = () => ReplyIntent.Steer };
+        if (!OperatingSystem.IsWindows())
+        {
+            await OwnerLaneDeclinesWithoutDpapi(owner, request, proof, console);
+            return;
+        }
+        Assert.Equal(AnswerOutcome.Queued, (await owner.OfferAsync(request, proof, () => true))!.Outcome);
+        var scheduler = lane.Resolve().Scheduler!;
+        await lane.Screens.RefreshAsync(id);
+        await scheduler.DeliverNextAsync(id);
+        Assert.Equal((1, replyMode == ReplyMode.Queue ? SubmitKey.Queue : SubmitKey.Enter, 0),
+            (console.Submits, console.LastSubmit, replier.Steers.Count));
+        Assert.Equal(SessionStatus.Working, source.GetForDelivery(id)!.Status);
+    }
+
+    [Fact]
+    public async Task An_owners_queue_mode_reply_is_restored_normal_and_in_lane_order_behind_an_urgent_one()
+    {
+        using var original = new Fake(dispatch: true);
+        var agent = Guid.NewGuid(); var queued = Guid.NewGuid(); var urgent = Guid.NewGuid(); var sender = new DeliverySender("user");
+        original.Scheduler.Offer(agent, "target", sender, "agent", () => true);
+        original.Scheduler.Offer(queued, "target", Person, "queued", () => true, priority: new());
+        original.Scheduler.Offer(urgent, "target", Person, "urgent", () => true);
+        using var f = new Fake(original.Records, dispatch: true);
+        f.Scheduler.Restore([Saved(agent, "agent", sender), Saved(queued, "queued", Person), Saved(urgent, "urgent", Person)],
+            _ => (() => true, () => false));
+        for (var i = 0; i < 3; i++) { Assert.Equal(LaneResult.HandedOff, await f.Next()); }
+        Assert.Equal([(urgent.ToString(), "urgent"), (agent.ToString(), "normal"), (queued.ToString(), "normal")],
+            f.Sent.Select(h => (h.Id, h.Priority)));
+    }
+
     // The lane journal and owner queue keep their state under DPAPI, so off Windows the lane refuses to open
     // and the owner queue declines (null, leaving the legacy path) before reading the screen or typing.
     static async Task OwnerLaneDeclinesWithoutDpapi(OwnerReplyQueue owner, ReplyRequest request, OwnerReplyAuthority proof, BatchConsole console)
