@@ -168,6 +168,8 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     }
 
     public bool ReportsDownloadFacts => true;
+    public PackageDigest? PendingDigest => pending is { } p ? PackageDigest.Of(p.TargetFullRelease.SHA256, p.TargetFullRelease.SHA1)
+        : local is { } cached && source is not null ? mark.DigestFor(cached.Version.ToString(), source) : null;
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, (_, _) => { });
     public async Task DownloadAsync(Action<int> progress, Action<long, long?> bytes)
     {

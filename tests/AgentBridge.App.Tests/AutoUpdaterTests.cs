@@ -18,7 +18,7 @@ using Xunit;
 // however long they stay busy; and what an install never does (stop another profile's host,
 // apply what it did not download, leave the host down). A read-only host beside agent-ha-bridge
 // updates like any other. Velopack and Task Scheduler are fakes.
-public sealed class AutoUpdaterTests : IAsyncLifetime
+public sealed partial class AutoUpdaterTests : IAsyncLifetime
 {
     readonly FakeHost host = new();
     readonly Updater updater = new();
@@ -66,6 +66,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         public string? Ready { get; set; }
         public Exception? ApplyFails;
         public Exception? DownloadFails;
+        public PackageDigest? PendingDigest { get; set; }
         public Exception? CheckFails;
         // Held until released, as a check that takes its time.
         public TaskCompletionSource? CheckGate;
@@ -759,12 +760,10 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_backstop_selected_install_does_not_wait_again_for_a_question_arriving_during_the_file_wait()
+    public async Task An_install_selected_over_a_running_turn_does_not_wait_again_for_a_question_arriving_during_the_file_wait()
     {
         InstallBetweenTurns();
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        await auto.TickAsync();
-        time.Advance(AutoUpdater.WaitAtMost);
         var released = false;
         preflight = () => released ? null : "a fixture holding runtime.dll";
         var update = auto.TickAsync();
@@ -775,10 +774,10 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         released = true;
 
         await time.FinishAsync(update, () => !updater.Applied);
-        await Wait.UntilAsync(() => updater.Applied, "the admitted backstop handoff", FakeHost.Patience);
+        await Wait.UntilAsync(() => updater.Applied, "the admitted running-turn handoff", FakeHost.Patience);
 
         Assert.Single(host.Sent(HostOps.Stop));
-        Assert.Contains(log, l => l.Contains("has waited 6 hours with a turn always running", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("without waiting for a running turn", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1637,8 +1636,8 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     // When an update is ready (owner decision on #689, 6674007815; Product, 6674016765 and
     // 6674052423): set to Install between turns, an agent machine installs at the first moment no
     // session here has a turn running or a question waiting, once the snapshot has settled, not
-    // after the two minutes a machine of busy agents never reached. A machine that never goes quiet
-    // installs at the six-hour backstop, over a turn running but never a question waiting.
+    // after the two minutes a machine of busy agents never reached. Turns and questions do not
+    // hold it; unread sessions still do (#6500, #6530).
     void InstallBetweenTurns() => prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
 
     [Fact]
@@ -1657,19 +1656,16 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task Set_to_install_between_turns_a_release_installs_at_the_first_gap_without_the_two_minute_wait()
+    public async Task An_idle_automatic_update_installs_at_the_first_settled_gap_without_the_two_minute_wait()
     {
         InstallBetweenTurns();
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
         Assert.Equal("0.2.0", auto.Pending);
         Assert.False(updater.Applied);
         // The devices see it waiting to install by itself.
         Assert.Equal((UpdatePhase.Waiting, true), (auto.State.Phase, auto.State.Automatic));
 
-        await GoIdleAsync("s1");
-        await auto.TickAsync();
-        Assert.False(updater.Applied);
         // Settled: installed by the tick the gap set, not the next minute's, with no IdleFor.
         time.Advance(AutoUpdater.SettleFor);
         await Wait.UntilAsync(() => updater.Applied, "the install between turns", TimeSpan.FromSeconds(5));
@@ -1679,8 +1675,8 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.Contains(log, l => l.StartsWith("auto-update: installing 0.2.0, as it installs between turns", StringComparison.Ordinal));
     }
 
-    // #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between turns (its gap and its
-    // backstop) and the host's heal, goes only inside the update window, 02:00-05:00 Pacific Time by default. Outside it a
+    // #4468 (owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between turns
+    // and the host's heal, goes only inside the update window, 02:00-05:00 Pacific Time by default. Outside it a
     // ready release waits, and says why. A person's press is never held: Restart to update here, a device's Install.
     void DefaultWindow() => prefs = prefs with { InstallWindowStart = null, InstallWindowEnd = null, InstallWindowZone = null };
 
@@ -1702,7 +1698,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Theory]
     [InlineData("manual", "Restart to update")]
-    [InlineData("between-turns", "question")]
+    [InlineData("between-turns", "cannot be told")]
     [InlineData("hold", "updates are held")]
     [InlineData("policy", "bad-release protection")]
     [InlineData("failed-handoff", "0.2.0")]
@@ -1718,6 +1714,8 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         DefaultWindow();
         await StartAsync(null, Make.Session("s1", SessionStatus.Waiting));
         await auto.TickAsync();
+        if (mode == "between-turns") { connection.Sessions.BeginSnapshot(); }
+        if (mode == "failed-handoff") { prefs = prefs with { InstallHold = true }; }
         if (mode.StartsWith("device", StringComparison.Ordinal)) { prefs = prefs with { AutoUpdate = false }; await AskedAsync(UpdateAskKind.Install); }
 
         AdvanceTo(WindowOpens);
@@ -1729,6 +1727,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
         if (mode == "failed-handoff")
         {
+            prefs = prefs with { InstallHold = false };
             processes.OnStart = () => host.Start();
             updater.ApplyFails = new IOException("the fixture installer failed");
             host.StopsWhenAsked(_ => AdvanceTo(WindowOpens.AddHours(3)));
@@ -1899,8 +1898,6 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.True(reads > 3);
         Assert.Equal(2, log.Count(l => l.Contains("update window opened", StringComparison.Ordinal)));
-        await GoIdleAsync("s1");
-        await TickAfterAsync(AutoUpdater.SettleFor);
         Assert.True(updater.Applied);
         Assert.Single(host.Sent(HostOps.Stop));
     }
@@ -1936,11 +1933,12 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     {
         InstallBetweenTurns();
         updaterUi = new Recording([]);
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
         var reads = 0;
         var failed = true;
         host.On(HostOps.Status, _ => { reads++; return failed ? throw new IOException("the pipe is closed") : host.Status; });
+        await UpsertAndWaitAsync(Make.Session("s1", SessionStatus.Working));
         await TickAfterAsync(AutoUpdater.WaitAtMost);
         await TickAfterAsync(TimeSpan.FromMinutes(1));
         await TickAfterAsync(TimeSpan.FromMinutes(2));
@@ -2273,90 +2271,69 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
                 : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(SessionStatus.Idle)]
+    [InlineData(SessionStatus.Waiting)]
     [Trait("Category", "Network")]
-    public async Task Set_to_install_between_turns_nothing_installs_while_a_turn_runs_or_a_question_waits()
+    public async Task An_automatic_update_does_not_wait_for_an_approval_whatever_its_session_status(SessionStatus status)
     {
         InstallBetweenTurns();
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working), Make.Session("s2") with { Status = SessionStatus.Idle, Question = Make.Approval() });
+        var question = Make.Approval();
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working), Make.Session("s2", status) with { Question = question });
         await auto.TickAsync();
-        for (var i = 0; i < 60; i++)
-        {
-            time.Advance(TimeSpan.FromMinutes(1));
-            await auto.TickAsync();
-        }
-        Assert.False(updater.Applied);
-
-        // The turn ends; the question still waits.
-        await GoIdleAsync("s1");
-        for (var i = 0; i < 5; i++)
-        {
-            time.Advance(TimeSpan.FromMinutes(1));
-            await auto.TickAsync();
-        }
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
-
-        // Answered: the next gap installs it.
-        await host.SendAsync(Events.SessionUpsert, Make.Session("s2", SessionStatus.Idle));
-        await Wait.UntilAsync(() => connection.Sessions.Get("s2") is { Question: null }, "the question answered");
-        await auto.TickAsync();
-        time.Advance(AutoUpdater.SettleFor);
-        await Wait.UntilAsync(() => updater.Applied, "the install between turns", TimeSpan.FromSeconds(5));
+        Assert.True(updater.Applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Empty(host.Sent(Ops.SessionAnswer));
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Set_to_install_between_turns_a_machine_that_never_goes_quiet_installs_at_the_backstop_over_a_turn_running()
+    public async Task An_automatic_update_applies_and_reconnects_without_waiting_for_a_running_turn(bool previouslyRefused)
     {
         InstallBetweenTurns();
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        await auto.TickAsync();
-        time.Advance(AutoUpdater.WaitAtMost - TimeSpan.FromMinutes(1));
-        await auto.TickAsync();
-        Assert.False(updater.Applied);
+        var session = Make.Session("s1", SessionStatus.Working) with { ProcessId = 1234, StartedAt = Make.T0 };
+        await StartAsync(null, session);
+        if (previouslyRefused)
+        {
+            others = "another profile is running";
+            await auto.TickAsync();
+            Assert.False(updater.Applied);
+            Assert.Empty(host.Sent(HostOps.Stop));
+            others = null;
+        }
 
-        time.Advance(TimeSpan.FromMinutes(1));
+        var began = time.GetUtcNow();
         await auto.TickAsync();
 
         Assert.True(updater.Applied);
-        Assert.Contains(log, l => l.Contains($"has waited {AutoUpdater.WaitAtMost.TotalHours:0} hours with a turn always running", StringComparison.Ordinal));
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(began, time.GetUtcNow());
+        host.Instance = "updated-host";
+        host.Status = host.Status with { Version = "0.2.0" };
+        host.Start();
+        await Wait.UntilAsync(() => connection.Status?.Version == "0.2.0" && connection.Sessions.Complete
+            && connection.Sessions.Get(session.Id)?.ProcessId == session.ProcessId, "the running session re-adopted", FakeHost.Patience);
+        var restored = connection.Sessions.Get(session.Id)!;
+        Assert.Equal((session.Id, session.ProcessId, session.StartedAt, SessionStatus.Working),
+            (restored.Id, restored.ProcessId, restored.StartedAt, restored.Status));
     }
 
-    // Product's rule (6674016765): an update never strands a waiting question. The app cannot tell
-    // that one stays answerable from other devices once installing has stopped the host, so the
-    // backstop skips, and the machine's line says why in Creative's words (6674096426) while the
-    // log says Needs you, at most daily.
+    // Product (6674052423): an automatic install that can't tell whether a question waits skips too.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task The_backstop_skips_while_a_question_waits_and_the_machine_says_so()
-    {
-        InstallBetweenTurns();
-        await StartAsync(null, Make.Session("s1") with { Status = SessionStatus.Idle, Question = Make.Approval() });
-        await auto.TickAsync();
-        time.Advance(AutoUpdater.WaitAtMost);
-        await auto.TickAsync();
-        time.Advance(TimeSpan.FromHours(1));
-        await auto.TickAsync();
-
-        Assert.False(updater.Applied);
-        Assert.Empty(host.Sent(HostOps.Stop));
-        Assert.Equal((UpdatePhase.Waiting, AutoUpdater.QuestionLine), (auto.State.Phase, auto.State.Waiting));
-        Assert.Single(log, l => l.StartsWith("auto-update: Needs you: the update to 0.2.0 has waited since", StringComparison.Ordinal) && l.EndsWith(AutoUpdater.QuestionWaits, StringComparison.Ordinal));
-    }
-
-    // Product (6674052423): a backstop that can't tell whether a question waits skips too.
-    [Fact]
-    [Trait("Category", "Network")]
-    public async Task The_backstop_skips_when_whether_a_question_waits_cannot_be_told()
+    public async Task Automatic_installation_waits_when_whether_a_question_waits_cannot_be_told()
     {
         InstallBetweenTurns();
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        await auto.TickAsync();
         var unreadable = JsonSerializer.SerializeToNode(Make.Session("s1", SessionStatus.Working), ProtocolJson.Options)!.AsObject();
         unreadable["status"] = 3;
         await host.SendAsync(Events.SessionUpsert, unreadable);
         await Wait.UntilAsync(() => connection.Sessions.Unsure, "the session read past its status");
+        await auto.TickAsync();
+        Assert.False(updater.Applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
 
         time.Advance(AutoUpdater.WaitAtMost);
         await auto.TickAsync();
@@ -3365,7 +3342,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     public async Task Set_to_install_between_turns_with_downloads_off_the_devices_see_a_release_that_waits_for_a_person()
     {
         InstallBetweenTurns();
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
         await auto.TickAsync();
         Assert.Equal(UpdatePhase.Waiting, auto.State.Phase);
 
@@ -3748,7 +3725,6 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     [InlineData(1, "the host refused this account")]
     [InlineData(2, null)]
     [InlineData(2, "the host refused this account")]
-    [InlineData(3, null)]
     public async Task Accepted_installs_retain_TPM_intent_at_each_async_boundary_without_replaying_departure(int boundary, string? permanentRefusal)
     {
         var permanent = permanentRefusal is not null;
@@ -3800,22 +3776,17 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         Assert.DoesNotContain(channel.Calls, op => op is HostOps.Stop or HostOps.UpdateDepart);
         if (!permanent)
         {
-            if (boundary == 3) { time.Advance(TimeSpan.FromMinutes(1)); }
-            else
-            {
-                refusal = null;
-                connection.Reconnect();
-                await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
-                if (boundary < 2) { await auto.TickAsync(); }
-                refusal = "the host refused this account";
-                connection.Reconnect();
-                await Wait.UntilAsync(() => connection.State == LinkState.Refused, "permanent denial after recovery");
-            }
+            refusal = null;
+            connection.Reconnect();
+            await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+            if (boundary < 2) { await auto.TickAsync(); }
+            refusal = "the host refused this account";
+            connection.Reconnect();
+            await Wait.UntilAsync(() => connection.State == LinkState.Refused, "permanent denial after recovery");
             await auto.TickAsync();
         }
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
-        if (boundary == 3) { Assert.Equal(ManageReason.Expired, auto.State.Last.Code); }
     }
 
     Func<string?, Task> RefusableLink()
@@ -4053,31 +4024,20 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         }
     }
 
-    [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
+    [Fact]
     [Trait("Category", "Network")]
-    public async Task A_TPM_reconnect_deferral_does_not_outlive_its_request_or_original_expiry(bool expires, bool reconnect)
+    public async Task A_TPM_reconnect_deferral_does_not_outlive_its_request()
     {
-        var release = await HoldTpmReconnectAsync(updateNow: true, reconnect: reconnect);
-        if (!reconnect) { Assert.Equal(LinkState.Refused, connection.State); }
+        var release = await HoldTpmReconnectAsync(updateNow: true, reconnect: true);
         await auto.TickAsync();
         Assert.Equal(Press, prefs.UpdateInstallAsked);
         Assert.Null(auto.State.Last);
 
-        if (expires)
-        {
-            time.Advance(TimeSpan.FromMinutes(1));
-            await auto.TickAsync();
-        }
-        else { await auto.Ask(UpdateAskKind.Install, Again); }
+        await auto.Ask(UpdateAskKind.Install, Again);
 
         Assert.Null(prefs.UpdateInstallAsked);
-        Assert.Equal((UpdateOutcome.Refused, expires ? Press : Again),
-            (auto.State.Last!.Outcome, auto.State.Last.Request));
-        if (expires) { Assert.Equal(ManageReason.Expired, auto.State.Last.Code); }
-        else { Assert.Equal(AutoUpdater.HostGone, auto.State.Last.Reason); }
+        Assert.Equal((UpdateOutcome.Refused, Again), (auto.State.Last!.Outcome, auto.State.Last.Request));
+        Assert.Equal(AutoUpdater.HostGone, auto.State.Last.Reason);
         release.SetResult(null);
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the trusted link recovered");
         await TwoIdleTicksAsync();
@@ -5574,26 +5534,23 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_Update_now_15_minutes_past_its_signature_is_dropped_expired_and_keeps_the_download_offered()
+    public async Task A_waiting_Update_now_15_minutes_past_its_signature_still_installs_at_the_next_quiet_moment_without_a_new_press()
     {
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        Departs(WaitingWith(UpdateWaitingCode.TurnRunning));
+        Departs(WaitingWith(UpdateWaitingCode.TurnRunning), Committed);
         await NowAsync();
 
-        time.Advance(UpdateProtocol.NowLife);
+        time.Advance(UpdateProtocol.NowLife + TimeSpan.FromHours(1));
         await auto.TickAsync();
 
         var state = auto.State;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (state.Last!.Outcome, state.Last.Code, state.Last.Request));
-        Assert.Equal(AutoUpdater.Expired, state.Last.Reason);
-        Assert.Equal(("0.2.0", (string?)null, false, (string?)null), (auto.Ready, state.Request, state.RequestNow, state.WaitingCode));
-        Assert.Equal(1, updater.Downloads);
-        // Gone quiet afterwards, nothing goes: a fresh press is needed.
+        Assert.Null(state.Last);
+        Assert.Equal((Press, true, UpdateWaitingCode.TurnRunning), (state.Request, state.RequestNow, state.WaitingCode));
         await GoIdleAsync("s1");
         time.Advance(AutoUpdater.SettleFor);
-        await TwoIdleTicksAsync();
-        Assert.False(updater.Applied);
-        Assert.Equal([Press], Departed());
+        await Wait.UntilAsync(() => updater.Applied, "the install at the quiet moment", TimeSpan.FromSeconds(5));
+        Assert.Equal(1, updater.Downloads);
+        Assert.Equal([Press, Press], Departed());
     }
 
     [Fact]
@@ -5668,7 +5625,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_whose_15_minutes_run_out_during_the_usage_check_wait_ends_expired_not_usage_check()
+    public async Task An_Update_now_whose_15_minutes_run_out_during_the_usage_check_wait_ends_usage_check_at_the_holds_end()
     {
         await StartAsync();
         host.On(HostOps.ProbeHold, _ => new ProbeHoldResult(true, "Codex's app-server is still finishing"));
@@ -5678,9 +5635,12 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await NowAsync(life: UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
         time.Advance(UpdateProtocol.NowLife - TimeSpan.FromMinutes(5));
         await auto.TickAsync();
+        Assert.Equal((Press, UpdateWaitingCode.UsageCheck), (auto.State.Request, auto.State.WaitingCode));
+        time.Advance(auto.UsageCheckAtMost - (UpdateProtocol.NowLife - TimeSpan.FromMinutes(5)));
+        await auto.TickAsync();
 
         var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.UsageCheck, Press), (last.Outcome, last.Code, last.Request));
         Assert.Empty(Departed());
         Assert.Equal("0.2.0", auto.Ready);
     }
@@ -5740,7 +5700,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_whose_15_minutes_end_while_its_release_is_still_being_found_is_dropped_expired_then_and_the_download_still_kept()
+    public async Task An_Update_now_whose_15_minutes_end_while_its_release_is_still_being_found_goes_on_to_the_host()
     {
         await StartAsync();
         Departs(Committed);
@@ -5749,16 +5709,12 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await Wait.UntilAsync(() => updater.Checks == 1, "the check under way");
 
         time.Advance(UpdateProtocol.NowLife);
-
-        // Dropped at once, not once the check and download are done.
-        var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Null(auto.State.Last);
         updater.CheckGate.SetResult();
         await asked;
-        Assert.Equal("0.2.0", auto.Ready);
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired), (auto.State.Last!.Outcome, auto.State.Last.Code));
-        Assert.Empty(Departed());
-        Assert.False(updater.Applied);
+
+        Assert.True(updater.Applied);
+        Assert.Equal([Press], Departed());
     }
 
     [Fact]
@@ -5934,7 +5890,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_Update_now_whose_15_minutes_end_while_the_host_tries_its_lease_ends_expired_whatever_the_host_refuses_it_with()
+    public async Task An_Update_now_whose_15_minutes_end_while_the_host_tries_its_lease_ends_with_the_hosts_own_refusal()
     {
         await StartAsync();
         host.On(HostOps.UpdateDepart, d =>
@@ -5946,7 +5902,7 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
         await NowAsync();
 
         var last = auto.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, ManageReason.Expired, Press), (last.Outcome, last.Code, last.Request));
+        Assert.Equal((UpdateOutcome.Refused, ManageReason.NotQuiet, Press), (last.Outcome, last.Code, last.Request));
         Assert.Equal("0.2.0", auto.Ready);
         Assert.False(updater.Applied);
     }
@@ -7074,9 +7030,10 @@ public sealed class AutoUpdaterTests : IAsyncLifetime
     public async Task An_automatic_ready_wait_preserves_its_last_outcome_across_process_loss(bool refused)
     {
         InstallBetweenTurns();
+        prefs = prefs with { InstallHold = true };
         var file = Path.Combine(app, "settings.json");
         saved = p => p.Save(file);
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await StartAsync(null, Make.Session("s1", SessionStatus.Waiting) with { Question = Make.Approval() });
         await auto.TickAsync();
         if (refused) { await auto.Ask(UpdateAskKind.Check, Press, time.GetUtcNow() - UpdateProtocol.Lapses * 2); }
         Assert.Equal(UpdatePhase.Waiting, auto.State.Phase);

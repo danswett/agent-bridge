@@ -886,9 +886,9 @@ public sealed class HostManager
         var reached = false;
         try
         {
-            await using var ch = await connect(ct);
-            await ch.HelloAsync(ct);
-            pid = (await ch.CallAsync<HostStatus>(HostOps.Status, ct: ct)).ProcessId;
+            var status = await ReadUpdateStatusAsync(await connect(ct), connect, ct);
+            await using var ch = status.Channel;
+            pid = status.Status.ProcessId;
             var stopping = (Pid: pid.Value, Started: processes.StartedAt(pid.Value));
             using (var holding = CancellationTokenSource.CreateLinkedTokenSource(ct, hold))
             {
@@ -1058,13 +1058,54 @@ public sealed class HostManager
     internal static HashSet<int> HostsFromApp(string appFolder, IEnumerable<NativeHostProcesses.Observed> running) =>
         NativeHostProcesses.Serving(appFolder, running).Select(p => p.Pid).ToHashSet();
 
+    internal async Task<HostStatus> ReadStatusForUpdateAsync()
+    {
+        var status = await ReadUpdateStatusAsync(await connect(CancellationToken.None), connect);
+        await using var ch = status.Channel;
+        return status.Status;
+    }
+
+    // Only the read-only handshake/status may be repeated. The returned pipe also owns any
+    // following probe hold or stop: never reconnect and replay an ambiguously accepted command.
+    async Task<(LocalChannel Channel, HostStatus Status)> ReadUpdateStatusAsync(
+        LocalChannel channel, Func<CancellationToken, Task<LocalChannel>> reconnect, CancellationToken ct = default)
+    {
+        using var limit = new CancellationTokenSource(ProbeCallTimeout, Time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+        for (var attempt = 0; ; attempt++)
+        {
+            var keep = false;
+            var connected = false;
+            try
+            {
+                if (attempt > 0) { channel = await reconnect(linked.Token); }
+                connected = true;
+                await channel.HelloAsync(linked.Token);
+                var status = await channel.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: linked.Token);
+                keep = true;
+                return (channel, status);
+            }
+            catch (Exception e) when (connected && e is (IOException and not LocalRefusedException or TimeoutException))
+            {
+                if (attempt >= 2) { throw new HostBusyException("the host's status remained unreadable after reconnecting; nothing was stopped", e); }
+                Log($"update status: {e.GetType().Name}; reconnecting for read {attempt + 2}/3");
+            }
+            catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
+            {
+                throw new HostBusyException("the host's status could not be reconciled before the read deadline; nothing was stopped", e);
+            }
+            finally
+            {
+                if (!keep) { await channel.DisposeAsync(); }
+            }
+        }
+    }
+
     async Task<int?> OwnPidAsync()
     {
         try
         {
-            await using var ch = await connect(CancellationToken.None);
-            await ch.HelloAsync();
-            return (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout)).ProcessId;
+            return (await ReadStatusForUpdateAsync()).ProcessId;
         }
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException) { return null; }
     }
@@ -1118,8 +1159,9 @@ public sealed class HostManager
                 int pid;
                 try
                 {
-                    await ch.HelloAsync(ct);
-                    pid = (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: ct)).ProcessId;
+                    var status = await ReadUpdateStatusAsync(ch, token => ConnectTo(folder, token), ct);
+                    ch = status.Channel;
+                    pid = status.Status.ProcessId;
                 }
                 catch (Exception e) when (e is IOException or TimeoutException or HostErrorException)
                 {

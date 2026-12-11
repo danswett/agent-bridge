@@ -80,7 +80,8 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     [InlineData(2, false)]
     [InlineData(3, false)]
     [InlineData(3, true)]
-    public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt, bool plain)
+    [InlineData(1, false, true)]
+    public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt, bool plain, bool pastLife = false)
     {
         if (plain)
         {
@@ -92,6 +93,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         channel.FailAt = failAt;
         if (plain) { await auto.TickAsync(); } else { await Press(); }
         Retained();
+        if (pastLife) { clock.Advance(UpdateProtocol.NowLife); }
         channel.FailAt = null;
         if (plain) { clock.Advance(TimeSpan.FromMinutes(3)); }
         await auto.TickAsync();
@@ -281,8 +283,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     [InlineData("folder")]
     [InlineData("machine")]
     [InlineData("read-only")]
-    [InlineData("expired")]
-    public async Task Recovery_revalidates_the_original_identity_read_only_and_expiry(string change)
+    public async Task Recovery_revalidates_the_original_identity_and_read_only(string change)
     {
         channel.FailAt = 1;
         await Press();
@@ -297,7 +298,6 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
             "read-only" => channel.Status with { ReadOnly = "test restriction" },
             _ => channel.Status,
         };
-        if (change == "expired") { clock.Advance(UpdateProtocol.NowLife); }
         channel.FailAt = null;
         await auto.TickAsync();
         Assert.Null(auto.State.Request);
