@@ -317,10 +317,16 @@ public class PlanScriptTests
                 Assert.Contains("Validation plans (reporting only): native=4, ha-compatibility=1.",
                     File.ReadAllText(Path.Combine(folder, "summary")), StringComparison.Ordinal);
             if (outputs["product"] == "true")
-                Assert.Equal(eventName == "pull_request"
+            {
+                // What the matrix reads: the whole ring's binding, or the native plan's list (#6331 R2: Arm64 on the schedule, not on push).
+                var binding = ((YamlMappingNode)((YamlMappingNode)jobs["plan"])["outputs"])["product-os"].ToString().Trim()[3..^2];
+                var productOs = wholeRing ? (string)MergeRuleTests.IfExpression.Value(binding, new Dictionary<string, string?>
+                    { ["github.event_name"] = eventName, ["steps.whole-ring.outputs.whole-ring"] = "true" })! : outputs["product-os"];
+                Assert.Equal(eventName is "pull_request" or "push"
                         ? new[] { "ubuntu-latest", "windows-latest" }
                         : new[] { "ubuntu-latest", "windows-latest", "windows-11-arm" },
-                    JsonSerializer.Deserialize<string[]>(outputs["product-os"]));
+                    JsonSerializer.Deserialize<string[]>(productOs));
+            }
             Assert.Equal("!cancelled() && (needs.plan.outputs.app == 'true')", ((YamlMappingNode)jobs["app"])["if"].ToString());
             Assert.Equal("!cancelled() && github.event_name != 'pull_request' && (needs.plan.outputs.app-installer == 'true')",
                 ((YamlMappingNode)jobs["app-installer"])["if"].ToString());
