@@ -95,6 +95,30 @@ public sealed class InboxHostTests : IDisposable
         Assert.Equal(0, runtime.Sends(a.Fields.OperationId));
     }
 
+    // §7.3: a Quiesce racing admission never returns before new custody commits; one landing before a startup claim stops that handoff.
+    [Fact]
+    public async Task Quiesce_fences_new_custody_and_new_handoffs_at_their_commit()
+    {
+        var (b, a) = (E(1), E(2));
+        using (var host = Host())
+        {
+            await host.StartAsync();
+            Assert.Equal(S.Queued, host.Admit(b).Receipt!.State);
+            var (quiescedFirst, quiesce) = (false, (Task?)null);
+            host.Fault = p => { if (p == "before-admit") { quiesce = Task.Run(host.Quiesce); quiescedFirst = quiesce.Wait(300); } };
+            var raced = host.Admit(a);
+            await quiesce!;
+            Assert.False(quiescedFirst && raced.Receipt is not null);
+        }
+        using (var host = Host())
+        {
+            host.Fault = p => { if (p == "before-claim") { host.Quiesce(); } };
+            await host.StartAsync();
+            var r = host.Query(b.Fields.OperationId).Receipt!;
+            Assert.Equal((S.Queued, false, 0), (r.State, r.Reconciling, runtime.Sends(b.Fields.OperationId)));
+        }
+    }
+
     [Fact]
     public async Task Proven_no_effect_and_stale_fences_settle_but_uncertainty_never_does()
     {

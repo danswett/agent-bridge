@@ -73,13 +73,20 @@ public sealed class InboxHost : IDisposable
     bool Live(Guid id) { lock (gate) { return live.Contains(id); } }
 
     // §7.3: no new custody outside Running; an existing ID still gets its retained evidence (§2.4), with the truthful pending status.
+    // The phase check and the custody commit share the gate, so no new operation is taken in after Quiesce returns.
     public HostReply Admit(Envelope env)
     {
-        var (id, (pending, retryAfter)) = (env.Fields.OperationId, Window());
-        var known = store.Outcome(id) is not null;
-        if (!known && pending is not null) { return new(null, Pending: pending, RetryAfter: retryAfter); }
-        if (!known && Envelope.Validate(env, account, clock()) is { } invalid) { return new(null, Refused: invalid); }
-        var (receipt, refused) = store.Admit(env);
+        var id = env.Fields.OperationId;
+        (Receipt? Receipt, string? Refused) admitted;
+        lock (gate)
+        {
+            var (known, (pending, retryAfter)) = (store.Outcome(id) is not null, Window());
+            if (!known && pending is not null) { return new(null, Pending: pending, RetryAfter: retryAfter); }
+            if (!known && Envelope.Validate(env, account, clock()) is { } invalid) { return new(null, Refused: invalid); }
+            Fault?.Invoke("before-admit");
+            admitted = store.Admit(env);
+        }
+        var (receipt, refused) = admitted;
         if (receipt is null || receipt.State == IdentityConflict) { return new(receipt, Refused: refused); }
         return Reply(id);
     }
@@ -113,7 +120,11 @@ public sealed class InboxHost : IDisposable
         if (Fence.Check(env, new(n.RuntimeEpoch, n.Snapshot.TurnId, 0, n.Snapshot.OpenQuestions), null) is { } stale) { return Settle(operationId, revision, r.Move(RejectedStale, stale)); }
         if (n.Capabilities.Missing(env) is { } unsupported) { return unsupported == r.Reason ? Reply(operationId) : Settle(operationId, revision, r with { Reason = unsupported }); }
         Fault?.Invoke("before-claim");
-        if (store.Transition(operationId, revision, r.Uncertain(Dispatching)) is not null) { return Reply(operationId); } // another claim or settle won
+        // The claim commits under the gate, so Quiesce either follows it (an in-flight handoff to finish) or precedes it (no new handoff).
+        lock (gate)
+        {
+            if (phase is not (HostPhase.Starting or HostPhase.Running) || store.Transition(operationId, revision, r.Uncertain(Dispatching)) is not null) { return Reply(operationId); } // quiesced, or another claim or settle won
+        }
         Fault?.Invoke("after-claim");
         AdapterResult result;
         try { result = await adapter.SendAsync(env, ct); }
