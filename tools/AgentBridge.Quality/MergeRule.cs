@@ -326,9 +326,9 @@ static class MergeRule
         // independent review's success receipt on the head is the review requirement, and Copilot's
         // review is an optional extra. A change that needs that review needs a second one too, from
         // another model family, unless every sensitive file it touches is one that one review is
-        // enough for. A completed Copilot review is that other family (Quality's choice on #962,
-        // option a), and a Copilot error or timeout is not a verdict either way. The copilot-waived
-        // label is still accepted in the config but changes nothing.
+        // enough for. A completed Copilot review is never that other family (#2677, replacing
+        // Quality's choice on #962, option a). The copilot-waived label is still accepted in the
+        // config but changes nothing.
         var oneReview = config.CopilotWaiver.OneReviewPaths.Select(p => new Glob(p, ignoreCase: true)).ToList();
         var needsSecond = marked || (pr.FullyRead && (!pr.FilesComplete || sensitive.Any(f => !oneReview.Any(g => g.IsMatch(f)))));
         // A reviewer's failure in the second context blocks below whatever else is on the head
@@ -341,9 +341,9 @@ static class MergeRule
             && receipt is { State: "success" } && ModelFamily.IsMatch(receipt.Description ?? "")
             && second is { State: "success" } && string.Equals(second.Description, owner.Description, StringComparison.Ordinal);
         var families = realFamilies || ownerWaived;
-        // Copilot never replaces the first receipt; it only stands in for the second.
+        // Copilot never replaces either receipt (AGENTS.md rule 4: Copilot NEVER counts as a family).
         var waived = receipt?.State == "success"
-            && (!needsSecond || copilot || (second?.State == "success" && families));
+            && (!needsSecond || (second?.State == "success" && families));
         if (!waived)
         {
             if (receipt?.State == "success" && second?.State != "success")
