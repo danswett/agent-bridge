@@ -196,6 +196,32 @@ public sealed class RecoveryRestartTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [Trait("Category", "Network")]
+    public async Task A_failed_apply_stays_an_internal_cancellation_only_while_recovery_is_pending(bool pending, bool timeout)
+    {
+        // The reporting deadline passing with recovery pending keeps the interruption (#6532); a
+        // restart that failed, or an HTTP timeout, is a failure.
+        Exception interrupted = timeout ? new TaskCanceledException("fake HTTP timeout") : new OperationCanceledException("fake interruption");
+        var retrying = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Logged = message => { if (message.Contains("retry", StringComparison.Ordinal)) { retrying.TrySetResult(); } };
+        tasks.OnRun = () => throw (pending ? new InvalidOperationException("scheduler unavailable") : new UnauthorizedAccessException("denied"));
+        host.StopsWhenAsked();
+        host.Start();
+        try
+        {
+            var update = manager.StopAndApplyAsync(() => { }, () => throw interrupted, waitForFiles: false);
+            if (pending) { await retrying.Task.WaitAsync(TimeSpan.FromSeconds(10)); clock.Advance(manager.RecoveryReportTimeout); }
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Contains(pending ? "recovery is still waiting" : "the host did not start again", error!.Message);
+            Assert.Equal(pending && !timeout, ObservedUpdater.InternalCancellation(error));
+        }
+        finally { await manager.StopAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]

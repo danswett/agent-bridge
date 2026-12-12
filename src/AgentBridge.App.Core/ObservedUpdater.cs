@@ -249,7 +249,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
                     Raise();
                 });
             }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
             {
                 // Held against this source only: one that changed meanwhile owes it nothing.
                 var failure = UpdatePackageTlsException.IsTls(e) ? new UpdatePackageTlsException("downloading", e) : e;
@@ -287,6 +287,14 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             Raise();
         }
     }
+
+    // Work cancelled from within the app (not an HttpClient timeout, whose token was never
+    // cancelled): an interruption, retried, never a failure or the owner's cancellation.
+    internal static bool InternalCancellation(Exception error) =>
+        error is AggregateException { InnerExceptions.Count: > 0 } aggregate ? aggregate.InnerExceptions.All(InternalCancellation)
+        : error is InvalidOperationException { InnerException: { } inner } ? InternalCancellation(inner)
+        : error is OperationCanceledException cancelled && error.InnerException is not TimeoutException
+        && (error is not TaskCanceledException || cancelled.CancellationToken.IsCancellationRequested);
 
     public void ApplyAndRestart(string version, Action? handedOver = null)
     {
