@@ -103,7 +103,7 @@ public sealed class SlotPointer(string root)
                 { PackageDigest.Sha256 => @"\A[0-9a-fA-F]{64}\z", PackageDigest.Sha1 => @"\A[0-9a-fA-F]{40}\z", _ => @"\b\B" })
             || target.Package is null || !SlotPayloadRules.SafeRelative(target.Package)
             || target.Package.Split('/') is not ["packages", _]
-            || slot.RelativePath != Path.Combine("slots", $"{slot.Version}-{slot.Digest.Hex.ToLowerInvariant()}"))
+            || slot.RelativePath.Replace('\\', '/').Split('/') is not ["slots", { Length: > 0 } name] || !SlotPayloadRules.SafeRelative("slots/" + name))
         { throw new InvalidDataException("Invalid relative slot/package reference."); }
     }
 
@@ -126,7 +126,7 @@ public sealed class SlotPointer(string root)
             snapshot.Held.Add(held);
             SlotPreparation.BoundArchive(held);
             using var zip = new ZipArchive(held, ZipArchiveMode.Read, leaveOpen: true);
-            var (files, identity) = SlotPreparation.Payload(zip, slot.Version, UpdateVersions.Identity);
+            var (files, identity, _, _, _) = SlotPreparation.Payload(zip, slot.Version, UpdateVersions.Identity);
             if (identity != slot.ManifestIdentity) { throw new InvalidDataException("Slot receipt differs from the verified package."); }
             var pending = new Stack<string>([directory]);
             var count = 0;
@@ -153,6 +153,11 @@ public sealed class SlotPointer(string root)
                 }
             }
             if (count != files.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
+            // With every lease held, the slot must be exactly what preparation makes of this package: its
+            // canonical place (SHA-256 of the package, whatever digest the receipt carries) and every check
+            // preparation applies (runtime closure, bundled launcher, native images), not bytes alone.
+            if (SlotPreparation.Prepare(root, slot.Version, package, slot.Digest, UpdateVersions.Identity) != slot)
+            { throw new InvalidDataException("Slot receipt differs from the verified package."); }
             return snapshot;
         }
         catch { snapshot.Dispose(); throw; }

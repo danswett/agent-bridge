@@ -28,13 +28,16 @@ public static partial class PackageProcesses
         proven ??= new Dictionary<int, Participant>();
         var joined = proven.Values.Select(p => p.Profile).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        // The installation's stable entries beside Update.exe (#6636, D2) run outside the payload too.
+        var stable = StableImages(appFolder);
         foreach (var p in running)
         {
             // Only our still-running app has a PID that cannot have been recycled.
             if (p.Pid == ownApp) { continue; }
             var kind = p.Name switch { "AgentBridge" => "app", "agent-bridge-host" => "host", "agent-bridge-hostw" => "launcher", _ => null };
             if (kind is null) { continue; }
-            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
             // The exact stdio MCP child is a stateless agent client, not a profile's serving host.
             if (kind == "host" && NativeHostProcesses.IsMcpClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
             // Its pipe, not whether this process may look at it, says whose host it is: the update
@@ -61,15 +64,27 @@ public static partial class PackageProcesses
     internal static IReadOnlyList<string?> Apps(string appFolder, int ownApp, IEnumerable<Observed> running)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        // An app started from the installation's stable root entry (#6636, D2) is one of them too.
+        var stable = StableImages(appFolder);
         var apps = new List<string?>();
         foreach (var p in running)
         {
             if (p.Pid == ownApp || p.Name != "AgentBridge") { continue; }
-            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
             var profile = Profile(p.CommandLine, "app", out var demo);
             apps.Add(p.Image is null || p.StartedAt is null || demo ? null : profile);
         }
         return apps;
+    }
+
+    static string[] StableImages(string appFolder)
+    {
+        string? installation;
+        // A root that cannot be confirmed safe has no stable entries to count; its payload still does.
+        try { installation = SlotEntry.RootForPayload(appFolder); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return []; }
+        return installation is null ? [] : [Path.Combine(installation, "AgentBridge.exe"), Path.Combine(installation, "agent-bridge-hostw.exe")];
     }
 
     static string? Profile(string? commandLine, string kind, out bool demo)

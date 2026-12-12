@@ -29,6 +29,26 @@ public sealed class PackageProcessesTests
     }
 
     [Fact]
+    public void Another_profiles_stable_root_launcher_beside_update_exe_still_refuses()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "agent-bridge-hostw.exe");
+            PackageProcesses.Observed launcher = new(702, "agent-bridge-hostw", image, $"\"{image}\" serve --profile work") { StartedAt = DateTimeOffset.UnixEpoch };
+
+            Assert.Contains("'work' launcher (pid 702)", PackageProcesses.Others(current, "default", 10, null, [launcher]), StringComparison.Ordinal);
+            Assert.Null(PackageProcesses.Others(current, "work", 10, null, [launcher]));
+            var elsewhere = Path.Combine(install, "tools", "agent-bridge-hostw.exe");
+            Assert.Null(PackageProcesses.Others(current, "default", 10, null, [launcher with { Image = elsewhere }]));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
+
+    [Fact]
     public void A_host_that_cannot_be_looked_at_joins_the_update_only_once_its_own_pipe_proves_it()
     {
         var hidden = new PackageProcesses.Observed(35080, "agent-bridge-host", null, null) { StartedAt = DateTimeOffset.UnixEpoch };
@@ -43,6 +63,22 @@ public sealed class PackageProcessesTests
         Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35082, "agent-bridge-hostw", "serve --profile else")], proven));
     }
 
+    [Fact]
+    public void An_app_started_from_the_stable_root_entry_is_one_of_the_installations_apps()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "AgentBridge.exe");
+            PackageProcesses.Observed app = new(703, "AgentBridge", image, $"\"{image}\" --profile work") { StartedAt = DateTimeOffset.UnixEpoch };
+
+            Assert.Equal(["work"], PackageProcesses.Apps(current, 10, [app]));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
     [Fact]
     public void The_installations_other_apps_are_read_by_profile_and_one_that_cannot_be_asked_is_null()
     {

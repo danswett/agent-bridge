@@ -8,6 +8,11 @@ using Codec = AgentBridge.Roster.Codec;
 
 namespace AgentBridge.Host.Lite;
 
+// What the sender's custody did with an attempt that found its host offline (#6952): None without custody, Released (nothing kept:
+// undeliverable), Held (idle, resent under the same request id when the host is back: pending), Kept (an earlier or overlapping
+// attempt may have left: unconfirmed, never a fallback).
+public enum LiteCustodyFate { None, Released, Held, Kept }
+
 // The sender's own custody could not take the message, so nothing was sent (#6399). Code names why.
 public sealed class LiteCustodyException(string code) : Exception("refused: " + code)
 {
@@ -32,6 +37,8 @@ public interface ILiteSenderCustody
     void Idle(Guid request) { }
     // Held and marked idle: no attempt of it may have left.
     bool IsIdle(Guid request) => false;
+    // Held at all, idle or not.
+    bool Holds(Guid request) => false;
 }
 
 // F02 slice 1 (#6399): the sender host's durable outbox, one DPAPI-protected file per request id in a private folder,
@@ -106,6 +113,8 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
             catch (Exception e) when (Unavailable(e)) { }
         }
     }
+
+    public bool Holds(Guid request) { lock (gate) { try { return File.Exists(FileOf(request)); } catch (Exception e) when (Unavailable(e)) { return false; } } }
 
     public bool IsIdle(Guid request) { lock (gate) { try { return File.Exists(FileOf(request)) && File.Exists(IdleOf(request)); } catch (Exception e) when (Unavailable(e)) { return false; } } }
 
@@ -287,17 +296,43 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // same lock every attempt takes, so a stale resend never reoffers ambiguous work or recreates released custody (refused Stale).
     internal Task<LiteAck> ResendAsync(string peerId, string account, object request, CancellationToken ct) => Send(peerId, account, request, true, ct);
 
+    // #6952 slice 2: the host is absent now but was present lately (AgentLiteSender decides), so nothing is sent. A fresh agent's message
+    // is held idle for LiteSenderResend (Held); an item already idle stays Held; any other existing item (an attempt in flight has cleared
+    // its mark, or one may have left) is Kept, never answered as undeliverable; a fresh item that cannot be held for resend is Released.
+    internal Task<LiteAck> HoldAbsentAsync(string peerId, string account, object request, CancellationToken ct)
+    {
+        if (peerId == inner.Self || Item(peerId, account, request) is not { } item) { throw new LitePeerOfflineException("absent"); }
+        lock (flights)
+        {
+            var fresh = custody.Hold(item);
+            if (fresh && Resendable(item)) { custody.Idle(item.Request); }
+            if (custody.IsIdle(item.Request)) { throw new LitePeerOfflineException("absent") { Fate = LiteCustodyFate.Held }; }
+            if (fresh) { custody.Release(item.Request); }
+            throw new LitePeerOfflineException("absent") { Fate = fresh ? LiteCustodyFate.Released : LiteCustodyFate.Kept };
+        }
+    }
+
+    internal bool Holds(Guid request) => custody.Holds(request);
+
+    // Only an agent's message carrying its principal can be re-sealed, so only it is held for resend.
+    static bool Resendable(LiteCustodyItem item) => item is { Kind: "agent", Credential: not null };
+
     async Task<LiteAck> Send(string peerId, string account, object request, bool resend, CancellationToken ct)
     {
         if (peerId == inner.Self || Item(peerId, account, request) is not { } item)
         { return resend ? throw new LiteCustodyException(Stale) : await inner.SendAsync(peerId, account, request, ct); }
+        return await Attempt(peerId, account, request, item, resend, ct);
+    }
+
+    async Task<LiteAck> Attempt(string peerId, string account, object request, LiteCustodyItem item, bool resend, CancellationToken ct)
+    {
         Flight flight;
         lock (flights)
         {
             if (resend && !custody.IsIdle(item.Request)) { throw new LiteCustodyException(Stale); }
             // Custody keeps an id bound to its message until explicit settlement.
             var fresh = custody.Hold(item);
-            var clean = fresh || custody.IsIdle(item.Request);
+            var clean = (fresh || custody.IsIdle(item.Request)) && Resendable(item);
             try { custody.Attempting(item.Request); }
             catch { if (fresh && !flights.ContainsKey(item.Request)) { custody.Release(item.Request); } throw; }
             if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh, Clean = clean }; }
@@ -306,9 +341,12 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
         var id = item.Request.ToString("D");
         LiteAck? ack = null;
         var (left, offline) = (true, false);
+        LitePeerOfflineException? away = null;
+        var fate = LiteCustodyFate.Kept;
         try { return ack = await inner.SendAsync(peerId, account, request, ct); }
-        // Both are raised before the channel carried anything.
-        catch (Exception e) when (e is LitePeerOfflineException or LitePeerNotTrustedException) { (left, offline) = (false, e is LitePeerOfflineException); throw; }
+        // Both are raised before the channel carried anything. An offline attempt's answer waits for its custody fate, decided below.
+        catch (LitePeerOfflineException e) { (left, offline, away) = (false, true, e); }
+        catch (LitePeerNotTrustedException) { left = false; throw; }
         finally
         {
             // Delivered, or a durable queued (the receiver flushed the payload and its journal record first, so it now holds the message),
@@ -327,12 +365,18 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
                 if (--flight.Out == 0)
                 {
                     flights.Remove(item.Request);
-                    if (flight.Settled || (flight.Fresh && !flight.Left)) { custody.Release(item.Request); }
-                    // A clean item whose every attempt here found its host offline is resent once the host returns.
-                    else if (!flight.Left && !flight.Other && flight.Clean) { custody.Idle(item.Request); }
+                    // A clean item whose every attempt here found its host offline stays held and is resent once the host returns (#6952).
+                    if (!flight.Settled && !flight.Left && !flight.Other && flight.Clean) { custody.Idle(item.Request); }
+                    var released = flight.Settled || (flight.Fresh && !flight.Left && !custody.IsIdle(item.Request));
+                    if (released) { custody.Release(item.Request); }
+                    // Decided here, under the lock: held for resend, released with nothing delivered, or kept (an attempt may have left,
+                    // or one was settled by a delivery: never undeliverable then, which would invite a duplicate fallback).
+                    fate = custody.IsIdle(item.Request) ? LiteCustodyFate.Held : released && !flight.Settled ? LiteCustodyFate.Released : LiteCustodyFate.Kept;
                 }
             }
         }
+        // Only an offline attempt gets here. While another attempt is still out, its fate is unknown: Kept, never undeliverable.
+        throw new LitePeerOfflineException(away!.Message) { Fate = fate };
     }
 
     LiteCustodyItem? Item(string peerId, string account, object request)

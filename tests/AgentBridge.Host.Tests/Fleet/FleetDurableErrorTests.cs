@@ -160,12 +160,37 @@ public sealed class FleetDurableErrorTests : IDisposable
     }
 
     [Fact]
-    public void Production_keeps_durable_errors_dark()
+    public void Production_publishes_durable_errors_only_with_the_relay_capability()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
-        Assert.Contains("relaySupportsDurableErrors: false", program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..]);
+        var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
+        Assert.Contains("relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),", publication);
+        Assert.Contains("relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),", publication);
+    }
+
+    // Eng flip conditions (#6398): a reader (any since #6092) still lists a row carrying durable members, with no lane error
+    // invented from it; an old host's row (no capability) still reads; and without the capability the old path is unchanged.
+    [Fact]
+    public async Task Old_readers_old_hosts_and_a_missing_capability_keep_working()
+    {
+        var started = time.GetUtcNow().AddMinutes(-5);
+        source.Sessions = [FleetPublisherTests.NewSession(1) with { Attention = new Attention { Kind = AttentionKind.Error, ErrorClass = ErrorClass.Rate, Since = time.GetUtcNow().AddSeconds(-10) } }];
+        source.Binding = _ => new SessionProcess(10, started);
+        JsonElement Frame() => JsonSerializer.SerializeToElement(new { machine = "machine", online = true, record = sent[^1] });
+
+        Assert.True(await Publish(Publisher()));
+        Assert.Equal("durable-v1", Row.GetProperty("errorSupport").GetString());
+        var listed = Assert.Single(Assert.Single(RelayFleetRoster.Parse([Frame()])).Sessions);
+        Assert.False(listed.Evidence?.Copy().ContainsKey("error") ?? false);
+
+        // An old host: no capability, so no durable member, and the lane-error path is as before.
+        source.Sessions[0] = source.Sessions[0] with { Attention = null, QueueDeferral = new("lane-parked", started, started, 0, false) { LaneError = "composer-unverified" } };
+        Assert.True(await new FleetPublisher(source, "machine", time: time).PublishAsync(Put, force: true, relaySupportsEvidence: true, relaySupportsLaneErrors: true));
+        Assert.False(Row.TryGetProperty("errorSupport", out _));
+        Assert.Equal("lane-parked", Row.GetProperty("error").GetProperty("code").GetString());
+        Assert.Single(Assert.Single(RelayFleetRoster.Parse([Frame()])).Sessions);
     }
 
     [Fact]
