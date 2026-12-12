@@ -115,7 +115,7 @@ Automation group:
 
 Execution/evidence group: `efficiency-active-session.ps1`,
 `nuget-mirror.ps1`, `plan.ps1`,
-`product-test-retry.ps1`, `product-test-shards.ps1`, `run.ps1`,
+`product-test-retry.ps1`, `run.ps1`,
 `stage-test-results.ps1`, `watchdog.ps1`.
 
 Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
@@ -127,8 +127,7 @@ Regression group: `efficiency-active-session.Tests.ps1`,
 `test-halts-upload.ps1`,
 `test-merge-rule-sweep.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
-`test-product-crash.ps1`, `test-product-retry.ps1`,
-`test-product-shards.ps1`, `test-public-results.ps1`,
+`test-product-crash.ps1`, `test-public-results.ps1`,
 `test-red-minutes.ps1`,
 `test-revert-culprit.ps1`.
 
