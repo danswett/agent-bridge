@@ -27,6 +27,7 @@ public static class PublicFleetStats
             var record = doc.RootElement;
             if (record.GetProperty("truncated").GetBoolean()) { return Missing(); }
             if (!fresh || now - lastSeen > RosterFields.HeartbeatWindow) { continue; }
+            if (record.TryGetProperty("view", out _)) { return Missing(); }
             if (lastSeen > now) { return Missing(); }
             if (watermark is null || lastSeen < watermark) { watermark = lastSeen; }
             foreach (var s in record.GetProperty("sessions").EnumerateArray())

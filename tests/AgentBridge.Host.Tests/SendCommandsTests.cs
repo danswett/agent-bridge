@@ -113,6 +113,47 @@ public sealed class SendCommandsTests
     const string FullId = "01234567-89ab-cdef-0123-456789abcdef";
 
     [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 2)]
+    public async Task Reply_to_reaches_the_host_and_requires_confirmation_that_it_was_understood(bool understood, int exit)
+    {
+        var marker = Guid.NewGuid();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--session-id", FullId, "--reply-to", marker.ToString("D"), "--text", "answer"],
+            "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == FleetList.FindOp) { return Task.FromResult(Found(sessionId: FullId)); }
+            if (op == LiteAgentSend.Op)
+            {
+                Assert.Equal(marker, JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("replyTo").GetGuid());
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                outcome = "delivered", request = Guid.NewGuid().ToString("D"), replyTo = understood ? marker : (Guid?)null,
+            }, ProtocolJson.Options));
+        }));
+        Assert.Equal(understood ? "acknowledged" : "unconfirmed", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task Reply_to_preserves_a_vouched_busy_refusal_without_retrying_a_consumed_marker()
+    {
+        var marker = Guid.NewGuid();
+        var sends = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync([.. Normal, "--reply-to", marker.ToString("D")], "unused", output, error, "fixture-only", (op, _) =>
+        {
+            if (op == LiteAgentSend.Op) { sends++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("refused", "busy", Guid.NewGuid().ToString("D"),
+                NothingSent: true, ReplyTo: marker), ProtocolJson.Options));
+        }, busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("a consumed reply marker must not be retried")));
+        Assert.Equal(1, sends);
+        Assert.Equal("busy", SingleReply(output).GetProperty("code").GetString());
+    }
+
+    [Theory]
     [InlineData("delivered", 0, true)]
     [InlineData("queued", 6, true)]
     [InlineData("refused", 2, false)]
@@ -638,6 +679,41 @@ public sealed class SendCommandsTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #6873: each busy retry is a fresh agent.send, so the host's sender reads the fleet flag again; turned off during the wait, nothing more is sent.
+    [Fact]
+    public async Task A_fleet_flag_turned_off_during_a_busy_wait_refuses_the_next_attempt()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "fleet-busy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var point = key.ExportParameters(false).Q;
+            var link = new TimedReceiver(true, "delivered", null);
+            var credentials = new AgentCredentials(folder, link.Self);
+            var channel = new AgentPipeLaunchTests.Chan();
+            var started = DateTimeOffset.UtcNow;
+            credentials.Accept(channel, credentials.Check(credentials.Mint("sender-session", "fixture", 100, started, AgentProtocol.ScopeRead),
+                new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!);
+            var flags = new FleetFlags(folder, link.Self);
+            var sender = new AgentLiteSender(new FleetMode(link, flags), link, credentials.IsLive,
+                () => (new EcdsaEnvelopeSigner(key), [4, .. point.X!, .. point.Y!]), TimedReceiver.Static);
+            var attempts = 0;
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var exit = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", async (op, data) =>
+            {
+                if (op != LiteAgentSend.Op) { return JsonSerializer.SerializeToElement(new { }); }
+                if (attempts++ == 0) { return JsonSerializer.SerializeToElement(new LiteSendReply("refused", LiteCodes.Busy, Guid.NewGuid().ToString("D"), NothingSent: true), ProtocolJson.Options); }
+                return JsonSerializer.SerializeToElement(await LiteAgentSend.HandleAsync(credentials, sender, channel,
+                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options), windows: true, appendAttempt: (_, _) => true), ProtocolJson.Options);
+            }, busyRetryDelay: _ => { flags.Set(false, true, DateTimeOffset.UtcNow, link.Self); return Task.CompletedTask; });
+            Assert.Equal((1, 2, 0), (exit, attempts, link.Sent));
+            Assert.Equal(("refused", "off"), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("code").GetString()));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     sealed class TimedReceiver(bool withTime, string status, string? code) : ILiteLink, ILiteMode
     {
         public static readonly byte[] Static = new byte[32];
@@ -648,8 +724,10 @@ public sealed class SendCommandsTests
         public long KillEpoch => 0;
         public void TurnOff(string why) => throw new InvalidOperationException("unexpected kill");
         public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected epoch");
+        public int Sent;
         public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
         {
+            Sent++;
             var body = JsonSerializer.SerializeToElement(request);
             Assert.True(Codec.TryBase64Url(body.GetProperty("envelope").GetString()!, out var bytes));
             var envelope = Envelope.Parse(bytes);

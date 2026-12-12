@@ -198,6 +198,11 @@ public sealed class MachineDiagnosisViewModel : Observable
             $"read-only: {(d.Holds.ReadOnlyMissing is { } om ? Unavailable(om) : d.Holds.ReadOnly is { } ro ? Code(ro) : Unavailable(null))}",
             $"discovery held: {(d.Holds.DiscoveryMissing is { } dm ? Unavailable(dm) : Held(d.Holds.DiscoveryHeld))}",
         };
+        if (d.Host.PathState is { } path)
+        {
+            lines.Add(path == DiagnosticsPathState.Overflow ? "PATH overflow: check Windows Environment Variables for stale .dotnet\\tools entries; restart the host after repair."
+                : path == DiagnosticsPathState.Clear ? "PATH: clear at host startup" : "PATH check unavailable");
+        }
         var agents = d.Readiness.Agents.Take(DiagnosticsProtocol.MaxAgents).ToList();
         var more = Math.Max(0, d.Readiness.Omitted) + d.Readiness.Agents.Count - agents.Count;
         lines.Add($"readiness: {(d.Readiness.Missing is { } am ? Unavailable(am) : $"checked {(d.Readiness.CheckedAt is { } ca ? At(ca) : Unavailable(null))}")}{(more > 0 ? $", {more} more not shown" : "")}");

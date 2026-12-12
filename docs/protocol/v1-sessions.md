@@ -458,9 +458,9 @@ host sends:
 
 These reads use the host's in-memory live source, also used by its fleet registry
 publisher, without Home Assistant reads or a separate roster store. Every `Session`
-is scoped to `hello.machine.id`. The in-memory roster is bounded to 250 sessions;
-overflow holds discovery for the affected agent until a slot is freed, without
-evicting a live row or allowing an omitted session to resume: its process stays a resume guard.
+is scoped to `hello.machine.id`. Discovery has no fixed session-count ceiling;
+unreadable processes still hold discovery. Persisted legacy overflow entries retain
+their process resume guards, including undated guards; new overflow entries are no longer created.
 `owner`, `pr` and `finished` carry explicit evidence:
 unknown is not confirmed none or false. Idle does not mean work-finished. Removal bypasses
 upsert coalescing and quiet-session holding once discovery drops a row; list/get and new
@@ -1088,6 +1088,16 @@ the session is idle or still working. Request `data`:
 | `mode` | Optional: `queue` (a new turn after the running one) or `steer` (join the running turn). Absent or `null` means `steer`, today's behaviour; an unknown value or wrong type is a request error (`ok: false`, nothing typed), never defaulted. Agent senders using the extension below explicitly send `queue` unless marked urgent, then `steer`. A person's app or PWA reply stays `steer` by leaving it absent |
 | `progress` | Optional, as for `session.answer` ([Progress](#progress)) |
 
+**Person reply history (#6411).** New hosts additionally retain authenticated person
+reply claims for 24 hours across restarts, bound to the sender, session and body.
+A matching delivered claim returns `delivered` without typing (and without the original
+attachment bindings, which are not persisted); an acquired or
+uncertain claim returns `unconfirmed` without retrying keys. Reusing the UUID with
+another sender or body is refused. No reply text or cleared draft is persisted.
+See [the durable claim contract](../design/reply-deduplication.md#person-replies-6411).
+Older hosts retain only their in-memory reply outcomes; existing client restart
+fences remain unchanged.
+
 **Compatibility (#2468).** These fields are additive within v1. A sender asks `hello`
 first. Without `sessions.reply.queue` it still sends `mode: "queue"` rather than lose
 the prompt, but reports "sent, not queued: this host steers" and records
@@ -1116,8 +1126,8 @@ supersedes the base-v1 agent rule "nothing queued; working-session reply refused
 This applies to authorized agent senders using the mode-capable `session.reply` path;
 all other agent guards remain. Hosts without that capability retain the old rule and
 may refuse `notIdle`; a sender reports that refusal, not delivery. AP5-lite (#1353)
-is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only except
-for the guarded Copilot [background-only wait](agent-lite.md#copilot-background-only-wait).
+is a separate profile: its no-queue/no-retry contract is unchanged, and it stays idle-only; the Copilot
+[background-only wait](agent-lite.md#copilot-background-only-wait) is not idle (#6307).
 
 Some shipped clients still label `typed` plus `working` as Queued. That legacy UI
 is not queue evidence; updating those receipts belongs to later #2468 client work.
@@ -1143,11 +1153,20 @@ those characters, with no attachments, is `refused` as empty.
 
 Result: `{ "outcome", "reason", "mode", "stage"? }`, the outcomes of `session.answer`,
 with `timings` for a request that asked for progress, and optional `attachments`.
+An authenticated person's Copilot text reply may also return `outcome: "queued"`:
+its protected payload and journal are durable, but no typing is claimed. It waits
+in the existing typed lane for a verified-empty safe point and survives a host restart;
+the same UUID returns its current queue outcome without a second send.
+This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
+The app and PWA show `queued, will type when the session is ready`, without a
+delivered check or an error. They remove only the accepted draft, preserving later
+edits; queued acceptance is not permission to resend it. Older clients read this
+outcome as `unconfirmed`. Attachments and signed clears keep their existing direct path.
 Optional `refusal` distinguishes `occupied` (a pre-existing Copilot draft), `asking`,
 `composerUnverified`, or `busy`. Absent or unknown means `other`; older clients ignore
 the field and still show `reason`. It never authorizes retrying the same request.
 `mode` is `queue` or `steer` (absent or unknown reads as `steer`).
-Hosts emit `stage` only on `unconfirmed`: `typed`, `recorded`, or `queued` below;
+Hosts emit `stage` only on `unconfirmed`: `typed`, `recorded`, `queued` or `mailboxed` below;
 unknown reads as `typed`, never as delivery. Tolerant records may retain a stage on
 another outcome; clients ignore it there rather than override the outcome.
 
@@ -1183,8 +1202,8 @@ appear in the transcript; this field carries no file bytes or fetch authority.
 
 | `outcome` | Meaning | Typed? |
 |---|---|---|
-| `delivered` | The host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only | Yes |
-| `unconfirmed` | The host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. Never automatically retried | Yes |
+| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
+| `unconfirmed` | On the typed path, the host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. At stage `mailboxed`, the reply is filed but unread. Never automatically retried | Yes for typed replies; no for mailboxed replies |
 | `stale` | The session has ended, or its process has | No |
 | `busy` | An answer or another reply to this session is being typed | No |
 | `refused` | The host will not type it: an invalid reply (above), **a question or permission prompt pending in the session** (the words would answer it, and Enter accept it; answer it first, at the machine for one marked `answerAtMachine`), a transcript the host cannot read to rule that out, an attachment the host does not hold (expired, removed, sent by another device, still arriving, or gone with an earlier reply) or cannot hand over, an elevated or otherwise unreachable session, an agent or platform without delivery yet, or agent-ha-bridge active for this user | No |
@@ -1199,10 +1218,19 @@ They never confirm delivery or authorize another typing attempt.
 | `typed` | Keys went; no matching recorded prompt or queued screen hint yet | `queued`, `recorded`, or `delivered` |
 | `recorded` | The matching prompt is recorded, but not every required attachment is confirmed | `delivered` |
 | `queued` | Copilot's queued screen hint was seen, but the matching transcript record is still missing | `recorded` or `delivered` |
+| `mailboxed` | Nothing was typed: the reply was filed as `owner` mail for the session's proven reader ([doorbell mailbox](../design/doorbell-mailbox-delivery.md), Q1) and is unread | `delivered` once the session reads it; `refused` if it is dropped |
+
+Once hosts wire it (#5865; none do yet), a person's reply (the app, the host CLI or a current person pin) with no attachments or clear is filed
+this way only where the lane would not type it: the mailbox is chosen, or the shared store refuses (`refused`).
+Its `delivered` is the session's committed read. A repeat from the same device with the same words answers from the
+mailbox; a repeat with other words or from anyone else is `refused`, and none is typed. Where lane delivery is wired but
+cannot choose a route (refused, stopped, or its journal in doubt), or the host is read-only, the reply is `refused` and nothing
+is typed. If the route turns typed just before filing, the lane types the words itself and the answer carries no `mailboxed` stage.
+Every other reply keeps the typed path above.
 
 A stage may stay unchanged. `typed` may go directly to `delivered`, including when
 Copilot takes the prompt before a queued row is seen. `recorded` never regresses to
-`queued`. Only transcript confirmation (and all attachments) makes the outcome
+`queued`. For typed replies, only transcript confirmation (and all attachments) makes the outcome
 `delivered`; a repeat rechecks evidence without typing again.
 
 Copilot CLI, Claude Code and Codex sessions take replies. A Claude Code or Codex reply is
@@ -1639,6 +1667,14 @@ The sender turns that into exactly one outcome:
 
 Each attempt uses a fresh request id. A resend is a new message and is never automatic.
 
+### `agent.fleet.flags` (fleet flags propagation, #6873)
+
+Host to host only, like `agent.lite.kill`: a present same-account host whose channel key hashes to its id, else `{ "applied": false }`.
+Request `data`: the whole v1 fleet flags record, `{ "v": 1, "version": N, "messaging": "on"|"off", "relay": "on"|"off", "setAt": "…", "origin": "<32-hex device id>" }`;
+anything else is an error and changes nothing. Result: `{ "applied": bool, "version": N, "origin": "…" }`, the receiver's record after.
+Applied only when newer (higher `version`, then greater `origin`); never forwarded as such, and never lifts a kill
+([fleet-flags.md](../design/fleet-flags.md#propagation-slice-1b)).
+
 ### Managing a machine
 
 #### Remote lane-delivery configuration: contract only
@@ -1723,10 +1759,9 @@ since a restart cancels a pending sign-in (Connection, Q-C8). The owner's 2026-1
 #1159 ("I need a way to force updates to happen from my phone ... I want to be able to accept the
 temporary downtime of an update") supersedes "never carried out later" for an update a person
 presses **Update now** for, and for nothing else: that press waits for its download and up to a
-minute for the same lease, never goes over a busy session its confirmation didn't cover (a
-machine that became busier meanwhile keeps the download and installs at its next quiet moment;
-Product, #1161), lives at most 15 minutes from its signature (then it is dropped, spending no
-restart and cancelling no sign-in), is still never forced past the lease, and has its own
+minute for the same lease, checks consent before durable acceptance and does not defer for
+later session activity within its 15-minute consent window (#6513); after that it is kept but
+leaves only a quiet machine (#6507), is still never forced past the lease, and has its own
 allowance of 1 restart in 6 hours (owner, #1161), spent first, then counts against the same cap
 below ([v1-update.md](v1-update.md#update-now-1159); the host's half built, the app's not yet).
 At most **2 committed restarts
@@ -2142,7 +2177,7 @@ is for disposable evaluation, not production service enrollment.
 | `model` | string? | The model used for the latest turn, e.g. `claude-opus-5.5` |
 | `effort` | string? | The agent's own effort option id for the running session (as in `v1-launch.md` `efforts`), when the host knows it: at most 64 characters, plain text. Absent rather than empty or too long; older hosts send none, and older clients ignore it (#1327). Absent means unknown, never a guess; a host with nothing to report leaves it out, and a patch changing only `effort` is a normal `session.patch` |
 | `context` | string? | The agent's own context option id (as in `v1-launch.md` `contexts`, e.g. `1000000` or `long_context`), under the same rules as `effort`. Clients show it in Details after Model; a bare number is left out of the row, and a size such as `1M` reads `1M tokens` |
-| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` \| `"errored"` | `waiting` exactly when `question` is present, unless `ending`. `errored` overlays a lane error only without other attention or questions, including unreadable or nonempty composers without ownership proof; its `attention.code` is `lane-parked` and `attention.reason` is the closed `queueDeferral.laneError`. Delivery guards retain the underlying state. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. Unknown statuses read as `idle` |
+| `status` | `"working"` \| `"waiting"` \| `"idle"` \| `"ending"` \| `"errored"` | `waiting` exactly when `question` is present, unless `ending`. A lane error never changes session status or creates terminal-fault attention: unreadable, stale or nonempty composer evidence is not proof the session failed (#6566). `queueDeferral.laneError` retains the separate delivery problem for clients and stop recovery; delivery guards retain the underlying session state. Existing transcript error attention is preserved. `ending`: the host is ending the session (`session.stop`); it is removed once its process has gone, or shows its own status again if that fails. Unknown statuses read as `idle` |
 | `statusSince` | time | When `status` last changed |
 | `startedAt` | time? | Omitted when the host cannot prove the session start. Process birth, workspace creation, `statusSince` and subscription cursors are not substitutes, including across resumes and host restarts |
 | `updatedAt` | time | When something a client shows last changed. Events that change nothing visible (hook runs, usage records, model internals) do **not** move it, so they never cause an upsert |
@@ -2159,9 +2194,17 @@ is for disposable evaluation, not production service enrollment.
 | `restored` | object? | Set on a session its host restored, idle, after a reboot or a crash (#780), once its window has been seen ready (never on one that may be asking whether to trust its folder), for that run of the host and at most 24 hours: `at`, `cause`, `midTurn` (it went while working, and no prompt has arrived since the restore), `questionLost` (a question was waiting in it) and, with `midTurn` only, `continue`: the words a client offers to send as an ordinary `session.reply` when a person presses Continue, with no more trust than any reply; the host never sends that reply itself. Hosts set `restored` on each session they restore ([What went](#hello)); after a crash, it makes the session `needsYou` until the person acts on it, and after a reboot or a host restart it does not change the session's `class` ([Notification class](#notification-class-913)). `midTurn` and `continue` go once a prompt arrives after the restore. A question the interrupted run left waiting is not shown as `question` (`questionLost` says it went) |
 | `waitingOn` | string? | Status precedence rule 2: the id of the sub-agent whose question is `question`, while the session has none of its own. Absent otherwise |
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
-| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives an empty observation while backlog remains, until drain. Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
+| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`, `doorbell-parked`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives while the composer cannot be read and ends at the first positive empty observation, busy or idle, without waiting for the backlog to drain (#6806). Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
+
+A `doorbell-parked` deferral may include optional `blocker`, the first missing retirement proof
+at the latest settlement check: `binding-unknown`, `idle-unknown`, `not-idle`, `composer-unknown`,
+`composer-not-empty`, `transcript-unknown`, `sighting-unconfirmed` or `clear-window`.
+Before a check it is `handoff-unconfirmed`; if the mailbox cannot open it is `mailbox-unavailable`.
+`journal-uncertain` or `journal-damaged` overrides an older observation. Blocker changes preserve
+`since`, release no input fence and are not delivery or retirement evidence. Unknown values
+are diagnostic only. This detail is host-local; the fleet registry still uses its closed lane error.
 
 The serving host samples transcript metadata on normal refreshes, resolving file links to their
 target metadata. Size, availability or path changes publish a new observation, including partial
@@ -2355,7 +2398,7 @@ status rather than instead of it.
 | `signIn` | `"phone"` \| `"machine"` \| `"unknown"`? | `signInNeeded`: `phone` when this host can relay the agent's own device-code sign-in to a person's device; `machine` only when the host knows it can be signed in nowhere else. Absent while not known; a host never sends `unknown`. A value a client does not know reads as `unknown`, which claims nothing: no sign-in from the phone is offered on it, and it is not said to be the machine's only |
 | `recovery` | `"checking"` \| `"signingIn"` \| `"pending"` \| `"failed"`? | `signInNeeded`: the host is checking for a still-valid stored credential, a person has started signing in, the agent is signed in again and the host is waiting for the session to show it (`pending`), or the check found none (`failed`). Absent otherwise. Unknown reads as `failed` |
 | `failure` | object? | Optional closed classification: `cause` and derived `disposition` (`transient` only for `emptyResponse`, otherwise `critical`). Causes: `unknown`, `emptyResponse`, `auth`, `quota`, `context`, `hostWedge`, `repeated`, `crashLoop`, `noProgress`, `unconfirmed`, `audit`, `exhausted`, `interrupted`, `cancelled`, `unavailable`. Unknown causes are `unknown`/`critical`, never arbitrary agent text. Display metadata, not permission to send |
-| `autoRecovery` | object? | Optional, separate from sign-in `recovery`: `state` (`scheduled`, `sending`, `awaitingProgress`, `recovered`, `stopped`; unknown means `stopped`), `attempt` (integer; not range-checked by this contract), optional `nextAt`, `lastAt` and `stopCause` (the same closed causes). Older hosts omit both fields; readers ignore unknown fields. Neither is populated by the initial contract/classification slice; runtime wiring is a follow-up |
+| `autoRecovery` | object? | Optional, separate from sign-in `recovery`: `state` (`scheduled`, `sending`, `awaitingProgress`, `recovered`, `stopped`; unknown means `stopped`), `attempt` (integer; not range-checked by this contract), optional `nextAt`, `lastAt` and `stopCause` (the same closed causes). Older hosts omit both fields; readers ignore unknown fields. Copilot main turn-ending errors populate `failure`; automatic recovery runtime wiring remains a follow-up |
 | `lastEventAt` | time? | The transcript's last event, including while `error` or `signInNeeded` is present (#1844); not `updatedAt`, which can change without an agent event. Older hosts may omit it |
 
 * **`status` stays truthful.** A turn that ended on an error or a sign-in failure has ended, so

@@ -39,6 +39,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     public string? CheckSource => source is { } key && key.StartsWith('|') ? discovery.Source : null;
     public int? GitHubRemaining => source is { } key && key.StartsWith('|') ? discovery.GitHubRemaining : null;
     public DateTimeOffset? GitHubQuotaAt => source is { } key && key.StartsWith('|') ? discovery.GitHubQuotaAt : null;
+    public Task<ReleaseProbe?> ProbeAsync() => source is { } key && key.StartsWith('|') ? discovery.ProbeAsync(CancellationToken.None) : Task.FromResult<ReleaseProbe?>(null);
 
     public string? InstalledVersion
     {
@@ -167,6 +168,8 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     }
 
     public bool ReportsDownloadFacts => true;
+    public PackageDigest? PendingDigest => pending is { } p ? PackageDigest.Of(p.TargetFullRelease.SHA256, p.TargetFullRelease.SHA1)
+        : local is { } cached && source is not null ? mark.DigestFor(cached.Version.ToString(), source) : null;
     public Task DownloadAsync(Action<int> progress) => DownloadAsync(progress, (_, _) => { });
     public async Task DownloadAsync(Action<int> progress, Action<long, long?> bytes)
     {

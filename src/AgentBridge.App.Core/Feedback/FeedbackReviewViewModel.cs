@@ -6,8 +6,9 @@ public sealed record FeedbackReviewRow(string Label, string Summary, bool Option
 // The review half of the Send feedback dialog (#738 S3a-1): what will be sent, and the choices that
 // change it. Every change to the note, screenshot or session-turns option gathers again for a new
 // FeedbackRequest and hands the result to the send view model; a gather that finishes after a newer
-// request, or after Close, is dropped. Nothing is sent from here; the person presses Send, which
-// calls FeedbackSendViewModel.SendAsync.
+// request, or after Close, is dropped. Ordinary feedback is never sent from here; the person presses
+// Send, which calls FeedbackSendViewModel.SendAsync. A recovery review sends its strict structured
+// report once, as soon as it is gathered.
 public sealed class FeedbackReviewViewModel : Observable
 {
     readonly IFeedbackBundleSource source;
@@ -89,7 +90,8 @@ public sealed class FeedbackReviewViewModel : Observable
             running = null;
         }
         try { cancel?.Cancel(); } catch (ObjectDisposedException) { }
-        send.Close();
+        // Closing the recovery dialog must not abandon its automatic upload.
+        if (recovery is null || !send.IsSending) { send.Close(); }
         PreviewText = "";
     }
 
@@ -141,6 +143,8 @@ public sealed class FeedbackReviewViewModel : Observable
                     PreviewText = ready.Bundle.Text;
                     Rows = ready.Bundle.Items.Select(i => new FeedbackReviewRow(i.Label, i.Summary, i.Optional)).ToList();
                     send.Ready(ready.Bundle);
+                    // The previous run's strict structured report goes without a click (#6741).
+                    if (recovery is not null) { _ = send.SendAsync(); }
                     break;
                 case FeedbackGatherResult.Refused refused:
                     PreviewText = "";

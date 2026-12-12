@@ -97,12 +97,20 @@ public partial class App : Application
         }
 
         var prefsFile = Path.Combine(appData, $"{options.Profile}-settings.json");
+        // Before anything loads the saved layout: one a layout cycle ended the last run with would crash every start (#3782).
+        if (options.SelfTest is null && !options.Demo && Program.Marker?.Previous is { } lastRun) { LayoutReset.Apply(lastRun, appData, options.Profile, AppLog.Write); }
         var firstInstall = installed && !options.Demo && options.SelfTest is null && AppPreferences.IsFirstRun(prefsFile);
         var prefs = AppPreferences.Load(prefsFile);
         if (firstInstall) { prefs = prefs with { GuidePending = true }; }
         AppPreferences Prefs() => prefs;
         void SavePrefs(AppPreferences next)
         {
+            if (next.UpdateDownloadTarget != prefs.UpdateDownloadTarget)
+            {
+                next.Save(prefsFile);
+                prefs = next;
+                return;
+            }
             prefs = next;
             try { next.Save(prefsFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"settings not saved: {e.Message}"); }
         }
@@ -203,7 +211,12 @@ public partial class App : Application
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         FeedbackDialog CreateFeedbackDialog(PreviousRun? recovery = null)
         {
-            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery); }
+            if (options.SelfTest is not null || options.Demo || feedbackFactory.TryCreate() is not { } sender) { return new FeedbackDialog(recovery: recovery, availability: feedbackFactory.Availability); }
+            if (recovery is not null)
+            {
+                return Program.Marker is { } marker ? new FeedbackDialog(marker.Reports, marker.Reports.Wrap(sender), recovery: recovery)
+                    : new FeedbackDialog(recovery: recovery);
+            }
             var selected = feedbackMain.Selected;
             var sessionHost = selected is null ? null : feedbackMain.MachineOf(feedbackMain.KeyOf(selected).Split('\n', 2)[0])?.Host;
             var sources = new AppFeedbackSources(
@@ -215,7 +228,13 @@ public partial class App : Application
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
-        if (options.SelfTest is null && !options.Demo) { window.OfferRecovery(Program.Marker?.Previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability); }
+        if (options.SelfTest is null && !options.Demo)
+        {
+            var previous = Program.Marker?.Previous;
+            if (previous is not { Unclean: true } && Program.Marker?.Reports.HasReports == true
+                && feedbackFactory.Availability is not (FeedbackAvailability.UploadOff or FeedbackAvailability.NoRecipientKey)) { previous = new(true); }
+            window.OfferRecovery(previous, run => CreateFeedbackDialog(run), () => feedbackFactory.Availability);
+        }
         // The panes' widths as their dividers were left, beside them too (#297); the self-test's are its own.
         window.Sessions.Widths = new PaneWidths(options.SelfTest is null ? Path.Combine(appData, $"{options.Profile}-panes.json") : null);
         window.CloseRequested += OnWindowClosing;
@@ -273,9 +292,10 @@ public partial class App : Application
         {
             var announced = AutoUpdater.Announce(Prefs, SavePrefs, updater, sink, AppLog.Write, blockers: InstallBlockers.Find);
             MainWindow shownIn = window;
-            autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid), ui: ui, preflight: InstallBlockers.Find)
+            autoUpdater = new AutoUpdater(updater, connection, manager, Prefs, SavePrefs, AppLog.Write, pid => PackageProcesses.Others(options.Profile, pid, manager.Participants), ui: ui, preflight: InstallBlockers.Find)
             {
                 WindowOpen = () => shownIn.IsOpen,
+                SaveTaken = next => { next.Save(prefsFile); prefs = next; },
                 // After an update that took, the new host is watched for ten minutes (#1308).
                 Watch = announced is { Took: true }
                     ? new HostWatch(() => connection.Status?.Relay.State, () => manager.StartFailures,
@@ -309,7 +329,15 @@ public partial class App : Application
         // What this machine's updater is doing, for the account's other devices to see, and their
         // presses of Check and Install (#51). A copy the updater cannot update says so.
         if (!options.Demo) { updateReporter = new UpdateReporter(connection, autoUpdater, AppLog.Write); }
-        if (autoUpdater is { } auto) { main.CheckLocal = () => _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+        if (autoUpdater is { } auto)
+        {
+            // A press is saved before it is taken: a local Check that can't be saved is not run.
+            main.CheckLocal = () =>
+            {
+                try { _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"update: the check was not run, as it could not be saved: {e.Message}"); }
+            };
+        }
     }
 
     // The app starts the host when it is not running: at first run, after an update, or after

@@ -29,9 +29,12 @@ goes to stderr. `launches status|list` are unchanged and keep their own output
 | `grants revoke <id>` | Person only | Revoke with a durable tombstone |
 | `grants list [--json] [--machine <node id>]` | Person, or the agent for its own subject | Receiver-side counters and state; read only, never acts |
 | `fleet launch --grant <id> [--target <node id>] --request <uuid> ...` | Agent subject | Launch under a grant, local or remote |
-| `fleet end --grant <id> --session <session-id> [--target <node id>] --request <uuid>` | Agent subject | Stop under a grant, local or remote |
+| `fleet end --grant <id> --session <session-id> [--target <node id>] --request <uuid> [--chief-override]` | Agent subject | Stop under a grant, local or remote |
 | `launches status --request <uuid> --json` | Same user | Existing read of an outcome ([host-launch.md](../host-launch.md), #3533); wrappers always pass `--json` |
 
+**Phase 1 (owner Dec 8, [#6381](https://github.com/danswett/agent-bridge/issues/6381); [#6384](https://github.com/danswett/agent-bridge/issues/6384)):** `fleet launch --grant 00000000-0000-0000-0000-000000000000` (the all-zero id) needs no issued grant. It runs the ordinary agent launch pipeline under the launching agent's own principal, local or remote (the remote receiver checks the signed own-account subject). It needs no grant store, counters or caps. It is refused with `kill-switch` when `launch.enabled`, `agents.enabled` or `agents.launch.enabled` is off or the host is read-only. It is refused with `scope` for an excluded session or workspace, or for `allowAll` without `agents.inbound.local.launch.allowAllLaunch`. The `policy` and `diskLow` refusals also apply. These are rechecked at dispatch. `fleet end --grant 00000000-0000-0000-0000-000000000000` ([#6409](https://github.com/danswett/agent-bridge/issues/6409)) ends by the host's own launch record ([host-launch.md](../host-launch.md), Stopping), single or batch; it needs canonical session ids, and a 16-hex id exits 2 `bad-argument` before anything is sent. A worker is standing by default ([#6860](https://github.com/danswett/agent-bridge/issues/6860)): unless its launch request record, while retained (24 hours), says `--end-when-idle`, this end refuses it `standing` (in its own batch row; the other rows proceed). An agent has no override: only a person ending the session from the app, or the Chief with `--chief-override` (all-zero grant only; sent as `chiefOverride`), ends a standing worker. The Chief is a caller whose own session a person launched with the coordinator role `agents.chiefRole` names ([host-config.md](../host-config.md)) and whose live process is a lead, rechecked at dispatch; any other caller sending the override is refused `person-required`. Each use or refusal writes a `fleet.end.chief-override` audit row naming the caller, its chain and the target; a use's row is written before anything is sent, or the end is refused `audit-unavailable`. A grant-backed end and a person's end are unchanged.
+With `agents.restrictions` off, live session credentials, including fleet-issued `read+reply` depth-1 credentials, can launch and watch without grant scope/depth gates; real-grant validation is unchanged. The workspace must still be an isolated `launch.workspaces` entry, but need not appear in the grant's inbound allowlist. The remote account and any explicit Agency profile's machine allowlist are rechecked at dispatch too. Hourly, attempt and live-session limits do not meter all-zero-grant launches; durable request-id deduplication still applies. Registration requires the same process-bound audit evidence as real grants, including for a late `--wait` confirmation.
+The grantless follow-up watch reads the launching principal's existing request, never a new launch admission, and cancels when its requesting channel closes. Remote watches travel to the selected host as a signed `watchUntil` read; they use the CLI deadline rather than the ordinary 30-second relay request timeout.
 `grants issue` and `grants revoke` keep guard 67 and the person confirmation path:
 an agent or script credential, or untraceable ancestry, exits 4 before any signing
 or mutation. A grant cannot call either. Phone issuance is a later slice.
@@ -41,6 +44,14 @@ exact node (device) id, never a machine name; the local node id counts as local.
 They do not replace the person `stop <session> [--confirm <token>]` verb, which is
 unchanged. They supersede the `launch --grant` and `stop --grant` forms in
 fleet-grants.md for agent use. `fleet end` calls pipe op `fleet.end` with the agent's own session credential only (a script, app or other caller is refused, `person-required` is surfaced, and no grant is created or bypassed); `still-running` may accompany exit 7.
+
+Explicit remote launches refresh the same account-scoped native roster used by
+`fleet list` before sending. An offline or missing machine refuses `target-offline`;
+an unavailable or invalidated roster refuses `unavailable`, with no cached-presence
+fallback. The source rechecks its account, credential, kill switch and current host
+presence after the read; the native peer request then checks the live connection.
+No Home Assistant sensor or connection participates in availability. Existing
+receiver-side launch admission, trust and uncertainty handling remain unchanged.
 
 For an Error or Not responding session, recovery requires both a person-issued
 grant and the host's exact-process launch record (fleet origin or explicit persisted
@@ -161,6 +172,22 @@ also exits 2.
   receiver's own launch records, G3). Either form matches; an id outside that set,
   including a live session of another grant or none, refuses `scope`.
 
+For a new single or batch end, the authenticated pipe adapter resolves each target
+through `fleet.find` with `fresh:true`, pinned to the command host. A unique live
+own-account row must match the requested ID and publish its full session identity.
+Ambiguous, missing (including retained ended targets), offline, incomplete or
+unverified answers refuse that target with `scope` before any stop effect. An
+unavailable or malformed roster reply refuses it with `unavailable`, with no
+consumer fallback. The roster adapter's existing bounded read retries remain.
+Absence is never end proof. Durable replay is checked before target resolution:
+same-ID retries return the recorded outcome even after the session leaves the
+roster, and one unresolved batch target does not prevent the others from ending.
+The original command IDs, target pin and request identity are preserved for
+command-side authorization and durable replay; roster presence grants no authority.
+This target-resolution cut does not migrate the command service's safety guards,
+add remote batch routing, or complete the remaining End input gaps in
+[the consumer boundary](roster-consumer-boundary.md).
+
 ## Batch end payload contract and CLI
 
 [Batch contract slice](https://github.com/danswett/agent-bridge/issues/5582),
@@ -280,7 +307,9 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `diskLow` | Under 1 GiB free on the profile's disk; nothing was started (free space that cannot be read does not refuse). Written camelCase as agent-launch-scope.md names it; a CLI older than this change rejects an unknown reason as an invalid receipt |
 | `peer-not-trusted` | The target is not a trusted own peer (same-account relay presence bound to the device key), for a launch or a remote `fleet end`; the sender refuses before anything is sent |
 | `person-required` | The existing stopper needs person confirmation; the agent never obtains `--confirm` |
+| `standing` | `fleet end` by the host's launch record (all-zero grant) of a worker not launched with `--end-when-idle` (or whose launch record has expired); only a person ending it from the app, or the Chief with `--chief-override`, ends a standing worker |
 | `audit-unavailable` | Audit intent could not be written; no action taken |
+| `warming-up` | The target host started in the last 2.5 minutes and its restart replay warm-up refuses every verified launch envelope ([fleet-grants.md](fleet-grants.md), "Restart replay"); nothing was started. The sending host retries it automatically with fresh envelopes and the same request id for up to 180 s, so a caller sees it only if the target was still warming up when that budget ran out. Retry with the same request id after the window. A host older than this change reports it as `policy` |
 | `policy` | Another receiving-host launch safety gate refused |
 `target-offline` is returned only when delivery provably did not happen; if the
 envelope may have arrived, the result is exit 7. `kill-switch` and `peer-not-trusted`

@@ -1,6 +1,6 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design with bounded receipt retention, protected pending intent and an internal, unwired S2 scheduling foundation.**
+**Status: design with bounded receipt retention, protected pending intent, S2 start-turn queuing of agent launches and the S3a recheck while queued.**
 Section 4.1 notes the implemented sub-slices; the remaining plan is not implemented by them.
 No production launch route, setting, permission, grant or rollout changes with this note.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
@@ -62,21 +62,45 @@ outlive its parent is in the path.
 
 ### 4.1 Durable host launch queue ([#2743](https://github.com/danswett/agent-bridge/issues/2743))
 
-**S2 scheduling foundation ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
-`Host.Delivery/Launch/LaunchStartQueue.cs` is an internal, in-memory start-turn
-component, not yet connected to any launch route. It grants exclusive disposable
-turns in admission order, reports one-based waiting positions and queue timestamps,
-and bounds waiting to 32 requests and 10 minutes (or smaller constructor limits).
-Caller deadlines may shorten that wait; expiration reports `queue-timeout` without
-granting a turn, and overflow reports `queue-full`. A blocked scheduler grants
-nothing until its caller clears the hold. It performs no launch, persistence,
-authorization, configuration, restart recovery or receipt publication.
-Production integration remains dependent on C1's protected intent and S3's slot
-revalidation. That adapter must admit and persist before scheduling, aggregate
-trust/discovery/worktree holds from lifecycle events, recheck authority before
-effects, map timeout to `failed queue-timeout`, and release its turn only when the
-existing start operation relinquishes ownership. Existing production busy
-refusals and all route-specific gates remain unchanged by this foundation.
+**S2 scheduling ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
+`Host.Delivery/Launch/LaunchStartQueue.cs` is an in-memory start-turn component that
+grants exclusive disposable turns in admission order, reports one-based waiting
+positions and queue timestamps, and bounds waiting to 32 requests and 10 minutes
+(or smaller limits). Expiration reports `queue-timeout` without granting a turn,
+and overflow reports `queue-full`. `LaunchService.StartAsync` now takes a turn for
+every agent launch (local pipe, MCP, fleet granted or grantless, remote, role)
+before the start slot, after all admission and route gates (#1404) have passed.
+Holding its turn, a launch waits out a pending trust or Bypass Permissions
+question or held discovery instead of answering `busy`, so later ones stay behind
+it; it then rechecks dispatch authority, agent-ha-bridge and everything else
+before any effect, and releases the turn where the start slot is released. A
+launch still waiting at its deadline answers `failed queue-timeout` with nothing
+started; overflow answers `refused queue-full`; `AgentPipeLaunch` records both
+codes, and both raise `RequestNotStarted`, so a role launch's live-cap reservation
+is refunded; a fleet resume reports `failed queue-timeout`. The bounds are
+`launch.queue.maxQueued` and `launch.queue.waitSeconds` (Q5, at most the caps
+above), measured by both wall clock and elapsed time. The question's existing
+two-minute age rule (`TrustBusyFor`) still applies, so a question left unanswered
+longer stops holding queued launches. For now the hold is rechecked every
+`PollInterval`, an interim deviation from the event-driven rule below
+(`LaunchStartQueue.SetBlocked` is the intended event path). Queued launches hold
+delivery admission, so a planned departure or restart waits up to its timeout for
+them. A person's launch does not queue and is still told
+`busy`. A hold that begins after an agent launch's worktree is prepared still
+answers `busy`, as does a resume while discovery is held. **S3a recheck while
+queued:** a waiting agent launch, queued or holding its turn behind a hold, asks
+its route's dispatch check again every `PollInterval` (the same check as at
+the slot: grant revoked or expired, credential, policy, launch kill switch); such
+a look writes nothing when it allows, so the role route records its allowed
+decisions only at admission and the slot, never once per poll; a refusal
+is recorded and settles it `refused` with that reason at once, gives up its
+place and raises `RequestNotStarted`, nothing started, so the kill switch turned
+off settles every queued agent launch within one look. The legacy
+`agents.fleetLaunch` route has no dispatch check and is rechecked only at the
+slot. Not yet done: C1's
+protected intent and restart re-queue (S4), S3's
+remote source revalidation, the per-repository worktree mutex as a hold, and
+`position`/`queuedSince` in `launches status`.
 
 The `LaunchRequestStore` record becomes the queue. One record per principal-scoped request id moves through:
 
@@ -219,6 +243,22 @@ A claim key is an opaque caller string up to 200 characters with the fleet gramm
 - **No interim source-host-only mode (owner decision Q3).** Claimed launches ship only after the relay's atomic reservation lands. A roster cross-check never substitutes for it.
 - **Legacy holders are not an empty index.** Native claimed admission also waits for the fenced legacy handover in 4.8; an absent native reservation never proves that a legacy key is free.
 
+**S8 relay primitive (#5556).** `launchClaimReservationsV1` advertises authenticated
+host controls `claim-reserve`, `claim-renew` and `claim-release`. Each carries a positive
+integer `id`, opaque `key` and canonical UUID `requestId`; renew/release also require
+the relay-issued `reservation` fence. Optional `sessionId` binds once; reserve accepts
+`legacy: true` for a blocking legacy import. `claim-result` echoes `id`, with `error`
+and `holder` (device, requestId, reservation, sessionId, legacy, since, renewedUntil,
+state). Errors are `bad-request`, `needs-device-approval`, `claim-held`, `not-holder`,
+`conflict`, `claim-full` or `unavailable`. Only currently approved, enforced-roster
+hosts participate; account/device identity comes from the authenticated socket.
+The device-log store (no roster-age deletion) keeps at most 256 keys per account,
+with shared-store ETag CAS across replicas. Renewals last five minutes; expiry
+reports `unknown` and never frees either native or legacy holds. Release requires
+the owning device, request and fence; its host must first verify the exit rules above.
+Renewal timestamps never regress when a replica's clock is behind.
+This adds no host admission, handover completion, launch rollout or authority.
+
 ### 4.5 Display role from the first roster row ([#4972](https://github.com/danswett/agent-bridge/issues/4972))
 
 The host already carries `displayRole` from the grant input through provenance to the publisher. What remains:
@@ -230,7 +270,7 @@ Acceptance: a `builder` launch shows `displayRole: builder` on its first publish
 
 ### 4.6 End when idle, but not while awaiting an answer
 
-`--end-when-idle` records a per-launch policy held by the host and not by a shell. It is refused for `lead`. Under owner-approved Q4, the launch grant that started that session with this flag also authorizes its idle end under these gates, not an arbitrary session's end.
+`--end-when-idle` records a per-launch policy held by the host and not by a shell. It is refused for `lead`. Under owner-approved Q4, the launch grant that started that session with this flag also authorizes its idle end under these gates, not an arbitrary session's end. Standing is the default ([#6860](https://github.com/danswett/agent-bridge/issues/6860)): an agent's record-backed `fleet end` refuses a worker without this flag (or whose launch record has expired) with `standing`; only a person ending it from the app, or the Chief (`agents.chiefRole`) with its audited `--chief-override`, ends a standing worker. The launch request record is kept 24 hours, so a one-shot (`--end-when-idle`) session that outlives it reads as standing and then also needs a person or the Chief to end it; a session with no agent-launch provenance is unchanged. When S6's protected lifecycle record ships, this read moves there.
 
 **Durable lifecycle handoff (S6, not gated on the supervisor effect adapter).** Before deleting terminal launch intent, transfer the non-prompt request/principal, grant id/generation and authority binding, claim, display role, `endWhenIdle` policy, and startup process identity to the protected lifecycle record; bind the session id/incarnation when known. This applies to `started`, `waiting-on-person` and any failed outcome with a possibly live process. The transfer is idempotent and recoverable before cleanup; if it cannot be committed, keep C1's non-prompt intent and block effects rather than lose the policy. Lifecycle metadata survives host restarts and the 24-hour launch-receipt expiry, and remains until verified process-tree/session exit. S13 later consumes that metadata for effects; a restart must obtain fresh process, activity and authorization evidence before any end. Missing evidence means keep.
 

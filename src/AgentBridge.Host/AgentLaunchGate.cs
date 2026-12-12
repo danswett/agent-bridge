@@ -56,11 +56,14 @@ public sealed class AgentLaunchGate(string folder, Func<DateTimeOffset>? clock =
         var (policy, problem) = HostSettings.CurrentAgents(folder);
         if (problem is not null) { throw new InvalidOperationException("refused: agent launch options policy is unreadable"); }
         var grant = policy.Enabled ? policy.InboundLocal.Launch : null;
-        var agents = offered.Agents.Where(a => grant?.Agents.Contains(a.Id, StringComparer.Ordinal) == true)
+        // #6382: with agents.restrictions off an ungranted launch may name any offered agent and any isolated workspace the person
+        // has not excluded (FleetGrantLaunch.Admission), so the projection offers the same; labels only, as before.
+        var open = policy.Enabled && !policy.Restrictions;
+        var agents = offered.Agents.Where(a => open || grant?.Agents.Contains(a.Id, StringComparer.Ordinal) == true)
                 .Select(a => a with { Profiles = null, Attachments = null, OneShot = null,
                     Defaults = a.Defaults is { } defaults ? defaults with { Profile = null } : null }).ToArray();
-        var workspaces = offered.Workspaces.Where(w => w.Isolate == true && grant is not null
-                && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal)))
+        var workspaces = offered.Workspaces.Where(w => w.Isolate == true && (open ? !policy.ExcludedWorkspaces.Contains(w.Label) : grant is not null
+                && (grant.Workspaces.Contains("approved", StringComparer.Ordinal) || grant.Workspaces.Contains(w.Label, StringComparer.Ordinal))))
                 .Select(w => new { w.Label }).ToArray();
         return new
         {

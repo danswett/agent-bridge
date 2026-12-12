@@ -1,9 +1,11 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Relay;
 using AgentBridge.Transport;
 using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 public sealed class LocalFleetRegistryTests
@@ -19,12 +21,89 @@ public sealed class LocalFleetRegistryTests
         public string AccountId { get; init; } = "account";
         public RelayRegistrySnapshot? RegistrySnapshot { get; set; } = new("0123456789abcdef", 1, [Frame()]);
         public PresenceSnapshot Snapshot { get; set; } = new([new("M", "machine", "host", Now)], []);
-        public string? RegistryStreamError => "not-ready";
+        public string? RegistryStreamError { get; set; } = "not-ready";
         public event Action? RegistryChanged;
         public event Action<IReadOnlyList<PresenceEntry>>? PresenceChanged;
         public void Registry() => RegistryChanged?.Invoke();
         public void Presence() => PresenceChanged?.Invoke(Snapshot.Presence);
         public void Presence(PresenceSnapshot snapshot) { Snapshot = snapshot; Presence(); }
+    }
+
+    [Fact]
+    public async Task Cached_recovery_without_presence_is_display_only_and_confirmation_replaces_its_old_order()
+    {
+        var cache = new RelayRegistryCache();
+        const string Generation = "0123456789abcdef";
+        Assert.True(cache.CompleteBaseline(cache.BeginBaseline(), [
+            JsonSerializer.SerializeToElement(new { t = "registry", generation = Generation, revision = 0, part = 1, of = 1,
+                machine = "M", online = true, stale = true, record = Frame(50).GetProperty("record") }),
+            JsonSerializer.SerializeToElement(new { t = "registry", generation = Generation, revision = 0, known = new object[0] })]));
+        var connection = new Connection { RegistrySnapshot = cache.Snapshot, Snapshot = new([], []) };
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        var recovered = Assert.Single(await reader.ReadAsync(default));
+        Assert.Single(recovered.Sessions);
+        Assert.True(recovered.Rehydrated);
+        Assert.False(recovered.Online);
+        Assert.False(recovered.HasRegistryRecord);
+        Assert.False(recovered.Verified);
+        Assert.Null(recovered.MessagingTrust);
+        Assert.Null(recovered.Launch);
+        Assert.Null(recovered.HealthReader);
+        var completed = await reader.ReadForIdAsync("agent_bridge_aaaaaaaaaaaaaaaa", null, default);
+        // A recovered row for the ID on an offline machine is a typed targetUnreachable (#6405), not a registry outage.
+        Assert.Contains("refused: " + FleetLookupOutcome.TargetUnreachable, JsonSerializer.Serialize(FleetList.Find(completed, "agent_bridge_aaaaaaaaaaaaaaaa", null)));
+        cache.ApplyChanged(JsonSerializer.SerializeToElement(new { t = "registry-changed", generation = Generation, revision = 1,
+            machine = "M", online = true, record = Frame().GetProperty("record") }));
+        connection.RegistrySnapshot = cache.Snapshot;
+        connection.Snapshot = new([new("M", "machine", "host", Now)], []);
+        connection.Registry();
+        var confirmed = Assert.Single(await reader.ReadAsync(default));
+        Assert.False(confirmed.Rehydrated);
+        Assert.True(confirmed.Online);
+        Assert.True(confirmed.HasRegistryRecord);
+        Assert.Equal(1, confirmed.Order!.Value.Seq);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Relay_restart_preserves_recovered_sessions_as_non_actionable_until_the_host_confirms()
+    {
+        var store = new MemoryRosterStore();
+        var key = P256KeyPair.Generate();
+        JsonNode record = JsonSerializer.SerializeToNode(Frame(50).GetProperty("record"))!;
+        string machine;
+        await using (var relay = await TestRelay.StartAsync(o =>
+        { o.Roster.RegistryStore = store; o.Roster.FlushEvery = TimeSpan.FromHours(1); }))
+        {
+            var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "desk", "host", key);
+            machine = host.Id;
+            record["v"] = 1; record["machine"] = machine; record["truncated"] = false;
+            record["sessions"]![0]!["id"] = "aaaaaaaaaaaaaaaa";
+            await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+            await relay.App.Services.GetRequiredService<RegistrySnapshot>().FlushAsync(default);
+        }
+        await using var again = await TestRelay.StartAsync(o => o.Roster.RegistryStore = store);
+        var phone = await again.ConnectAsync(again.TokenFor(1, "octo"), "phone", "pwa");
+        phone.Relay.StartRegistryStream();
+        await Wait.UntilAsync(() => phone.Relay.RegistrySnapshot is not null, "recovered baseline");
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now.AddMinutes(2)));
+        reader.Attach(phone.Relay);
+        var recovered = Assert.Single(await reader.ReadAsync(default));
+        Assert.Single(recovered.Sessions);
+        Assert.False(recovered.Online);
+        Assert.False(recovered.HasRegistryRecord);
+        Assert.False(recovered.Verified);
+        var back = await again.ConnectAsync(again.TokenFor(1, "octo"), "desk", "host", key);
+        record["seq"] = 1; record["at"] = Now.AddMinutes(2);
+        await back.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(record));
+        await Wait.UntilAsync(() => phone.Relay.RegistrySnapshot!.Frames.Any(f =>
+            f.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && r.GetProperty("seq").GetInt64() == 1), "host confirmation");
+        var confirmed = Assert.Single(await reader.ReadAsync(default));
+        Assert.Single(confirmed.Sessions);
+        Assert.True(confirmed.Online);
+        Assert.True(confirmed.HasRegistryRecord);
+        Assert.Equal(1, confirmed.Order!.Value.Seq);
     }
 
     [Fact]
@@ -34,6 +113,38 @@ public sealed class LocalFleetRegistryTests
     [Fact]
     public async Task Malformed_metadata_in_delta_notifications_clears_publication_without_escaping_the_callback() =>
         await MalformedMetadata(delta: true);
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Duplicate_presence_ids_refuse_publication_without_escaping_the_callback(bool known)
+    {
+        var connection = new Connection();
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(connection);
+        var captured = await reader.ReadScopedAsync(default);
+        var duplicate = known
+            ? new PresenceSnapshot([], [new("M", "first", "host", Now), new("M", "second", "host", Now)])
+            : new PresenceSnapshot([new("M", "first", "host", Now), new("M", "second", "host", Now)], []);
+
+        Assert.Null(Record.Exception(() => connection.Presence(duplicate)));
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.Equal("refused: local fleet registry unavailable: invalid registry publication", refusal.Message);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+        connection.Presence(new([new("M", "recovered", "host", Now)], []));
+        Assert.Equal("recovered", Assert.Single(await reader.ReadAsync(default)).Name);
+        Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
+    }
+
+    [Fact]
+    public async Task An_unsupported_relay_explains_the_required_relay_first_deployment()
+    {
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
+        reader.AttachRegistry(new Connection { RegistrySnapshot = null, RegistryStreamError = "unsupported" });
+
+        var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
+        Assert.StartsWith("refused: local fleet registry unavailable: unsupported", refusal.Message);
+        Assert.Contains("registryStreamV1", refusal.Message);
+        Assert.Contains("deploy a compatible relay", refusal.Message);
+    }
 
     static async Task MalformedMetadata(bool delta)
     {
@@ -134,8 +245,8 @@ public sealed class LocalFleetRegistryTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
     }
 
-    [Fact]
-    public async Task Captured_nonfresh_view_stays_fenced_after_same_generation_gap_rebaseline()
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Captured_nonfresh_view_stays_fenced_after_gap_rebaseline_removes_a_machine(bool newGeneration)
     {
         var connection = new Connection();
         var reader = new RelayFleetRoster(time: new FakeTimeProvider(Now));
@@ -145,7 +256,7 @@ public sealed class LocalFleetRegistryTests
         connection.RegistrySnapshot = null;
         connection.Registry();
         Assert.Throws<InvalidOperationException>(() => captured.CompleteRead(() => new object()));
-        connection.RegistrySnapshot = new("0123456789abcdef", 2, [Frame(2)]);
+        connection.RegistrySnapshot = new(newGeneration ? "fedcba9876543210" : "0123456789abcdef", 2, []);
         connection.Registry();
 
         var completed = false;
@@ -154,7 +265,7 @@ public sealed class LocalFleetRegistryTests
         Assert.False(completed);
         var recovered = await reader.ReadScopedAsync(default);
         Assert.Same(recovered.Machines, recovered.CompleteRead(() => recovered.Machines));
-        Assert.Equal(2, Assert.Single(recovered.Machines).Order!.Value.Seq);
+        Assert.Empty(recovered.Machines);
         Assert.Equal(1, Assert.Single(captured.Machines).Order!.Value.Seq);
     }
 

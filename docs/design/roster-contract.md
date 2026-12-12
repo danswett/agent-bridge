@@ -164,9 +164,9 @@ rules, without rewriting historical launch attribution or inheriting grants.
 | `unsentLength`, `unsentHash` | `n32`; lowercase SHA256 hex | H composer observation / S / A | W: accepted evidence, no FP producer [SE][FP]. Hash is sensitive correlation metadata, never a body or an authorization proof. |
 | `screenIdle`, `mainInputReady` | `bool` or unknown, independently | H screen/session observation / S / A | L: [LaneScreens][screens] maps idle to session idle with no question AND no screen-observed working turn; readiness means its reader accepted one complete, empty, main input box outside shell/vim-normal mode. Missing/ambiguous screen is unknown; draft, shell, vim-normal, misplaced/cut-off box or unverifiable narrow working mode cannot be ready [input-box]. Neither state nor zero unsentLength proves readiness. |
 | `provenance`, `senderVerified` | `{source:host-observed/relay-supplied,sendMarker:bool?,unsentHash:sha256?}`; `bool` or unknown | H/R with original source / S / D | W: accepted only, not produced by FP [SE][FP]. Sender identity is verified by existing channel rules, not a label. |
-| `compactions` | `n32` | H parser counter / E / A | L: Activity.Compactions, absent from SessionEvidence and fleet projection [SS][SE][FL]. |
-| `transcriptBytes`, `transcriptBytesUnavailable` | `n64`; closed unavailable reason | H transcript-stat producer / E / A | L: Session uses `transcript_bytes`, unavailable reason and observation; fleet lacks all three [SS]. No path/text/stat side read by consumer. |
-| `model`, `effort`, `contextTier` | bounded option IDs <=64 each | H agent/session metadata / E / A | L/W: Session.Model/Effort/Context exist; FleetSession parses model, but FP, RF and FleetListSession do not publish/admit/project it [SS][FL][FP][RF]. |
+| `compactions` | `n32` | H parser counter / E / A | Y: Activity.Compactions publishes through rosterSessionHealthV1 to fleet list JSON; unknown omitted, measured zero preserved [SS][FL][FP][RF]. |
+| `transcriptBytes`, `transcriptBytesUnavailable` | `n64`; closed unavailable reason | H transcript-stat producer / E / A | Y/W: Session transcript size/reason publishes through rosterSessionHealthV1 to fleet list JSON; observation envelopes remain a gap [SS][FL][FP][RF]. No path/text/stat side read by consumer. |
+| `model`, `effort`, `contextTier` | bounded option IDs <=64 each | H agent/session metadata / E / A | Y: Session.Model/Effort/Context publish through rosterSessionHealthV1 and fleet list JSON; model retains its existing rosterModelContextV1 gate too [SS][FL][FP][RF]. |
 | `contextUse` | `{windowTokens:n64,usedTokens:n64,percent:pct,coverage:complete/partial/unknown}` | H structured agent measurement / E / A | G: Session.Context is an option/tier, not current token use [SS]. No byte-to-token estimate presented as measurement. |
 | `errorSupport` | closed enum durable-v1/unknown | H explicit contract capability / E / A | G: durable-v1 declares the closed-state and durable-error rules below; absent/unrecognised support is unknown, never inferred from host version. |
 | `error` | null or `{kind:error/sign-in-needed/not-responding,category:other/auth/rate/quota/model/network,code:other/auth/rate/quota/model/network/sign-in-needed/not-responding,provider:id?,since:time,retryAt:time?}` | H structured error intake, durable activation-bound record / E for current projection / A | L/G: Session.Attention has structured errors; roster loses them [SS][SE][FP]. kind/category/code are closed enums; never raw error/account text or free-text detail. |
@@ -211,6 +211,8 @@ revision at the stop effect fence; a changed binding keeps the session.
 not parsing error text. `state` has exactly six values; consumers normalize every
 absent or unrecognised state to `unknown` and fail closed. Producers older than
 this contract publish only working/waiting/idle/ending; none proves health by itself.
+Lookup activity is a hint, not a state: a host-minted `fleet.find` row known only from
+authenticated message activity reads `unknown` with `activity` ([Decision 4][d4]).
 
 Apply these rules in order at one scope/view/activation and producer revision:
 
@@ -230,6 +232,9 @@ Apply these rules in order at one scope/view/activation and producer revision:
    general health; only then may a fresh working/waiting/idle/ending observation
    determine state. Omitted error remains unknown even with declared support;
    explicit null and its known host observation are required, never a side read.
+5. A legacy `awaitingAnswer` state is an alias for `waiting` with a form `wait`
+   axis ([Decision 4](roster-enrichment-decisions.md#decision-4-state-vocabulary));
+   readers normalize it, and it never adds a seventh state.
 
 The owning host persists `{kind,category,code,since}` and its committed revision
 in a durable record keyed by `activationId`, under the existing execution binding.
@@ -237,6 +242,16 @@ Commit error and derived state coherently before publication. Preserve the recor
 across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
+The host-local mint/persist store exists:
+`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
+The host-local durable error store exists too: `DurableSessionErrors.cs` beside
+it keys `{kind,category,code,since}` and revision by `activationId`; only Clear clears.
+The publisher fills both and publishes them under `rosterDurableErrorV1` (roster.md "Durable errors"), dark in production.
+Its revisions never fall below Unix ms x 1000, but once its file is lost the fence is only
+as good as the clock (a reopen within the same millisecond, or a clock moved backwards, can
+regress it). So the store carries a random generation, saved before use and new whenever its file is missing or unusable,
+and each activation records the generation it was minted under: one minted under another generation (its record may be
+what was lost) never gets an initial no-error-known and stays unknown until a new process.
 
 Clear an existing error only on an explicit structured recovery observation for
 that same activation, durably committing a later recovery revision before
@@ -552,6 +567,7 @@ Each row is a separately reviewable planned cut, **at most 360 WHOLE changed lin
 measured diffs or implementation admission. Split an oversized cut before coding.
 Coordinate existing [anchor implementation owners][anchor]; do not create a
 parallel engine or claim the rest of the epic is delivered by this document.
+Rows 1, 3-6, 10 and 14a follow the [enrichment decisions](roster-enrichment-decisions.md), ruled by the owner on Dec 11 2026.
 
 | Order | Bounded cut (dependencies) | Required proof / deleted gap |
 |---|---|---|
@@ -567,7 +583,7 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 10 | Bounded list pages and aggregate cache (6-8) | Split a large single machine; Get-FleetList pages preserve projection; M.sessionsByState from complete discovery. |
 | 11 | Friendly name/source producer (1,5,7) | Explicit capture/person override, no workspace/title routing; anchor R3a and durable R3b prerequisites. |
 | 12 | Name index and send re-fence (9,11) | Authorized names, duplicate/incomplete key HOLD; zero full scans. |
-| 13 | Health counters/model/context projection (1,5,7) | compactions/transcriptBytes/unavailable, model/effort/contextTier/contextUse; real measurement or unknown. |
+| 13 | Health counters/model/context projection (1,5,7) | 13a: compactions/transcriptBytes/unavailable, model/effort/contextTier and a measured contextUse reach fleet list JSON; contextUse still G (no structured measurement producer), observation envelopes pending; no byte-to-token inference. |
 | 14 | Activity/tool/turn/wait/error producer (13) | lastActivityAt/lastReplyAt/lastProgressAt, attention/openAsks/error/lastTool/turn/wait; original event times. |
 | 14a | Host closed-state/durable-error rollout (1,5,7,14; schema/relay capability admission) | Implement errorSupport, six-state normalization, bounded kind/category/code and activation-keyed persistence; prove error overrides working/idle/ending, restart/replay retains error/since, explicit recovery fences old replay, expiry preserves error but yields unknown, new activation isolation and legacy/unknown fail-closed mapping. Update state aggregates coherently; no Reaper, Chief/watcher or messaging state cutover before these proofs. This docs-only amendment implements none of it. |
 | 15 | Background/permission producer (7,14) | background unaged counts and permissionMode, 3-second safety expiry. |
@@ -660,3 +676,4 @@ parallel engine or claim the rest of the epic is delivered by this document.
 [alarm]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/alarm/stall_alarm.py#L273-L296
 [alarm-role]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/alarm/stall_alarm.py#L140-L150
 [lead-launch]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/tools/launch-lead.ps1#L44-L51
+[d4]: roster-enrichment-decisions.md#decision-4-state-vocabulary

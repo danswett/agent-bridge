@@ -10,6 +10,17 @@ public sealed record RosterFieldObservedAt(DateTimeOffset State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? DisplayRole = null)
 {
     public const string RelayCapability = "rosterFieldObservedAt";
+    // Widened stamps (Decision 1, #6397): any catalog member the row carries, not only the four fixed names.
+    public const string WidenedCapability = "rosterFieldObservedAtV2";
+    public const string Format = "yyyy-MM-dd'T'HH:mm:ss.fff'Z'";
+    static readonly HashSet<string> Legacy = new(["state", "name", "sessionRole", "displayRole"], StringComparer.Ordinal);
+    static readonly HashSet<string> Widened = new(RosterFieldCatalog.Fields.Select(f => f.Name)
+        .Where(n => n is not ("id" or "node" or "fieldObservedAt")), StringComparer.Ordinal);
+
+    // The widened stamps beyond the four fixed names; consumers synthesize observations from them in a later slice.
+    [JsonIgnore] public IReadOnlyDictionary<string, DateTimeOffset>? Others { get; init; }
+
+    public static bool Stampable(string member) => Widened.Contains(member);
 
     public RosterFieldObservedAt Visible(bool name, bool sessionRole, bool displayRole) =>
         this with { Name = name ? Name : null, SessionRole = sessionRole ? SessionRole : null, DisplayRole = displayRole ? DisplayRole : null };
@@ -23,16 +34,18 @@ public sealed record RosterFieldObservedAt(DateTimeOffset State,
         var times = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
         foreach (var field in fields.EnumerateObject())
         {
-            if (field.Name is not ("state" or "name" or "sessionRole" or "displayRole") || !seen.Add(field.Name)
-                || !row.TryGetProperty(field.Name, out var value) || value.ValueKind != JsonValueKind.String
+            var legacy = Legacy.Contains(field.Name);
+            if (!legacy && !Widened.Contains(field.Name) || !seen.Add(field.Name)
+                || !row.TryGetProperty(field.Name, out var value) || legacy && value.ValueKind != JsonValueKind.String
                 || field.Value.ValueKind != JsonValueKind.String
-                || !DateTimeOffset.TryParseExact(field.Value.GetString(), "yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture,
+                || !DateTimeOffset.TryParseExact(field.Value.GetString(), Format, CultureInfo.InvariantCulture,
                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var at))
             { throw new InvalidDataException("invalid field observations"); }
             times.Add(field.Name, at);
         }
         if (!times.TryGetValue("state", out var state)) { throw new InvalidDataException("missing state observation"); }
         DateTimeOffset? Optional(string key) => times.TryGetValue(key, out var at) ? at : null;
-        return new(state, Optional("name"), Optional("sessionRole"), Optional("displayRole"));
+        var others = times.Where(t => !Legacy.Contains(t.Key)).ToDictionary(StringComparer.Ordinal);
+        return new(state, Optional("name"), Optional("sessionRole"), Optional("displayRole")) { Others = others.Count == 0 ? null : others };
     }
 }

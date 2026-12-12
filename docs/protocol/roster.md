@@ -163,6 +163,13 @@ listed again and its notifications resume.
 
 ## Session registry: each machine's sessions
 
+**Future contract amendment, Dec 9:** [Durable partitioned session
+log](../design/durable-partitioned-session-log.md) specifies #6406's chosen
+service-side lifecycle/field history and offline recovery. It replaces the
+memory-only recovery target, not the wire/runtime rules below: existing Azure
+snapshots remain best effort until durable-commit admission and negotiated
+cursors land. This docs-only change enables nothing; serving stays single-replica.
+
 A host also tells the relay its sessions so one read gives an agent the whole account's picture
 (design: [fleet-session-registry.md](../design/fleet-session-registry.md)).
 
@@ -189,6 +196,41 @@ alone never override omission, stale/offline status, scope, or a clock discontin
 Deploy reader hosts before enabling publishers; strict older readers may refuse
 the added field. No rollout or new action authority is claimed.
 
+**Widened stamps (#6397, Decision 1 in design/roster-enrichment-decisions.md).** Relays also advertise
+`rosterFieldObservedAtV2` and admit `fieldObservedAt` keyed by any session catalog member the row carries
+(`RosterFieldCatalog`), except `id`, `node` and `fieldObservedAt`; `state` stays required and the four
+original names keep their rules. Unknown, absent-member, malformed and duplicate stamps still reject the
+whole record. A publisher negotiating V2 stamps every member it re-read for that publish with the publish
+time, on each publish, while `since` stays the time the value last changed; stamps go only on what is sent,
+not on the content compared for the 20 s republish. A member the host could not re-read is absent, and so
+is its stamp. Readers accept widened stamps (`RosterFieldObservedAt.Others`). A row with no `observations` envelope and no
+`stale` member has one synthesized for the decision members (#6646): `quality: known`, `revision` the record `seq`,
+`source` and lifetime from the field catalog (E/V 60 s, S 3 s, L 30 s, U 5 min, T 15 min after the stamp), so a fresh
+durable-v1 row counts in `sessionsByState` as its state; a missing or expired stamp stays unknown. **Production publishing of V2 stays dark** until reader hosts that accept
+widened stamps are deployed: an older reader rejects them.
+
+### Durable errors
+
+Relays advertise `rosterDurableErrorV1` (#6398, Decision 3; design/roster-contract.md "Closed state, error recovery")
+and admit session `activationId` (32 lowercase hex) with `errorSupport` (`durable-v1` or `unknown`), together or not
+at all. With `errorSupport`, `error` is no longer the lane shape: under `durable-v1` it is an explicit `null` (no error
+known) or `{kind, category, code, since, provider?, retryAt?}` from the contract's closed enums, `code` being the kind,
+or for kind `error` its category; under `unknown` it is absent. Anything else rejects the whole record. A publisher on
+such a relay mints the session's activation (`FleetActivations`) and commits its durable record
+(`DurableSessionErrors`) before publishing. Only a structured error or sign-in attention that began at or after the
+process's start records it (a repeat keeps `since`); older attention is the previous execution's and is never
+inherited. An explicit no-error-known is committed only when the activation has no record and one coherent source
+snapshot shows the same process, its transcript read and no attention at all; until then the row publishes `unknown`. Recovery is the
+model seen answering (the #800 rule: its own text or a tool it asked for, never the CLI's turn-error notice) strictly
+after the error began, in the same activation; it clears the record once. Attention that merely disappears, an answer at
+or before the error, or a parser that records no answer (only Copilot's does today) leaves it standing, and attention the
+model has since answered past is not recorded again. Not-responding comes from inactivity and is not recorded. A row with no process carries no durable
+members; one with an unknown start, or whose store fails, publishes `unknown`.
+The record survives a host restart for the same live process; a new process inherits nothing. The error store carries a
+generation (new whenever its file is lost or unusable); an activation minted under another generation never gets an initial
+no-error-known. The host constructs both stores in its profile folder; they write nothing while dark. **Production stays
+dark** (`Program.cs`) until Eng enables it.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
@@ -197,7 +239,8 @@ optional session `screenIdle` and `mainInputReady` booleans with the required
 `screenIdle` is the lane screen reader's idle reading; `mainInputReady` means it
 accepted one complete, empty main input box outside shell or vim-normal mode.
 An absent reading is unknown; a reading without its time, a time without a reading,
-a non-boolean or another time format rejects the whole record. The host publishes
+a non-boolean or another time format rejects the whole record, so before signing the host checks
+each row's proof with the relay's reader and omits only a failing one. The host publishes
 only its lane's own reads that are at most 3 seconds old and still match the
 row's exact PID/start-time binding. A resumed or unbound process has unknown proof
 until its own screen is read. A read whose reading
@@ -207,17 +250,76 @@ than 3 seconds from their own clock as unknown (`RosterScreenProof.Fresh`). The
 proof grants nothing: a deliverer still reads the screen itself before typing.
 
 * **`registry-put`** (host only): `{ t, id, record }`. The reply is `registry-result` with
-  `error` null, or `too-large` (over 96 KiB), `bad-record` or `stale` (a sequence not above the
-  one held; a new `epoch` needs a later `at`). The socket stays open on every refusal.
+  `error` null, or `too-large` (over 96 KiB, or legacy `pages` over 32), `bad-record`, `stale` (a sequence not above the
+  one held or arriving; a new `epoch` needs a later `at`), `conflict` (a page that disagrees with its set) or
+  `backpressure` (the arriving set would pass the machine's 3 MiB cap; see [roster-views.md](roster-views.md#cut-3-envelope-first-carrier)).
+  The socket stays open on every refusal.
+  The transport raises a typed `RegistryPublicationRefusedException` for a refused put.
+  Its reason and message retain only `not-allowed`, `too-large`, `bad-record`, `stale`,
+  `conflict` or `backpressure`; any other text becomes `unknown`. Host publication status and logs report
+  `refused:<reason>`, never raw relay text or record contents, with the existing retry backoff.
+* **Page sets** (#6127, `registryPagesV1` in `ready.capabilities`). A host whose rows do not fit
+  one record sends a set: each page is a whole signed record of one revision (`epoch`, `seq`,
+  same `at`) carrying `page` (0-based) and `pages` (1 to 32), together or not at all. The
+  relay stages pages per account and machine and shows none of them until every page has
+  arrived, then replaces the machine's set at once; a newer revision discards a set still
+  arriving, and an older page never joins it. A page that repeats another with different bytes,
+  `at` or `pages`, or a whole record at the revision of a set still arriving, is a `conflict`; a
+  retry of a committed revision is `stale`, like any record. `pages` is a memory bound, not a row ceiling.
+  **Dual view (#6394):** the one exception is the set's legacy companion. The host sends it after page 0: a whole
+  signed record of the same `epoch,seq,at`, `truncated: true`, at most the legacy 16 KiB record, holding the newest
+  fitting rows (at most 64) with `total`, health and, if it fits, launch offers. The relay keeps it beside the
+  arriving set (an identical retry is accepted; any other is a `conflict`), commits it with the set, and drops it
+  with the set; it is not stored for restart recovery, and the next publish replaces it. The relay never re-signs.
+  So that every revision over the legacy record cap has one, a paging host sends such a revision as a set even when it
+  would fit one negotiated record (split in two).
+  A page-aware read past the reader's budget (256 frames including the terminal one, 8 MiB) reads paged machines as
+  their companion instead of their set, in machine id order, until it fits, so every machine reads, truncated
+  (`registryIncomplete`), rather than the whole read failing.
+  Partial sets expire 60 seconds after their first page is received, without retries extending that
+  deadline. Reads, sweeps and later puts erase expired payloads but retain the revision watermark;
+  that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
+  The host signature covers `page` and `pages`; the relay checks only its shape, as for every record. A reader
+  that assembles sets says `registry: { pages: true }` in `hello` (#6394): its `registry` read gets one frame per
+  page, in page order, and a committed set reaches its stream as one `registry-changed` frame per page, on
+  consecutive revisions. It keeps the machine's previous row until the last page arrives, then replaces it with one
+  record of every page's rows; a gap, reorder or mixed revision resyncs. Any other reader (the PWA, older hosts) reads
+  a paged machine as its legacy companion (Dual view), and its stream gets the companion on each of the set's
+  consecutive revisions, so its revisions never gap. A multi-page set without a companion (one
+  recovered after a relay restart) reads offline to that reader until the host's next publish brings one; it is never shown one page. **A host
+  publishes page sets only when the relay advertises both `registryPagesV1` and `registryDualViewV1`** (#6394): an older
+  relay refuses the companion as a `conflict`. With either missing, the host keeps the newest fitting
+  subset, at most 64 rows, with `truncated`/`total`; over-cap inventories do not refuse or stop heartbeats. The page publisher retains all usable rows and fields,
+  packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
+  All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
+  a newer revision. Unrepresentable headers/rows fail explicitly. Over 32 pages the host sends no page, and no trimmed
+  set, but one signed heartbeat-only whole record: `sessions: []`, `truncated: true`, `total` (absent during a
+  discovery hold), health and launch offers as for the legacy record. It counts as a successful heartbeat, so
+  the machine stays online and readers report its registry incomplete (#6394). Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
+  legacy resume guards remain. Field-group producers, unchanged-heartbeat
+  optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
+  The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
+  24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
+  The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
+  `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
+  verify each page's signature. Until then it is served companions, never pages.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
-  10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record, `{ machine,
+  10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record (per page for a page-set reader), `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`
   frame listing every machine of the account, online or not, so a count matches the app's.
   A known-only machine uses this socket `online` flag even before it publishes; a held
-  record's liveness still takes precedence. Older relays can omit the flag.
-* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`; a
+  record's liveness still takes precedence. Older relays can omit the flag. A reader opts into
+  recovered records with `registry: { stale: true }` in `hello`; the relay advertises support
+  with `registry.stale: true` in `ready`. For such readers, a record rehydrated after a relay
+  restart and not yet confirmed by its host reads `online: true` with `stale: true` (#6420),
+  for display only. Other readers receive `online: false` and `record: null` until the host
+  publishes again, even if it is already present. A missing, false, malformed or duplicate
+  stale capability never opts in. This prevents older hosts that ignore `stale` from
+  promoting unconfirmed sessions or launch metadata during a mixed-version rollout.
+* **Allow-list.** A record is `v, machine, epoch, seq, at, truncated, total, sessions, sig, launch, health`,
+  optionally `page, pages`; a
   session is `id, node, name, state, since`, with optional `fieldObservedAt` and screen proof as above (`state`: `working`, `waiting`, `idle`, `ending`, `errored`, `awaitingAnswer`;
-  name at most 64 printable ASCII characters; at most 64 sessions). Any other member, such as
+  name at most 64 printable ASCII characters; the row count is bounded by record size, not a fixed 64). Any other member, such as
   a prompt, a question, a path or a token, refuses the whole record. Time in state is now minus
   `since`.
   A pending question form publishes `awaitingAnswer`, with `since` equal to its `askedAt`,
@@ -230,7 +332,17 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   ID/name matching also treats it as live, and optional roster snapshots preserve it.
   Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
   older reader hosts can omit unfamiliar states from their ID/name matching.
-  Only a relay advertising `registryLaneErrors` receives `errored` and optional `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}`; otherwise the host publishes `waiting` and no error. Neither form grants input authority.
+  **Wait axis (Decision 4, #6397).** Under `rosterWaitV1` a pending form instead publishes
+  `state: "waiting"` with `wait: { kind: "form", since }` (`since` equal to `askedAt`), and
+  `awaitingAnswer` stays a legacy alias for exactly that. `wait` is valid only on a `waiting`
+  row, has exactly `kind` and `since`, and `kind` is closed (`form`); anything else refuses the
+  whole record. Reader hosts normalize a legacy `awaitingAnswer` row to `waiting` plus a form
+  wait, so `fleet.list`, `fleet.find` and discovery candidates report six states with an
+  optional `wait`; the discovery filter `awaitingAnswer` matches a form wait, and the roster
+  snapshot keeps printing `awaitingAnswer` for it. **Publishing stays dark** until reader hosts
+  that normalize the wait axis are the fleet floor: older readers would otherwise treat a form
+  wait as plain `waiting`.
+  `errored` remains a valid published state, but a host publishes it only to a relay advertising `registryLaneErrors`; otherwise it is published as `waiting`. A parked delivery lane never produces `errored` (#6566): the session publishes its actual state, and a relay advertising `registryLaneErrors` additionally receives the independent `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}` metadata. A relay without that capability receives the actual state and no error. Lane error metadata is delivery evidence only: it never implies the session failed or grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
   binding again before returning `fleet.find`'s `found.session.sessionId`
@@ -267,6 +379,17 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   or fleet-list projection. With no measurement producer, context use remains absent.
   The signed PWA registry reader accepts these bounded fields without requiring display support;
   shared signing vectors retain fractional percentages verbatim across native and browser readers.
+  `rosterSessionHealthV1` separately admits `compactions` (nonnegative signed 32-bit integer),
+  `transcriptBytes` (nonnegative signed 64-bit integer), `transcriptBytesUnavailable`
+  (`path-unavailable`, `not-a-file`, `not-found`, `access-denied`, `io-error`, `invalid-path`),
+  and `effort`/`contextTier` (the same 1..64 option-ID grammar). Bytes and unavailable reason
+  are mutually exclusive. Missing values stay absent, including unknown counters; measured
+  zeros remain zero. Malformed or duplicate fields reject the record. Hosts omit these
+  fields unless this connection advertises the capability; reconnects renegotiate it.
+  This capability also admits `model`; its previous capability remains supported.
+  `fleet.list` and `fleet list --json` expose these bounded fields without extra content
+  access or transcript/path/stat reads. Offline rows remain explicitly stale. No
+  context-use producer or per-field observation envelope is added.
   Optional `claim` is a claimed launch's opaque key, such as `agent-bridge#5073|builder`
   ([native launcher](../design/native-launcher.md#44-claims-on-the-host-not-in-a-shared-file)): 1 to 200
   printable ASCII characters with no space. A nonstring, empty, longer or other value refuses the record; the
@@ -301,7 +424,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `rosterMachineHealthV1` and sharing is on. `hostVersion` and `updateState` each contain
   only `value` and `observedAt` (ISO 8601). Version is a bounded numeric release version;
   update state is `current`, `pending` or `failed`, from the locally reporting updater,
-  never its diagnostic text. Unknown fields are absent. Both observations refresh on
+  never its diagnostic text. Unknown fields are absent. Health the relay's reader would refuse is
+  omitted before signing, not the whole record. Both observations refresh on
   the existing heartbeat without causing extra publishes; update state observes the
   last local report only while that app channel is open. This timestamp is the host's
   reading of held state, not the app report's time. The PWA's signed registry reader
@@ -328,9 +452,25 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   rejection rules in [agent-operations.md](agent-operations.md#fleetlist).
   `startedAt` is the publishing host's bound process start, UTC whole seconds only;
   it remains absent when unknown and is preserved by host peer reads, including stale cached rows.
-* **Same account only; memory only.** Records are never logged, never in the roster blob, and
+* **Same account only.** Records are never logged, never in the roster blob, and
   are dropped when the host's socket closes. `online` is false, and `record` null, when the host
   is gone or has sent nothing for 60 seconds.
+  With the `azure` backend the relay also keeps a snapshot (`registry/v1.json` in the roster
+  container, written at most every `FlushEvery` when changed, never while draining) of the
+  last host-confirmed records still within their quiet minute, including recovered rows
+  awaiting confirmation. Each stored row retains its original relay receipt time (`seen`);
+  flushes and repeated restarts never renew it. Legacy rows without `seen` receive one
+  recovery deadline, persisted on the first flush. A restarted relay loads it before it listens and holds
+  each row as stale: shown at once, replaced by the host's next put whatever its order, and
+  gone after 60 quiet seconds since that receipt like any record. Fleet readers retain recovered sessions as
+  offline, non-actionable history until confirmed; expiry is persisted even without subscribers.
+  Forgetting the machine drops it, and public
+  counts skip it until confirmed. A failed read starts empty, a failed write
+  retries, and neither blocks a put; memory and off backends keep the registry volatile. The
+  blob holds account ids and records at rest; at-rest controls are
+  [#6406](https://github.com/danswett/agent-bridge/issues/6406).
+  This is today's best-effort recovery; the [durable-log amendment](../design/durable-partitioned-session-log.md#3-projection-freshness-and-replica-failover)
+  replaces quiet-minute session loss only after its cutover gates.
   On an expired read or sweep, relay memory erases session JSON but retains ordering,
   last-seen and completeness metadata; an internal `truncated`-only projection keeps public
   counts conservative. Erased records stay offline until replaced; projections never go on wire.
@@ -369,6 +509,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   not local queries; local parallel read/cache wiring is a separate host change.
   This is additive for old clients. A new revisioned reader requires the advertised capability,
   rather than silently treating an older relay's unordered events as a complete stream.
+  These process-local cursors remain current until the [durable-log cursor contract](../design/durable-partitioned-session-log.md#3-projection-freshness-and-replica-failover)
+  and separately negotiated capability are implemented and activated.
 
 The host subscribes to source events before its first snapshot on each authenticated connection,
 then coalesces source-observed changes, removals, discovery clear and committed host-name/launch-role
@@ -379,7 +521,7 @@ A discovery hold still publishes and heartbeats: held agents' rows are omitted a
 marked `truncated` without `total`, so readers treat it as partial, never as absence; `fleet.share=false` explicitly
 publishes an empty list. Invalid session IDs are skipped and counted in `host.status`.
 Failed puts back off to 30 seconds and report closed diagnostics codes, never session content.
-On truncation, `total` counts usable IDs; skipped-invalid-ID counts remain separate in host status.
+On legacy truncation, `total` counts usable IDs; it stays absent during a discovery hold. Skipped-invalid-ID counts remain separate in host status.
 Registry reads use relaxed JSON escaping to keep 64 maximum-length plus names within the
 128 KiB registry-frame budget (legacy readers: see below). Other control messages and the put encoding are unchanged.
 Records remain unsigned display hints; `fleet.find` remains fail-closed.
@@ -420,6 +562,9 @@ again as they reconnect). With `Relay:Roster:Backend` `azure` the relay keeps on
 per account in its own storage account (`infra/modules/roster-store.bicep`; see
 [relay-deploy.md](../relay-deploy.md#machine-roster)), reached by the app's managed identity
 with no key.
+
+This machine-roster storage is distinct from the proposed [durable session log](../design/durable-partitioned-session-log.md);
+the amendment does not change this backend's current defaults or restart behavior.
 
 * **Names.** `v1/<hex>.json`, where `<hex>` is an HMAC-SHA256 of the account id under a key
   derived from `Relay:TokenKey`, so a name says nothing about whose roster it is. A stored

@@ -337,7 +337,7 @@ internal sealed class MailboxReader
 
     // Escaped ASCII, at most 64 bytes, so 17 summary lines stay well inside the 4 KiB fixed cap.
     static string Clip(string sender) => Uri.EscapeDataString(sender) is var s && s.Length > 64 ? s[..64] : s;
-    static string Heading(string cls) => $"[ab:section={cls}]\n{Sections.First(s => s.Class == cls).Heading}\n\n";
+    internal static string Heading(string cls) => $"[ab:section={cls}]\n{Sections.First(s => s.Class == cls).Heading}\n\n";
     static string End(string token, long through, bool more) =>
         string.Create(CultureInfo.InvariantCulture, $"end page={token} through=m{through} more={(more ? "true" : "false")}");
     static string HeldLine(int[] tally) => tally.Sum(t => (long)t) is var n and > 0 ? string.Create(CultureInfo.InvariantCulture,

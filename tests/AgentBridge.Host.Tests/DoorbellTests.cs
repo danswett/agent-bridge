@@ -27,7 +27,10 @@ public sealed class DoorbellTests : IDisposable
         public int Asked, Entered;
         public DoorbellKeys Keys = DoorbellKeys.Submitted;
         public bool Proof, Unknown;
+        public bool? WidthFits;
         public Action? Before, Pressed;
+        public bool CanType(string session, string text) => WidthFits != false;
+        public bool? Fits(string session, string text) => WidthFits;
         public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter) { Before?.Invoke(); Typed.Add(text); return Keys; }
         public bool? SubmitOwnPrefix(string session, string text, Func<bool> enter) { Asked++; if (Unknown) { return null; } if (Proof && enter()) { Entered++; Pressed?.Invoke(); return true; } return false; }
     }
@@ -39,11 +42,11 @@ public sealed class DoorbellTests : IDisposable
     DeliveryJournal Journal(IEnumerable<byte[]>? replay = null) => new(new byte[32], Append, _ => { },
         replay?.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray(), time: time);
 
-    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null)
+    (MailboxStore, DoorbellRinger) Open(DeliveryJournal journal, MailboxCaps? caps = null, Action<string>? log = null)
     {
         var store = new MailboxStore(folder, journal, i => blobs.TryAdd(i.Request, i) || blobs[i.Request] == i,
             blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time, caps);
-        return (store, new(store, journal, composer, time, _ => { }, new AgentBridge.Host.Delivery.DeliveryGate(time)));
+        return (store, new(store, journal, composer, time, log ?? (_ => { }), new AgentBridge.Host.Delivery.DeliveryGate(time)));
     }
 
     string RingAndSettle(DoorbellRinger ringer)
@@ -54,6 +57,27 @@ public sealed class DoorbellTests : IDisposable
     }
 
     DoorbellLane Clear(DateTimeOffset since) => new(false, true, true, true, since);
+
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_width_refusal_stays_logged_once_when_a_widened_attempt_is_fenced_before_the_ring(bool throws)
+    {
+        var logs = new List<string>();
+        using var journal = Journal(); var (store, ringer) = Open(journal, log: logs.Add);
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(Item(), "agent", "normal"));
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 1));
+        composer.WidthFits = true;
+        if (throws) { Assert.Throws<IOException>(() => ringer.Ring(target, 2, still: () => throw new IOException("fence failed"))); }
+        else { Assert.Equal("not-current", ringer.Ring(target, 2, still: () => false)); }
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 3));
+        Assert.Single(logs, l => l.StartsWith("doorbell refused: reason=width", StringComparison.Ordinal));
+        Assert.Empty(journal.Rings(S)); Assert.Empty(composer.Typed);
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+        composer.WidthFits = true;
+        Assert.Equal("rung", ringer.Ring(target, 4));
+        Assert.Single(journal.Rings(S)); Assert.Single(composer.Typed);
+    }
 
     [Fact]
     public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
@@ -115,6 +139,7 @@ public sealed class DoorbellTests : IDisposable
     {
         using var journal = Journal(); var (store, ringer) = Open(journal);
         var first = Item(); var second = Item(); store.Accept(first, "agent", "normal"); store.Accept(second, "agent", "normal");
+        var third = Item(); store.Accept(third, "agent", "normal");
         void ReRings(params int[] minutes)
         {
             foreach (var m in minutes)
@@ -128,7 +153,6 @@ public sealed class DoorbellTests : IDisposable
         time.Advance(TimeSpan.FromMinutes(60)); Assert.Equal("rung", ringer.Ring(target, ++position)); time.Advance(TimeSpan.FromMinutes(5));
         store.Commit(S, [new(first.Request, "read")]); time.Advance(TimeSpan.FromMinutes(5));
         Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position)); ReRings(5);
-        var third = Item(); store.Accept(third, "agent", "normal");
         store.Commit(S, [new(second.Request, "dropped", "purged")]);
         ReRings(30);
         store.Commit(S, [new(third.Request, "read")]);
@@ -136,6 +160,38 @@ public sealed class DoorbellTests : IDisposable
         store.Accept(Item(), "agent", "normal");
         Assert.Equal("rung", RingAndSettle(ringer));
         Assert.Equal(9, composer.Typed.Count);
+    }
+
+    [Fact]
+    public void Fresh_mail_never_inherits_a_settled_notifications_delay_and_a_pending_hint_still_fences_it()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", RingAndSettle(ringer));
+        store.Accept(Item(), "agent", "normal");
+        Assert.Null(ringer.WakeAt(S));
+        Assert.Equal("rung", ringer.Ring(target, ++position));
+        Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
+        store.Accept(Item(), "agent", "normal");
+        time.Advance(TimeSpan.FromHours(2));
+        Assert.Equal("doorbell-parked", ringer.Ring(target, ++position));
+        Assert.Equal(2, composer.Typed.Count);
+        Assert.All(journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+    }
+
+    [Fact]
+    public void Reopening_a_settled_hint_reconciles_unread_state_without_reusing_its_old_delay()
+    {
+        using (var journal = Journal())
+        {
+            var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+            Assert.Equal("rung", RingAndSettle(ringer));
+        }
+        using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
+        Assert.Null(recovered.WakeAt(S));
+        Assert.Equal("rung", RingAndSettle(recovered));
+        Assert.Equal(2, composer.Typed.Count);
+        Assert.Equal("mailboxed", Assert.Single(reopened.Mailbox(S)).State);
     }
 
     [Fact]

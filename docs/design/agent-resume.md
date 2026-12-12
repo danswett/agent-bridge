@@ -112,9 +112,9 @@ It stays on HOLD until trusted own-lane enforcement exists.
    records the refusal (a caller with no live agent session credential is refused earlier, at the pipe, which logs it and writes
    no such row). A repeat resumes nothing twice while it is remembered; after a host restart a session still running refuses.
    (No durable intent row: the resume is not an op the gate audit knows; a follow-up if Quality wants it.)
-6. **Receipt.** `{request, outcome: resumed | refused | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set
-   (`scope`, `policy`, `kill-switch`, `bad-argument`, `audit-unavailable`) plus `running` and `busy`; a launcher failure is
-   `unconfirmed` / `failed`.
+6. **Receipt.** `{request, outcome: resumed | refused | failed | unconfirmed, reason?, sessionId?}`. Closed reasons reuse the fleet set
+   (`scope`, `policy`, `kill-switch`, `bad-argument`, `audit-unavailable`) plus `running` and `busy`; a resume whose start turn
+   never came (nothing started) is `failed` / `queue-timeout`; any other launcher failure is `unconfirmed` / `failed`.
 
 ## Known limits (not built in this change)
 

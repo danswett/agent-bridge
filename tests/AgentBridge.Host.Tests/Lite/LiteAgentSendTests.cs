@@ -62,12 +62,48 @@ public sealed class LiteAgentSendTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
     }
 
+    // #6399: a sender custody refusal is made before anything leaves, so every agent.send reply vouches nothingSent, not only expects-reply ones.
+    [Theory]
+    [InlineData(LiteSenderOutbox.Full, true)]
+    [InlineData(LiteSenderOutbox.Unwritable, true)]
+    [InlineData(LiteSenderOutbox.Reused, true)]
+    [InlineData("credential", false)]
+    public async Task A_custody_refusal_says_nothing_was_sent_in_the_pipe_reply_without_expects_reply(string code, bool vouched)
+    {
+        sender.Next = new(LiteKind.Refused, code, "r") { NothingSent = true };
+        var json = JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options);
+        Assert.Equal(("refused", code), (json.GetProperty("outcome").GetString(), json.GetProperty("code").GetString()));
+        Assert.Equal(vouched, json.TryGetProperty("nothingSent", out var n) && n.GetBoolean());
+    }
+
     [Fact]
     public async Task The_optional_caller_id_survives_local_pipe_parsing()
     {
         const string request = "abcdefab-1234-4234-8234-abcdefabcdef";
         await Send(hello, Body[..^1] + $",\"request\":\"{request}\"}}");
         Assert.Equal(request, Assert.Single(sender.Calls).Input.Request);
+    }
+
+    [Fact]
+    public async Task Reply_to_is_forwarded_only_for_the_authenticated_session_and_echoes_receiver_confirmation()
+    {
+        var marker = Guid.NewGuid();
+        var caller = SessionCaller();
+        sender.Next = sender.Next with { ReplyTo = marker };
+        var reply = Assert.IsType<LiteSendReply>(await Send(caller, Body[..^1] + $",\"replyTo\":\"{marker:D}\"}}"));
+        Assert.Equal(marker, Assert.Single(sender.Calls).Input.ReplyTo);
+        Assert.Equal(marker, reply.ReplyTo);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("42")]
+    [InlineData("\"00000000-0000-0000-0000-000000000000\"")]
+    public async Task Malformed_reply_metadata_refuses_before_audit_or_delivery(string marker)
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() => Send(SessionCaller(), Body[..^1] + $",\"replyTo\":{marker}}}"));
+        Assert.Empty(sender.Calls);
+        Assert.False(Directory.Exists(Path.Combine(root, AgentAuditLog.FolderName)));
     }
 
     [Fact]

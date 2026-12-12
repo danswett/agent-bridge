@@ -23,8 +23,20 @@ public sealed partial class SessionView
         finally { conversationLayoutDepth--; }
     }
 
-    void UpdateConversationLayout(FrameworkElement content) =>
-        DuringConversationLayout(() => { content.UpdateLayout(); return 0; });
+    bool UpdateConversationLayout(FrameworkElement content) =>
+        DuringConversationLayout(() => LaidOut(content));
+
+    // An explicit layout that cycles throws here, inside a DispatcherQueue callback, and WinUI fail-fasts on an
+    // exception leaving one whatever UnhandledException says (#3782): the caller drops its correction instead.
+    static bool LaidOut(FrameworkElement content)
+    {
+        try { content.UpdateLayout(); return true; }
+        catch (Exception error) when (LayoutReset.IsLayoutCycle(error))
+        {
+            AppLog.Write("layout cycle in a conversation correction; correction dropped");
+            return false;
+        }
+    }
 
     internal ItemsUpdatingScrollMode? ConversationAnchoringMode =>
         (ConversationList.ItemsPanelRoot as ItemsStackPanel)?.ItemsUpdatingScrollMode;

@@ -39,7 +39,13 @@ public sealed record AgentPolicy
     public bool Excludes(string session) => ExcludedSessions.Contains(session, StringComparer.OrdinalIgnoreCase);
     // The role names that count as coordinators for resume (#4318), set only by the person; empty means resume is off.
     public IReadOnlyList<string> ResumeRoles { get; init; } = [];
+    // agents.chiefRole (#6860): the coordinator role, set only by the person, whose sessions are the Chief; null means nobody is.
+    // It moves to FleetRoleAccountPolicy.ChiefRole when the account store ships.
+    public string? ChiefRole { get; init; }
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
+    // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
+    // The own-account boundary and the kill switches never depend on it. A bad value is "on".
+    public bool Restrictions { get; init; }
 
     // "prefix" or "none"; the design forces the prefix for cross-account, so prefix is the default.
     public string Label { get; init; } = "prefix";
@@ -58,6 +64,7 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Bool(p.Value, "agents.enabled", problems) }; break;
+                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "on", problems) == "on" }; break;
                 case "fleetRoleLaunch":
                     policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
                     break;
@@ -150,6 +157,10 @@ public sealed record AgentPolicy
                         if (roles is not null && roles.All(role => System.Text.RegularExpressions.Regex.IsMatch(role, "^[A-Za-z0-9-]{1,64}$"))) { policy = policy with { ResumeRoles = roles }; }
                         else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
                     }
+                    break;
+                case "chiefRole":
+                    if (p.Value.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(p.Value.GetString())) { policy = policy with { ChiefRole = p.Value.GetString() }; }
+                    else { problems.Add("agents.chiefRole is one coordinator role name (letters, digits and hyphens, up to 64); nobody is the Chief"); }
                     break;
                 case "limits":
                     if (!Object(p.Value, "agents.limits", problems, out var limits)) { return Denied(problems); }

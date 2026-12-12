@@ -145,20 +145,25 @@ public sealed partial class SessionView
         return moved;
     }
 
-    void DrawEarlier()
+    bool DrawEarlier()
     {
-        if (follow.Held && HistoryAtEnd()) { historyDraw?.Stop(); return; }
-        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || ReaderScrolling && anchoring is null || panning || keyTarget is not null) { return; }
+        if (follow.Held && HistoryAtEnd()) { historyDraw?.Stop(); return true; }
+        if (!IsLoaded || navigationPending is not null || scrollbarPointers.Count > 0 || ReaderScrolling && anchoring is null || panning || keyTarget is not null) { return true; }
         var turns = history?.Turns ?? [];
         var first = historyShown.FirstOrDefault();
         var end = first is null ? turns.Count - 1 : 0;
         while (first is not null && end < turns.Count && turns[end].Id != first.Id) { end++; }
-        if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return; }
+        if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return true; }
         var from = Math.Max(0, end - 2);
         var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts);
         var scroll = ConversationScroll;
         // Count from a settled layout: rows measured since the last prepend have moved the extent, and a stale read counts that drift as this prepend's height (#4500).
-        if (scroll is not null) { UpdateConversationLayout(HistoryColumn); }
+        if (scroll is not null && !UpdateConversationLayout(HistoryColumn))
+        {
+            // Resume only on changed history or reader input, not another 16 ms tick of the same failed layout.
+            historyDraw?.Stop();
+            return false;
+        }
         var atEnd = HistoryAtEnd();
         // Where the view is going, not where an earlier prepend's correction has animated to (ConversationKeep.PrependBaseline).
         var offset = ConversationKeep.PrependBaseline(anchoring, scroll?.VerticalOffset ?? 0);
@@ -180,6 +185,7 @@ public sealed partial class SessionView
             if (atEnd) { KeepPlace(true, 0); }
         }
         if (from == 0) { historyDraw?.Stop(); }
+        return true;
     }
 
     (string Id, double Top)? ReadingHistory()
@@ -224,10 +230,23 @@ public sealed partial class SessionView
         bool Current() => session == shownHistory && releases == pinReleases && restoreReading is null
             && scrollbarPointers.Count == 0 && !panning && (!ReaderScrolling || anchoring is not null)
             && keyTarget is null && (opening || !follow.Gripped || !atEnd && !pinEnd);
+        var retried = false;
+        bool LayoutReady()
+        {
+            if (UpdateConversationLayout(HistoryColumn)) { return true; }
+            historyDraw?.Stop();
+            // Rows already inserted still owe a correction, but a persistent cycle must not feed itself.
+            if (earlierExtent is not null && !retried)
+            {
+                retried = true;
+                DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore);
+            }
+            return false;
+        }
         void Restore()
         {
             if (!Current() || ConversationScroll is not { } scroll) { return; }
-            UpdateConversationLayout(HistoryColumn);
+            if (!LayoutReady()) { return; }
             if (!Current()) { return; }
             if (!atEnd && !pinEnd && reading is null && anchors != responseAnchors) { return; }
             var target = atEnd || pinEnd ? scroll.ScrollableHeight : Math.Min(offset + (earlierExtent is { } extent ? scroll.ScrollableHeight - extent : 0), scroll.ScrollableHeight);
@@ -236,7 +255,7 @@ public sealed partial class SessionView
                 var index = historyShown.ToList().FindIndex(r => r.Id == kept.Id);
                 if (index >= 0 && HistoryRows.GetOrCreateElement(index) is FrameworkElement row)
                 {
-                    UpdateConversationLayout(HistoryColumn);
+                    if (!LayoutReady()) { return; }
                     if (!Current()) { return; }
                     // For a prepend, from where the view is going when an earlier correction is still on its way: this offset is the animation's, and counting from it loses that correction's height.
                     var from = earlierExtent is not null ? ConversationKeep.PrependBaseline(anchoring, scroll.VerticalOffset) : scroll.VerticalOffset;

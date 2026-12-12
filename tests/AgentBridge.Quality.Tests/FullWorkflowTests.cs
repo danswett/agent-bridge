@@ -112,12 +112,33 @@ public class FullWorkflowTests
     {
         var concurrency = (YamlMappingNode)Load(".github/workflows/full.yml")["concurrency"];
 
-        var run = MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), new Dictionary<string, string?> { ["github.event_name"] = "workflow_run" });
+        var run = MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "push" });
+        var daily = MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), new Dictionary<string, string?> { ["github.event_name"] = "workflow_run", ["github.event.workflow_run.event"] = "schedule", ["github.run_id"] = "77" });
         var hand = MergeRuleTests.IfExpression.Value(Expression(Scalar(concurrency, "group")), new Dictionary<string, string?> { ["github.event_name"] = "workflow_dispatch", ["github.sha"] = "abc123" });
 
         Assert.Equal("full-main", run);
+        Assert.Equal("full-run-77", daily);
         Assert.Equal("full-abc123", hand);
         Assert.Equal("true", Scalar(concurrency, "cancel-in-progress"));
+    }
+
+    // #2567: a CI completion that wasn't a push skips every job, so the run ends skipped and never shadows the commit's real FULL run.
+    [Theory]
+    [InlineData("workflow_run", "push", true)]
+    [InlineData("workflow_run", "schedule", false)]
+    [InlineData("workflow_run", "workflow_dispatch", false)]
+    [InlineData("workflow_dispatch", "", true)]
+    public void A_CI_completion_that_was_not_a_push_skips_the_trigger_and_the_gate(string eventName, string upstream, bool runs)
+    {
+        var jobs = Jobs("full.yml");
+        var context = new Dictionary<string, string?> { ["github.event_name"] = eventName, ["github.event.workflow_run.event"] = upstream };
+
+        var trigger = MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(jobs["trigger"], "if")), context);
+        context["needs.trigger.result"] = trigger ? "success" : "skipped";
+        var gate = MergeRuleTests.IfExpression.Evaluate(Expression(Scalar(jobs["full-gate"], "if")), context);
+
+        Assert.Equal(runs, trigger);
+        Assert.Equal(runs, gate);
     }
 
     [Fact]

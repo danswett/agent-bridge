@@ -56,6 +56,32 @@ public class FeedbackBundleTests
     static FeedbackBundle Ready(FeedbackGatherResult r) => Assert.IsType<FeedbackGatherResult.Ready>(r).Bundle;
 
     [Fact]
+    public async Task A_random_bundle_id_that_spells_a_credential_is_replaced_before_preview()
+    {
+        var rejected = Convert.FromBase64String("pwd+AAAAAAAAAAAAAAAAAA==");
+        var accepted = new byte[16];
+        var ids = new Queue<byte[]>([rejected, accepted]);
+        var source = new FeedbackBundleSource(new Fake()) { NewBundleId = () => ids.Dequeue() };
+
+        var bundle = Ready(await source.GatherAsync(new FeedbackRequest(), null, default));
+
+        Assert.Equal(accepted, bundle.BundleId);
+        using var doc = JsonDocument.Parse(bundle.Text);
+        Assert.Equal("AAAAAAAAAAAAAAAAAAAAAA", doc.RootElement.GetProperty("bundleId").GetString());
+        Assert.False(FeedbackRedactor.BundleHasSecret(bundle.Text));
+    }
+
+    [Fact]
+    public async Task Repeated_credential_shaped_bundle_ids_fail_gathering_explicitly()
+    {
+        var rejected = Convert.FromBase64String("pwd+AAAAAAAAAAAAAAAAAA==");
+        var source = new FeedbackBundleSource(new Fake()) { NewBundleId = () => rejected };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            source.GatherAsync(new FeedbackRequest(), null, default));
+    }
+
+    [Fact]
     public async Task A_secret_shaped_string_in_any_source_or_in_the_note_never_reaches_the_bytes()
     {
         foreach (var secret in new[] { Pat, Aws, Jwt })

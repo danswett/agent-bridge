@@ -2,5 +2,6 @@
   "  release-full-run --sha SHA [--repository OWNER/REPO] [--rows JSON]",
   "      Without rows, prints the bounded FULL-run API path scoped to repository and SHA.",
   "      With a JSON array of TSV rows, prints the first exact-SHA main push, workflow_run",
-  "      or workflow_dispatch row as JSON (Id, Conclusion), or null. No network or publish."
+  "      or workflow_dispatch row that was not skipped as JSON (Id, Conclusion), or null.",
+  "      No network or publish."
 ]}

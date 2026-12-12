@@ -32,7 +32,7 @@ public sealed partial class FleetListTests : IDisposable
     }
 
     FleetList Op(Func<string, bool>? launchReadReady = null) => new(store, roster, new FixedTime(Started.AddSeconds(90)), new AgentAuditLog(root))
-    { AuditFleetList = audited.Add, LaunchReadReady = launchReadReady };
+    { AuditFleetList = audited.Add, LaunchReadReady = launchReadReady, LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
 
     static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -110,6 +110,76 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal(0, counts.GetProperty("idle").GetInt32());
         Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
         Assert.Equal(2, counts.EnumerateObject().Sum(p => p.Value.GetInt32()));
+    }
+
+    // #6646, #6397 slice 6: a durable-v1 row from a widened-stamp publisher needs no observations envelope; the reader builds
+    // one from its stamps, so it counts as its state. A row without durable support stays unknown, and so does a stale stamp.
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task SessionsByState_counts_a_durable_v1_row_as_its_state()
+    {
+        string Stamp(int seconds) => Started.AddSeconds(seconds).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+        string Row(string node, string state, string error, int seconds = 89, bool durable = true)
+        {
+            var at = Stamp(seconds);
+            var stamps = durable ? $"{{\"state\":\"{at}\",\"since\":\"{at}\",\"activationId\":\"{at}\",\"errorSupport\":\"{at}\",\"error\":\"{at}\"}}" : $"{{\"state\":\"{at}\"}}";
+            var support = durable ? $",\"activationId\":\"{new string('a', 32)}\",\"errorSupport\":\"durable-v1\",\"error\":{error}" : "";
+            return $"{{\"node\":\"{node}\",\"state\":\"{state}\",\"since\":\"2026-11-07T12:00:00Z\"{support},\"fieldObservedAt\":{stamps}}}";
+        }
+        var failure = $"{{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"rate\",\"since\":\"{Stamp(60)}\"}}";
+        var rows = string.Join(",", Row("n1", "working", "null"), Row("n2", "idle", failure), Row("n3", "idle", "null", durable: false),
+            Row("n4", "working", "null", seconds: 20), Row("n5", "awaitingAnswer", "null"),
+            Row("n6", "waiting", "null").Replace(",\"fieldObservedAt\"", $",\"wait\":{{\"kind\":\"form\",\"since\":\"{Stamp(80)}\"}},\"fieldObservedAt\""));
+        roster.Machines = RelayFleetRoster.Parse([Body($"{{\"machine\":\"m2\",\"online\":true,\"record\":{{\"epoch\":\"aaaaaaaaaaaaaaaa\",\"seq\":3,\"at\":\"{Stamp(90)}\",\"truncated\":false,\"sessions\":[{rows}]}}}}")]);
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("working").GetInt32());
+        // Decision 4: the legacy alias counts exactly as the waiting row with a form wait.
+        Assert.Equal(2, counts.GetProperty("waiting").GetInt32());
+        Assert.Equal(1, counts.GetProperty("errored").GetInt32());
+        Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(0, counts.GetProperty("idle").GetInt32());
+    }
+
+    // A far-future stamp is no observation: the row counts unknown and the read never fails.
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task A_stamp_too_late_to_carry_its_lifetime_counts_unknown_without_failing_the_read()
+    {
+        const string far = "9999-12-31T23:59:59.999Z";
+        var row = $"{{\"node\":\"n1\",\"state\":\"idle\",\"since\":\"2026-11-07T12:00:00Z\",\"activationId\":\"{new string('a', 32)}\",\"errorSupport\":\"durable-v1\",\"error\":null,"
+            + $"\"fieldObservedAt\":{{\"state\":\"{far}\",\"since\":\"{far}\",\"activationId\":\"{far}\",\"errorSupport\":\"{far}\",\"error\":\"{far}\"}}}}";
+        roster.Machines = RelayFleetRoster.Parse([Body($"{{\"machine\":\"m2\",\"online\":true,\"record\":{{\"epoch\":\"aaaaaaaaaaaaaaaa\",\"seq\":3,\"at\":\"2026-11-07T12:01:30.000Z\",\"truncated\":false,\"sessions\":[{row}]}}}}")]);
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
+    }
+
+    // F8 (#6878): the first page of a paged fleet.list, end to end through the operation (auth, audit, read, projection,
+    // completion and serialization), at 1500 and 5000 sessions. p95 under 300 ms; every row stays reachable by cursor.
+    [Theory]
+    [InlineData(1500)]
+    [InlineData(5000)]
+    public async Task The_first_page_meets_its_latency_target_end_to_end_at_scale(int total)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = FleetFindTests.LargeRoster(total, Started);
+        var op = Op();
+        var samples = new List<double>();
+        JsonElement first = default;
+        for (var i = 0; i < 21; i++)
+        {
+            var chan = Hello(AgentProtocol.ScopeRead);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{},"include":"content"}""")), Web);
+            timer.Stop();
+            // The first sample warms the JIT and caches; it is not a steady-state read.
+            if (i > 0) { samples.Add(timer.Elapsed.TotalMilliseconds); }
+        }
+        samples.Sort();
+        var p95 = samples[(int)Math.Ceiling(samples.Count * 0.95) - 1];
+        Assert.True(p95 < 300, $"first page sessions={total} p95={p95:F2} ms max={samples[^1]:F2} ms");
+        var info = first.GetProperty("page");
+        Assert.Equal(total, info.GetProperty("rows").GetInt32());
+        Assert.True(info.GetProperty("count").GetInt32() > 1);
     }
 
     static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
@@ -367,7 +437,7 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal("ambiguous", ambiguous.GetProperty("result").GetString());
         Assert.All(ambiguous.GetProperty("candidates").EnumerateArray(), c => Assert.Equal("build-box", c.GetProperty("machineName").GetString()));
         roster.Machines = [machine with { Online = false }];
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Device))).Message);
+        Assert.Equal("refused: targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Device))).Message);
         roster.Machines = RoutingFrames(null);
         Assert.False((await Find(Device)).GetProperty("machines")[0].TryGetProperty("machineName", out _));
     }
@@ -592,7 +662,7 @@ public sealed partial class FleetListTests : IDisposable
         Assert.False(Assert.Single(reply.GetProperty("machines").EnumerateArray()).TryGetProperty("lastSeen", out _));
         Assert.Equal(before, JsonSerializer.Serialize(await op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))), Web));
         roster.Machines = ExpiredFrames();
-        Assert.Contains(Node, (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message);
+        Assert.Equal("refused: coverageUnknown", (await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(chan, Body(JsonSerializer.Serialize(new { sessionId = Node }))))).Message);
     }
 
     [Theory]
@@ -710,7 +780,8 @@ public sealed partial class FleetListTests : IDisposable
         public string PeerName => "fixture";
         public string PeerKind => "fixture";
         public bool IsOpen => true;
-        public Task Closed => Task.Delay(Timeout.Infinite);
+        public TaskCompletionSource Gone { get; } = new();
+        public Task Closed => Gone.Task;
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
     }
 }

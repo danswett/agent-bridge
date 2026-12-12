@@ -65,7 +65,7 @@ jobs:
           }
           dotnet --version
           python --version
-          $missing = @('dotnet', 'python', 'git', 'pwsh' | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
+          $missing = @('dotnet', 'python', 'git', 'gh', 'pwsh' | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) })
           if ($missing) { Write-Host "::error::not on this runner's PATH: $($missing -join ', ')"; exit 1 }
       - name: dotnet tool restore (through the mirror on ab-ci)
         shell: pwsh

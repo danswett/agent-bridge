@@ -15,31 +15,55 @@ public static partial class PackageProcesses
         public DateTimeOffset? StartedAt { get; init; }
     }
 
-    public static string? Others(string profile, int? ownHost) =>
-        Others(AppContext.BaseDirectory, profile, Environment.ProcessId, ownHost, Running());
+    // A host of this installation proved over its own profile's user-checked pipe, by its process
+    // generation: this profile's, or another profile's signed in to the same account (#6497).
+    public readonly record struct Participant(DateTimeOffset Started, string Profile);
 
-    internal static string? Others(string appFolder, string profile, int ownApp, int? ownHost, IEnumerable<Observed> running)
+    public static string? Others(string profile, int? ownHost, IReadOnlyDictionary<int, Participant>? proven = null) =>
+        Others(AppContext.BaseDirectory, profile, Environment.ProcessId, ownHost, Running(), proven);
+
+    internal static string? Others(string appFolder, string profile, int ownApp, int? ownHost, IEnumerable<Observed> running,
+        IReadOnlyDictionary<int, Participant>? proven = null)
     {
+        proven ??= new Dictionary<int, Participant>();
+        var joined = proven.Values.Select(p => p.Profile).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        // The installation's stable entries beside Update.exe (#6636, D2) run outside the payload too.
+        var stable = StableImages(appFolder);
         foreach (var p in running)
         {
             // Only our still-running app has a PID that cannot have been recycled.
             if (p.Pid == ownApp) { continue; }
             var kind = p.Name switch { "AgentBridge" => "app", "agent-bridge-host" => "host", "agent-bridge-hostw" => "launcher", _ => null };
             if (kind is null) { continue; }
-            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
             // The exact stdio MCP child is a stateless agent client, not a profile's serving host.
             if (kind == "host" && NativeHostProcesses.IsMcpClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
+            // Its pipe, not whether this process may look at it, says whose host it is: the update
+            // holds and then restores it as one of the installation's transaction.
+            if (kind == "host" && p.StartedAt is { } at && proven.TryGetValue(p.Pid, out var by) && by.Started == at) { continue; }
             var other = Profile(p.CommandLine, kind, out var demo);
             // ownHost is a cached PID, not identity. Only fresh, readable process identity can
             // establish our profile; demo apps have independent instances even with its name.
             if (p.StartedAt is not null && p.Image is not null && !demo && string.Equals(other, profile, StringComparison.OrdinalIgnoreCase)) { continue; }
+            // A proved participant's launcher goes with its host; its app is not restored, so still refuses.
+            if (p.StartedAt is not null && p.Image is not null && kind == "launcher" && other is not null && joined.Contains(other)) { continue; }
             if (demo) { kind = "demo app"; }
             var who = other is null ? "unknown" : $"'{other}'";
             return $"bridge profile {who} {kind} (pid {p.Pid}) "
                 + (p.Image is null || p.StartedAt is null ? "runs and cannot be looked at" : "runs from this installation");
         }
         return null;
+    }
+
+    static string[] StableImages(string appFolder)
+    {
+        string? installation;
+        // A root that cannot be confirmed safe has no stable entries to count; its payload still does.
+        try { installation = SlotEntry.RootForPayload(appFolder); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return []; }
+        return installation is null ? [] : [Path.Combine(installation, "AgentBridge.exe"), Path.Combine(installation, "agent-bridge-hostw.exe")];
     }
 
     static string? Profile(string? commandLine, string kind, out bool demo)

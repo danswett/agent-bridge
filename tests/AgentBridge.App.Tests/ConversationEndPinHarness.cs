@@ -49,7 +49,7 @@ namespace Microsoft.UI.Xaml
         public string Text { get; set; } = "";
         public object? Content { get; set; }
         public Visibility Visibility { get; set; }
-        public Action? Layout { get; init; }
+        public Action? Layout { get; set; }
         public void UpdateLayout() => Layout?.Invoke();
     }
 }

@@ -410,6 +410,7 @@ export function readReplyAttachmentBinding(raw) {
 
 export function readReplyResult(raw) {
   const result = readAnswerResult(raw);
+  if (raw?.outcome === 'queued') { result.outcome = 'queued'; result.stage = null; }
   const bindings = Array.isArray(raw?.attachments) ? raw.attachments.map(readReplyAttachmentBinding) : null;
   return { ...result, ...(bindings && bindings.every(Boolean) ? { attachments: bindings } : {}) };
 }

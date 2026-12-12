@@ -186,7 +186,7 @@ static class ProductOsPin
             var ring1Ci = ring1 is null ? [] : Jobs(ring1);
             var packaging = ring1 is not null && ChangedFiles.Git(root, "diff", "--name-only", $"{baseRef}...{head}").Split('\n', StringSplitOptions.TrimEntries).Any(f =>
                 f.Equals(".github/workflows/ci.yml", StringComparison.OrdinalIgnoreCase) || f.StartsWith(".github/actions/install-trivy/", StringComparison.OrdinalIgnoreCase));
-            bool Own(string job) => packaging && Has(["app", "app-installer"], job) || ring1!.Suites.Any(s =>
+            bool Own(string job) => packaging && Has(["app-pack", "app", "app-installer"], job) || ring1!.Suites.Any(s =>
                 Has(ring1Ci.GetValueOrDefault(job) ?? [], s.Suite.Id) && s.Reasons.Any(r =>
                     !r.Rule.StartsWith("unclaimed path", StringComparison.Ordinal) &&
                     (!r.Rule.StartsWith("global_triggers ", StringComparison.Ordinal) || Has(AppInputs, r.Rule["global_triggers ".Length..]))));
@@ -194,7 +194,7 @@ static class ProductOsPin
             foreach (var job in jobs) {
                 var runs = Has(narrow, job) && ring1 is not null ? Own(job) : ci.ContainsKey(job);
                 if (Flag("--main-push") && job.Equals("product", StringComparison.OrdinalIgnoreCase) && !whole && selection.NonProductOnly) runs = false;
-                if (docsOnly && Has(["product", "app", "app-installer"], job)) runs = false;
+                if (docsOnly && Has(["product", "app-pack", "app", "app-installer"], job)) runs = false;
                 outputs[job] = runs ? "true" : "false";
             }
             var tiers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

@@ -99,7 +99,7 @@ public sealed class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = LiteComposition.StrictComposer(Launches), BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;
@@ -326,10 +326,13 @@ public sealed class AgentLiteDeliveryTests
     // Rows above keep the viewport realistic: a lane send reads the composer budget from the screen's height (#5876).
     static string[] BackgroundScreen(string footer) => [.. Enumerable.Repeat("", 40), new('\u2500', 96), "\u276F ", new('\u2500', 96), footer];
 
+    // #6307: a turn waiting for background work is still a running turn (it resumes when that work ends, redrawing the box
+    // mid-paste), so an agent's send is held, nothing typed, and delivered whole, once, after the turn ends.
     [Theory]
-    [InlineData(1, 0, "Waiting for background agents")]
-    [InlineData(0, 1, "Waiting for background commands")]
-    public async Task A_pending_background_wait_hands_off_once_but_generating_with_the_same_background_work_does_not(int agents, int shells, string label)
+    [InlineData(1, 0, "Waiting for background agents", SessionStatus.Working)]
+    [InlineData(0, 1, "Waiting for background commands", SessionStatus.Working)]
+    [InlineData(1, 0, "Waiting for background agents", SessionStatus.Idle)]
+    public async Task An_agent_send_during_a_background_wait_is_held_and_delivered_once_at_turn_end(int agents, int shells, string label, SessionStatus status)
     {
         var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(agents, shells),
             Rows = BackgroundScreen("Working ctrl+c interrupt") };
@@ -340,26 +343,31 @@ public sealed class AgentLiteDeliveryTests
         var scheduler = lane.Resolve().Scheduler!;
         await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
+        f.Status = status; f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
         Assert.Empty(f.Typed);
-        f.Rows = BackgroundScreen(label + " ctrl+c stop agents");
+        f.Status = SessionStatus.Idle; f.Background = Background.Of(0, 0); f.Rows = EmptyBox;
         await lane.Screens.RefreshAsync(Target);
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
         Assert.True((await deliver.DeliverAsync(Envelope("hi"), "hi", default)).Typed);
         Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Target));
-        Assert.Single(f.Typed);
+        Assert.False(Assert.Single(f.Typed).AllowBackgroundWait);
     }
 
-    [Fact]
-    public async Task A_background_wait_with_the_lane_off_uses_the_same_narrow_readiness_test()
+    [Theory]
+    [InlineData(SessionStatus.Working, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Idle, 1, 0, "Waiting for background agents")]
+    [InlineData(SessionStatus.Working, 0, 1, "Waiting for background commands")]
+    [InlineData(SessionStatus.Idle, 0, 1, "Waiting for background commands")]
+    public async Task A_background_wait_with_the_lane_off_refuses_an_agent_send_as_busy(SessionStatus status, int agents, int shells, string label)
     {
-        var f = new Fixture { Status = SessionStatus.Working, Background = Background.Of(1, 0),
-            Rows = BackgroundScreen("Waiting for background agents ctrl+c stop agents") };
+        var f = new Fixture { Status = status, Background = Background.Of(agents, shells),
+            Rows = BackgroundScreen(label + " ctrl+c stop agents") };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false);
-        Assert.True((await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Typed);
-        f.Rows = BackgroundScreen("Working ctrl+c interrupt");
-        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("next"), "next", default)).Code);
-        Assert.True(Assert.Single(f.Typed).AllowBackgroundWait);
+        Assert.Equal(LiteCodes.Busy, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Code);
+        Assert.Empty(f.Typed);
     }
 
     [Theory]
@@ -387,17 +395,19 @@ public sealed class AgentLiteDeliveryTests
     [InlineData(SessionStatus.Idle, "draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "narrow", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Idle, "unreadable", LiteCodes.ComposerNotEmpty)]
-    [InlineData(SessionStatus.Idle, "turn", LiteCodes.ComposerNotEmpty)]
+    [InlineData(SessionStatus.Idle, "turn", LiteCodes.Busy)]
+    [InlineData(SessionStatus.Idle, "idle-draft", LiteCodes.ComposerNotEmpty)]
     [InlineData(SessionStatus.Working, "draft", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "narrow", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "unreadable", LiteCodes.Busy)]
     [InlineData(SessionStatus.Working, "turn", LiteCodes.Busy)]
-    public async Task A_legacy_Copilot_screen_refusal_keeps_its_status_based_wire_code(SessionStatus status, string screen, string code)
+    public async Task A_legacy_Copilot_screen_refusal_distinguishes_a_busy_turn_from_a_draft_or_unknown_screen(SessionStatus status, string screen, string code)
     {
         var width = screen == "narrow" ? 79 : 96;
         var f = new Fixture { Status = status, Background = Background.Of(1, 0),
             Rows = screen == "unreadable" ? [] : [new('\u2500', width),
-                screen == "draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width), "Working ctrl+c interrupt"] };
+                screen is "draft" or "idle-draft" ? "\u276F half a thought" : "\u276F ", new('\u2500', width),
+                screen == "idle-draft" ? "Interactive \u00B7 @ files \u00B7 # issues" : "Working ctrl+c interrupt"] };
         f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f, flag: false, realScreens: true);
         var result = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
@@ -408,15 +418,18 @@ public sealed class AgentLiteDeliveryTests
     [Theory]
     [InlineData(AgentKind.Copilot)]
     [InlineData(AgentKind.Claude)]
-    public async Task An_ask_launch_without_isolation_proof_never_types_a_message(AgentKind agent)
+    public async Task An_ask_launch_receives_through_the_launched_grant_without_forced_ask_proof(AgentKind agent)
     {
         const string text = "private body not permitted in gate audits";
         var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : EmptyBox };
         f.Launch(LaunchProtocol.Ask);
-        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], f, f, f, f.Log.Add, f.Clock);
-        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(Envelope(text), text, default));
-        Assert.Empty(f.Typed);
-        Assert.Contains(f.Log, line => line.Contains("forcedAskUnproven", StringComparison.Ordinal));
+        var settings = new AgentMessagingSettings { Remote = f.Remote, AllowAllLaunchedTargets = true };
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(f.Launches, () => settings)], f, f, f, f.Log.Add, f.Clock);
+        Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(Envelope(text), text, default));
+        Assert.Single(f.Typed);
+        settings = settings with { AllowAllLaunchedTargets = false };
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(Envelope(text, Guid.NewGuid().ToString()), text, default));
+        Assert.Single(f.Typed);
         Assert.DoesNotContain(f.Log, line => line.Contains(text, StringComparison.Ordinal));
     }
 
@@ -466,6 +479,73 @@ public sealed class AgentLiteDeliveryTests
             Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #6809 A2: a lane payload whose durable publish fails is refused, never acked durable queued.
+    [Fact]
+    public async Task A_failed_durable_publish_is_refused_and_never_acked_durable_queued()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-publish-" + Guid.NewGuid().ToString("N"));
+        DeliveryQueueStore.PublishOverride.Value = (_, _) => false;
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                var item = new DeliveryQueueItem(Guid.NewGuid(), Target, Target, new("s"), "hi", "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+                Assert.Throws<PlatformNotSupportedException>(() => new DeliveryQueueStore(folder).Save(item));
+                return;
+            }
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            // The receiver answers a thrown delivery refused/deliveryFailed, never queued.
+            await Assert.ThrowsAsync<IOException>(() => f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default));
+            Assert.Equal(DeliveryOfferState.Refused, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+            Assert.Empty(new DeliveryQueueStore(folder).ReadAll(f.Log.Add));
+        }
+        finally { DeliveryQueueStore.PublishOverride.Value = null; if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+    // OPUS-MESSAGING-RELIABILITY item 6: queued is admission, not a stall; past 30 s the code names the lane's deferral, and a host stop outranks it.
+    [Fact]
+    public async Task A_queued_ack_reads_accepted_then_names_its_deferral_past_30_seconds_and_a_host_stop_outranks_the_lane()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-deferral-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            var first = await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default);
+            Assert.Equal((LiteKind.Queued, "accepted; typing at next safe point", true), (first.Outcome, first.Code, first.Durable));
+            f.Clock.Advance(TimeSpan.FromSeconds(31));
+            var busySince = f.Clock.GetUtcNow();
+            await lane.Screens.RefreshAsync(Target);
+            Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+            ILiteReplayQuery replay = f.Build(composition: lane);
+            var busy = await replay.QueryAsync(Envelope("hi"), "hi", default);
+            Assert.Equal((LiteKind.Queued, $"accepted; typing at next safe point; deferred: busy since {Utc(busySince)}"), (busy.Outcome, busy.Code));
+            var stoppedAt = busySince.AddSeconds(-5);
+            lane.ObservePump(() => true, () => ("worker", stoppedAt));
+            var stopped = await replay.QueryAsync(Envelope("hi"), "hi", default);
+            Assert.Equal($"accepted; typing at next safe point; deferred: lane-stopped since {Utc(stoppedAt)}", stopped.Code);
+            Assert.Empty(f.Typed);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+        static string Utc(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    [Fact]
+    public async Task An_overdue_memory_only_ack_names_its_deferral_without_doubled_punctuation()
+    {
+        var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+        using var lane = Composition(f);
+        Assert.Equal(LiteKind.Pending, (await f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default)).Outcome);
+        f.Clock.Advance(TimeSpan.FromSeconds(31));
+        var since = f.Clock.GetUtcNow().UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture);
+        await lane.Screens.RefreshAsync(Target);
+        Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
+        var replay = await ((ILiteReplayQuery)f.Build(composition: lane)).QueryAsync(Envelope("hi"), "hi", default);
+        Assert.Equal((LiteKind.Pending, $"Memory only; not durable acceptance; deferred: busy since {since}"), (replay.Outcome, replay.Code));
+        Assert.Empty(f.Typed);
     }
 
     [Theory]
@@ -829,8 +909,11 @@ public sealed class AgentLiteDeliveryTests
         Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
     }
 
-    [Fact]
-    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority()
+    // #6392: restrictions come from the same per-fence snapshot, as LiteComposition.Create composes open, adding no config.json read.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Each_batch_fence_reads_shared_settings_once_but_checks_every_members_authority(bool restrictionsOff)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.AllowAll);
         var reads = 0; var checks = 0; var revocations = 0; var enabled = true;
@@ -838,12 +921,12 @@ public sealed class AgentLiteDeliveryTests
         {
             reads++;
             return new AgentMessagingSettings { LaneDelivery = true, Remote = enabled ? AgentMessagingSettings.OwnAccount : "off",
-                RemoteSet = true, AllowAllLaunchedTargets = true };
+                RemoteSet = true, AllowAllLaunchedTargets = true, RestrictionsOff = restrictionsOff };
         }, () => true, new DeliveryGate(), f,
             new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), f.Clock), "unused", f.Log.Add,
             f.Clock, () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add),
             () => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add));
-        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true)(Target);
+        var fence = LiteComposition.TargetFence(f.Launches, lane.ReadSettings, () => true, () => lane.ReadSettings().RestrictionsOff)(Target);
         for (var i = 0; i < 20; i++)
             lane.Offer(Guid.NewGuid(), Target, new("agent" + i), "body", () => { checks++; return fence(); },
                 () => { revocations++; return false; });
@@ -855,6 +938,25 @@ public sealed class AgentLiteDeliveryTests
         f.OnWait = _ => enabled = false;
         Assert.Equal(LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Target));
         Assert.Single(f.Typed);
+    }
+
+    [Fact]
+    public async Task Restrictions_off_opens_any_target_while_messaging_and_the_mode_stay_on()
+    {
+        var f = new Fixture();
+        bool open = true, mode = true; var remote = AgentMessagingSettings.OwnAccount;
+        AgentMessagingSettings Settings() => new() { Remote = remote };
+        var fence = LiteComposition.TargetFence(f.Launches, Settings, () => mode, () => open)(Target);
+        var gate = new RestrictionsOffGate(() => open, Settings);
+        Assert.True(fence());
+        Assert.True((await gate.CheckAsync(null!, Target)).Allowed);
+        mode = false; Assert.False(fence()); mode = true;
+        remote = AgentMessagingSettings.Off;
+        Assert.False(fence());
+        Assert.False((await gate.CheckAsync(null!, Target)).Allowed);
+        (open, remote) = (false, AgentMessagingSettings.OwnAccount);
+        Assert.False(fence());
+        Assert.False((await gate.CheckAsync(null!, Target)).Allowed);
     }
 
     [Fact]
@@ -1904,7 +2006,7 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { AllowAllTargets = true }; f.Launch(LaunchProtocol.AllowAll);
         const string text = "private message excluded from gate audits";
         Assert.False((await Send(f, text)).Typed);
-        Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: refused: the allow-all session is not a live launch here with an enabled grant", StringComparison.Ordinal));
+        Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: refused: the session is not a live launch here with an enabled grant", StringComparison.Ordinal));
         f.AllowAllTargetSessions = [Target];
         Assert.True((await Send(f, text)).Typed);
         Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: allowed", StringComparison.Ordinal));
@@ -1998,11 +2100,36 @@ public sealed class AgentLiteDeliveryTests
         Assert.True(Assert.Single(f.Typed).RequireEmptyBox);
     }
     [Fact]
-    public async Task With_the_flag_off_a_claude_box_with_text_is_typed_as_before_and_the_replier_is_not_told_to_require_an_empty_box()
+    public async Task With_the_flag_off_an_allow_all_claude_box_with_text_is_typed_as_before_and_the_replier_is_not_told_to_require_an_empty_box()
     {
-        var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], "> Try \"fix lint errors\"", .. ClaudeBox.Skip(2)] }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], "> Try \"fix lint errors\"", .. ClaudeBox.Skip(2)] }; f.LaunchGranted();
         Assert.True((await Send(f)).Typed);
         Assert.False(Assert.Single(f.Typed).RequireEmptyBox);
+    }
+    // #6176 P1: an Ask launch never has a person's draft sent with a relayed message, lane or no lane: its Claude box must be empty at preflight and in the typing slot.
+    [Theory]
+    [InlineData("> half a thought")]
+    [InlineData("> Try \"fix lint errors\"")]
+    public async Task With_the_flag_off_an_ask_claude_box_holding_a_draft_is_refused_composerNotEmpty_with_no_keys(string row)
+    {
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], row, .. ClaudeBox.Skip(2)] }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await Send(f));
+        Assert.Empty(f.Typed);
+    }
+    [Fact]
+    public async Task With_the_flag_off_an_empty_ask_claude_box_is_typed_and_the_replier_must_still_see_it_empty_and_idle_in_the_typing_slot()
+    {
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }; f.Launch(LaunchProtocol.Ask);
+        Assert.True((await Send(f)).Typed);
+        var reply = Assert.Single(f.Typed);
+        Assert.True(reply.RequireEmptyBox && reply.RequireIdle);
+    }
+    [Fact]
+    public async Task With_the_flag_off_an_ask_claude_that_is_working_is_still_refused_busy()
+    {
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, "busy"), await Send(f));
+        Assert.Empty(f.Typed);
     }
     // #4791: with the flag off too, words under a labeled rule are refused. This is also the check that the real profile's config files are untouched.
     [Fact]
@@ -2101,7 +2228,9 @@ public sealed class AgentLiteDeliveryTests
     public async Task An_accepted_busy_claude_send_holds_the_slot_and_a_second_is_refused_queueHeld_with_no_keys_not_busy()
     {
         var f = BusyClaude(ReplyStage.Queued); var lite = f.Build();
-        Assert.Equal(LiteKind.Queued, (await SendNew(lite)).Outcome);
+        // Claude's own queue is memory only (no host journal), so the ack is not durable and the sender keeps its custody.
+        var accepted = await SendNew(lite);
+        Assert.Equal((LiteKind.Queued, false), (accepted.Outcome, accepted.Durable));
         var held = Assert.Single(f.Store.Records());
         Assert.Equal((BusyQueueStore.Queued, true), (held.State, held.Held));
         Assert.Equal(new LiteDelivery(false, "queueHeld"), await SendNew(lite));

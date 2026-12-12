@@ -88,6 +88,18 @@ public static class LocalApi
             { throw Refuse(op, caller, "the credential is no longer live", log); }
             return result;
         }
+        if (op == HostOps.FleetRoles)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+            { throw Refuse(op, caller, "person-only: only the person in the local app may read or change the role catalog", log); }
+            return control.FleetRoles(data, () =>
+            {
+                var now = callers.Classify(channel, fresh: true);
+                if (now.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+                { throw Refuse(op, now, "person-only: the local app must still authorize the catalog change", log); }
+            });
+        }
         if (op == FleetWorkerSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
@@ -125,6 +137,16 @@ public static class LocalApi
         }
         if (op is "scripts.add" or "scripts.revoke" or "scripts.grant-fleet" or "scripts.revoke-fleet" or "scripts.list" or "scripts.confirm")
         { return Cli.ScriptCredentialCommands.Handle(channel, op, data, callers, credentials, audit); }
+        // #6873: the fleet flags are the person's, from the app or the person's own host command line; never an agent, script or credential.
+        if (op == AgentBridge.Host.Lite.FleetFlags.SetOp)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            var person = channel is LocalChannel local && credentials?.IsCredentialed(channel) != true && (caller.Kind == CallerKind.App
+                || caller.Kind == CallerKind.HostCli && GrantCommands.PersonInvocation(local.Peer?.Ancestry ?? ProcessAncestry.Unknown,
+                    () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector())));
+            if (sessions.FleetFlags is not { } flags || !person) { throw Refuse(op, caller, "person-only: only the person in the app or at the host command line may set the fleet flags", log); }
+            return flags.Handle(data);
+        }
         // The person's inbox commands (#5868) take the same gate; `inbox` stays null until the mailbox is activated (#5865).
         if (op is "priority.issue" or "priority.revoke" or MailboxPersonCommands.Op)
         {
@@ -188,7 +210,10 @@ public static class LocalApi
         if (op == DisplayTitles.Op)
         {
             var caller = callers.Classify(channel, fresh: true);
-            if (caller.Kind is not (CallerKind.App or CallerKind.HostCli) || credentials?.IsCredentialed(channel) == true)
+            var credentialed = credentials?.IsCredentialed(channel) == true;
+            // Phase 1 (#6382): with agents.restrictions off, a session holding a live agent credential may set a title too.
+            if (credentialed ? sessions.RestrictionsOff?.Invoke() != true || credentials!.Of(channel) is not { Kind: "session" } live || !credentials.IsLive(live)
+                : caller.Kind is not (CallerKind.App or CallerKind.HostCli))
             { throw Refuse(op, caller, "only the person in the app or host command line may set a display title", log); }
             return await sessions.HandleAsync(channel, op, data);
         }
@@ -262,7 +287,8 @@ public static class LocalApi
         if (op.StartsWith("host.", StringComparison.Ordinal))
         {
             if (!Reads.Contains(op) && callers.Classify(channel, fresh: true) is { Kind: not CallerKind.App } caller
-                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart))
+                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart)
+                && !(op == HostOps.UpdateReport && callers.IsUpdateReporter(channel)))
             {
                 throw Refuse(op, caller, op is HostOps.UpdateReport or HostOps.UpdateDepart
                     ? $"only the {Product.App} beside this host reports its updates, and takes other devices' presses of Install"
@@ -293,14 +319,17 @@ public static class LocalApi
             var ending = callers.Classify(channel, fresh: true);
             if (fleetStop is null || credentials is null || ending.Kind != CallerKind.Agent || credentials.Of(channel) is not { Kind: "session" } ender)
             { throw Refuse(op, ending, "fleet end needs a live agent session credential", log); }
-            if (op == FleetStopCommands.Op) { return await fleetStop.HandleAsync(ender, data); }
+            Task<FleetEndCommands.TargetRead> ReadTarget(string session, string machine) => FleetEndCommands.ReadTargetAsync(session, machine,
+                async (_, query) => fleet is null ? throw new HostErrorException("roster unavailable")
+                    : JsonSerializer.SerializeToElement(await fleet.FindAsync(channel, JsonSerializer.SerializeToElement(query, ProtocolJson.Options), auditLog: audit), ProtocolJson.Options));
+            if (op == FleetStopCommands.Op) { return await fleetStop.HandleAsync(ender, data, ReadTarget); }
             try
             {
                 if (ProtocolJson.ByteCount(data) > 16384) { throw new JsonException("batch too large"); }
-                FleetEndCommands.BatchObject(data, "request", "grant", "sessions", "target");
+                FleetEndCommands.BatchObject(data, "request", "grant", "sessions", "target", "chiefOverride");
                 var batch = data.Deserialize<FleetEndBatchRequest>(FleetEndCommands.BatchJson) ?? throw new JsonException("missing batch");
                 var targets = AgentBridge.Protocol.FleetEndBatchRequest.Create(batch.Sessions);
-                return await fleetStop.HandleBatchAsync(ender, batch with { Sessions = targets.Sessions });
+                return await fleetStop.HandleBatchAsync(ender, batch with { Sessions = targets.Sessions }, ReadTarget);
             }
             catch (JsonException) { throw Refuse(op, ending, "fleet end batch needs a valid bounded request", log); }
         }
@@ -312,17 +341,28 @@ public static class LocalApi
             { throw Refuse(op, resuming, "fleet resume needs a live agent session credential", log); }
             return await fleetResume.HandleAsync(coordinator, data);
         }
-        if (grantLaunch is not null && op == LaunchProtocol.Launch && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _)
+        if (grantLaunch is not null && op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _)
             && credentials is { } grantIssuer && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Agent } granted
             && grantIssuer.Of(channel) is { Kind: "session" } grantee)
         {
             if (!grantIssuer.IsLive(grantee)) { throw Refuse(op, granted, "the credential is no longer live", log); }
-            if (FleetGrantLaunch.TryParse(data) is { Target: "auto" } automatic && sessions.FleetAutoLaunch is { } placement)
+            if (op == FleetLaunchCommands.WatchOp && FleetGrantLaunch.TryParse(data)?.WatchUntil is null)
+            { throw new ArgumentException("fleet.launch.watch needs a grantless launch and watchUntil"); }
+            if (op == LaunchProtocol.Launch && FleetGrantLaunch.TryParse(data) is { Target: "auto" } automatic && sessions.FleetAutoLaunch is { } placement)
             { return await placement.RunAsync(grantee, automatic); }
             // G9c2: a target that is another host goes to the remote sender (one signed send, no HA); anything else stays local.
             if (remoteLaunch is not null && FleetGrantLaunch.TryParse(data) is { } named && remoteLaunch.IsRemote(named.Target))
-            { return await remoteLaunch.SendAsync(grantee, named, CancellationToken.None); }
-            return await grantLaunch.LaunchGrantedAsync(grantee, data);
+            {
+                using var stop = new CancellationTokenSource();
+                var sending = remoteLaunch.SendAsync(grantee, named, stop.Token);
+                if (named.WatchUntil is not null)
+                {
+                    await Task.WhenAny(sending, channel.Closed);
+                    if (channel.Closed.IsCompleted) { stop.Cancel(); }
+                }
+                return await sending;
+            }
+            return await grantLaunch.LaunchGrantedAsync(grantee, data, channel.Closed);
         }
         if (op is LaunchProtocol.Launch or LaunchProtocol.Options
             && callers.Classify(channel).Kind == CallerKind.Agent)
@@ -361,7 +401,7 @@ public static class LocalApi
             && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Agent } launching && launchIssuer.Of(channel) is { Kind: "session" } launcher)
         {
             if (!launchIssuer.IsLive(launcher)) { throw Refuse(op, launching, "the credential is no longer live", log); }
-            return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _) ? await agentLaunch.LaunchGrantedAsync(launcher, data)
+            return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("grant", out _) ? await agentLaunch.LaunchGrantedAsync(launcher, data, channel.Closed)
                 : await agentLaunch.LaunchAsync(launcher, data);
         }
         if (Acts.Contains(op) && callers.Classify(channel, fresh: op == Ops.SessionReply) is { Kind: CallerKind.Agent } agent)
@@ -404,7 +444,7 @@ public static class LocalApi
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
-                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability } : [],
+                .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },

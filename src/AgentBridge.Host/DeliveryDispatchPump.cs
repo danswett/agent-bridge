@@ -31,7 +31,10 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     readonly ISessionSource source;
     readonly Action<string> log;
     readonly Dictionary<string, Slot> slots = new(StringComparer.Ordinal);
-    bool stopping, started;
+    enum PumpState { Running, Quiescing, Stopped }
+    PumpState state;
+    bool stopping => state != PumpState.Running;
+    bool started;
 
     public DeliveryDispatchPump(LaneComposition lane, ISessionSource source, Action<string> log, bool startHeld = false)
     {
@@ -52,10 +55,17 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     {
         lock (run.Sync)
         {
-            if (started || stopping) { return; }
+            if (started || state == PumpState.Stopped) { return; }
             started = true;
+            if (stopping) { return; }
         }
-        foreach (var target in lane.RecoverTargets()) { Wake(target); }
+        WakePending();
+    }
+
+    void WakePending()
+    {
+        var targets = lane.Initialized ? lane.PendingTargets() : lane.RecoverTargets();
+        foreach (var target in targets) { Wake(target); }
     }
 
     bool Available()
@@ -80,7 +90,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
                 {
                     if (stopping || run.Uncertain) { return; }
                     if (!slots.TryGetValue(session, out var idle)) { slots[session] = idle = new(); }
-                    // A running flight re-reads the deadline as it ends; an armed look moves only earlier (a read resets the backoff).
+                    // A running flight re-reads the deadline as it ends; an armed reminder moves only earlier.
                     if (idle.Running) { idle.Dirty = true; }
                     else if (idle.Timer is null || idle.At > at) { Cancel(idle); Arm(session, idle, at); }
                 }
@@ -202,13 +212,33 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
         {
             if (uncertain && !run.Uncertain) { (run.Reason, run.Since) = (reason ?? "worker", since); }
             run.Uncertain |= uncertain;
-            if (stopping) { return; }
-            stopping = true;
+            if (state == PumpState.Stopped) { return; }
+            state = PumpState.Stopped;
             foreach (var slot in slots.Values) { Cancel(slot); slot.Dirty = false; }
         }
         lane.Offered -= Wake; lane.Notices -= Notice; source.Changed -= Changed;
     }
-    public void BeginStop() => Stop(false);
+    public void BeginStop()
+    {
+        lock (run.Sync)
+        {
+            if (stopping) { return; }
+            state = PumpState.Quiescing;
+            foreach (var slot in slots.Values) { Cancel(slot); slot.Dirty = false; }
+        }
+    }
+
+    public void AbortStop()
+    {
+        lock (run.Sync)
+        {
+            if (state != PumpState.Quiescing || run.Uncertain) { return; }
+            state = PumpState.Running;
+        }
+        if (!Available()) { return; }
+        // A session change may have happened while quiescing; no future event is guaranteed.
+        WakePending();
+    }
 
     internal async Task WhenIdleAsync()
     {
@@ -222,7 +252,7 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
     }
     public async ValueTask DisposeAsync()
     {
-        BeginStop(); await WhenIdleAsync();
+        Stop(false); await WhenIdleAsync();
         lock (run.Sync) { if (ReferenceEquals(run.Owner, this)) { run.Owner = null; } }
     }
 }

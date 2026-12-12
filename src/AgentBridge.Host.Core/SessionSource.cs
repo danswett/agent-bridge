@@ -15,7 +15,6 @@ namespace AgentBridge.Host.Core;
 // locks, renames or deletes anything, and never lists agent-ha-bridge's hook spool.
 public sealed class SessionSource : ISessionSource, IRestoreMarks
 {
-    const int MaxSessions = 250;
     static readonly TimeSpan TranscriptSearchCache = TimeSpan.FromSeconds(30);
     static readonly TimeSpan WakeDebounce = TimeSpan.FromMilliseconds(50);
     static readonly TimeSpan IdleRecovery = TimeSpan.FromSeconds(15);
@@ -481,7 +480,6 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         List<DiscoveredSession> found;
         var release = false;
         DiscoveryHeld? held = null;
-        var overflow = new List<AgentKind>();
         var replaced = new HashSet<string>(StringComparer.Ordinal);
         if (discover)
         {
@@ -521,25 +519,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // first, a reader saw it neither listed nor held, and a resume started a second CLI on its transcript.
                 replaced.UnionWith(gone.Where(live.Contains));
                 gone.RemoveAll(replaced.Contains);
-                // Admissions before row changes: readers and launch skip _pass, so an omitted live session already holds.
-                var listed = _entries.Keys.Except(gone).ToHashSet(StringComparer.Ordinal);
-                var slots = MaxSessions - listed.Count;
                 var admitted = new List<DiscoveredSession>();
                 foreach (var candidate in found.DistinctBy(f => f.Id))
                 {
-                    if (!listed.Contains(candidate.Id))
-                    {
-                        // An omitted process stays a resume guard while it runs, across passes and restarts (Save).
-                        if (slots == 0 && _hostId is not null) { (_remembered ??= []).RemoveAll(s => s.Id == candidate.Id); _remembered.Add(candidate); _omitted.Add(candidate.Id); }
-                        if (slots == 0) { overflow.Add(candidate.Agent); continue; }
-                        slots--;
-                    }
                     admitted.Add(candidate);
                 }
                 found = admitted;
             }
             held = HeldBy(observed);
-            if (overflow.Count > 0) { held = WithUnread(held, overflow, $"the {MaxSessions}-session roster limit was reached"); }
             // A hold that begins is said at once. One that ends, or lets an agent go, waits until
             // the sessions this pass found are listed: a session the hold kept unseen (its
             // registration unreadable until now) is otherwise neither listed nor held for a
@@ -1523,10 +1510,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
+        // A parked lane is delivery evidence, not proof that the session failed (#6566).
         shown = shown with { QueueDeferral = deferral };
-        if (deferral?.LaneError is { } laneError && shown.Status != SessionStatus.Ending && shown.Attention is null && shown.Question is null)
-            shown = shown with { Status = SessionStatus.Errored, StatusSince = deferral.Since,
-                Attention = new() { Kind = AttentionKind.Error, Since = deferral.Since, Code = "lane-parked", Reason = laneError, Message = $"Lane parked: {laneError}; clear the input box at the machine" } };
         tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)
@@ -1543,6 +1528,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry.GuardForm = guardForm;
             if (json == entry.Json && _entries.ContainsKey(full.Id))
             {
+                // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
+                // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
+                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt)
+                {
+                    entry.GetForm = getForm;
+                    entry.ListForm = listForm;
+                    entry.Unbudgeted = shown;
+                }
                 if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for

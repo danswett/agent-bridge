@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.App.Core;
 
 namespace AgentBridge.Quality;
 
@@ -8,6 +9,8 @@ static class AppSelfTestJoinCommand
           app-self-test-join --results FILE [--results FILE ...] --count N
               Offline join of explicit published-app self-test JSON results; N is 1..3.
               Paths are literal (including commas). No app, catalog, or network is used.
+              --stage-out FILE instead validates ONE shard against the app's stage plan,
+              then creates a join input containing only stage IDs and anonymous check counts.
         """;
     const string Prefix = "::error::self-test shards: ";
     static readonly StringComparer StageComparer = StringComparer.OrdinalIgnoreCase;
@@ -24,18 +27,24 @@ static class AppSelfTestJoinCommand
         }
         var paths = new List<string>();
         var count = 0;
+        string? stageOut = null;
         for (var i = 0; i < args.Count; i++)
         {
             var name = args[i];
-            if (name is not ("--count" or "--results") || i + 1 == args.Count ||
+            if (name is not ("--count" or "--results" or "--stage-out") || i + 1 == args.Count ||
                 string.IsNullOrWhiteSpace(args[i + 1]) || args[i + 1].StartsWith("--", StringComparison.Ordinal))
                 return BadArguments(output);
             var value = args[++i];
             if (name == "--results") paths.Add(value);
+            else if (name == "--stage-out")
+            {
+                if (stageOut is not null) return BadArguments(output);
+                stageOut = value;
+            }
             else if (count != 0 || value.Length != 1 || value[0] is < '1' or > '3') return BadArguments(output);
             else count = value[0] - '0';
         }
-        if (count == 0 || paths.Count == 0) return BadArguments(output);
+        if (count == 0 || paths.Count == 0 || stageOut is not null && paths.Count != 1) return BadArguments(output);
 
         var problems = new List<string>();
         var shards = new HashSet<int>();
@@ -68,6 +77,10 @@ static class AppSelfTestJoinCommand
                 var theirAll = Strings(result, "stagesAll");
                 var checks = Strings(result, "passed");
                 var failures = Strings(result, "failed");
+                if (stageOut is not null && (!theirAll.SequenceEqual(SelfTestStages.All, StringComparer.Ordinal) ||
+                    !mine.SequenceEqual(SelfTestStages.All.Where(new SelfTestShard(index, count).Runs), StringComparer.Ordinal) ||
+                    checks.Length == 0))
+                    throw new FormatException();
                 if (theirAll.Distinct(StageComparer).Count() != theirAll.Length) throw new FormatException();
                 var unfinished = result.TryGetProperty("unfinished", out var pending) && pending.ValueKind != JsonValueKind.Null
                     ? pending.ValueKind == JsonValueKind.String ? pending.GetString() : throw new FormatException()
@@ -91,17 +104,36 @@ static class AppSelfTestJoinCommand
                 problems.Add($"{source} cannot be read");
             }
         }
-        for (var index = 1; index <= count; index++)
-            if (!shards.Contains(index)) problems.Add($"shard {index}/{count} is missing");
-        if (all is not null)
+        if (stageOut is null)
         {
-            foreach (var stage in all)
-                if (!stages.Contains(stage)) problems.Add("an expected stage ran in no shard");
-            foreach (var stage in stages)
-                if (!all.Contains(stage, StageComparer)) problems.Add("a stage is not in stagesAll");
+            for (var index = 1; index <= count; index++)
+                if (!shards.Contains(index)) problems.Add($"shard {index}/{count} is missing");
+            if (all is not null)
+            {
+                foreach (var stage in all)
+                    if (!stages.Contains(stage)) problems.Add("an expected stage ran in no shard");
+                foreach (var stage in stages)
+                    if (!all.Contains(stage, StageComparer)) problems.Add("a stage is not in stagesAll");
+            }
         }
         foreach (var problem in problems) output.WriteLine(Prefix + problem);
         if (problems.Count != 0) return 1;
+        if (stageOut is not null)
+        {
+            try
+            {
+                using var file = new FileStream(stageOut, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                JsonSerializer.Serialize(file, new { shard = $"{shards.Single()}/{count}", stages = all!.Where(stages.Contains),
+                    stagesAll = all, passed = Enumerable.Repeat("check", checked((int)passed)), failed = Array.Empty<string>(), unfinished = (string?)null });
+                output.WriteLine("self-test shards: validated join input staged; original fields are not published");
+                return 0;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+            {
+                output.WriteLine(Prefix + "join input cannot be created");
+                return 1;
+            }
+        }
         output.WriteLine($"self-test shards: {count} of {count} joined, {stages.Count} stages, {passed} checks passed");
         return 0;
     }

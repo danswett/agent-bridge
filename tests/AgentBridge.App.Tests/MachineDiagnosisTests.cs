@@ -94,6 +94,14 @@ public sealed class MachineDiagnosisTests : IAsyncLifetime
             """.Trim());
     }
     [Fact]
+    public void A_PATH_health_code_is_named_in_the_diagnosis_without_accepting_free_text()
+    {
+        var snapshot = MachineDiagnosisViewModel.Read(JsonDocument.Parse(Served()).RootElement)!;
+        var withPath = snapshot with { Host = snapshot.Host with { PathState = DiagnosticsPathState.Overflow } };
+        Assert.Contains("PATH overflow", MachineDiagnosisViewModel.Format(withPath, "Test"));
+    }
+
+    [Fact]
     public async Task A_host_that_does_not_offer_diagnostics_is_never_asked_and_says_so()
     {
         var diagnosis = await ConnectedAsync(offers: false);

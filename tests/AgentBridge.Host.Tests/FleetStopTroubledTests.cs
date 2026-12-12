@@ -102,8 +102,9 @@ public sealed partial class FleetStopTests
                 "--grant", fixture.grant.Id.ToString(), "--session", fixture.id], fixture.f.Root, ended, refusal, "fixture-token",
                 async (op, data) => op == FleetStopCommands.Op
                     ? JsonSerializer.SerializeToElement(await handler.HandleAsync(fixture.caller,
-                        JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options)
-                    : JsonSerializer.SerializeToElement(new { })));
+                        JsonSerializer.SerializeToElement(data, ProtocolJson.Options),
+                        (session, machine) => FleetEndCommands.ReadTargetAsync(session, machine, Read)), ProtocolJson.Options)
+                    : await Read(op, data)));
             var result = JsonSerializer.Deserialize<JsonElement>(ended.ToString());
             Assert.Equal("ended", result.GetProperty("outcome").GetString());
             Assert.Equal(fixture.id, result.GetProperty("sessionId").GetString());
@@ -129,7 +130,7 @@ public sealed partial class FleetStopTests
         var deferral = new QueueDeferral("composerNotEmpty", started, started, 0, false) { LaneError = "foreign-draft" };
         discovered.QueueDeferral = _ => deferral;
         await discovered.RefreshAsync();
-        Assert.Equal(SessionStatus.Errored, discovered.Get(id)!.Status);
+        Assert.Equal(SessionStatus.Working, discovered.Get(id)!.Status);
         Assert.Equal(SessionStatus.Working, discovered.GetForDelivery(id)!.Status);
         Assert.Null(discovered.GetForDelivery(id)!.QueueDeferral);
         Assert.Equal(deferral, discovered.GetForStop(id)!.QueueDeferral);

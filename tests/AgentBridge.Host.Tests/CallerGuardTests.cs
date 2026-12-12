@@ -151,6 +151,16 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void A_canonical_image_does_not_make_an_in_process_or_relay_channel_an_update_reporter()
+    {
+        var image = Path.Combine(Path.GetTempPath(), "canonical-app", CallerGuard.AppExecutable);
+        var guard = new CallerGuard(() => [], image,
+            ancestryOf: _ => new ProcessAncestry([P(10, image, 5)], Complete: true));
+
+        Assert.False(guard.IsUpdateReporter(new Channel()));
+    }
+
+    [Fact]
     public void The_app_the_guard_lets_manage_the_host_is_the_executable_the_app_ships_as()
     {
         var root = AppContext.BaseDirectory;

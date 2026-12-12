@@ -22,13 +22,13 @@ public sealed class FleetLaunchCommandsTests
         new(LaunchOutcome.Started) { Session = Session.ToString() }, "ask", registered, new(1, 2, 1), new(3, 10, 6));
     static MemoryStream PromptStream(string prompt, bool bom = false) =>
         new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
-    static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
+    internal static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
         Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
-        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null)
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null, string root = "unused")
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var exit = await FleetLaunchCommands.RunAsync(args, "unused", output, error, token, call, new StringReader(input),
+        var exit = await FleetLaunchCommands.RunAsync(args, root, output, error, token, call, new StringReader(input),
             openPromptFile, standardInput, time: time);
         using var parsed = JsonDocument.Parse(output.ToString());
         return (exit, parsed.RootElement.Clone(), error.ToString());
@@ -74,6 +74,39 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData("ask", false, 0)]
+    [InlineData("ask", true, 0)]
+    [InlineData(null, true, 7)]
+    [InlineData("invalid", true, 7)]
+    [InlineData("allowAll", true, 7)]
+    [InlineData("ask", true, 0, null, true)]
+    [InlineData(null, true, 5, "recorded", true)]
+    [InlineData(null, true, 7, "scope", true)]
+    public async Task Phase1_wait_checks_permissions_and_preserves_placement_and_recorded_refusals(
+        string? permissions, bool wait, int expected, string? refusal = null, bool auto = false)
+    {
+        var target = auto ? new string('a', 32) : null;
+        string[] flags = [.. Flags, "--permissions", "ask", .. wait ? new[] { "--wait" } : [], .. auto ? new[] { "--target", "auto" } : []];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var operations = new List<string>();
+        var result = await Run(flags, (op, data) =>
+        {
+            operations.Add(op);
+            if (op == FleetLaunchCommands.WatchOp) { Assert.Equal(target, Assert.IsType<FleetLaunchInput>(data).Target); }
+            var pending = op == LaunchProtocol.Launch && wait;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(pending ? LaunchOutcome.Unconfirmed : refusal is null ? LaunchOutcome.Started : LaunchOutcome.Refused) { Session = pending || refusal is not null ? null : Session.ToString("D") },
+                pending ? null : permissions, !pending && refusal is null, null, null, pending || refusal == "recorded" ? null : refusal)
+                { Target = target, PlacementReason = auto && op == LaunchProtocol.Launch ? "Recommendation only." : null };
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal((expected, expected == 0 ? "started" : refusal == "recorded" ? "refused" : "pending", expected == 0, expected == 7),
+            (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean(), result.Json.GetProperty("uncertain").GetBoolean()));
+        Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, LaunchProtocol.Launch }.Concat(wait ? [FleetLaunchCommands.WatchOp] : []), operations);
+        if (auto) { Assert.Equal((target, "Recommendation only."), (result.Json.GetProperty("target").GetString(), result.Json.GetProperty("placementReason").GetString())); }
+    }
+
+    [Theory]
     [InlineData(true, 7)]
     [InlineData(false, 7)]
     public async Task A_slow_submission_uses_the_wait_deadline_only_when_requested(bool wait, int exit)
@@ -92,7 +125,41 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(wait ? "pending" : "unconfirmed", json.RootElement.GetProperty("outcome").GetString());
     }
 
-    sealed class SlowLaunchChannel(FakeTimeProvider time) : IClientChannel
+    // #6839: without --wait a remote launch is held past the sender's warm-up retries, not the 15-second pipe default.
+    [Fact]
+    public async Task A_remote_submission_without_wait_outlasts_the_senders_warm_up_retries()
+    {
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync([.. Flags, "--target", new string('b', 32)], "unused", output, error,
+            "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(AgentBridge.Host.Lite.FleetRemoteLaunchSender.WarmUpRetryBudget + TimeSpan.FromSeconds(60));
+        channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = Receipt(true) }, ProtocolJson.Options));
+        Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal("started", json.RootElement.GetProperty("outcome").GetString());
+    }
+
+    // A target naming the connected host itself (device id or node id) is a local launch: it keeps the 15-second pipe default.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_launch_naming_this_host_keeps_the_ordinary_call_timeout(bool node)
+    {
+        var self = new string('c', 32);
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time, self);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync([.. Flags, "--target", node ? "agent_bridge_" + self[..16] : self], "unused", output, error,
+            "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(7, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    sealed class SlowLaunchChannel(FakeTimeProvider time, string id = "fixture") : IClientChannel
     {
         public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Watches { get; private set; }
@@ -107,7 +174,7 @@ public sealed class FleetLaunchCommandsTests
         {
             if (op == LaunchProtocol.Launch) { return Response.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), time, ct); }
             if (op == LaunchWatch.Op) { Watches++; }
-            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), [])
+            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo(id, "Fixture", "windows", "0.1.0"), [])
                 : op == LaunchWatch.Op ? new AgentLaunchStatus(Request.ToString("D"), "launched", Session.ToString("D"), null,
                     time.GetUtcNow(), time.GetUtcNow(), null) : new { };
             return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options));
@@ -349,6 +416,42 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
     }
 
+    // #6862 N8c: --role takes the class's launch settings from fleet.roles; any refusal is before a host call.
+    [Theory]
+    [InlineData(new string[0], 0, "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData(new[] { "--model", "claude-opus-5.5", "--display-role", "builder" }, 0, "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData(new[] { "--effort", "high" }, 2, "role builder launches with effort medium, not high")]
+    [InlineData(new[] { "--role", "tester" }, 2, "role tester is not in the role catalog (fleet.roles)")]
+    [InlineData(new[] { "--role", "broken" }, 2, "role catalog unavailable: fleet.roles")]
+    [InlineData(new[] { "--json", "-" }, 2, "stage=arguments reason=bad-argument")]
+    public async Task Role_takes_the_catalogs_launch_settings_or_refuses_before_any_host_call(string[] extra, int exit, string expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName), extra.Contains("broken")
+                ? """{ "fleet": { "roles": { "broken": {} } } }"""
+                : """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "claude-opus-5.5", "effort": "medium", "context": "long_context" } ] } } } }""");
+            JsonElement? sent = null;
+            string[] args = extra.Contains("--json") ? ["fleet", "launch", "--role", "builder", .. extra]
+                : [.. Flags, .. extra.Contains("--role") ? extra : ["--role", "builder", .. extra]];
+            var result = await Run(args, (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root);
+            Assert.Equal(exit, result.Exit);
+            if (exit == 0)
+            {
+                Assert.Equal(expected, string.Join('/', new[] { "model", "effort", "context", "displayRole" }.Select(f => sent!.Value.GetProperty(f).GetString())));
+                Assert.False(sent!.Value.TryGetProperty("role", out _));
+            }
+            else { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected, result.Error); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("\0")]
@@ -546,6 +649,24 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(Session.ToString("N")[..16], result.Json.GetProperty("session").GetString());
         Assert.Equal(registered ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
         Assert.Equal(zeroUsage ? 3 : 2, result.Json.GetProperty("remaining").GetProperty("hour").GetInt32());
+    }
+
+    // #6382 Phase 1: a restrictions-off launch has no grant, so its registered receipt has generation 0 and no caps or usage.
+    // The CLI confirms that shape only for the empty grant; a real grant's receipt missing the same proof stays unconfirmed.
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 7)]
+    public async Task A_registered_receipt_without_grant_counters_confirms_only_for_the_empty_grant(bool ungranted, int exit)
+    {
+        var grant = ungranted ? Guid.Empty : Grant;
+        var receipt = Receipt(true) with { Grant = grant, Generation = 0, Caps = null, Usage = null };
+        var result = await Run([.. Flags.Select(f => f == Grant.ToString() ? grant.ToString() : f)], (op, _) => Task.FromResult(
+            JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options)));
+        Assert.Equal(exit, result.Exit);
+        Assert.Equal(ungranted ? "started" : "unconfirmed", result.Json.GetProperty("outcome").GetString());
+        Assert.Equal(ungranted, result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(grant.ToString(), result.Json.GetProperty("grant").GetString());
+        Assert.False(result.Json.TryGetProperty("remaining", out _));
     }
 
     [Theory]

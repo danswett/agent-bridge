@@ -29,6 +29,8 @@ static class FullLane
     ];
     const string CommitRef = "${{ needs.trigger.outputs.tested }}";
     const string OnlyWhenOk = "needs.trigger.outputs.ok == 'true'";
+    const string OnlyPushRuns = "github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'";
+    const string GateUnlessTriggerSkipped = "always() && needs.trigger.result != 'skipped'";
 
     public static IReadOnlyList<Problem> Check(Catalog catalog, string yaml)
     {
@@ -67,8 +69,10 @@ static class FullLane
         var condition = ((Child(gate, "if") as YamlScalarNode)?.Value ?? "").Trim();
         if (condition.StartsWith("${{", StringComparison.Ordinal) && condition.EndsWith("}}", StringComparison.Ordinal))
             condition = condition[3..^2].Trim();
-        if (condition != "always()")
-            Add($"{File} {Gate}'s if: isn't always(), so a failed or skipped job would skip the gate instead of failing it");
+        // A trigger that skips a CI completion that wasn't a push (#2567) needs the gate to skip with it, or the gate fails every such run.
+        var skipsNonPush = jobs.TryGetValue("trigger", out var triggerJob) && Collapse(Unwrap(Scalar(triggerJob, "if"))) == OnlyPushRuns;
+        if (condition != (skipsNonPush ? GateUnlessTriggerSkipped : "always()"))
+            Add($"{File} {Gate}'s if: isn't {(skipsNonPush ? GateUnlessTriggerSkipped : "always()")}, so a failed or skipped job would skip the gate instead of failing it");
         if (!Mentions(gate, "toJSON(needs)"))
             Add($"{File} {Gate} reads no toJSON(needs), so it cannot tell a skipped job from a passed one");
         return problems;
@@ -83,6 +87,9 @@ static class FullLane
             var ok = Collapse(Child(trigger, "outputs") is YamlMappingNode outputs ? Scalar(outputs, "ok") : "");
             foreach (var condition in GreenPushOnMain.Prepend(RunByHand).Where(c => !ok.Contains(c, StringComparison.Ordinal)))
                 add($"{File}'s trigger ok output doesn't test {condition}, so the jobs could start for a run they must not follow");
+            var skip = Collapse(Unwrap(Scalar(trigger, "if")));
+            if (skip.Length != 0 && skip != OnlyPushRuns)
+                add($"{File}'s trigger if: may skip only a CI completion that wasn't a push ({OnlyPushRuns}), not {skip}");
         }
         foreach (var (id, job) in jobs.Where(j => j.Key is not ("trigger" or Gate)))
         {

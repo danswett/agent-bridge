@@ -112,14 +112,19 @@ public sealed record HostSettings(bool RemoteApproval)
 
     public IReadOnlyList<string> AgentMessagingProblems { get; init; } = [];
 
-    // messageDelivery.mailbox (#5865): which Copilot CLI sessions may be mailboxed; off unless set here.
+    // messageDelivery.mailbox (#5865): all when absent (#6344), but an unreadable file may have said off,
+    // so Off uses Closed rather than Default.
     public MessageDeliverySettings MessageDelivery { get; init; } = MessageDeliverySettings.Default;
 
     public IReadOnlyList<string> MessageDeliveryProblems { get; init; } = [];
 
     // The AP5-lite settings as config.json says now, for a caller that must not need a restart:
     // read afresh on each call, and off for anything that cannot be read with confidence.
-    public static AgentMessagingSettings CurrentAgentMessaging(string folder) => Load(folder).Settings.AgentMessaging;
+    public static AgentMessagingSettings CurrentAgentMessaging(string folder)
+    {
+        var (settings, problem) = Load(folder);
+        return settings.AgentMessaging with { RestrictionsOff = problem is null && settings.AgentsProblems.Count == 0 && !settings.Agents.Restrictions };
+    }
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
     // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
@@ -136,6 +141,9 @@ public sealed record HostSettings(bool RemoteApproval)
         return (settings.Agents, problem ?? (settings.AgentsProblems.Count == 0 ? null : string.Join("; ", settings.AgentsProblems)));
     }
 
+    // Phase 1 (#6382): true only when the agents section reads cleanly and agents.restrictions is not "on". Any problem keeps them on.
+    public static bool RestrictionsOff(string folder) => CurrentAgentMessaging(folder).RestrictionsOff;
+
     // Every problem a section reported, for the log, config show, and config set's check.
     public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems).Concat(MessageDeliveryProblems);
 
@@ -145,6 +153,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
+    // relayMessages.enabled (#5671, X2): composes the relay message sender route, lane and socket. Off unless exactly true.
+    public bool RelayMessages { get; init; }
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
 
     public bool ReadOnly { get; init; }
@@ -183,7 +193,7 @@ public sealed record HostSettings(bool RemoteApproval)
         RemoteApproval = false, Launch = LaunchConfig.Default with { Enabled = false }, Push = false, SessionWatch = false, FleetShare = false, FleetLaunchRule = "off", LoadEnabled = false, ReadOnly = true,
         Usage = UsageSettings.Default with { Publish = false }, TrustedPeers = true, RemoteManage = false, RestoreOnStart = false, RestoreKept = true,
         EscapedApproval = AgentBridge.Protocol.EscapedApproval.Machine, EscapedApprovalDevices = [],
-        AgentMessaging = AgentMessagingSettings.Closed,
+        AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
     };
 
     public static (HostSettings Settings, string? Problem) Load(string folder)
@@ -348,6 +358,11 @@ public sealed record HostSettings(bool RemoteApproval)
             {
                 // Read in the direction that does least: anything but the exact word confirm is off.
                 settings = settings with { ClearAndSend = clear.ValueKind == JsonValueKind.String && clear.GetString() == AgentBridge.Protocol.ReplyClear.Confirm ? AgentBridge.Protocol.ReplyClear.Confirm : AgentBridge.Protocol.ReplyClear.Off };
+            }
+            if (root.TryGetProperty("relayMessages", out var relayMessages) && relayMessages.ValueKind == JsonValueKind.Object
+                && relayMessages.TryGetProperty("enabled", out var relayOn))
+            {
+                settings = settings with { RelayMessages = relayOn.ValueKind == JsonValueKind.True };
             }
             if (!root.TryGetProperty("permissions", out var permissions)) { return (settings, null); }
             if (permissions.ValueKind != JsonValueKind.Object) { throw new JsonException("permissions is not an object"); }

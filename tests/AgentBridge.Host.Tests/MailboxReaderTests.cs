@@ -44,11 +44,11 @@ public sealed class MailboxReaderTests : IDisposable
     ProcessAncestry Caller(params PeerProcess[] above) => new([new(900, started, "pwsh.exe"), .. above], true);
     ProcessAncestry InS1 => Caller(new PeerProcess(42, started, "node.exe"));
 
-    DeliveryQueueItem Offer(string cls, string body, string sender = "peer", string account = "account", DateTimeOffset? at = null, int pid = 42)
+    DeliveryQueueItem Offer(string cls, string body, string sender = "peer",     string account = "account", DateTimeOffset? at = null, int pid = 42, string priority = "normal")
     {
         var item = new DeliveryQueueItem(Guid.NewGuid(), "s1", "s1", new(sender, Owner: cls == "owner"), body, account,
             new(pid, at ?? started), time.GetUtcNow());
-        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, "normal"));
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, priority));
         return item;
     }
 
@@ -207,16 +207,16 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void A_message_served_whole_and_split_by_a_later_summary_is_served_in_parts_past_its_ttl()
     {
-        Offer("system", "x");
+        Offer("agent", "x", priority: "fyi");
         var probe = reader.Read("s1", InS1);
         Assert.Null(reader.Commit("s1", InS1, probe.Page!).Refused);
         // Within 16 bytes of the page budget; the summary line below is longer.
-        var x = Offer("system", new string('"', (ProtocolJson.MaxMessageBytes - Wire(probe)) / 2 - 8)); Offer("system", "late", sender: "late");
+        var x = Offer("agent", new string('"', (ProtocolJson.MaxMessageBytes - Wire(probe)) / 2 - 8), priority: "fyi"); Offer("agent", "late", sender: "late", priority: "fyi");
         var whole = reader.Read("s1", InS1);
         Assert.DoesNotContain("|part=", whole.Text); Assert.Contains($"|id={x.Request:D}|", whole.Text);
         time.Advance(TimeSpan.FromMinutes(61));
         var split = reader.Read("s1", InS1);
-        Assert.Contains("expired from=system count=1", split.Text);
+        Assert.Contains("expired from=late count=1", split.Text);
         Assert.Contains($"|id={x.Request:D}|", split.Text); Assert.Contains("|part=1/", split.Text);
     }
 
@@ -524,7 +524,7 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void A_first_read_after_the_ttl_never_shows_the_stale_body_even_while_its_expiry_waits_and_its_sender_sees_expired()
     {
-        var first = Offer("agent", "first words"); var stale = Offer("agent", "stale words", sender: "late"); Offer("owner", "owner words");
+        var first = Offer("agent", "first words", priority: "fyi"); var stale = Offer("agent", "stale words", sender: "late", priority: "fyi"); Offer("owner", "owner words");
         time.Advance(TimeSpan.FromMinutes(61));
         // A TTL batch already closed in this journal millisecond defers the read's own expiry.
         store.Commit("s1", [new(first.Request, "dropped", "ttl")]);
@@ -542,7 +542,7 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void Expiry_and_the_sweep_never_drop_a_message_on_a_served_uncommitted_page()
     {
-        Offer("agent", "served words"); var page = reader.Read("s1", InS1); Offer("agent", "idle words");
+        Offer("agent", "served words", priority: "fyi"); var page = reader.Read("s1", InS1); Offer("agent", "idle words", priority: "fyi");
         time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal((1, 0), (store.Sweep(), store.Expire("s1")));
         Assert.Equal(["mailboxed", "dropped"], States());
@@ -550,7 +550,7 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
         Assert.Equal(["read", "dropped"], States());
         // Once its session ends, the sweep alone ages the page out after the grace and then expires its message.
-        Offer("agent", "orphan words"); reader.Read("s1", InS1); live.Clear(); time.Advance(TimeSpan.FromMinutes(61));
+        Offer("agent", "orphan words", priority: "fyi"); reader.Read("s1", InS1); live.Clear(); time.Advance(TimeSpan.FromMinutes(61));
         Assert.Equal(0, store.Sweep());
         time.Advance(TimeSpan.FromSeconds(30));
         Assert.Equal(1, store.Sweep());

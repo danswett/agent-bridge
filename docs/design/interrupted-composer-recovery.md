@@ -5,6 +5,10 @@ part of [messaging](https://github.com/danswett/agent-bridge/issues/728).
 Status: design and proposed slices, Dec 5, 2026 PT. No implementation, activation,
 native typing qualification, recovery or issue completion is claimed here.
 
+Session-state correction (#6566): lane evidence is independent metadata, never
+proof that the session failed. This supersedes the lane-derived `errored` state
+and its admission/drain proposals below, without waiving any recovery or input fence.
+
 ## Owner direction and scope
 
 The [latest owner direction](https://github.com/danswett/agent-bridge/issues/4791#issuecomment-7440724295)
@@ -22,7 +26,7 @@ The receiving host distinguishes three occupied-composer cases:
 | Proven own interrupted single-member attempt and execution | At the next existing safe point, finish with one fenced Enter; log `lane recovered` only after observed acceptance. Then permit eligible followers once that handoff is settled. |
 | Own whole handoff whose Enter went unrecorded (owner decision 2026-12-06) | One more fenced Enter, claimed once, only while one drawn row shows exactly the reserved words and the transcript never advanced; otherwise no keys and `composer-unverified` ([conditions](../message-delivery.md)). |
 | Proven foreign draft | No submit, deletion or typing. Keep deferring; roster and PWA card show `lane parked: foreign draft` and the episode's original time. Preserve the existing normalized activity/error; the draft does not itself create an agent error. |
-| Unverified ownership, including no write record, mismatch or unreadable screen | No keys. Publish `state: errored` and error `{kind: not-responding, category: other, code: lane-parked, reason: composer-unverified, since: <episode time>}`. PWA session card and machine view show the error and `clear the input box at the machine`. |
+| Unverified ownership, including no write record, mismatch or unreadable screen | No keys. Preserve actual session state and publish independent lane-error metadata under the [roster capability contract](../protocol/roster.md#session-registry-each-machines-sessions). Clients show the lane warning and `clear the input box at the machine`. |
 
 Observation-only recovery wakes cover real admitted pending work and unresolved
 interrupted handoffs, including targets latched `Unconfirmed` with no followers.

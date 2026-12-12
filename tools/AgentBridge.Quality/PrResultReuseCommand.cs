@@ -9,6 +9,7 @@ internal static class PrResultReuseCommand
 {
     const string Usage = """
           pr-result-reuse --snapshot FILE
+          pr-result-reuse --ci-produce RUN | --ci-shadow | --ci-prove
               Offline PR-result reuse decision from supplied verified facts, not authentication.
               Prints reuse/full-run with a reason; invalid input exits 2 and requires a full run.
         """;
@@ -22,7 +23,7 @@ internal static class PrResultReuseCommand
     internal sealed record Check(string Name, string Head, long RunId, int Attempt, string Status, string Conclusion);
     internal sealed record Snapshot(Context Context, ResultRecord?[] Records);
     internal sealed record Decision(string Result, string Reason, bool WouldReuse = false);
-    static readonly JsonSerializerOptions Json = new()
+    internal static readonly JsonSerializerOptions Json = new()
     {
         AllowDuplicateProperties = false, RespectNullableAnnotations = true,
         RespectRequiredConstructorParameters = true, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
@@ -32,6 +33,7 @@ internal static class PrResultReuseCommand
     internal static int Run(IReadOnlyList<string> args, TextWriter output)
     {
         if (args is ["--help"] or ["-h"]) { output.WriteLine(Usage); return 0; }
+        if (args.Count > 0 && args[0].StartsWith("--ci-", StringComparison.Ordinal)) return PrResultCi.Run(args, output);
         if (args is not ["--snapshot", var path] || string.IsNullOrWhiteSpace(path))
         {
             output.WriteLine(JsonSerializer.Serialize(new Decision("full-run", "invalid-arguments")));

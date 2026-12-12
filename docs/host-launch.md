@@ -1,5 +1,21 @@
 # How the host launches sessions
 
+## .NET first-run PATH protection
+
+Every launch and resume overlays `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0`, regardless of
+the machine's inherited setting. Isolated .NET homes must not append their tools
+directories to the persistent user PATH.
+
+Startup and `host.status` check the inherited process PATH and Windows' combined
+machine/user PATH. More than 30,000 characters or foreign `.dotnet\tools` entries
+produce a **PATH overflow** warning in the log and app host status; a TPM
+`0x80090030` startup error includes the PATH check too. Diagnostics expose only a
+closed startup health code, never PATH contents. Registry-read failures are explicit.
+Nothing repairs PATH automatically: remove stale/duplicate foreign tools entries
+in Windows Environment Variables, preserve `%USERPROFILE%\.dotnet\tools`, set
+the first-run guard for isolated homes, then explicitly restart the host and start
+fresh agent sessions.
+
 ## Showing a session window
 
 `sessions.window.show` advertises `session.window.show { id }`. The local app or a
@@ -109,7 +125,8 @@ full working directory or session text is added.
 This releases only the connector's busy turn: it does not cancel or retry the underlying
 launch, prove it failed, answer a trust question, or change the launcher's start lock.
 Existing busy answers, press ordering and launch-request deduplication are unchanged.
-`LaunchStartQueue` remains unwired; its waiter `queue-timeout` is not changed here.
+Agent launches now wait for a start turn in `LaunchService` (`LaunchStartQueue`,
+[native-launcher.md](design/native-launcher.md) 4.1); that queue and its `queue-timeout` are separate from this busy turn.
 Fleet launches still pass through the HA launch route; its retirement is tracked in
 [HA retirement](https://github.com/danswett/agent-bridge/issues/5434).
 
@@ -414,6 +431,13 @@ From `hooks/daemon-launch.ps1` (`Use-DaemonLaunchRequest`, `Resolve-DaemonReques
   marked `agent-bridge-created` in its git administration folder, locked while the session
   starts, capped per repository (10), failing closed. The cap is enforced after a reclaimer
   has removed finished, idle, marked worktrees.
+* **A folder of repositories.** A new Copilot or Agency session (not a resume or transfer) in
+  a workspace that is not itself a git checkout but holds one directly below it (`~/repos`)
+  starts in its empty `.agent-bridge-workspace` folder, made if missing. Copilot lists every
+  `AGENTS.md` and `CLAUDE.md` below where it starts, and on 2026-12-10 about 2,200 of them
+  failed every turn for want of context. Copilot trusts the folder as it trusts the workspace;
+  a session that ran there resumes there and counts as the workspace's. A link in its place is
+  not used: the session starts in the workspace, and the log says so.
 
 ## What this host does
 
@@ -461,7 +485,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    returned for a repeat, which starts nothing.
 2. Platform, agent-ha-bridge (G5), `launch.enabled`, and whether this process can start an
    agent on the desktop (`refused`); `LaunchProtocol.Check` (`refused`).
-3. A trust question waiting (`busy`). A resume not on the list while discovery is held
+3. A trust question waiting (`busy`; an agent's launch waits its start turn instead, up to
+   `launch.queue.waitSeconds`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
    launcher installed; a resume on the resume list (built only for a resume, above), or a person's

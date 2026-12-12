@@ -261,5 +261,80 @@ public sealed class AppSelfTestJoinCommandTests : IDisposable
         Assert.Contains("--results FILE [--results FILE ...] --count N", output.ToString());
     }
 
+    static readonly string[] AllStages = ["layout", "launch", "approve", "themes", "signin", "progress", "contrast", "resize"];
+
+    (int Code, string Text) Stage(string source, string destination)
+    {
+        using var output = new StringWriter();
+        var code = Program.Run(["app-self-test-join", "--count", "3", "--results", source, "--stage-out", destination], output);
+        return (code, output.ToString());
+    }
+
+    [Fact]
+    public void Staged_shards_join_without_publishing_check_names_or_other_private_fields()
+    {
+        string[][] stages = [["layout", "launch", "approve"], ["themes", "signin", "progress"], ["contrast", "resize"]];
+        var paths = Enumerable.Range(1, 3).Select(index =>
+        {
+            var result = Result($"{index}/3", stages[index - 1], AllStages);
+            result["passed"] = new JsonArray("private check one", "private check two");
+            result["private"] = "private path";
+            var destination = Path.Combine(directory, $"shard-{index}.json");
+            Assert.Equal(0, Stage(Write(result.ToJsonString()), destination).Code);
+            Assert.DoesNotContain("private", File.ReadAllText(destination));
+            return destination;
+        }).ToArray();
+        var (code, text) = Run(3, paths);
+        Assert.Equal(0, code);
+        Assert.Contains("8 stages, 6 checks passed", text);
+        Assert.Equal(1, Run(3, paths[..2]).Code);
+    }
+
+    [Theory]
+    [InlineData("failed")]
+    [InlineData("unfinished")]
+    [InlineData("stages")]
+    [InlineData("stagesAll")]
+    [InlineData("passed")]
+    [InlineData("duplicate")]
+    public void Staging_refuses_failed_incomplete_or_forged_stage_coverage(string fault)
+    {
+        var result = Result("1/3", ["layout", "launch", "approve"], AllStages);
+        switch (fault)
+        {
+            case "failed": result["failed"] = new JsonArray("private failure"); break;
+            case "unfinished": result["unfinished"] = "private stage"; break;
+            case "stages": result["stages"] = new JsonArray("layout"); break;
+            case "stagesAll": result["stagesAll"] = new JsonArray("layout"); break;
+            case "passed": result["passed"] = new JsonArray(); break;
+        }
+        var json = result.ToJsonString();
+        if (fault == "duplicate") json = "{\"failed\":[\"private failure\"]," + json[1..];
+        var destination = Path.Combine(directory, "refused.json");
+        var (code, text) = Stage(Write(json), destination);
+        Assert.Equal(1, code);
+        Assert.False(File.Exists(destination));
+        Assert.DoesNotContain("private", text);
+    }
+
+    [Fact]
+    public void Staging_never_overwrites_an_existing_result()
+    {
+        var destination = Write("existing");
+        var (code, _) = Stage(Write(Result("1/3", ["layout", "launch", "approve"], AllStages).ToJsonString()), destination);
+        Assert.Equal(1, code);
+        Assert.Equal("existing", File.ReadAllText(destination));
+    }
+
+    [Fact]
+    public void The_whole_baseline_is_staged_with_the_same_privacy_and_complete_stage_contract()
+    {
+        var destination = Path.Combine(directory, "whole.json");
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["app-self-test-join", "--count", "1",
+            "--results", Write(Result("1/1", AllStages, AllStages).ToJsonString()), "--stage-out", destination], output));
+        Assert.Equal(0, Run(1, destination).Code);
+    }
+
     public void Dispose() => Directory.Delete(directory, recursive: true);
 }

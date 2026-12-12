@@ -6,6 +6,85 @@ using Xunit;
 
 public sealed partial class DeliveryLaneSchedulerTests
 {
+    [Theory]
+    [InlineData("blank-row"), InlineData("hard-break"), InlineData("leading-space")]
+    [InlineData("person-edit"), InlineData("partial"), InlineData("authority"), InlineData("question")]
+    [InlineData("authority-before-paste"), InlineData("question-before-paste")]
+    [InlineData("unchanged"), InlineData("soft-wrap"), InlineData("column-wrap")]
+    [InlineData("plain-unchanged"), InlineData("plain-soft-wrap"), InlineData("plain-hard-break"), InlineData("plain-leading-space")]
+    public async Task A_Copilot_handoff_checks_whole_text_and_attach_time_authority_without_retyping(string variant)
+    {
+        using var fixture = new Fixture();
+        const string id = "77777777-7777-4777-8777-777777777777";
+        var plain = variant.StartsWith("plain-", StringComparison.Ordinal);
+        var change = plain ? variant[6..] : variant;
+        var wrapped = change.EndsWith("-wrap", StringComparison.Ordinal);
+        var words = wrapped ? new string('a', 100) + " body  " + new string('b', 100) + " body" : "complete message body";
+        var events = fixture.CopilotSession(id, 100);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        fixture.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = fixture.Source(); await source.RefreshAsync();
+        var console = new BatchConsole(events, "", "") { Width = wrapped ? 100 : 200, WordWrap = change != "column-wrap", Plain = plain };
+        var pastes = 0;
+        console.AfterPaste = () =>
+        {
+            pastes++;
+            console.Text = change switch
+            {
+                "blank-row" => "complete\n\nmessage body",
+                "hard-break" => "complete\nmessage body",
+                "leading-space" => " " + words,
+                "person-edit" => words + " my draft",
+                "partial" => "complete",
+                _ => words,
+            };
+        };
+        var beforePaste = change.EndsWith("-before-paste", StringComparison.Ordinal);
+        console.Attached = () =>
+        {
+            if (console.Text.Length == 0 && !beforePaste) { return; }
+            if (change.StartsWith("authority", StringComparison.Ordinal)) { console.Current = false; }
+            if (change.StartsWith("question", StringComparison.Ordinal))
+            {
+                Fixture.Append(events, Copilot.Event("permission.requested",
+                    new
+                    {
+                        requestId = "q",
+                        permissionRequest = new { kind = "shell" }
+                    }, 4));
+            }
+        };
+        var replier = new ReplyService(new DeliveryGate(), source, fixture.Processes, console, console, console,
+            new ReplyOptions
+            {
+                CopilotHome = fixture.CopilotHome,
+                PlatformSupported = true,
+                PreRead = false,
+                ConfirmTimeout = TimeSpan.Zero
+            });
+        var request = new ReplyRequest
+        {
+            Id = id,
+            Request = Guid.NewGuid().ToString("D"),
+            Text = words,
+            HandoffText = () => words,
+            StillCurrent = () => console.Current,
+            RequireIdle = true,
+        };
+        var result = await replier.ReplyAsync(request);
+        var success = change == "unchanged" || wrapped;
+        Assert.Equal(beforePaste ? AnswerOutcome.Stale : success ? AnswerOutcome.Delivered : AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(beforePaste ? ReplyKeyDisposition.NoKeysSent : ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        Assert.Equal(success ? 1 : 0, console.Submits);
+        Assert.Null(console.Cleared);
+        var left = console.Text;
+        Assert.Equal(result, await replier.ReplyAsync(request));
+        Assert.Equal(left, console.Text);
+        Assert.Equal(beforePaste ? 0 : 1, pastes);
+        Assert.Equal(success ? 1 : 0, console.Submits);
+        if (!success) { Assert.DoesNotContain(AgentBridge.Host.Delivery.Copilot.CopilotPrompts.Since(events, 0).Prompts, p => p.Content == left); }
+    }
+
     // #6307 (folded into #6335), ENG238C repro: the worker wrote the whole body, then the composer kept only its start (739
     // characters live), and every later look kept that prefix "still drawing", so it sat in the box for good. The same start on two
     // looks is not drawing: exactly that prefix is taken back out, no Enter, and the words are never typed again.

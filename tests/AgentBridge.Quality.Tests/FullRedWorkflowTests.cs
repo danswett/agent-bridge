@@ -64,6 +64,7 @@ public class FullRedWorkflowTests
         Assert.Equal("false", checkout["persist-credentials"].ToString());
         Assert.Contains("tools/AgentBridge.Quality", checkout["sparse-checkout"].ToString(), StringComparison.Ordinal);
         Assert.Contains("src/AgentBridge.Transport", checkout["sparse-checkout"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("src/AgentBridge.App.Core", checkout["sparse-checkout"].ToString(), StringComparison.Ordinal);
         Assert.Contains(steps, step => step.Children.TryGetValue("run", out var run) &&
             run.ToString() == "dotnet build tools/AgentBridge.Quality -c Release");
         var alert = steps[^1];

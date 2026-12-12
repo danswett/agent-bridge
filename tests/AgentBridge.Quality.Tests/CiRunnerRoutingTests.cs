@@ -12,12 +12,12 @@ public sealed class CiRunnerRoutingTests
     const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
 
     [Theory]
-    [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci")]
-    [InlineData("push", 4, "true", "", false, "windows-latest", "ab-ci")]
+    [InlineData("push", 1, "true", "", false, "windows-latest", "ab-ci-main")]
+    [InlineData("push", 4, "true", "", false, "windows-latest", "ab-ci-main")]
     [InlineData("pull_request", 1, "true", "true", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 2, "true", "true", false, "windows-latest", "windows-latest")]
-    [InlineData("pull_request", 3, "true", "true", false, "windows-latest", "ab-ci")]
-    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "ab-ci")]
+    [InlineData("pull_request", 3, "true", "true", false, "windows-latest", "ab-ci-pr")]
+    [InlineData("pull_request", 4, "true", "true", false, "windows-latest", "ab-ci-pr")]
     [InlineData("pull_request", 4, "true", "true", true, "windows-latest", "windows-latest")]
     [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest")]
     [InlineData("pull_request", 4, "false", "true", false, "windows-latest", "windows-latest")]
@@ -39,31 +39,59 @@ public sealed class CiRunnerRoutingTests
     [InlineData("push", 4, "false", "", false, "windows-latest", "windows-latest", "true")]
     public void Windows_product_uses_both_pools_without_admitting_forks_or_ignoring_the_off_switch(
         string eventName, int shard, string enabled, string prShards, bool fork, string os, string expected, string reserved = "", bool idle = true)
+        => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, prShards, fork, os, reserved, idle, "[]"));
+
+    [Theory]
+    [InlineData("push", 1, "true", false, "[1,2,3,4]", "ubuntu-latest")]
+    [InlineData("pull_request", 1, "true", false, "[1,2,3,4]", "ubuntu-latest")]
+    [InlineData("push", 2, "true", false, "[2,3]", "ab-ci-linux")]
+    [InlineData("push", 2, "true", false, "[2,3]", "ubuntu-latest", "")]
+    [InlineData("push", 3, "true", false, "[2,3]", "ubuntu-latest", "false")]
+    [InlineData("pull_request", 2, "true", false, "[2,3]", "ubuntu-latest", "1")]
+    [InlineData("pull_request", 3, "true", false, "[2,3]", "ubuntu-latest", "false")]
+    [InlineData("push", 4, "true", false, "[2,3]", "ubuntu-latest")]
+    [InlineData("pull_request", 2, "true", false, "[2,3]", "ab-ci-linux")]
+    [InlineData("pull_request", 2, "true", true, "[2,3]", "ubuntu-latest")]
+    [InlineData("push", 1, "false", false, "[2,3]", "ubuntu-latest")]
+    [InlineData("push", 2, "false", false, "[2,3]", "ubuntu-latest")]
+    [InlineData("push", 1, "true", false, "[]", "ubuntu-latest")]
+    [InlineData("workflow_dispatch", 1, "true", false, "[1]", "ubuntu-latest")]
+    public void Ubuntu_product_uses_only_admitted_idle_linux_capacity_and_keeps_hosted_overflow(
+        string eventName, int shard, string enabled, bool fork, string admitted, string expected, string linuxEnabled = "true")
+        => Assert.Equal(expected, ProductRoute(eventName, shard, enabled, "", fork, "ubuntu-latest", "", true, admitted, linuxEnabled));
+
+    static object? ProductRoute(string eventName, int shard, string enabled, string prShards, bool fork,
+        string os, string reserved, bool idle, string linux, string linuxEnabled = "true")
     {
         var stream = new YamlStream();
         stream.Load(new StringReader(RepositoryWorkflow()));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var route = ((YamlMappingNode)jobs["product"])["runs-on"].ToString()[3..^2]
             .Replace("contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)", "poolReady == 'true'", StringComparison.Ordinal)
+            .Replace("contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)", "linuxReady == 'true'", StringComparison.Ordinal)
+            .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'", "'ab-ci-linux'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'", "'ab-ci'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'", "'ab-ci-main'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'", "'ab-ci-pr'", StringComparison.Ordinal)
             .Replace("fromJSON(", "(", StringComparison.Ordinal);
         Assert.DoesNotContain("fromJSON", route, StringComparison.Ordinal);
-        Assert.Equal(expected, MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
+        return MergeRuleTests.IfExpression.Value(route, new Dictionary<string, string?>
         {
             ["github.event_name"] = eventName, ["matrix.shard"] = shard.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_PR_SHARDS"] = prShards,
             ["github.repository"] = "owner/repo",
-            ["github.event.pull_request.head.repo.full_name"] = fork ? "fork/repo" : "owner/repo",
+            ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
             ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false",
-        }));
+            ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled,
+            ["linuxReady"] = System.Text.Json.JsonSerializer.Deserialize<int[]>(linux)!.Contains(shard) ? "true" : "false",
+        });
     }
 
     [Theory]
     [InlineData("\"ab-ci-main\"", "\"ab-ci\"")]
     [InlineData("\"ab-ci-pr\"", "\"ab-ci\"")]
     [InlineData(" && " + RunnerRouting.ProductCapacity, "")]
+    [InlineData("vars.AB_CI_LINUX_PRODUCT == 'true' && ", "")]
     public void Routing_lint_pins_the_reserved_pools_and_hosted_overflow(string pinned, string edit)
     {
         var yaml = RepositoryWorkflow();

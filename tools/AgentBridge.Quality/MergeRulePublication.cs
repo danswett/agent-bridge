@@ -1,0 +1,75 @@
+namespace AgentBridge.Quality;
+
+internal static partial class MergeRuleCommand
+{
+    internal sealed record HeadPublication(List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged, MergeVerdict Combined,
+        bool Drained, bool MainChanged, int Problems, string Action, bool Cancelled = false);
+
+    // A cut-short list may omit a held PR sharing this SHA: none of its verdicts can be success.
+    static List<(PullRequestFacts Pr, MergeVerdict Verdict)> Judged(
+        IEnumerable<(PullRequestFacts Pr, MergeVerdict? Verdict)> assessed, string sha, string? listCut) =>
+        assessed.Where(j => j.Verdict is not null && SameSha(j.Pr.HeadSha, sha))
+            .Select(j => (j.Pr, Verdict: listCut is not null && j.Verdict!.State == "success"
+                ? MergeRule.ListCut(sha, listCut) : j.Verdict!)).ToList();
+
+    // Still called under the workflow's global writer lock. This boundary cannot widen or checkpoint.
+    static HeadPublication PublishHead(Session session, string sha,
+        List<(PullRequestFacts Pr, MergeVerdict Verdict)> judged, bool post, bool invalidated,
+        string? listCut, Func<bool> evidenceChanged, string? targetUrl)
+    {
+        var config = session.Config;
+        var combined = MergeRule.Combine(judged);
+        var drained = true;
+        if (post && !Unchanged(config, judged[0].Pr, combined))
+        {
+            // Probe main before final PR revalidation, including when revalidation first enables success.
+            var probed = false;
+            do
+            {
+                if (combined.State == "success" && invalidated && !probed)
+                {
+                    if (evidenceChanged()) return new(judged, combined, false, true, 0, "main changed");
+                    probed = true;
+                }
+                var reread = judged.Select(j => Reread(session, j.Pr)).ToList();
+                drained &= reread.All(f => f.Verdict is not null && SameSha(f.Pr.HeadSha, sha));
+                judged = Judged(reread, sha, listCut);
+                if (judged.Count > 0) combined = MergeRule.Combine(judged);
+            } while (judged.Count > 0 && combined.State == "success" && invalidated && !probed);
+            if (judged.Count == 0) return new(judged, combined, false, false, 0, "head moved");
+        }
+        var problems = judged.Any(j => j.Verdict.State == "error") ? 1 : 0;
+        // Transient main errors retain an earlier non-success; earlier success becomes pending.
+        var kept = false;
+        if (combined.State == "error" && session.Main is { State: "error", Transient: true } && Previous(config, judged[0].Pr) is { } earlier)
+        {
+            if (earlier.State == "success") combined = combined with { State = "pending" };
+            else kept = true;
+        }
+        var unchanged = kept || Unchanged(config, judged[0].Pr, combined);
+        var action = !post ? "dry run, not posted" : kept ? "kept the earlier verdict: main's CI is unreadable for now"
+            : unchanged ? "unchanged, not posted again" : "posted";
+        if (post && !unchanged)
+        {
+            if (combined.State == "success" && !invalidated)
+                action = "NOT posted: generation checkpoint not invalidated";
+            else try
+            {
+                session.GitHub.PostStatus(session.Slug, sha, combined.State, MergeRule.StatusContext, combined.Description, targetUrl);
+            }
+            catch (OperationCanceledException e)
+            {
+                // Ambiguous POSTs are not acknowledgements. Stop this drain; never retry its cached verdict.
+                return new(judged, combined, false, false, problems + 1,
+                    "NOT acknowledged: publication cancelled: " + e.Message, Cancelled: true);
+            }
+            catch (InvalidOperationException e)
+            {
+                problems++;
+                drained = false;
+                action = "NOT posted: " + e.Message;
+            }
+        }
+        return new(judged, combined, drained, false, problems, action);
+    }
+}

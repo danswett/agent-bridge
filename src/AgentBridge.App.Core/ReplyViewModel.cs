@@ -41,6 +41,7 @@ public sealed class ReplyViewModel : Observable
     static readonly Dictionary<string, string> OutcomeText = new()
     {
         ["delivered"] = "Delivered",
+        ["queued"] = "queued, will type when the session is ready",
         ["unconfirmed"] = ReceiptWords.Unconfirmed,
         ["stale"] = "Not sent: the session has ended.",
         ["busy"] = "Not sent: an answer or another reply to this session is being delivered. Try again in a moment.",
@@ -485,14 +486,14 @@ public sealed class ReplyViewModel : Observable
         if (e is { State: DeliveryState.Done } && sent is { } s && s.Request == e.Request && handled != e.Request)
         {
             handled = e.Request;
-            if (e.Outcome == "delivered")
+            if (e.Outcome is "delivered" or "queued")
             {
                 // What went comes out of the box, and only that: anything typed meanwhile stays.
                 settingText = true;
                 try { if (text.StartsWith(s.Text, StringComparison.Ordinal)) { Text = text[s.Text.Length..].TrimStart(); } }
                 finally { settingText = false; }
                 foreach (var f in s.Files) { Attachments.Remove(f); }
-                ShowCheck();
+                if (e.Outcome == "delivered") { ShowCheck(); }
             }
             else if (e.Outcome == "unconfirmed")
             {
@@ -550,6 +551,6 @@ public sealed class ReplyViewModel : Observable
         var t = OutcomeText[outcome];
         if (outcome == "refused" && e.Reason is { } r) { t = $"The machine refused this reply: {r}."; }
         if (outcome == "unconfirmed" && e.Reason is { } u) { t += $" ({u})"; }
-        return Said(outcome, t, outcome == "refused" ? Tone.Bad : Tone.Warn);
+        return Said(outcome, t, outcome == "queued" ? Tone.Progress : outcome == "refused" ? Tone.Bad : Tone.Warn);
     }
 }

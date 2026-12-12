@@ -64,6 +64,8 @@ public sealed record AgentMessagingSettings
     // #6154: a busy Copilot gets agent messages and doorbell rings queued with Ctrl+Q, and urgent ones steer at most once a minute.
     public bool CopilotBusyQueue { get; init; }
     public IReadOnlyList<string> AllowAllTargetSessions { get; init; } = [];
+    // Phase 1 (#6382): agents.restrictions off, from the same config.json read (HostSettings.CurrentAgentMessaging); false keeps them on.
+    public bool RestrictionsOff { get; init; }
 
     public bool RemoteEnabled => Remote == OwnAccount;
 
@@ -71,11 +73,11 @@ public sealed record AgentMessagingSettings
     public string Scope => RemoteEnabled ? SamePerson : Off;
 
     // The section as config.json's top-level object holds it, off when another name there reads as it misspelt.
-    // messageDelivery (MessageDeliverySettings, #5865) is a section of its own, exactly as spelt.
+    // messageDelivery (MessageDeliverySettings, #5865) and relayMessages (#5671) are sections of their own, exactly as spelt.
     public static (AgentMessagingSettings Settings, IReadOnlyList<string> Problems) ReadRoot(JsonElement root)
     {
         var (settings, problems) = Read(root.TryGetProperty(Section, out var section) ? section : null);
-        var misspelt = root.EnumerateObject().Where(p => p.Name is not (Section or "messageDelivery") && ReadsAsSection(p.Name))
+        var misspelt = root.EnumerateObject().Where(p => p.Name is not (Section or "messageDelivery" or "relayMessages") && ReadsAsSection(p.Name))
             .Select(p => $"{Limits.KeepStart(p.Name, 40)} is not a section; if {Section} was meant, spell it so; remote agent messaging is off").ToList();
         return misspelt.Count == 0 ? (settings, problems) : (Closed, [.. problems, .. misspelt]);
     }

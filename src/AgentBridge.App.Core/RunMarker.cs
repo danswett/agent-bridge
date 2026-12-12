@@ -8,6 +8,7 @@ public sealed record PreviousRun(bool Unclean, string? Version = null, DateTimeO
     string? Crash = null, HangRecord? Hang = null)
 {
     public int? CrashHResult { get; init; }
+    public bool ShutdownCompleted { get; init; }
 }
 
 // Local evidence only. Callers supply diagnostics, never conversation/transcript text.
@@ -22,11 +23,13 @@ public sealed class RunMarker : IDisposable
     bool completed, disposed;
 
     public PreviousRun Previous { get; }
+    public RecoveryReportStore Reports { get; }
     public IReadOnlyList<string> RecoveryWarnings { get; } = [];
 
     RunMarker(string dir, string version, TimeProvider clock)
     {
         this.clock = clock;
+        Reports = new(dir, clock);
         path = Path.Combine(dir, $"run-marker.{Guid.NewGuid():N}.json");
         current = new(true, FeedbackRedactor.Redact(version), clock.GetUtcNow());
         Directory.CreateDirectory(dir);
@@ -36,10 +39,13 @@ public sealed class RunMarker : IDisposable
         try
         {
             Previous = ReadPrevious(dir, recoveredLeases, out var recovered);
+            List<string> warnings = [];
+            Reports.Report = outcome => warnings.Add($"Recovery report: {outcome}");
+            RecoveryWarnings = warnings.AsReadOnly();
+            var retained = recovered is null || Reports.Capture(Previous, recovered) != RecoveryCustodyOutcome.Unavailable;
             Save();
-            if (recovered is not null)
+            if (recovered is not null && retained)
             {
-                List<string> warnings = [];
                 foreach (var lease in recoveredLeases)
                 {
                     try { File.Delete(lease.Path); }
@@ -48,7 +54,6 @@ public sealed class RunMarker : IDisposable
                         warnings.Add($"Recovered run marker not removed: {error.GetType().Name}");
                     }
                 }
-                RecoveryWarnings = warnings.AsReadOnly();
             }
             saved = true;
         }
@@ -116,7 +121,7 @@ public sealed class RunMarker : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             completed = false;
             // Exception messages can contain transcript text; only type and frames belong here.
-            current = current with { Crash = DescribeCrash(error), CrashHResult = error?.HResult };
+            current = current with { Crash = DescribeCrash(error), CrashHResult = error?.HResult, ShutdownCompleted = false };
             Save();
         }
     }
@@ -145,8 +150,13 @@ public sealed class RunMarker : IDisposable
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (completed || current.Crash is not null) { return; }
-            File.Delete(path);
+            if (completed) { return; }
+            if (current.Crash is null) { File.Delete(path); }
+            else
+            {
+                current = current with { ShutdownCompleted = true };
+                Save();
+            }
             completed = true;
         }
     }

@@ -53,6 +53,7 @@ const ENDED_BY = {
   refused: ['edit', 'turn'],
   cancelled: ['edit', 'turn'],
   unconfirmed: ['turn'],
+  queued: ['turn'],
 };
 
 // The key a reply's outcome is by in ENDED_BY, or null while it is on its way or a line that stays.
@@ -65,6 +66,7 @@ function endingKey(entry) {
 
 const OUTCOME_TEXT = {
   delivered: () => 'Delivered',
+  queued: () => 'queued, will type when the session is ready',
   unconfirmed: () => 'Sent, but not confirmed. Check the conversation before sending it again.',
   stale: () => 'Not sent: the session has ended.',
   busy: () => 'Not sent: an answer or another reply to this session is being delivered. Try again in a moment.',
@@ -104,7 +106,7 @@ export function describeReply(entry, { machineName, stalled = false } = {}) {
       let text = OUTCOME_TEXT[outcome]();
       if (outcome === 'refused' && entry.reason) { text = `The machine refused this reply: ${entry.reason}.`; }
       if (outcome === 'unconfirmed' && entry.reason) { text += ` (${entry.reason})`; }
-      return said(outcome, text, outcome === 'refused' ? 'bad' : 'warn');
+      return said(outcome, text, outcome === 'queued' ? 'progress' : outcome === 'refused' ? 'bad' : 'warn');
     }
   }
 }
@@ -202,7 +204,7 @@ export class ReplyBox {
     const { service, hostId, sessionId } = replying;
     this.#unwatch = service.watch(hostId, sessionId, (e) => this.#show(e));
     const saved = this.entry;
-    if (saved && saved.outcome !== 'delivered') {
+    if (saved && !['delivered', 'queued'].includes(saved.outcome)) {
       this.els.input.value = saved.answer.text;
       this.#sent = { request: saved.request, text: saved.answer.text, files: [] };
       this.#show(saved);
@@ -595,8 +597,9 @@ export class ReplyBox {
     const e = this.els;
     let cleared = false;
     if (entry?.state === 'done' && this.#sent?.request === entry.request) {
-      if (entry.outcome === 'delivered') {
-        // Delivered: what went comes out of the box, and only that. Anything typed while it was
+      const accepted = ['delivered', 'queued'].includes(entry.outcome);
+      if (accepted) {
+        // Accepted: what went comes out of the box, and only that. Anything typed while it was
         // on its way stays; a box no longer beginning with it has been rewritten, and is kept.
         const value = e.input.value;
         if (!this.#composing && value.startsWith(this.#sent.text)) {
@@ -612,8 +615,8 @@ export class ReplyBox {
         for (const f of this.#sent.files) { f.id = this.uuid(); f.offered = false; f.blob = null; }
         this.#renderFiles();
       }
-      // compositionend finishes delivered text cleanup without interrupting the live editor.
-      if (entry.outcome !== 'delivered' || !this.#composing) { this.#sent = null; }
+      // compositionend finishes accepted text cleanup without interrupting the live editor.
+      if (!accepted || !this.#composing) { this.#sent = null; }
     }
     e.form.dataset.reply = entry ? (entry.state === 'done' ? (OUTCOME_TEXT[entry.outcome] ? entry.outcome : 'unconfirmed') : entry.state) : 'none';
     // Send acknowledged (ui.md §5.3): each new state of the reply rises into place (receipt.js).

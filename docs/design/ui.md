@@ -1083,6 +1083,9 @@ owner changes them too.
 - **Never on a row:** the model, the repo SHA, turn and compaction counts, or the pid.
   Those live in session details. Nor a question's words: a waiting row says only its status
   ("Waiting on you", "Delegate *name* asks"), and the question is in the conversation (#253).
+- **Native lane warning:** `queueDeferral.laneError` adds "Delivery lane parked; clear the input
+  box at the machine" to the header, Details and accessible status, independently of the
+  queued count or draft-blocking reason. It never replaces the actual session state or glyph.
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
@@ -2232,8 +2235,8 @@ machine, online ones first, then the account's offline machines (#213):
 - **Inside the row, under its two lines, in its text column:** the machine's updates (what its
   app found, how the last update ended, Check and Install) and, for an offline machine, Forget.
   Its update line shows a "Needs you" line from the host (#800) in any phase, in the host's words.
-  While the six-hour backstop skips for a question waiting (below), it reads exactly
-  "Update ready · waiting for a question to be answered", never "answer at the machine".
+  After the six-hour reminder threshold for a held update (below), it reads "Needs you: …".
+  Pending questions no longer hold automatic installation (#6530).
   Actions use small secondary buttons, except the primary Update now. Check for updates, for
   every machine at once, sits under the rows in the same column.
 - **Windows Host version (#5023):** a read-only detail inside the row, outside its two-fact
@@ -2260,6 +2263,11 @@ machine, online ones first, then the account's offline machines (#213):
   the press. The restart
   reads "Restarting to update…", never "Updating…" (#950); the result reads "Updated to *v*" or
   "Not updated: *reason*", the reason fixed by its code, never the machine's text (#826).
+- **Update all machines** (#6365): when two or more machines could take Update now, their
+  rows lose it and one primary **Update all machines** sits under the rows, above Check all.
+  It goes to each machine in turn, past the update window, with the same confirmation for a
+  busy one; a machine waiting reads "Waiting its turn in Update all machines", and a summary
+  line under the button counts updated, under way, not updated, not sent and no answer.
 - **The machine's own window while it updates** (#1167; [app-windows.md](../app-windows.md)):
   not a row on another device, so "Updating" is right here. With the window open as the install
   begins, its content becomes one centred state, with no buttons: an indeterminate progress ring,
@@ -2281,12 +2289,11 @@ machine, online ones first, then the account's offline machines (#213):
     not set. A release downloads in the background and waits for the person's Restart to update
     (#516); after six hours it says "Needs you", at most daily.
   - **Install between turns**, *For a machine agents use*: the owner sets it on dev boxes and VMs
-    until #384's machine role exists. The update installs by itself at the first moment no session
-    on the machine has a turn running or a question waiting, once its sessions are read (a few
-    seconds), with no two-minute wait. The six-hour backstop installs on a machine that never goes
-    quiet, over a turn running, but an update never strands a waiting question: while one waits, or
-    whether one does can't be told, the backstop skips, and the machine says so ("Update ready ·
-    waiting for a question to be answered", and "Needs you" in its log, at most daily).
+    until #384's machine role exists. Running turns and pending questions never hold automatic
+    installation (#6500, #6530); with a complete readable snapshot, it installs promptly, not at a
+    six-hour backstop. Idle snapshots still settle for five seconds, with no two-minute wait.
+    Unread snapshots retain their separate hold. The six-hour threshold governs reminders only:
+    "Needs you: …" on the row and in its log, at most daily in the log.
   - Set in the Windows app's Settings for now. On the phone it is a row in that machine's Settings,
     the current choice in text2; tapping it opens the same two choices with their notes (#801).
 - **Who can sign Copilot in (#972 slice 2; Creative, 6700914747):** inside the row, under its two

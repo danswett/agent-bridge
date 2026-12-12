@@ -210,7 +210,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Host_lifetime_starts_once_ticks_at_fifteen_minutes_and_cancels_pending_reads()
+    public async Task Host_lifetime_starts_once_ticks_at_one_minute_and_cancels_pending_reads()
     {
         using var stop = new CancellationTokenSource();
         var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
@@ -228,9 +228,9 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         service.Completed += receipt => receipts.Writer.TryWrite(receipt);
         service.Start(); service.Start();
         await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
-        clock.Advance(TimeSpan.FromMinutes(14));
+        clock.Advance(TimeSpan.FromSeconds(59));
         Assert.Equal(1, calls);
-        clock.Advance(TimeSpan.FromMinutes(1));
+        clock.Advance(TimeSpan.FromSeconds(1));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await stop.CancelAsync();
         await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
@@ -582,12 +582,13 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         var first = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
         clock.Advance(TimeSpan.FromMinutes(20));
         var second = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
-        Assert.All(new[] { first, second }, receipt => { Assert.Null(receipt.Stale); Assert.Null(receipt.StaleProblem); });
+        Assert.All(new[] { first, second }, receipt => { Assert.Null(receipt.Stale); Assert.Null(receipt.StaleProblem); Assert.Null(receipt.Health); });
         foreach (var file in Directory.GetFiles(Path.Combine(folder, "reaper", "receipts"), "*.json"))
         {
             using var json = JsonDocument.Parse(File.ReadAllText(file));
             Assert.False(json.RootElement.TryGetProperty("stale", out _));
             Assert.False(json.RootElement.TryGetProperty("staleProblem", out _));
+            Assert.False(json.RootElement.TryGetProperty("health", out _));
         }
         Assert.DoesNotContain(log, line => line.Contains("stale", StringComparison.Ordinal));
     }
@@ -614,6 +615,33 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Contains(log, line => line == "session reaper stale dry-run: intents=2; no effects");
         using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", due.Id + ".json")));
         Assert.Equal(2, json.RootElement.GetProperty("stale").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Health_visibility_records_state_age_and_next_action_but_clears_age_after_missing_evidence()
+    {
+        var available = true;
+        await using var service = Service(_ => Task.FromResult(available ? Unresponsive() : Unresponsive() with { Health = null }),
+            () => Settings with { StalePolicy = true });
+        var first = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        var initial = Assert.Single(first.Health!);
+        Assert.Equal("Unresponsive", initial.State);
+        Assert.Equal("Current", initial.Evidence);
+        Assert.Equal(0, initial.SecondsInState);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var aged = Assert.Single((await service.CycleAsync())!.Health!);
+        Assert.Equal(60, aged.SecondsInState);
+        Assert.Equal(initial.Since, aged.Since);
+        available = false;
+        var missing = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Empty(missing.Health!);
+        available = true;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var recovered = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal(0, Assert.Single(recovered.Health!).SecondsInState);
+        Assert.Empty(recovered.Ended);
+        using var json = JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "reaper", "receipts", recovered.Id + ".json")));
+        Assert.Equal("none", json.RootElement.GetProperty("health")[0].GetProperty("nextAction").GetString());
     }
 
     [Fact]

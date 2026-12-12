@@ -333,15 +333,18 @@ public sealed class ReplyClearTests
         Assert.Equal(1, h.Replies); Assert.Equal(0, h.Clears);
     }
 
+    // #6307: a turn that resumes into a background wait is not idle either.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Idle_background_controls_do_not_hide_generation_starting_before_paste_or_submit(bool beforeSubmit)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Idle_background_controls_do_not_hide_generation_starting_before_paste_or_submit(bool beforeSubmit, bool backgroundWait)
     {
         await using var h = await Harness.Create(); h.Draft = "";
         await h.Work(background: true); await h.EndTurn();
         h.Footer = "Interactive \u00B7 ctrl+c stop agents";
-        Action generate = () => h.Footer += " ctrl+c interrupt";
+        Action generate = backgroundWait ? () => h.Footer = "Waiting for background agents ctrl+c stop agents" : () => h.Footer += " ctrl+c interrupt";
         if (beforeSubmit) h.BeforeEnter = generate; else h.BeforeKeys = generate;
         var request = BackgroundRequest(h);
         var result = await h.Replier.ReplyAsync(request);
@@ -360,27 +363,18 @@ public sealed class ReplyClearTests
         await h.Work(background: true);
         h.Footer = "Waiting for background agents ctrl+c stop agents";
         h.RecordPrompt = row != "missing"; h.HelperPrompt = row == "helper";
-        using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true },
-            () => true, h.Gate, h.Replier, LaneScreens.Create(h.Source, h, TimeProvider.System),
-            "unused", h.Log.Add, open: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add),
-            openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
-        var id = Guid.NewGuid(); var sender = new DeliverySender("agent");
-        Assert.Equal(DeliveryOfferState.Pending, lane.Offer(id, Id, sender, "one handoff", () => true).State);
-        await lane.Screens.RefreshAsync(Id);
-        var scheduler = lane.Resolve().Scheduler!;
-        Assert.Equal(expected == AnswerOutcome.Delivered ? LaneResult.HandedOff : LaneResult.Unconfirmed,
-            await scheduler.DeliverNextAsync(Id));
-        Assert.Equal(1, h.Replies);
-        Assert.Equal(expected == AnswerOutcome.Delivered ? DeliveryOfferState.Delivered : DeliveryOfferState.Unconfirmed,
-            lane.Offer(id, Id, sender, "one handoff", () => true).State);
-        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(Id));
-        Assert.Equal(2, h.Attempts);
+        var request = BackgroundRequest(h);
+        var result = await h.Replier.ReplyAsync(request);
+        Assert.Equal(expected, result.Outcome);
+        Assert.Equal(result, await h.Replier.ReplyAsync(request));
+        Assert.Equal(1, h.Replies); Assert.Single(h.EmittedText);
         Assert.DoesNotContain("allowBackgroundWait", JsonSerializer.Serialize(BackgroundRequest(h), ProtocolJson.Options));
     }
 
     // Copilot draws its stop-agents control only while the box is empty: once the words are in it, the control reads
     // "clear input", with the enqueue hint while the CLI is still processing (CLI 1.0.114-1.0.121). The pasted handoff
-    // must still get its Enter, never sit unsubmitted in the composer (#4791).
+    // must still get its Enter, never sit unsubmitted in the composer (#4791). A turn still waiting for that work holds the
+    // lane send untyped until it ends (#6307).
     [Theory]
     [InlineData(false, "Waiting for background agents ctrl+c stop agents", "Waiting for background agents  ctrl+c clear input \u00B7 ctrl+q enqueue")]
     [InlineData(false, "Waiting for background agents ctrl+c stop agents", "Waiting for background agents  ctrl+c clear input")]
@@ -398,8 +392,8 @@ public sealed class ReplyClearTests
             openPriority: () => new DeliveryJournal(new byte[32], _ => { }, h.Log.Add));
         lane.Offer(Guid.NewGuid(), Id, new("agent"), "one handoff", () => true);
         await lane.Screens.RefreshAsync(Id);
-        Assert.Equal(LaneResult.HandedOff, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
-        Assert.Equal(1, h.Replies); Assert.Equal("", h.Draft);
+        Assert.Equal(idle ? LaneResult.HandedOff : LaneResult.Waiting, await lane.Resolve().Scheduler!.DeliverNextAsync(Id));
+        Assert.Equal(idle ? 1 : 0, h.Replies); Assert.Equal(idle ? 1 : 0, h.EmittedText.Count); Assert.Equal("", h.Draft);
     }
 
     [Fact]
@@ -497,7 +491,7 @@ public sealed class ReplyClearTests
             _ => () => true, () => "acct") { Composition = lane, Drivers = h.Drivers };
         h.BeforeKeys = () =>
         {
-            Assert.Equal(laneOn ? DeliveryState.Handoff : (DeliveryState?)null, journal.State(Id, request));
+            Assert.Equal(laneOn ? DeliveryState.Typed : (DeliveryState?)null, journal.State(Id, request));
             Assert.Equal(SessionDrivers.Agent, h.Drivers.For(Id).Driver);
         };
         var offered = await deliver.DeliverAsync(envelope, "hi", default);

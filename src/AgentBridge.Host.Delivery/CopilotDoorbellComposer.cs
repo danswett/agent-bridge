@@ -30,6 +30,10 @@ internal sealed class CopilotDoorbellComposer(Func<string, Session?> target, Fun
 
     public bool CanType(string session, string text) => Ready(session, text) is not null;
 
+    // #6412: Ready's width rule alone, on a fresh read of the bound incarnation; unknown without one. Never types or relaxes Ready.
+    public bool? Fits(string session, string text) =>
+        Bound(session) is (_, { } p) && Read(p.Id) is { Box: { } box } ? text.Length + 5 <= box.Rows[^1].Text.TrimEnd().Length : null;
+
     public DoorbellKeys Type(string session, string text, Func<bool> paste, Func<bool> enter)
     {
         owned.TryRemove(session, out _);

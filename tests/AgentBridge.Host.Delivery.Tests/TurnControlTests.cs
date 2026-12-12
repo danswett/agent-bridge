@@ -39,15 +39,42 @@ public sealed class TurnControlTests : IDisposable
         Assert.Empty(runtime.Interrupted);
     }
 
-    [Fact] public async Task An_unfenceable_runtime_that_hits_turn_B_reports_it_truthfully_and_replays_that_after_restart()
+    [Theory, InlineData(true), InlineData(false)] public async Task An_unfenceable_runtime_is_not_called_and_its_unsupported_result_survives_restart(bool cancel)
+    {
+        var (first, runtime) = Open(fences: false);
+        var fence = RunningA(runtime);
+        if (!cancel) { runtime.Complete(); }
+        Task<ControlOutcome> Run(TurnControl controller, string text = "next") => cancel
+            ? controller.CancelTurnAsync(control, fence)
+            : controller.SendNextTurnAsync(control, "epoch-1", 0, text);
+
+        var outcome = await Run(first);
+        Assert.Equal(0, runtime.Calls);
+        Assert.False(first.ExactFenceSupported);
+        Assert.Equal(ControlOutcomeKind.Unsupported, outcome.Kind);
+        Assert.False(outcome.ExactFence);
+        Assert.Empty(runtime.Interrupted);
+        Assert.Empty(runtime.Inputs);
+
+        ledger.OwnerSubmitted();
+        runtime.Start("B");
+        var (restarted, fresh) = Open(fences: true);
+        Assert.Equal(outcome, await Run(restarted));
+        var conflict = cancel
+            ? await restarted.CancelTurnAsync(control, fence with { TurnId = "B" })
+            : await Run(restarted, "different");
+        Assert.Equal(ControlOutcomeKind.IdentityConflict, conflict.Kind);
+        Assert.Equal(0, fresh.Calls);
+        Assert.Equal("B", runtime.Active);
+    }
+
+    [Fact] public async Task A_legacy_unfenced_outcome_still_replays_without_reissuing_the_control()
     {
         var (control, runtime) = Open(fences: false);
-        var outcome = await RaceCancelAgainstOwnerTurn(control, runtime, RunningA(runtime));
-        Assert.Equal(new ControlOutcome(ControlOutcomeKind.PossiblyAffectedSuccessor, false, "turn", FakeRuntime.Left, "B"), outcome);
-        Assert.False(control.ExactFenceSupported);
-        var (restarted, fresh) = Open(fences: false);
-        Assert.Equal(outcome, await restarted.CancelTurnAsync(this.control, new("epoch-1", "A", 0)));
-        Assert.Equal(0, fresh.Calls);
+        var outcome = new ControlOutcome(ControlOutcomeKind.PossiblyAffectedSuccessor, false, "turn", FakeRuntime.Left, "B");
+        new ControlJournal(folder).Save(new(new(this.control, ControlVerb.CancelTurn, "epoch-1", "A", 0, null), outcome));
+        Assert.Equal(outcome, await control.CancelTurnAsync(this.control, new("epoch-1", "A", 0)));
+        Assert.Equal(0, runtime.Calls);
     }
 
     [Fact] public async Task A_cancel_aimed_at_an_older_owner_revision_or_epoch_never_reaches_the_runtime()
@@ -61,11 +88,11 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal("A", runtime.Active);
     }
 
-    [Theory, InlineData(true, ControlOutcomeKind.Cancelled), InlineData(false, ControlOutcomeKind.CancelledUnfenced)] public async Task An_unraced_cancel_reports_its_scope_remaining_work_and_whether_it_was_fenced(bool fences, ControlOutcomeKind kind)
+    [Fact] public async Task An_unraced_fenced_cancel_reports_its_scope_and_remaining_work()
     {
-        var (control, runtime) = Open(fences);
+        var (control, runtime) = Open(fences: true);
         var outcome = await control.CancelTurnAsync(this.control, RunningA(runtime));
-        Assert.Equal(new ControlOutcome(kind, fences, "turn", FakeRuntime.Left, "A"), outcome);
+        Assert.Equal(new ControlOutcome(ControlOutcomeKind.Cancelled, true, "turn", FakeRuntime.Left, "A"), outcome);
         Assert.Equal(["A"], runtime.Interrupted);
     }
 
@@ -101,31 +128,24 @@ public sealed class TurnControlTests : IDisposable
         Assert.Equal(successorRuns ? "B" : null, runtime.Active);
     }
 
-    [Fact] public async Task A_start_or_steer_runtime_that_steers_turn_B_reports_it_and_never_claims_a_started_turn()
-    {
-        var (control, runtime) = Open(fences: false);
-        Assert.Equal(new ControlOutcome(ControlOutcomeKind.SteeredSuccessor, false, AffectedTurnId: "B"), await RaceSendAgainstOwnerTurn(control, runtime));
-        Assert.Equal([("B", "next")], runtime.Inputs);
-    }
-
     [Fact] public async Task A_next_turn_send_while_idle_starts_a_new_turn_and_is_refused_while_a_turn_runs()
     {
-        var (control, runtime) = Open(fences: false);
+        var (control, runtime) = Open(fences: true);
         var outcome = await control.SendNextTurnAsync(this.control, "epoch-1", 0, "next");
-        Assert.Equal(new ControlOutcome(ControlOutcomeKind.StartedUnfenced, false, AffectedTurnId: "T1"), outcome);
+        Assert.Equal(new ControlOutcome(ControlOutcomeKind.Started, true, AffectedTurnId: "T1"), outcome);
         Assert.Equal(ControlOutcomeKind.Stale, (await control.SendNextTurnAsync(Guid.NewGuid(), "epoch-1", 0, "again")).Kind);
         Assert.Equal(1, runtime.Calls);
     }
 
     [Fact] public async Task A_second_controller_reusing_an_in_flight_id_neither_repeats_the_send_nor_hides_a_conflict()
     {
-        var (first, runtime) = Open(fences: false);
-        var (second, other) = Open(fences: false);
+        var (first, runtime) = Open(fences: true);
+        var (second, other) = Open(fences: true);
         var send = await Held(runtime, () => first.SendNextTurnAsync(control, "epoch-1", 0, "next"));
         Assert.Equal(ControlOutcomeKind.Uncertain, (await second.SendNextTurnAsync(control, "epoch-1", 0, "next")).Kind);
         Assert.Equal(ControlOutcomeKind.IdentityConflict, (await second.SendNextTurnAsync(control, "epoch-1", 0, "other")).Kind);
         runtime.Barrier!.SetResult();
-        Assert.Equal(ControlOutcomeKind.StartedUnfenced, (await send).Kind);
+        Assert.Equal(ControlOutcomeKind.Started, (await send).Kind);
         Assert.Equal(0, other.Calls);
     }
 

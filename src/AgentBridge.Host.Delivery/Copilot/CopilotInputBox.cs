@@ -243,6 +243,16 @@ public static partial class CopilotInputBoxReader
     // the footer.
     static bool IsFooter(string row) => Parts(row).Any(part => FooterParts.Contains(part));
 
+    // #6307: why a box the screen shows did not read as Copilot's own, as a closed code for the host log, never screen text.
+    public static string Unanchored(IReadOnlyList<string> rows, CopilotInputBoxState state)
+    {
+        if (!state.Complete) { return "cutOff"; }
+        var below = state.Rows[^1].Row + 1;
+        return below >= rows.Count ? "noFooterRow" : rows[below].Trim(' ').Length == 0 ? "blankFooter"
+            : !Working(rows[below]) && !IsFooter(rows[below]) ? "notFooter"
+            : rows.Skip(below + 1).Any(r => r.Trim(' ').Length > 0) ? "rowsBelow" : "anchored";
+    }
+
     static readonly HashSet<string> FooterParts = new(StringComparer.Ordinal)
     {
         "\u2190 open sidebar", "/ commands", "? help", "@ files", "# issues", "esc exit shell mode", VimNormal, VimInsert,

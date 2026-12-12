@@ -34,8 +34,9 @@ public sealed partial class DeliveryLaneSchedulerTests
         var fresh = Guid.NewGuid(); scheduler.Offer(fresh, id, sender, "fresh body", () => true);
         var read = scheduler.ReadDeferral(id)!; Assert.Equal(freshAt, read.OldestPendingAt); fixture.Time.Advance(TimeSpan.FromSeconds(1)); Assert.Equal(read, scheduler.ReadDeferral(id));
         if (foreign) console.Text += " other"; if (mode == "revoked") current = false;
-        await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
-        Assert.Equal((NotificationClass.NeedsYou, scheduler.ReadDeferral(id)!.Since), (source.Get(id)!.Class, source.Get(id)!.ClassSince));
+        await source.RefreshAsync(); Assert.Equal((SessionStatus.Idle, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
+        Assert.Equal((NotificationClass.Done, source.GetForDelivery(id)!.ClassSince), (source.Get(id)!.Class, source.Get(id)!.ClassSince));
+        Assert.Equal(scheduler.ReadDeferral(id), source.Get(id)!.QueueDeferral);
         var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (mode == "worker-exited") { worker.SetResult(); gate.MarkWorkerUncertain(worker.Task); } if (mode == "worker-fence") console.BeforeInject = () => gate.MarkWorkerUncertain(worker.Task);
         if (mode == "worker") { gate.TypingQueued = new(); await gate.WaitToTypeAsync(); }
@@ -70,14 +71,16 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(1, scheduler.ReadDeferral(id)!.PendingCount);
         if (foreign) { console.Text = "later draft"; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
             Assert.Equal("foreign-draft", scheduler.ReadDeferral(id)!.LaneError); console.Text = ""; await screens.RefreshAsync(id); }
-        fixture.Time.Advance(TimeSpan.FromSeconds(11)); await source.RefreshAsync(); Assert.Equal((SessionStatus.Errored, NotificationClass.NeedsYou), (source.Get(id)!.Status, source.Get(id)!.Class));
+        fixture.Time.Advance(TimeSpan.FromSeconds(11)); await source.RefreshAsync(); Assert.Equal((SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.Get(id)!.Class));
+        Assert.Equal(scheduler.ReadDeferral(id), source.Get(id)!.QueueDeferral);
         var third = Guid.NewGuid(); if (foreign) scheduler.Offer(third, id, sender, "third body", () => true);
         await screens.RefreshAsync(id); Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, last?.Reason + "\n" + string.Join("\n", logs));
         Assert.Equal((DeliveryOfferState.Unconfirmed, DeliveryOfferState.Delivered), (scheduler.Query(original, id, sender).State, scheduler.Query(fresh, id, sender).State));
-        // A parked error stays through the drain after an empty reading, busy or idle; only the episode's drain clears it (#6335 review).
-        if (foreign) Assert.Equal(("foreign-draft", 1), (scheduler.ReadDeferral(id)?.LaneError, scheduler.ReadDeferral(id)?.PendingCount));
+        // #6806 (narrows the #6335 review, 47c26d49): a positive empty reading ends a parked draft error, busy or idle,
+        // without waiting for the backlog to drain; the remaining item still waits for its own safe point.
+        if (foreign) Assert.Null(scheduler.ReadDeferral(id)?.LaneError);
         if (mode == "foreign") { idle = false; console.Text = ""; await screens.RefreshAsync(id); Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id));
-            Assert.Equal(("foreign-draft", 1), (scheduler.ReadDeferral(id)?.LaneError, scheduler.ReadDeferral(id)?.PendingCount)); idle = true;
+            Assert.Null(scheduler.ReadDeferral(id)?.LaneError); idle = true;
             console.Text = ""; await screens.RefreshAsync(id); Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(id)); Assert.Equal(DeliveryOfferState.Delivered, scheduler.Query(third, id, sender).State); }
         // A target-ended drain of a parked backlog ends the episode too: a later queue's busy empty reading carries no stale error (#6335 review).
         if (mode == "foreign-ended") { ended = true; Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); ended = false;

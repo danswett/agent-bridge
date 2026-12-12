@@ -1,0 +1,100 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Host.Core.Usage;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Migration;
+using AgentBridge.Local;
+using Tomlyn.Model;
+
+namespace AgentBridge.Host;
+
+public sealed partial class StandaloneHooks
+{
+    async Task<Func<CancellationToken, Task>> PlanMcpAsync(string agent, TextWriter output, CancellationToken ct)
+    {
+        var host = Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe");
+        if (!File.Exists(host)) { throw new FileNotFoundException("The packaged MCP host is missing; reinstall the app.", host); }
+        if (agent != "codex")
+        {
+            var plan = CopilotMcpRegistration.Plan(Home(agent), profile, host, true,
+                configPath: UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit));
+            return _ =>
+            {
+                plan.Apply(output);
+                McpRegistration = plan.Notice;
+                return Task.CompletedTask;
+            };
+        }
+        // Codex owns TOML edits; a complete parser checks what its lossy JSON inventory omits.
+        var executable = locator.Find(Launchers.Find("codex")!, LaunchSettings().Agent("codex"))!;
+        var config = Path.Combine(homes.Codex, "config.toml");
+        var before = File.Exists(config) ? File.ReadAllBytes(config) : null;
+        if (new FileInfo(config).LinkTarget != null) { throw new InvalidOperationException("Codex MCP config is a file link; no changes made."); }
+        var ownerPath = Path.Combine(homes.Codex, "agent-bridge-mcp.json");
+        var ownerBefore = MigrationRecord.Hash(ownerPath);
+        var owner = ownerBefore == null ? null : Read(ownerPath);
+        if (owner != null && ((string?)owner["profile"] is not { } owned || !Same(owned, profile) || owner["transport"] is not JsonObject))
+            throw new InvalidOperationException("Foreign Codex MCP ownership record; no changes made.");
+        var transport = JsonSerializer.SerializeToNode(new { type = "stdio", command = host, args = new[] { "mcp" },
+            env = new Dictionary<string, string> { ["AGENT_BRIDGE_ROOT"] = Path.GetDirectoryName(profile)!, ["AGENT_BRIDGE_PROFILE"] = Path.GetFileName(profile) },
+            env_vars = Array.Empty<string>(), cwd = (string?)null })!;
+        async Task<JsonObject[]> Entries(CancellationToken token)
+        {
+            var text = await RunCodexAsync(executable, ["mcp", "list", "--json"], token);
+            if (JsonNode.Parse(text) is not JsonArray list || list.Any(n => n is not JsonObject || n["name"] is not JsonValue)
+                || list.Select(n => (string?)n!["name"]).Distinct(StringComparer.Ordinal).Count() != list.Count)
+                throw new InvalidDataException("Codex MCP inventory is unreadable; no changes made.");
+            return list.OfType<JsonObject>().Where(n => (string?)n["name"] is "slipgates" or "agent-bridge").ToArray();
+        }
+        var entries = Directory.Exists(homes.Codex) ? await Entries(ct) : [];
+        if (entries.Length > 1) { throw new InvalidOperationException("Both MCP names exist in Codex; inspect them before setup."); }
+        var current = entries.SingleOrDefault();
+        var manual = transport.DeepClone();
+        manual["env"] = null;
+        if (current != null && (current["transport"] is not JsonObject || (bool?)current["enabled"] != true
+            || !JsonNode.DeepEquals(current["transport"], transport)
+                && !JsonNode.DeepEquals(current["transport"], owner?["transport"])
+                && !JsonNode.DeepEquals(current["transport"], manual)))
+            throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made.");
+        // Inventory may come from a project override, but mcp add/remove edits the user file.
+        bool MatchesUserConfig()
+        {
+            if (before == null) { return current == null; }
+            if (!Tomlyn.TomlSerializer.TryDeserialize<TomlTable>(Registrations.Decode(before), out var full) || full == null) { return false; }
+            if (!full.TryGetValue("mcp_servers", out var all)) { return current == null; }
+            if (all is not TomlTable servers) { return false; }
+            var raw = servers.Where(p => p.Key is "slipgates" or "agent-bridge").ToArray();
+            if (current == null) { return raw.Length == 0; }
+            if (raw.Length != 1 || raw[0].Key != (string?)current["name"] || raw[0].Value is not TomlTable server
+                || server.Keys.Any(k => k is not ("command" or "args" or "env"))) { return false; }
+            var saved = JsonSerializer.SerializeToNode(server)!;
+            return new[] { "command", "args", "env" }.All(k => JsonNode.DeepEquals(saved[k], current["transport"]![k]));
+        }
+        if (!MatchesUserConfig()) { throw new InvalidOperationException("Codex MCP entry is foreign, disabled or edited; no changes made."); }
+        var migrating = (string?)current?["name"] == "agent-bridge";
+        var changed = current == null || migrating || !JsonNode.DeepEquals(current["transport"], transport);
+        return async token =>
+        {
+            if (new FileInfo(config).LinkTarget != null || MigrationRecord.Hash(config) != (before == null ? null : MigrationRecord.Hash(before)))
+                throw new DurableFile.ChangedMeanwhileException(config);
+            if (changed)
+            {
+                var backup = before == null ? null : CopilotMcpRegistration.Backup(config, before);
+                if (backup != null) { output.WriteLine($"Prior Codex config backup: {backup}."); }
+                if (migrating) { await RunCodexAsync(executable, ["mcp", "remove", "agent-bridge"], token); }
+                await RunCodexAsync(executable, ["mcp", "add", "slipgates",
+                    "--env", "AGENT_BRIDGE_ROOT=" + Path.GetDirectoryName(profile),
+                    "--env", "AGENT_BRIDGE_PROFILE=" + Path.GetFileName(profile), "--", host, "mcp"], token);
+                var actual = await Entries(token);
+                if (actual.Length != 1 || (string?)actual[0]["name"] != "slipgates"
+                    || (bool?)actual[0]["enabled"] != true || !JsonNode.DeepEquals(actual[0]["transport"], transport))
+                    throw new InvalidOperationException("Codex did not save the requested MCP entry; inspect its config and backup before retrying.");
+                McpRegistration = new(config, backup, migrating);
+                output.WriteLine($"Registered slipgates MCP server in {config}.");
+            }
+            var saved = new JsonObject { ["profile"] = profile, ["transport"] = transport.DeepClone() };
+            if (ownerBefore != MigrationRecord.Hash(Bytes(saved))) { DurableFile.Replace(ownerPath, Bytes(saved), ownerBefore); }
+            else if (MigrationRecord.Hash(ownerPath) != ownerBefore) { throw new DurableFile.ChangedMeanwhileException(ownerPath); }
+        };
+    }
+}

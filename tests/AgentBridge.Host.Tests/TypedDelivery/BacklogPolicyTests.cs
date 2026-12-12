@@ -8,17 +8,15 @@ public sealed partial class DeliveryLaneSchedulerTests
 {
     static readonly DeliverySender Quality = new("m/quality", "Quality"), Sre = new("m/sre", "SRE");
 
-    [Theory]
-    [InlineData("fyi", 30)]
-    [InlineData("normal", 240)]
-    public async Task A_queued_agent_item_expires_at_its_priority_ttl_even_while_the_target_is_busy_and_owner_words_never_do(string priority, int minutes)
+    [Fact]
+    public async Task A_queued_fyi_notice_expires_at_its_ttl_even_while_the_target_is_busy_and_owner_and_system_words_never_do()
     {
         using var f = new Fake(dispatch: true);
         var id = Guid.NewGuid();
-        f.Scheduler.Offer(id, "target", Quality, "body", () => true, priority: new(priority));
-        f.Add("owner-1", DeliveryClass.Owner);
+        f.Scheduler.Offer(id, "target", Quality, "body", () => true, priority: new("fyi"));
+        f.Add("owner-1", DeliveryClass.Owner); f.Add("system-1", DeliveryClass.System, "fyi");
         f.Screen = (false, false);
-        f.Clock.Advance(TimeSpan.FromMinutes(minutes) - TimeSpan.FromSeconds(1));
+        f.Clock.Advance(TimeSpan.FromMinutes(30) - TimeSpan.FromSeconds(1));
         await f.Next();
         Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(id, "target", Quality).State);
         f.Clock.Advance(TimeSpan.FromHours(24));
@@ -27,6 +25,29 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal((DeliveryOfferState.Dropped, "ttl"), (status.State, status.Reason));
         Assert.Equal((id.ToString("D"), DeliveryNoticeCause.Expired), Assert.Single(f.Causes));
         Assert.NotEqual(DeliveryState.Dropped, f.Journal.State("target", "owner-1"));
+        Assert.NotEqual(DeliveryState.Dropped, f.Journal.State("target", "system-1"));
+    }
+
+    // #6415: reliable accepted work never silently expires; only an explicit fyi notice does.
+    [Fact]
+    public async Task A_queued_normal_agent_item_never_expires_however_long_the_target_stays_busy()
+    {
+        using var f = new Fake(dispatch: true);
+        var normal = Guid.NewGuid();
+        var unmarked = Guid.NewGuid();
+        f.Scheduler.Offer(normal, "target", Quality, "normal", () => true, priority: new("normal"), verifiedPrincipal: Peer);
+        f.Scheduler.Offer(unmarked, "target", Sre, "unmarked", () => true);
+        f.Screen = (false, false);
+        foreach (var hours in new[] { 4, 24, 24 * 7 })
+        {
+            f.Clock.Advance(TimeSpan.FromHours(hours));
+            await f.Next();
+        }
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(normal, "target", Quality).State);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(unmarked, "target", Sre).State);
+        Assert.Empty(f.Causes);
+        f.Screen = (true, true);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
     }
 
     [Fact]
@@ -35,7 +56,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         using var f = new Fake(dispatch: true, batch: true)
         { DispatchResult = new(AnswerOutcome.Unconfirmed, "refused before keys") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };
         for (var i = 0; i < 190; i++)
-        { f.Scheduler.Offer(Guid.NewGuid(), "target", i % 3 == 0 ? Sre : Quality, "old " + i, () => true, verifiedPrincipal: Peer); }
+        { f.Scheduler.Offer(Guid.NewGuid(), "target", i % 3 == 0 ? Sre : Quality, "old " + i, () => true, priority: new("fyi"), verifiedPrincipal: Peer); }
         f.Clock.Advance(TimeSpan.FromHours(4));
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 1", () => true, verifiedPrincipal: Peer);
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "live 2", () => true, verifiedPrincipal: Peer);
@@ -56,18 +77,21 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_parked_lane_still_expires_its_queued_backlog()
+    public async Task A_parked_lane_still_expires_its_queued_fyi_notices_and_keeps_its_reliable_items()
     {
         using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "typed unknown") };
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "typed", () => true);
         Assert.Equal(LaneResult.Unconfirmed, await f.Next());
         var queued = Guid.NewGuid();
-        f.Scheduler.Offer(queued, "target", Quality, "queued", () => true);
+        var reliable = Guid.NewGuid();
+        f.Scheduler.Offer(queued, "target", Quality, "queued", () => true, priority: new("fyi"));
+        f.Scheduler.Offer(reliable, "target", Quality, "reliable", () => true);
         f.Screen = (false, false);
         f.Clock.Advance(TimeSpan.FromHours(4));
         await f.Next();
         Assert.True(f.Scheduler.CanResume("target"));
         Assert.Equal(DeliveryOfferState.Dropped, f.Scheduler.Query(queued, "target", Quality).State);
+        Assert.Equal(DeliveryOfferState.Pending, f.Scheduler.Query(reliable, "target", Quality).State);
     }
 
     [Fact]

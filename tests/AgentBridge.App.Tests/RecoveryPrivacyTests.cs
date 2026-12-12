@@ -97,6 +97,43 @@ public sealed class RecoveryPrivacyTests
         return bundle;
     }
 
+    [Fact]
+    public async Task The_automatic_recovery_upload_carries_no_token_message_text_or_user_path()
+    {
+        const string token = "ghp_0123456789abcdefABCDEF0123456789abcd";
+        const string message = "please summarise my private chat";
+        const string path = @"C:\Users\private-person\secret.txt";
+        var folder = Path.Combine(Path.GetTempPath(), "ab-recovery-auto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using (var marker = RunMarker.Start(folder, "1.2.3"))
+            {
+                marker.RecordHang(7, TimeSpan.FromSeconds(12), [message, token, path]);
+                marker.RecordCrash(new InvalidOperationException($"{message} {token} {path}"));
+            }
+            using var restarted = RunMarker.Start(folder, "1.2.4");
+            using var key = Key.Create(KeyAgreementAlgorithm.X25519, new KeyCreationParameters { ExportPolicy = KeyExportPolicies.AllowPlaintextExport });
+            var uplink = new Uplink();
+            var send = new FeedbackSendViewModel(new FeedbackSender(uplink, new("test", key.PublicKey.Export(KeyBlobFormat.RawPublicKey))));
+            var review = new FeedbackReviewViewModel(new FeedbackBundleSource(new NoReads(), privateNames: []), send, "private-session", "private title", recovery: restarted.Previous);
+
+            review.Start();
+            for (var i = 0; i < 100 && send.State != FeedbackSendState.Sent; i++) { await Task.Delay(50); }
+
+            Assert.Equal(FeedbackSendState.Sent, send.State);
+            var opened = Encoding.UTF8.GetString(FeedbackEnvelopeV1.Open(Assert.Single(uplink.Uploaded), key.Export(KeyBlobFormat.RawPrivateKey)));
+            using var doc = JsonDocument.Parse(opened);
+            Assert.Equal("crash", doc.RootElement.GetProperty("recovery").GetProperty("Stage").GetString());
+            Assert.Equal("1.2.3", doc.RootElement.GetProperty("recovery").GetProperty("Version").GetString());
+            foreach (var excluded in new[] { token, "ghp_", message, "private chat", path, "private-person", "private-session", "private title" })
+            {
+                Assert.DoesNotContain(excluded, opened, StringComparison.OrdinalIgnoreCase);
+            }
+            restarted.Complete();
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); } }
+    }
+
     [Theory]
     [InlineData(int.MinValue)]
     [InlineData(-2147467259)]
