@@ -13,10 +13,12 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
     readonly Dictionary<Guid, (Origin Owner, long Epoch)> streams = [];
     readonly Dictionary<(Guid, long), Window> windows = [];
     readonly HashSet<(string, Guid?)> ended = [];
-    readonly List<Origin> revisions = []; // revisions[i] is the person whose accepted input produced owner revision i + 1
+    readonly List<Origin?> revisions = []; // revisions[i] is the person whose accepted input produced owner revision i + 1
     readonly Lock gate = new(); // every state check and change; never held across an await
 
     public long OwnerRevision => revisions.Count;
+    // A runtime-UI or otherwise unattributed owner input (§2) advances the revision; no envelope can rebase over it.
+    public void ObserveOwnerInput() { lock (gate) { revisions.Add(null); } }
     public async Task<(Receipt? Receipt, string? Refused)> AdmitAsync(EnvelopeFields body, Origin authenticatedOrigin)
     {
         var env = Envelope.Create(body, authenticatedOrigin);

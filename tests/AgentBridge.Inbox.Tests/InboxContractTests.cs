@@ -125,6 +125,27 @@ public sealed class InboxContractTests
         Assert.Equal(S.ProviderAdmitted, (await inbox.DispatchAsync(successor.OperationId)).State);
     }
 
+    // §2 person rule and the §7 a1/e/g row: rebase only over the same person's own accepted envelopes, never over runtime-UI or
+    // unknown increments, a future revision or another principal's input. Agents and cancel never rebase (tested above).
+    [Theory]
+    [InlineData("own", 0, null)]
+    [InlineData("own", 2, "stale:owner-revision")]
+    [InlineData("ui", 0, "stale:owner-revision")]
+    [InlineData("foreign", 0, "stale:owner-revision")]
+    public async Task Person_rebase_passes_only_over_the_persons_own_known_increments(string between, long expected, string? refused)
+    {
+        var (inbox, steer) = (Inbox(), F(Verb.Steer, seq: 2, rev: expected));
+        await inbox.AdmitAsync(F(), Person);
+        if (between == "ui") { inbox.ObserveOwnerInput(); }
+        if (between == "foreign") { await inbox.AdmitAsync(F() with { StreamId = Guid.NewGuid() }, new(OriginKind.Person, "phone", null)); }
+        Assert.Equal(refused, (await inbox.AdmitAsync(steer, Person)).Refused);
+        if (refused is null)
+        {
+            inbox.ObserveOwnerInput(); // a UI increment after acceptance also defeats the dispatch-time rebase
+            Assert.Equal(S.RejectedStale, (await inbox.DispatchAsync(steer.OperationId)).State);
+        }
+    }
+
     [Fact]
     public async Task Gaps_hold_later_work_only_notices_expire_and_epoch_rollover_needs_a_closed_gap_free_stream()
     {
