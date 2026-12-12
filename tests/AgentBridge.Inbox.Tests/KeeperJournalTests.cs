@@ -142,18 +142,59 @@ public sealed class KeeperJournalTests : IDisposable
             Claim(h.Store, a.Fields.OperationId, S.Queued); // a: a v1 claim, maybe sent; d: v1 admitted progress
             Assert.Null(h.Store.Transition(d.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted, "n")));
         }
-        using (var c = new SqliteConnection($"Data Source={Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()};Pooling=False"))
-        {
-            c.Open();
-            using var cmd = c.CreateCommand();
-            cmd.CommandText = "DROP TABLE keeper_submissions; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;";
-            cmd.ExecuteNonQuery();
-        }
+        Sql("DROP TABLE keeper_submissions; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
         using var host = Start().Host;
         Assert.Equal(((KeeperSubmission?)null, (object)2L, 3 * InboxStore.MetaPerOp), (host.Store.Submission(b.Fields.OperationId), host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
         await host.StartAsync();
         Assert.Equal((KeeperState.Submitting, true, 0, 1, KeeperState.Admitted), (host.Store.Submission(a.Fields.OperationId)!.State, host.Query(a.Fields.OperationId).Receipt!.Reconciling,
             runtime.Sends(a.Fields.OperationId), runtime.Sends(b.Fields.OperationId), host.Store.Submission(d.Fields.OperationId)!.State));
+    }
+
+    // F2: a v1 store that fits its caps but would not once repriced stays version 1, unopened, and nothing in it is discarded.
+    [Fact]
+    public async Task A_migration_that_would_exceed_the_metadata_cap_is_refused_and_the_store_stays_version_1()
+    {
+        var (h, _) = Start();
+        using (h) { await h.StartAsync(); h.Admit(E(1)); }
+        Sql("DROP TABLE keeper_submissions; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
+        var tight = StoreLimits.Default with { Metadata = 1 + 8 * InboxStore.MetaPerOp }; // the v1 row plus its session's protected reserve
+        Assert.Equal("backpressure: migration", Assert.Throws<StoreBackpressureException>(() => OperatingSystem.IsWindows()
+            ? InboxStore.Open(root, "acct", () => now, tight) : InboxStore.Open(root, "acct", () => now, (key, _) => key, tight)).Message);
+        Assert.Equal(1L, Sql("PRAGMA user_version"));
+        using var host = Start().Host; // with room, the same store migrates
+        Assert.Equal((object)2L, host.Store.Pragma("user_version"));
+    }
+
+    // F1: a send whose admission waits in the runtime (ACP holds a prompt during a turn) never blocks a control of another operation.
+    [Fact]
+    public async Task A_cancel_reaches_the_runtime_while_another_operations_admission_waits()
+    {
+        var (host, keeper) = Start();
+        using var _ = host;
+        await host.StartAsync();
+        var a = E(1);
+        var none = Array.Empty<byte>();
+        var cancel = Envelope.Create(E(2).Fields with { Verb = Verb.CancelTurn, ExpectedTurnId = "t1", ExpectedOwnerRevision = 0, OriginalUtf8Length = 0,
+            PayloadDigest = Convert.ToHexString(SHA256.HashData(none)), Payload = none }, a.Origin);
+        host.Admit(a);
+        Assert.Equal(S.CancelRequested, host.Store.Admit(cancel).Receipt!.State);
+        Claim(host.Store, cancel.Fields.OperationId, S.CancelRequested);
+        runtime.Hold = new();
+        var send = host.DispatchAsync(a.Fields.OperationId);
+        Assert.False(send.IsCompleted);
+        var cancelled = keeper.CancelAsync(cancel.Fields.OperationId, E1, "t1", 0, CancelScope.Turn, default);
+        try { Assert.True(cancelled.IsCompleted, "the cancel waited behind the pending send"); }
+        finally { runtime.Hold.TrySetResult(new(Outcome.Admitted, "native")); }
+        Assert.Equal((Outcome.Cancelled, S.ProviderAdmitted), ((await cancelled).Outcome, (await send).Receipt!.State));
+    }
+
+    object? Sql(string text)
+    {
+        using var c = new SqliteConnection($"Data Source={Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()};Pooling=False");
+        c.Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = text;
+        return cmd.ExecuteScalar();
     }
 
     static void Claim(InboxStore s, Guid id, S state, string reason = InboxHost.Dispatching)
@@ -171,12 +212,14 @@ public sealed class KeeperJournalTests : IDisposable
         public bool Query, QueryThrows;
         public int Ingested => ingested.Count;
         public Func<AdapterResult> Next = () => new(Outcome.Admitted, "native");
+        public TaskCompletionSource<AdapterResult>? Hold;
         public int Sends(Guid id) => sends.GetValueOrDefault(id);
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
             .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             sends[e.Fields.OperationId] = Sends(e.Fields.OperationId) + 1;
+            if (Hold is { } held) { return held.Task; }
             var result = Next();
             if (result.Outcome == Outcome.Admitted) { ingested.Add(e.Fields.OperationId); }
             return Task.FromResult(result);
@@ -184,7 +227,12 @@ public sealed class KeeperJournalTests : IDisposable
         public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => QueryThrows ? throw new IOException("down") : Task.FromResult(ingested.Contains(id)
             ? new AdapterResult(Outcome.Evidence, State: S.RuntimeIngested) : new AdapterResult(Outcome.Evidence, ProvenNoEffect: true));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
-        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
+        // Cancelling the running turn is what frees a held admission.
+        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct)
+        {
+            Hold?.TrySetResult(new(Outcome.Admitted, "native"));
+            return Task.FromResult(new AdapterResult(Outcome.Cancelled));
+        }
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
         public Task QuiesceAsync(CancellationToken ct) => Task.CompletedTask;

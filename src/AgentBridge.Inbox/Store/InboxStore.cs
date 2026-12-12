@@ -95,6 +95,10 @@ public sealed partial class InboxStore : IDisposable
                 " INSERT INTO keeper_submissions(op, attempt, state, outcome) SELECT op, 1, 1 - reconciling, CASE WHEN reconciling = 0 THEN $1 END FROM receipts" +
                 " WHERE reconciling = 1 OR state IN ($2, $3, $4); UPDATE operations SET meta_bytes = $0; PRAGMA user_version=2;",
                 MetaPerOp, (int)Contract.Outcome.Admitted, (int)ProviderAdmitted, (int)RuntimeIngested, (int)Applied);
+            // The repriced rows and their grown reservations must still fit the host caps, measured inside this transaction under the host
+            // gate; otherwise the store stays version 1 (rolled back, nothing discarded) and does not open until capacity frees.
+            var u = Measure();
+            if (u.Metadata + u.ReservedMetadata > limits.Metadata || u.Db > limits.Db) { throw new StoreBackpressureException("backpressure: migration"); }
             Commit();
         }
         else if (version != 2) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }

@@ -16,7 +16,8 @@ namespace AgentBridge.Inbox.Keeper;
 public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IInboxAdapter
 {
     public const string Submitting = "keeper:submitting", NotSubmitted = "keeper:not-submitted";
-    readonly SemaphoreSlim session = new(1, 1);
+    readonly Lock gate = new();
+    readonly HashSet<Guid> inflight = [];
     volatile Capabilities? declared;
 
     // Test-only crash points; internal, visible only to AgentBridge.Inbox.Tests.
@@ -35,17 +36,18 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         };
     }
 
-    public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SendAsync(envelope, ct), ct);
-    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SteerAsync(envelope, ct), ct);
+    public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SendAsync(envelope, ct));
+    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SteerAsync(envelope, ct));
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct) =>
-        Submit(envelope.Fields.OperationId, () => runtime.AnswerAsync(questionId, envelope, ct), ct);
+        Submit(envelope.Fields.OperationId, () => runtime.AnswerAsync(questionId, envelope, ct));
     public Task<AdapterResult> CancelAsync(Guid controlId, Guid runtimeEpoch, string expectedTurnId, long expectedOwnerRevision, CancelScope scope, CancellationToken ct) =>
-        Submit(controlId, () => runtime.CancelAsync(controlId, runtimeEpoch, expectedTurnId, expectedOwnerRevision, scope, ct), ct);
+        Submit(controlId, () => runtime.CancelAsync(controlId, runtimeEpoch, expectedTurnId, expectedOwnerRevision, scope, ct));
 
-    // The session lock serializes this keeper's submits, so a same-ID retry always sees the journal row of the attempt before it.
-    async Task<AdapterResult> Submit(Guid id, Func<Task<AdapterResult>> call, CancellationToken ct)
+    // One caller per operation from its journal read to its record: a concurrent same-ID submit answers unknown at once rather than waiting,
+    // and nothing is held across operations, so a control (cancel, answer) reaches the runtime while another operation's admission waits.
+    async Task<AdapterResult> Submit(Guid id, Func<Task<AdapterResult>> call)
     {
-        await session.WaitAsync(ct);
+        if (!Enter(id)) { return new(Outcome.Unknown, Reason: Submitting); }
         try
         {
             var prior = store.Submission(id);
@@ -62,8 +64,11 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
             store.EndSubmit(id, attempt, result);
             return result;
         }
-        finally { session.Release(); }
+        finally { Leave(id); }
     }
+
+    bool Enter(Guid id) { lock (gate) { return inflight.Add(id); } }
+    void Leave(Guid id) { lock (gate) { inflight.Remove(id); } }
 
     public async Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct)
     {
@@ -77,18 +82,18 @@ public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IIn
         return row is { State: KeeperState.Admitted, Result: var r } ? new(Outcome.Evidence, r!.NativeId, State: ReceiptState.ProviderAdmitted) : new(Outcome.Unknown, Reason: Submitting);
     }
 
-    // The runtime's proof that an uncertain attempt never arrived clears it for a same-row retry. It is asked again under the session lock, so
-    // no call of this keeper is in flight.
+    // The runtime's proof that an uncertain attempt never arrived clears it for a same-row retry. It is asked again holding the operation, so
+    // no call of this keeper for it is in flight; if one is, there is no proof yet.
     async Task<bool> Absent(Guid operationId, long attempt, CancellationToken ct)
     {
-        await session.WaitAsync(ct);
+        if (!Enter(operationId)) { return false; }
         try
         {
             return store.Submission(operationId) is { State: KeeperState.Submitting } row && row.Attempt == attempt
                 && await RuntimeQuery(operationId, ct) is { Outcome: Outcome.Evidence, State: null, ProvenNoEffect: true }
                 && store.EndSubmit(operationId, attempt, new(Outcome.Refused, Reason: "runtime:no-effect", ProvenNoEffect: true)) is null;
         }
-        finally { session.Release(); }
+        finally { Leave(operationId); }
     }
 
     // A failed runtime query is no answer; the committed journal still is.
