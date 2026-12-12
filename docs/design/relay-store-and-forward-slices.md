@@ -270,6 +270,18 @@ are refused with the relay's reason. Still open:
 - outbox retirement
 - the S9/S10/X1 dependencies and the custody owners listed in the row
 
+**X2 status ([5671](https://github.com/danswett/agent-bridge/issues/5671)):** issue 5671
+scopes X2 as one composition root behind one setting. Host `relayMessages.enabled`,
+off unless exactly `true` and read at start, makes `RelayMessageComposition` set
+`AgentLiteSender.Relay`, build `RelayMessageLane` on F1's `LaneCompositionRelayHandoff`,
+and bind a fresh `RelayMessageConnection` to each relay socket, which subscribes after
+the lane is attached. The connection borrows the socket and never closes it. A delivery
+opens only against this host's exact routing, with the principal tied to its sender
+host, and is acknowledged only after the lane holds it durably. Until O1 lands no host verifies
+the sender's claim, so every delivery is refused unopened and stays queued at the relay. Off, none of it is
+built and the sender is `AgentLiteSender.ForHost` unchanged. Still open: the host key
+client (sends refuse `keyUnavailable`), O1, outcomes and the capability advertisement.
+
 ## OPEN decisions and completion gates
 
 **O1 - Proof and eligibility:** lead must bind durable authenticated ordinary-message
