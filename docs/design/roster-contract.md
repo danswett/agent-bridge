@@ -237,6 +237,8 @@ Commit error and derived state coherently before publication. Preserve the recor
 across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
+The host-local mint/persist store exists, dark (nothing publishes it yet):
+`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
 
 Clear an existing error only on an explicit structured recovery observation for
 that same activation, durably committing a later recovery revision before
