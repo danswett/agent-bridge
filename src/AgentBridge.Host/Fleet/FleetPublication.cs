@@ -91,6 +91,7 @@ public sealed class FleetPublication
     {
         ct.ThrowIfCancellationRequested();
         if (disconnected.IsCompleted) { await disconnected; return; }
+        publisher.ConnectionStarted();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var subscription = source.Subscribe();
         var wake = Channel.CreateBounded<long>(new BoundedChannelOptions(1)

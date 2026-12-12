@@ -17,7 +17,10 @@ public sealed partial class FleetPublisher
     const int MaxShardsPerPage = 4;
     const long MaxShardSetBytes = 32L * RegistryStreamProtocol.MaxRecordBytes;
     bool overShardBudgetReported;
+    // Whether this connection has put a shard page; each connection starts clear (ConnectionStarted).
+    bool shardsPut;
 
+    internal void ConnectionStarted() => shardsPut = false;
     sealed record ShardPart(string Group, int Part, int Parts, byte[] Data);
 
     // Null when the carrier cannot be used: it is always signed, so a host without signing custody keeps the legacy publication.
@@ -87,3 +90,6 @@ public sealed partial class FleetPublisher
         return records;
     }
 }
+
+// Ends the relay connection so the relay drops its held shard revision; Program's connection loop reconnects.
+public sealed class ShardFallbackReconnectException() : Exception("the shard carrier became unusable after shard pages were put; reconnecting");
