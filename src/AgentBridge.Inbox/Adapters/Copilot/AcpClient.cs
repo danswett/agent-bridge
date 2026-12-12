@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -34,12 +33,14 @@ public sealed class AcpClient(IAcpLines lines)
                 if (m.TryGetProperty("method", out var method)) { if (!hasId) { Notified?.Invoke(method.GetString()!, m.TryGetProperty("params", out var p) ? p.Clone() : default); } }
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
-                    _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
-                        : call.TrySetResult(m.GetProperty("result").Clone());
+                    // Removed from pending, so any decoding failure must fault the call rather than strand it.
+                    try { _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
+                        : call.TrySetResult(m.GetProperty("result").Clone()); }
+                    catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException) { call.TrySetException(new AcpException(-32603, "acp:malformed-response")); }
                 }
             }
         }
-        catch (Exception e) when (e is IOException or JsonException or ObjectDisposedException or InvalidOperationException or KeyNotFoundException) { }
+        catch (Exception e) when (e is IOException or JsonException or ObjectDisposedException or InvalidOperationException or KeyNotFoundException or FormatException) { }
         finally
         {
             closed = true; // set before draining so a racing request sees it after registering
@@ -60,23 +61,13 @@ public sealed class AcpClient(IAcpLines lines)
     public Task NotifyAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) => WriteAsync(null, method, parameters, info, ct);
     async Task WriteAsync<T>(long? id, string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
     {
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var w = new Utf8JsonWriter(buffer))
-        {
-            w.WriteStartObject();
-            w.WriteString("jsonrpc", "2.0");
-            if (id is { } n) { w.WriteNumber("id", n); }
-            w.WriteString("method", method);
-            w.WritePropertyName("params");
-            JsonSerializer.Serialize(w, parameters, info);
-            w.WriteEndObject();
-        }
+        // Method names are fixed ASCII literals and the source-generated params JSON is unindented, so the line has no embedded newline.
+        var line = "{\"jsonrpc\":\"2.0\"," + (id is { } n ? $"\"id\":{n}," : "") + $"\"method\":\"{method}\",\"params\":" + JsonSerializer.Serialize(parameters, info) + "}";
         await writes.WaitAsync(ct);
-        try { await (closed ? throw new IOException("acp transport closed") : lines.WriteLineAsync(Encoding.UTF8.GetString(buffer.WrittenSpan), ct)); }
+        try { await (closed ? throw new IOException("acp transport closed") : lines.WriteLineAsync(line, ct)); }
         finally { writes.Release(); }
     }
 }
-
 // Request shapes: https://agentclientprotocol.com/protocol/v1/initialization, /session-setup, /prompt-turn (text ContentBlock, session/cancel).
 public sealed record AcpInitialize(int ProtocolVersion, AcpClientCapabilities ClientCapabilities, AcpImplementation ClientInfo);
 public sealed record AcpClientCapabilities(AcpFs Fs, bool Terminal);
@@ -86,7 +77,6 @@ public sealed record AcpNewSession(string Cwd, IReadOnlyList<JsonElement> McpSer
 public sealed record AcpText(string Type, string Text);
 public sealed record AcpPrompt(string SessionId, IReadOnlyList<AcpText> Prompt);
 public sealed record AcpCancel(string SessionId);
-
 [JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 public sealed partial class AcpJson : JsonSerializerContext;

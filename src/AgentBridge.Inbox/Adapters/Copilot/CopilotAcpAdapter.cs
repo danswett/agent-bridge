@@ -9,36 +9,42 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // §5/§8 Copilot over ACP (`copilot --acp`). ACP v1 runs one session/prompt per session at a time: a turn ends only when the agent answers
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
 // So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt.
-public sealed class CopilotAcpAdapter(AcpClient acp, string cwd) : IInboxAdapter
+public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity) : IInboxAdapter
 {
-    public const int MaxInputBytes = 256 * 1024;
+    public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     const string OnePrompt = "acp:one-prompt-per-turn", CutG = "deferred:cut-g";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
         [Cap.Append] = Capability.Supported, [Cap.NextTurn] = Capability.Supported,
         [Cap.Steer] = new(Support.Unsupported, OnePrompt), [Cap.NextEligibleBoundary] = new(Support.Unsupported, OnePrompt),
-        [Cap.CancelTurn] = new(Support.Qualified, "acp:session-cancel-unfenced"), [Cap.CancelScope] = new(Support.Qualified, "session"),
+        [Cap.CancelTurn] = new(Support.Qualified, "cancel-unknown-only"), [Cap.CancelScope] = new(Support.Qualified, "session"),
         [Cap.EffectTimeFencing] = new(Support.Unsupported, "acp:no-expected-turn"), [Cap.KeyedIdempotence] = new(Support.Unsupported, "acp:no-client-message-id"),
         [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"), [Cap.StateEvents] = new(Support.Qualified, "acp:prompt-response-turn-end"),
         [Cap.Answer] = new(Support.Unsupported, CutG), [Cap.Questions] = new(Support.Unsupported, CutG), [Cap.AnswerResolution] = new(Support.Unsupported, CutG),
     }, MaxInputBytes);
-    sealed class Op(Envelope env)
+    // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
+    static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
+    // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
+    sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
-        public readonly Envelope Env = env;
+        public readonly (Guid Id, string Fingerprint) Key = (id, fingerprint);
+        public ReadOnlyMemory<byte>? Payload = payload;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public (ReceiptState State, bool Reconciling, string? Turn) Now = (Queued, false, null);
+        public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End);
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
     readonly Dictionary<string, string?> ended = []; // turn id -> stopReason, null when the prompt failed
+    readonly Dictionary<string, AdapterResult> cancels = [];
     readonly List<RuntimeEvent> log = [];
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
     string? sessionId;
     Turn? current;
-    bool quiesced, lost;
+    bool submitting, quiesced, lost;
+    long cursor, turns;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
@@ -63,13 +69,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd) : IInboxAdapter
     // Admitted only once session/prompt is written; until then the envelope waits in the FIFO and a caller cancel withdraws it without effect.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
     {
-        if (envelope.Fields.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
+        var f = envelope.Fields;
+        if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
         Op op;
         lock (gate)
         {
-            if (ops.TryGetValue(envelope.Fields.OperationId, out var old)) { return old.Env.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (lost || sessionId is null) { return Done(Outcome.Refused, lost ? "acp:transport-closed" : "acp:not-negotiated"); }
-            held.Add(ops[envelope.Fields.OperationId] = op = new(envelope));
+            // At the cap a settled identity makes room; unsettled work is never evicted, so new work is refused without effect instead.
+            if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
+            if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
+            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload));
         }
         if (ct.CanBeCanceled) { ct.Register(() => Withdraw(op, "withdrawn-before-prompt")); }
         _ = PumpAsync();
@@ -80,32 +90,35 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd) : IInboxAdapter
     async Task PumpAsync()
     {
         Turn turn;
+        AcpPrompt prompt;
         lock (gate)
         {
-            if (current is not null || quiesced || lost || held.Count == 0) { return; }
-            current = turn = new($"acp-turn-{ended.Count + 1}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously));
+            if (submitting || current is not null || quiesced || lost || held.Count == 0) { return; }
+            (turn, submitting) = (new($"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), true);
             held.RemoveAt(0);
-            turn.Op.Now.Turn = turn.Id;
+            (turn.Op.Now.Turn, prompt, turn.Op.Payload) = (turn.Id, new(sessionId!, [new("text", Encoding.UTF8.GetString(turn.Op.Payload!.Value.Span))]), null);
+            var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
+            ended.Remove(old); cancels.Remove(old);
         }
-        var prompt = new AcpPrompt(sessionId!, [new("text", Encoding.UTF8.GetString(turn.Op.Env.Fields.Payload.Span))]);
         Task<JsonElement> response;
         try { response = await acp.SendRequestAsync("session/prompt", prompt, AcpJson.Default.AcpPrompt, default); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            lock (gate) { turn.Op.Now.Reconciling = true; Emit("unknown", turn, null); } // a partial write may have reached the agent
+            lock (gate) { turn.Op.Now.Reconciling = true; Emit("unknown", turn, null); } // a partial write may have reached the agent; stay submitting
             turn.Op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:" + e.GetType().Name));
             return;
         }
-        lock (gate) { turn.Op.Now.State = turn.Op.Now.State > ProviderAdmitted ? turn.Op.Now.State : ProviderAdmitted; Emit("turn-start", turn, ProviderAdmitted); }
+        // The turn is current only once its prompt is written, so earlier session/update traffic cannot count as its evidence.
+        lock (gate) { (current, submitting, turn.Op.Now.State) = (turn, false, ProviderAdmitted); Emit("turn-start", turn, ProviderAdmitted); }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
         string? stop;
         try { stop = (await response).GetProperty("stopReason").GetString(); }
-        catch (IOException) { turn.End.TrySetResult(null); return; } // OnClosed reports unknown
+        catch (IOException) { lock (gate) { turn.Op.Now.Reconciling = true; } turn.End.TrySetResult(null); return; } // OnClosed reports unknown
         catch (Exception e) when (e is AcpException or KeyNotFoundException or InvalidOperationException) { stop = null; }
         lock (gate)
         {
             // The prompt response is correlated turn evidence; "cancelled" ends the turn without proving the input was processed.
-            turn.Op.Now = stop is null ? turn.Op.Now with { Reconciling = true } : turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed };
+            turn.Op.Now = stop is null ? turn.Op.Now with { Reconciling = true } : turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed, Settled = true };
             (ended[turn.Id], current) = (stop, null);
             Emit("turn-end:" + (stop ?? "error"), turn, stop is null or "cancelled" ? null : Processed);
         }
@@ -113,7 +126,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd) : IInboxAdapter
         _ = PumpAsync();
     }
     // https://agentclientprotocol.com/protocol/v1/prompt-turn#cancellation: session/cancel is a session-scoped notification; the agent then
-    // MUST answer the prompt with stopReason "cancelled". No expected-turn parameter exists, so the turn check is ours and pre-call only.
+    // MUST answer the prompt with stopReason "cancelled". No expected-turn parameter exists, so the turn check is ours and pre-call only; results replay per turn.
     public async Task<AdapterResult> CancelAsync(Guid controlId, Guid runtimeEpoch, string expectedTurnId, long expectedOwnerRevision, CancelScope scope, CancellationToken ct)
     {
         Turn turn;
@@ -121,30 +134,28 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd) : IInboxAdapter
         {
             if (scope != CancelScope.Session) { return new(Outcome.Unsupported, Reason: "unsupported:cancel-scope", ProvenNoEffect: true); }
             if (runtimeEpoch != RuntimeEpoch) { return new(Outcome.Stale, Reason: "stale:runtime-epoch", ProvenNoEffect: true); }
-            if (ended.TryGetValue(expectedTurnId, out var stop)) { return Cancelled(expectedTurnId, stop is null or "cancelled" ? null : stop); }
+            if (cancels.TryGetValue(expectedTurnId, out var prior)) { return prior; }
+            if (ended.TryGetValue(expectedTurnId, out var stop)) { return cancels[expectedTurnId] = CancelResult(expectedTurnId, stop); }
             if (current?.Id != expectedTurnId) { return new(Outcome.Stale, Reason: "stale:turn", ProvenNoEffect: true); }
-            if (lost) { return new(Outcome.CancelUnknown, expectedTurnId, "acp:transport-closed", State: CancelUnknown); }
+            if (lost) { return cancels[expectedTurnId] = new(Outcome.CancelUnknown, expectedTurnId, "acp:transport-closed", State: CancelUnknown); }
             turn = current;
         }
-        try { await acp.NotifyAsync("session/cancel", new AcpCancel(sessionId!), AcpJson.Default.AcpCancel, ct); }
-        catch (Exception e) when (e is not OutOfMemoryException) { return new(Outcome.CancelUnknown, turn.Id, "outcome-unknown:" + e.GetType().Name, State: CancelUnknown); }
-        return Cancelled(turn.Id, await turn.End.Task.WaitAsync(ct));
+        AdapterResult result;
+        try { await acp.NotifyAsync("session/cancel", new AcpCancel(sessionId!), AcpJson.Default.AcpCancel, ct); result = CancelResult(turn.Id, await turn.End.Task.WaitAsync(ct)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.CancelUnknown, turn.Id, "outcome-unknown:" + e.GetType().Name, State: CancelUnknown); }
+        lock (gate) { return cancels.TryAdd(turn.Id, result) ? result : cancels[turn.Id]; }
     }
-    static AdapterResult Cancelled(string turn, string? stop) => stop switch
-    {
-        "cancelled" => new(Outcome.Cancelled, turn, State: ReceiptState.Cancelled),
-        null => new(Outcome.CancelUnknown, turn, "outcome-unknown:turn-end", State: CancelUnknown),
-        _ => new(Outcome.AlreadyCompleted, turn, stop, State: AlreadyCompleted),
-    };
+    // §3: an aborted end proves cancelled only with ownership proof through the effect. ACP observes no ownership, so it stays cancel-unknown.
+    static AdapterResult CancelResult(string turn, string? stop) => stop is null or "cancelled"
+        ? new(Outcome.CancelUnknown, turn, stop is null ? "outcome-unknown:turn-end" : "cancel-unknown-only:no-ownership-proof", State: CancelUnknown)
+        : new(Outcome.AlreadyCompleted, turn, stop, State: AlreadyCompleted);
     public async IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, [EnumeratorCancellation] CancellationToken ct)
     {
-        while (true)
+        for (Task wake; ; await wake.WaitAsync(ct))
         {
             RuntimeEvent[] batch;
-            Task wake;
             lock (gate) { (batch, wake) = ([.. log.Where(e => e.Cursor > afterCursor)], changed.Task); }
             foreach (var e in batch) { yield return e; afterCursor = e.Cursor; }
-            if (batch.Length == 0) { await wake.WaitAsync(ct); }
         }
     }
     public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct)
@@ -154,44 +165,36 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd) : IInboxAdapter
     }
     // Quiesce stops new prompts; held work keeps custody. Resume only for this runtime incarnation.
     public Task QuiesceAsync(CancellationToken ct) { lock (gate) { quiesced = true; } return Task.CompletedTask; }
-    public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct)
-    {
-        if (runtimeEpoch != RuntimeEpoch) { throw new InvalidOperationException("stale:runtime-epoch"); }
-        lock (gate) { quiesced = false; }
-        return PumpAsync();
-    }
+    public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
+    Task Resume() { lock (gate) { quiesced = false; } return PumpAsync(); }
     // §6: ended needs keeper-observed process exit; a closed stream alone is unknown.
     public void ProcessExited() { lock (gate) { Emit("ended", null, null); } }
-    // Any session/update after the prompt is turn activity correlated to it: runtime-ingested.
+    // Turn content for our session after the prompt was written is turn activity correlated to it: runtime-ingested.
     void OnNotified(string method, JsonElement p)
     {
         lock (gate)
         {
-            if (method != "session/update" || current is not { Op.Now.State: < RuntimeIngested } t || !p.TryGetProperty("sessionId", out var s) || s.GetString() != sessionId) { return; }
-            t.Op.Now.State = RuntimeIngested;
-            Emit("ingested", t, RuntimeIngested);
+            if (method != "session/update" || current is not { Op.Now.State: < RuntimeIngested } t || Text(p, "sessionId") != sessionId
+                || !TurnContent.Contains(Text(p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var u) ? u : default, "sessionUpdate") ?? "")) { return; }
+            t.Op.Now.State = RuntimeIngested; Emit("ingested", t, RuntimeIngested);
         }
     }
+    static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
     void OnClosed()
     {
         Op[] dropped;
-        lock (gate)
-        {
-            lost = true;
-            if (current is { } t) { t.Op.Now.Reconciling = true; }
-            Emit("unknown", current, null);
-            dropped = [.. held];
-        }
+        lock (gate) { (lost, dropped) = (true, [.. held]); if (current is { } t) { t.Op.Now.Reconciling = true; } Emit("unknown", current, null); }
         foreach (var op in dropped) { Withdraw(op, "acp:transport-closed"); }
     }
     void Withdraw(Op op, string reason)
     {
-        lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Env.Fields.OperationId); }
+        lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
     void Emit(string kind, Turn? t, ReceiptState? state)
     {
-        log.Add(new(log.Count + 1, kind, t?.Op.Env.Fields.OperationId, t?.Id, null, state));
+        log.Add(new(++cursor, kind, t?.Op.Key.Id, t?.Id, null, state));
+        if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
