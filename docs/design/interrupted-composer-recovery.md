@@ -27,6 +27,9 @@ After sessions c77c98a8, 1905f164, adadae21 and c1ed40b3 wedged with the host's 
 * **Startup settle.** A launch never seen ready waits the same 10 s settle (`LateReadySettle`) when its first
   transcript turn releases it, as one seen ready late already does
   ([#7036](https://github.com/danswett/agent-bridge/pull/7036)).
+* **Unreadable stop audit (owner A, Chief 14:3x).** A person's End proceeds when the stop audit cannot be read or
+  written and is recorded unaudited, as an HA stop is ([HA gate counters](ha-gate-counters.md)). Why one host's audit
+  stays incomplete for good: [#7041](https://github.com/danswett/agent-bridge/issues/7041).
 
 ## Owner direction and scope
 
