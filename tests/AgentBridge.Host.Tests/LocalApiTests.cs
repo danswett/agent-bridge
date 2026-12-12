@@ -110,6 +110,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             SignedIn = (account, relay) => saved = (account, relay),
             Stop = () => Interlocked.Increment(ref stops),
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
+            PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
@@ -1092,15 +1093,17 @@ public sealed class LocalApiTests : IAsyncLifetime
     {
         var ch = await ConnectAsync();
 
-        var stopping = await ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = update });
+        var stopping = await ch.CallAsync(HostOps.Stop, new { abandonUsageProbes = update, plannedReplacement = update });
         Assert.True(stopping.GetProperty("stopping").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the stop to follow its response", Patience);
         Assert.Equal(update ? 1 : 0, Volatile.Read(ref probesAbandoned));
+        Assert.Equal(update ? 1 : 0, Volatile.Read(ref replacementsPrepared));
         var restarting = await ch.CallAsync(HostOps.Restart);
         Assert.True(restarting.GetProperty("restarting").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the restart to follow its response", Patience);
     }
 
+    int replacementsPrepared;
     // #4134: the action a client asked for and the host accepted does not depend on the client hearing the answer. The client hangs up while the
     // host is still preparing its stop, so the answer cannot be sent; the host stops all the same.
     [Theory]

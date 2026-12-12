@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
@@ -12,7 +11,8 @@ namespace AgentBridge.Host.Fleet;
 public sealed partial class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
     Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
     Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null,
-    Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null)
+    Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null,
+    FleetActivations? activations = null, DurableSessionErrors? errors = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -23,6 +23,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     bool invalidOffersReported;
     bool invalidModelContextReported;
     bool invalidSessionHealthReported;
+    bool invalidHealthReported;
     public int SkippedInvalidIds { get; private set; }
     // Whether the last sent record omitted held agents; status must not reread a hold that cleared mid-publish.
     internal bool LastSentHeld { get; private set; }
@@ -33,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -69,7 +70,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                 launch = null;
             }
             else { invalidOffersReported = false; }
-            var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).Take(64).ToArray();
+            var ordered = usable.OrderByDescending(e => e.Since).ThenBy(e => e.Session.Id, StringComparer.Ordinal).ToArray();
             var invalidModelContext = (relaySupportsModelContext || relaySupportsSessionHealth) && ordered.Any(e =>
                 e.Session.Model is { } model && !RosterModelContext.ValidModel(model) || e.Session.ContextUse is { Valid: false });
             if (invalidModelContext && !invalidModelContextReported) { log?.Invoke("fleet model/context: invalid metadata omitted"); }
@@ -79,10 +80,12 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             if (invalidSessionHealth && !invalidSessionHealthReported) { log?.Invoke("fleet session health: invalid metadata omitted"); }
             invalidSessionHealthReported = invalidSessionHealth;
             var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
+            var durable = share && relaySupportsDurableErrors && activations is not null && errors is not null
+                ? DurableErrors(ordered.Select(e => (e.Session, captured[e.Session.Id].Process)), activations, errors) : null;
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
-            (string Id, object Item) Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt)
+            JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
                     var (s, node, _, state, since) = entry;
                     var id = node["agent_bridge_".Length..];
@@ -90,7 +93,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
                     var proof = proofs[s.Id];
                     var counters = relaySupportsSessionHealth ? sessionHealth[s.Id].Known() : null;
-                    return (id, new
+                    (string Activation, string Support, object? Error)? durableRow = durable is not null && durable.TryGetValue(s.Id, out var found) ? found : null;
+                    var row = Admissible(JsonSerializer.SerializeToElement(new
                     {
                         id, node, name = fields.Name,
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
@@ -100,57 +104,50 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         compactions = counters?.Compactions, transcriptBytes = counters?.TranscriptBytes,
                         transcriptBytesUnavailable = counters?.TranscriptBytesUnavailable, effort = counters?.Effort, contextTier = counters?.ContextTier,
                         contextUse = relaySupportsModelContext && s.ContextUse is { Valid: true } usage ? usage : null,
-                        fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
+                        fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
-                        error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
+                        activationId = durableRow?.Activation,
+                        errorSupport = durableRow?.Support,
+                        error = durable is not null ? durableRow?.Error
+                            : relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
                         screenIdle = proof?.ScreenIdle, mainInputReady = proof?.MainInputReady, screenObservedAt = proof?.Stamp,
-                    });
+                    }, ProtocolJson.Options), omitted);
+                    return relaySupportsFieldObservedAtV2 && stamp is not null ? Stamped(row, stamp) : row;
                 }
-            var sessions = ordered.Select(e => Project(e, null).Item).ToList();
+            var omittedGroups = new HashSet<string>(StringComparer.Ordinal);
+            var sessions = ordered.Select(e => Project(e, null, omittedGroups)).ToList();
+            ReportOmittedGroups(omittedGroups);
             var observedHealth = share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
             // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
             if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
             if (observedHealth is not null && !relaySupportsDevBoxKeepAwake) { observedHealth = observedHealth with { DevBoxKeepAwake = null }; }
+            var invalidHealth = observedHealth?.Fresh(clock.GetUtcNow()) is { } freshHealth && JsonSerializer.SerializeToElement(freshHealth, ProtocolJson.Options) is var sentHealth
+                && sentHealth.EnumerateObject().Any() && MachineHealth.Read(sentHealth) is null;
+            if (invalidHealth) { observedHealth = null; }
+            if (invalidHealth && !invalidHealthReported) { log?.Invoke("fleet machine health: invalid health omitted"); }
+            invalidHealthReported = invalidHealth;
             var healthContent = observedHealth is null ? null : new { hostVersion = observedHealth.HostVersion?.Value, updateState = observedHealth.UpdateState?.Value,
                 laneDelivery = observedHealth.LaneDelivery is { } stop ? stop.Attention : null, devBoxKeepAwake = observedHealth.DevBoxKeepAwake?.Value };
-            var truncated = usable.Length > 64 || held is not null;
-            int? total = usable.Length > 64 && held is null ? usable.Length : null;
-            var content = JsonSerializer.Serialize(new { truncated, total, sessions, launch, health = healthContent }, ProtocolJson.Options);
+            var truncated = held is not null;
+            var content = JsonSerializer.Serialize(new { truncated, sessions, launch, health = healthContent }, ProtocolJson.Options);
             if (!force && content == lastContent && elapsed < TimeSpan.FromSeconds(20)) { return false; }
             var seq = ++sequence;
             var at = clock.GetUtcNow();
             var observed = at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-            var published = ordered.Select(e => Project(e, observed)).ToList();
-            JsonElement record;
-            while (true)
-            {
-                record = JsonSerializer.SerializeToElement(new
-                {
-                    v = 1, machine, epoch, seq, at, truncated, total, sessions = published.Select(p => p.Item).ToList(), launch,
-                    health = observedHealth?.Fresh(at),
-                }, ProtocolJson.Options);
-                // P-256 DER takes at most 96 base64url characters plus 9 JSON bytes; fit before hardware signing.
-                if (Encoding.UTF8.GetByteCount(record.GetRawText()) + (sign is null ? 0 : 105) <= recordBudget) { break; }
-                // Session routing takes priority; offers must not evict an otherwise fitting session.
-                if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
-                if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {recordBudget / 1024} KiB record limit"); }
-                // Drop the least-recent state change first.
-                published.RemoveAt(published.Count - 1);
-                truncated = true;
-                total = held is null ? usable.Length : null;
-            }
-            record = sign?.Invoke(record) ?? record;
-            if (Encoding.UTF8.GetByteCount(record.GetRawText()) > recordBudget)
-            { throw new InvalidDataException($"signed registry publication exceeds the {recordBudget / 1024} KiB record limit"); }
+            var records = PublicationPages(ordered.Select(e => (object)Project(e, observed, new HashSet<string>(), at.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture))).ToArray(),
+                launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages);
             var started = clock.GetTimestamp();
-            ct.ThrowIfCancellationRequested();
-            await put(record, ct);
+            foreach (var record in records)
+            {
+                ct.ThrowIfCancellationRequested();
+                await put(record, ct);
+            }
             lastSent = started;
             lastContent = content;
             LastSentHeld = held is not null;

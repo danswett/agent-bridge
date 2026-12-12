@@ -919,12 +919,18 @@ public sealed record ReplyRequest
     // Host-only, with claudeBusyQueue (#3828, slice C): Claude's box must be positively empty or show exactly the known queued hint; never from a protocol caller.
     [JsonIgnore]
     public bool RequireEmptyBox { get; init; }
+    // Host-only (#6176 review): a Copilot handoff drawn on several rows is submitted only as the renderer's own soft wrap.
+    [JsonIgnore]
+    public bool RequireSoftWrap { get; init; }
     // Clear and send (#804): the command a person's device signed to clear the box it was shown (ReplyClear). Only a host's relay channel acts on one;
     // anything else ignores it and the reply is refused as before.
     public SignedCommand? Clear { get; init; }
     // Host-only final-effect fence; never supplied by a protocol caller.
     [JsonIgnore]
     public Func<bool>? StillCurrent { get; init; }
+    // Host-only: a current owner message may reclaim a proven-unsent bridge paste, never a person's draft.
+    [JsonIgnore]
+    public Func<bool>? OwnerWaiting { get; init; }
     // Host-only: called once, with the typing slot held and every fence passed, just before the keys go.
     [JsonIgnore]
     public Action? KeysGoing { get; init; }

@@ -5,6 +5,7 @@ using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Codec = AgentBridge.Roster.Codec;
+using Pin = (string Account, string Self, string Device);
 
 namespace AgentBridge.Host.Lite;
 
@@ -22,19 +23,26 @@ public interface IFleetLaunchLink
 
 // G9c1 (docs/design/fleet-grants.md, "Remote targets"): the source host of a remote `fleet launch --target`. It judges the
 // local agent credential afresh (the AP1 check the receiver relies on), seals a FleetActionEnvelope with the host key, sends once,
-// and reports a typed receipt. It never retries, never queues for an offline peer and never falls back to HA.
+// and reports a typed receipt. It never retries (except a peer's `warming-up` refusal, below), never queues for an offline peer and never falls back to HA.
 public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
     Func<(IEnvelopeSigner Sign, byte[] Point)?> signer, TimeProvider? clock = null,
     AgentAuditLog? audit = null, TimeSpan? watchEvery = null)
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan WarmUpRetryEvery = TimeSpan.FromSeconds(60);
+    public static readonly TimeSpan WarmUpRetryBudget = TimeSpan.FromSeconds(180);
+    // How long a local caller without --wait holds a remote launch: in the worst case four attempts of 70 s each (roster read 30 s, relay open 10 s,
+    // relay request 30 s), each retry 60 s after the previous refusal (460 s), plus margin. Without it the 15-second pipe default would report a
+    // warm-up retry as unconfirmed.
+    public static readonly TimeSpan CallerWait = TimeSpan.FromMinutes(8);
     public IScopedFleetRoster? AvailabilityRoster { get; init; }
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
 
     // True when the request names a host other than this one (by device id or node id): the local grant path never serves it.
-    public bool IsRemote(string? target) =>
-        target is not null && !(link.Self.Length >= 16 && (target == link.Self || target == "agent_bridge_" + link.Self[..16]));
+    public bool IsRemote(string? target) => IsRemote(link.Self, target);
+    public static bool IsRemote(string self, string? target) =>
+        target is not null && !(self.Length >= 16 && (target == self || target == "agent_bridge_" + self[..16]));
 
     // ILiteMode.On is the remote-launch kill switch on the source host: it reads the agentMessaging.remote setting and any recorded lite kill, the same check
     // AgentLiteSender makes for messaging, and it is made before AND after signing and while waiting for the reply.
@@ -42,20 +50,48 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
 
     public async Task<FleetLaunchReceipt> SendAsync(AgentCredential caller, FleetLaunchInput input, CancellationToken ct)
     {
+        // #6839 (owner ruling): a peer still in its restart replay warm-up refused a verified envelope before any effect, so the same request id is sent
+        // again with a fresh envelope until the warm-up (120 s + 30 s skew) has passed. Every attempt makes every pre-send check again, on the first
+        // attempt's account, source and target; only `warming-up` is retried, never another refusal or an unconfirmed result. The interval (60 s, the
+        // receiver's RateCap window) puts at most one refusal per launch in any window, so up to RateCap.PerMinute (6) concurrent launches to one restarting
+        // peer never hit its refusal cap; the send at +180 s lands after the warm-up. A peer still warming up at the end is reported as `warming-up`.
+        // Whether retry k is made depends only on its slot, start + k * 60 s from the FIRST send, so slow attempts cannot skip the last one. It is sent
+        // no earlier than its slot AND 60 s after the previous refusal was received: the receiver records a refusal before replying, so its refusals of
+        // this launch are always at least one RateCap window apart, however long signing, the roster read or the relay open took.
+        var start = time.GetUtcNow();
+        Pin? pin = null;
+        for (var k = 1; ; k++)
+        {
+            var (receipt, sent) = await AttemptAsync(caller, input, pin, ct);
+            var refused = time.GetUtcNow();
+            pin ??= sent;
+            var slot = start + k * WarmUpRetryEvery;
+            if (receipt.Result.Outcome != LaunchOutcome.Refused || receipt.Reason != "warming-up" || sent is null
+                || slot > start + WarmUpRetryBudget) { return receipt; }
+            var due = slot > refused + WarmUpRetryEvery ? slot : refused + WarmUpRetryEvery;
+            try { if (due - time.GetUtcNow() is var wait && wait > TimeSpan.Zero) { await Task.Delay(wait, time, ct); } ct.ThrowIfCancellationRequested(); }
+            catch (OperationCanceledException) { return receipt; }
+        }
+    }
+
+    async Task<(FleetLaunchReceipt Receipt, Pin? Sent)> AttemptAsync(AgentCredential caller, FleetLaunchInput input, Pin? pin, CancellationToken ct)
+    {
         // A refusal before anything is sent is the source host's own refused use: it is audited here with the same row and the same hourly limiter every other
         // refused launch uses (LocalApi.AuditRefusal, the function the receiver audit of #4170 also writes through). If the row cannot be written, that is the refusal.
-        FleetLaunchReceipt Refuse(string reason)
+        (FleetLaunchReceipt, Pin?) Refuse(string reason)
         {
             if (audit is not null)
             {
                 try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-                catch (InvalidOperationException) { return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "audit-unavailable"); }
+                catch (InvalidOperationException) { return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "audit-unavailable"), null); }
             }
-            return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason);
+            return (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason), null);
         }
         if (!On()) { return Refuse("kill-switch"); }
         var account = link.Account;
         if (string.IsNullOrEmpty(account)) { return Refuse("target-offline"); }
+        // A warm-up retry is the same operation: it goes only from the same account and device to the same target device.
+        if (pin is { } same && (account != same.Account || link.Self != same.Self)) { return Refuse("policy"); }
         GrantSubject subject;
         try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
@@ -91,7 +127,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         }
         var device = Resolve(input.Target);
         if (device is null) { return Refuse(input.Target is null ? "policy" : "target-offline"); }
-        if (device == link.Self) { return Refuse("policy"); }
+        if (device == link.Self || pin is { } to && device != to.Device) { return Refuse("policy"); }
         if (available is not null && !available.Contains(device)) { return Refuse("target-offline"); }
 
         // Generation 0: the sender never learns the grant generation (person-only state); the receiver fences on its own (G5).
@@ -135,14 +171,14 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
             var receipt = FleetLaunchCommands.ReadReceipt(reply);
             // The peer's receipt is rebuilt from fixed fields only (outcome, canonical session id, permissions, counters, a fixed reason code): no free-text
             // reason, no peer cwd or trust question is passed through. Anything that does not fit is not a result this host can show.
-            return Normalize(receipt, input) ?? Unconfirmed();
+            return Normalize(receipt, input) is { } peer ? (peer, (account, source, device)) : Unconfirmed();
         }
         catch (LitePeerNotTrustedException) { return Refuse("peer-not-trusted"); }
         catch (LitePeerOfflineException) { return Refuse("target-offline"); }
         catch (Exception) { return Unconfirmed(); }
         finally { watching.Cancel(); await watcher; }
 
-        FleetLaunchReceipt Unconfirmed() => FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null);
+        (FleetLaunchReceipt, Pin?) Unconfirmed() => (FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input, null), null);
     }
 
     static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)

@@ -74,9 +74,13 @@ public sealed class AgentLiteSender(
         // One account is read here and held through signing and the opened channel, so a sign-in meanwhile sends nothing.
         var account = link.Account;
         if (!Wire.IsDeviceId(input.Machine)) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, BadMachine, "must be an exact device ID; names never route")); }
+        // #6873: a send that leaves this host also needs the fleet relay flag; every later check and the watch below read Open().
+        var relayed = input.Machine != link.Self;
+        bool Open() => relayed && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
+        if (!Open()) { return Out(LiteKind.Off, "off"); }
         // X2b: a composed relay route takes another machine's plain agent message whether or not the target is present now.
         if (Relay is { } relay && !script && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null, ReplyTo: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
-        { return await relay.SendAsync(account, machine, caller.Session, input, request, () => mode.On, () => credentialLive(caller), ct).ConfigureAwait(false); }
+        { return await relay.SendAsync(account, machine, caller.Session, input, request, Open, () => credentialLive(caller), ct).ConfigureAwait(false); }
         var ids = input.Machine == link.Self ? [link.Self]
             : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
         if (string.IsNullOrEmpty(account)) { return Out(LiteKind.Undeliverable, OfflineText); }
@@ -84,7 +88,7 @@ public sealed class AgentLiteSender(
         var peerId = ids[0];
         var signed = signer();
         // Making the key can wait up to 30 s on its file lock; messaging turned off or a caller that lapsed meanwhile signs nothing.
-        if (!mode.On) { return Out(LiteKind.Off, "off"); }
+        if (!Open()) { return Out(LiteKind.Off, "off"); }
         if (signed is not { } key) { return Out(LiteKind.Refused, NoSigner); }
         if (!credentialLive(caller)) { return Out(LiteKind.Refused, NoCredential); }
 
@@ -108,13 +112,13 @@ public sealed class AgentLiteSender(
                 using var tick = new PeriodicTimer(watchEvery, time);
                 while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false))
                 {
-                    if (!mode.On) { switchedOff = true; flight.Cancel(); return; }
+                    if (!Open()) { switchedOff = true; flight.Cancel(); return; }
                 }
             }
             catch (OperationCanceledException) { }
         }
         var watcher = WatchAsync();
-        LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !mode.On ? ModeSwitchedOff : code);
+        LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !Open() ? ModeSwitchedOff : code);
         try
         {
             var message = new Dictionary<string, object?>
@@ -126,7 +130,7 @@ public sealed class AgentLiteSender(
             if (input.ReplyTo is { } replyTo) { message["replyTo"] = replyTo; }
             var ack = await link.SendAsync(peerId, account, message, flight.Token).ConfigureAwait(false);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
-            if (switchedOff || !mode.On) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
+            if (switchedOff || !Open()) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
             if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
@@ -144,7 +148,7 @@ public sealed class AgentLiteSender(
                 _ => Out(LiteKind.Unconfirmed, BadAck),
             }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo };
         }
-        catch (LitePeerOfflineException) { return switchedOff || !mode.On ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
+        catch (LitePeerOfflineException) { return switchedOff || !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : Out(LiteKind.Undeliverable, OfflineText); }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
         // The sender's own custody could not hold it (#6399): refused before anything left this host.

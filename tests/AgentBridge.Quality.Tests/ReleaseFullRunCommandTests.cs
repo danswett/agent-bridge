@@ -67,6 +67,15 @@ public sealed class ReleaseFullRunCommandTests
     }
 
     [Fact]
+    public void A_newer_skipped_run_tested_nothing_so_the_older_real_run_still_counts()
+    {
+        var skipped = "11\tskipped\t" + Sha + "\tworkflow_run\tmain";
+
+        Assert.Contains("\"Id\":\"9\"", Select([skipped, Row("workflow_run")]));
+        Assert.Equal("null", Select([skipped]));
+    }
+
+    [Fact]
     public void Lookup_is_bounded_and_scoped_by_head_sha_never_by_branch()
     {
         var (code, text) = Run("--repository", "o/r", "--sha", Sha);

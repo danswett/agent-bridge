@@ -458,9 +458,9 @@ host sends:
 
 These reads use the host's in-memory live source, also used by its fleet registry
 publisher, without Home Assistant reads or a separate roster store. Every `Session`
-is scoped to `hello.machine.id`. The in-memory roster is bounded to 250 sessions;
-overflow holds discovery for the affected agent until a slot is freed, without
-evicting a live row or allowing an omitted session to resume: its process stays a resume guard.
+is scoped to `hello.machine.id`. Discovery has no fixed session-count ceiling;
+unreadable processes still hold discovery. Persisted legacy overflow entries retain
+their process resume guards, including undated guards; new overflow entries are no longer created.
 `owner`, `pr` and `finished` carry explicit evidence:
 unknown is not confirmed none or false. Idle does not mean work-finished. Removal bypasses
 upsert coalescing and quiet-session holding once discovery drops a row; list/get and new
@@ -1087,6 +1087,16 @@ the session is idle or still working. Request `data`:
 | `attachments` | Optional. Files and images for the agent, in order: `[{ "id": "<attachment>" }]`, at most 10, each sent whole by **this device** with `attachment.start` and `attachment.chunk` first ([Attachments](#attachments)). Absent, `null` and `[]` mean none. A host without `sessions.attach` refuses a reply that has any |
 | `mode` | Optional: `queue` (a new turn after the running one) or `steer` (join the running turn). Absent or `null` means `steer`, today's behaviour; an unknown value or wrong type is a request error (`ok: false`, nothing typed), never defaulted. Agent senders using the extension below explicitly send `queue` unless marked urgent, then `steer`. A person's app or PWA reply stays `steer` by leaving it absent |
 | `progress` | Optional, as for `session.answer` ([Progress](#progress)) |
+
+**Person reply history (#6411).** New hosts additionally retain authenticated person
+reply claims for 24 hours across restarts, bound to the sender, session and body.
+A matching delivered claim returns `delivered` without typing (and without the original
+attachment bindings, which are not persisted); an acquired or
+uncertain claim returns `unconfirmed` without retrying keys. Reusing the UUID with
+another sender or body is refused. No reply text or cleared draft is persisted.
+See [the durable claim contract](../design/reply-deduplication.md#person-replies-6411).
+Older hosts retain only their in-memory reply outcomes; existing client restart
+fences remain unchanged.
 
 **Compatibility (#2468).** These fields are additive within v1. A sender asks `hello`
 first. Without `sessions.reply.queue` it still sends `mode: "queue"` rather than lose
@@ -2176,7 +2186,7 @@ is for disposable evaluation, not production service enrollment.
 | `restored` | object? | Set on a session its host restored, idle, after a reboot or a crash (#780), once its window has been seen ready (never on one that may be asking whether to trust its folder), for that run of the host and at most 24 hours: `at`, `cause`, `midTurn` (it went while working, and no prompt has arrived since the restore), `questionLost` (a question was waiting in it) and, with `midTurn` only, `continue`: the words a client offers to send as an ordinary `session.reply` when a person presses Continue, with no more trust than any reply; the host never sends that reply itself. Hosts set `restored` on each session they restore ([What went](#hello)); after a crash, it makes the session `needsYou` until the person acts on it, and after a reboot or a host restart it does not change the session's `class` ([Notification class](#notification-class-913)). `midTurn` and `continue` go once a prompt arrives after the restore. A question the interrupted run left waiting is not shown as `question` (`questionLost` says it went) |
 | `waitingOn` | string? | Status precedence rule 2: the id of the sub-agent whose question is `question`, while the session has none of its own. Absent otherwise |
 | `attention` | [Attention](#attention)? | **New (#800).** What is wrong with the session that `status` cannot say: its agent needs signing in again, its turn ended on an error, or it stopped responding. Absent when nothing is |
-| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`, `doorbell-parked`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives an empty observation while backlog remains, until drain. Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
+| `queueDeferral` | object? | Host lane screen deferral: `reason` (`busy`, `composerNotEmpty`, `other`, `composer-unverified`, `foreign-draft`, `doorbell-parked`), `since`, `oldestPendingAt`, `oldestAgeSeconds` at the last diagnostic update (at least once/minute while retrying), and `draftBlocked` after two continuous minutes of draft blocking. Optional `laneError` is `composer-unverified` or `foreign-draft`; `pendingCount` counts queued UUIDs and is omitted at zero; while parked, `oldestPendingAt` is the oldest remaining queued item and `oldestAgeSeconds` counts whole minutes. A parked error survives while the composer cannot be read and ends at the first positive empty observation, busy or idle, without waiting for the backlog to drain (#6806). Absent without pending deferred work or when the lane is disabled. Read-only; no input text or action authority. |
 | `class` | `"needsYou"` \| `"done"` \| `"fyi"`? | **New (#913).** The session's notification tier, which every client follows instead of its own rules: [Notification class](#notification-class-913). Absent from an older host; a client then keeps today's behaviour. A client that does not know a value reads it as absent |
 | `classSince` | time? | **New (#913).** When the session entered its present tier, the episode's start, which the 15-minute reminder counts from. Kept while `class` is unchanged (a further question does not move it); on a change of `class`, for `needsYou` the earliest of `question.askedAt`, `attention.since` and, after a crash, `restored.at`, otherwise `statusSince` ([Notification class](#notification-class-913)). Present with `class`. Never shown |
 

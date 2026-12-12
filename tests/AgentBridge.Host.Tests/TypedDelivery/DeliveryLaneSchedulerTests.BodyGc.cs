@@ -109,7 +109,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
         var store = new DeliveryQueueStore(folder);
         var saved = Saved(Guid.NewGuid(), "readmitted body", new("user"));
         Assert.True(store.Save(saved));
-        using var original = new Fake(dispatch: true, store: store) { Screen = (false, true) };
+        using var original = new Fake([], dispatch: true, store: store) { Screen = (false, true) };
         var file = Assert.Single(Directory.GetFiles(Path.Combine(folder, "delivery-queue"), "*.bin"));
         using (var held = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
         {

@@ -679,6 +679,41 @@ public sealed class SendCommandsTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #6873: each busy retry is a fresh agent.send, so the host's sender reads the fleet flag again; turned off during the wait, nothing more is sent.
+    [Fact]
+    public async Task A_fleet_flag_turned_off_during_a_busy_wait_refuses_the_next_attempt()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "fleet-busy-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var point = key.ExportParameters(false).Q;
+            var link = new TimedReceiver(true, "delivered", null);
+            var credentials = new AgentCredentials(folder, link.Self);
+            var channel = new AgentPipeLaunchTests.Chan();
+            var started = DateTimeOffset.UtcNow;
+            credentials.Accept(channel, credentials.Check(credentials.Mint("sender-session", "fixture", 100, started, AgentProtocol.ScopeRead),
+                new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!);
+            var flags = new FleetFlags(folder, link.Self);
+            var sender = new AgentLiteSender(new FleetMode(link, flags), link, credentials.IsLive,
+                () => (new EcdsaEnvelopeSigner(key), [4, .. point.X!, .. point.Y!]), TimedReceiver.Static);
+            var attempts = 0;
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var exit = await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", async (op, data) =>
+            {
+                if (op != LiteAgentSend.Op) { return JsonSerializer.SerializeToElement(new { }); }
+                if (attempts++ == 0) { return JsonSerializer.SerializeToElement(new LiteSendReply("refused", LiteCodes.Busy, Guid.NewGuid().ToString("D"), NothingSent: true), ProtocolJson.Options); }
+                return JsonSerializer.SerializeToElement(await LiteAgentSend.HandleAsync(credentials, sender, channel,
+                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options), windows: true, appendAttempt: (_, _) => true), ProtocolJson.Options);
+            }, busyRetryDelay: _ => { flags.Set(false, true, DateTimeOffset.UtcNow, link.Self); return Task.CompletedTask; });
+            Assert.Equal((1, 2, 0), (exit, attempts, link.Sent));
+            Assert.Equal(("refused", "off"), (SingleReply(output).GetProperty("outcome").GetString(), SingleReply(output).GetProperty("code").GetString()));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     sealed class TimedReceiver(bool withTime, string status, string? code) : ILiteLink, ILiteMode
     {
         public static readonly byte[] Static = new byte[32];
@@ -689,8 +724,10 @@ public sealed class SendCommandsTests
         public long KillEpoch => 0;
         public void TurnOff(string why) => throw new InvalidOperationException("unexpected kill");
         public void RaiseEpoch(long epoch) => throw new InvalidOperationException("unexpected epoch");
+        public int Sent;
         public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
         {
+            Sent++;
             var body = JsonSerializer.SerializeToElement(request);
             Assert.True(Codec.TryBase64Url(body.GetProperty("envelope").GetString()!, out var bytes));
             var envelope = Envelope.Parse(bytes);

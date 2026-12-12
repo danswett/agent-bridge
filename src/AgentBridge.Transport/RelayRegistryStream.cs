@@ -11,6 +11,7 @@ internal sealed class RelayRegistryStream
     readonly Func<CancellationToken, Task> subscribe;
     readonly Func<CancellationToken, Task<IReadOnlyList<JsonElement>>> read;
     readonly Action<string> failed;
+    readonly bool retryOnFailure;
     readonly object lifecycle = new();
     bool started, stopped;
     Task completion = Task.CompletedTask;
@@ -21,9 +22,10 @@ internal sealed class RelayRegistryStream
     public event Action? Changed;
 
     public RelayRegistryStream(Func<CancellationToken, Task> subscribe,
-        Func<CancellationToken, Task<IReadOnlyList<JsonElement>>> read, Action<string> failed)
+        Func<CancellationToken, Task<IReadOnlyList<JsonElement>>> read, Action<string> failed, bool retryOnFailure = false)
     {
         this.subscribe = subscribe; this.read = read; this.failed = failed;
+        this.retryOnFailure = retryOnFailure;
         cache.ResyncNeeded += () => resync.Writer.TryWrite(true);
     }
 
@@ -35,8 +37,16 @@ internal sealed class RelayRegistryStream
             started = true;
             if (!supported) { Volatile.Write(ref error, "unsupported"); return; }
             // Publish ownership before callbacks can block or Stop can begin disposal.
-            Completion = Task.Run(RunAsync);
+            Completion = Task.Run(RunWithRetryAsync);
         }
+    }
+
+    async Task RunWithRetryAsync()
+    {
+        await RunAsync();
+        if (!retryOnFailure || stop.IsCancellationRequested) { return; }
+        try { await Task.Delay(TimeSpan.FromSeconds(1), stop.Token); await RunAsync(); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
     }
 
     public void ApplyChanged(JsonElement frame)
@@ -111,7 +121,7 @@ internal sealed class RegistryReply(bool includeKnown)
     {
         if (Done.Task.IsCompleted) { return; }
         var size = System.Text.Encoding.UTF8.GetByteCount(frame.GetRawText());
-        if (Machines.Count >= 256 || size > 8 * 1024 * 1024 - bytes)
+        if (Machines.Count >= AgentBridge.Protocol.RegistryStreamProtocol.MaxReadFrames || size > AgentBridge.Protocol.RegistryStreamProtocol.MaxReadBytes - bytes)
         {
             // A per-read budget is not a malformed socket: fail this caller, not every request.
             Machines.Clear();

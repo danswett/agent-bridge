@@ -1,5 +1,5 @@
 // A machine's updates in the machines list, in demo mode (#51): what its app found, Install
-// (which its app carries out once no session there is busy, and the outcome coming back), a
+// (which its app carries out at once, and the outcome coming back), a
 // press the machine refuses, Check all, and none at all on a read-only machine; and Update now
 // (#1159): one press on a quiet machine, its confirmation on a busy one, a confirm outcome, a
 // refusal's code, why it can't be pressed, and Restarting to update. On the Machines page.
@@ -28,7 +28,7 @@ test('a release the machine found is shown, and Install downloads it, installs i
   const block = updateOf(page);
   await expect(block.locator('.machine-update-line')).toHaveText('Update available · 0.2.0 (running 0.1.0)');
 
-  await block.getByRole('button', { name: 'Install 0.2.0 on Demo machine when no session there is busy' }).click();
+  await block.getByRole('button', { name: 'Install 0.2.0 on Demo machine' }).click();
 
   await expect(block.locator('.machine-update-line')).toHaveText(/^(Downloading 0\.2\.0 \(50%\)|Installing 0\.2\.0: its app and host restart)\u2026$/);
   await expect(block.locator('.machine-update-line')).toHaveText('Up to date · 0.2.0');

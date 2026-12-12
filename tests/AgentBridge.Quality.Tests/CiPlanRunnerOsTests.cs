@@ -14,7 +14,7 @@ public sealed class CiPlanRunnerOsTests
             outputs:
               whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
               suites: ${{ steps.select.outputs.suites }}
-              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (github.event_name == 'pull_request' && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
               product: ${{ steps.select.outputs.product }}
               app: ${{ steps.select.outputs.app }}
             steps:

@@ -1030,6 +1030,8 @@ public sealed class UsageProbeTests : IDisposable
     public async Task Stopping_the_host_waits_for_a_Codex_probe_unless_it_is_an_update(bool update)
     {
         CodexUsed();
+        var transcript = f.CodexTranscript("t");
+        Fixture.Append(transcript, Codex.Event(new { type = "token_count", rate_limits = new { primary = new { used_percent = 33.0, window_minutes = 300 } } }, 1));
         var release = new TaskCompletionSource();
         var server = AppServer(s => s.Before["account/rateLimits/read"] = release.Task);
         var codex = new CodexUsageCollector(Options(), time, Probes(), Log);
@@ -1037,12 +1039,15 @@ public sealed class UsageProbeTests : IDisposable
         await monitor.PassAsync();
         await Until(() => server.Received.Any(r => r.Method == "account/rateLimits/read"));
 
+        var saved = monitor.Current;
+        Assert.NotEmpty(saved.Report.Agents);
         if (update) { monitor.AbandonProbesForUpdate(); }
         var stopping = monitor.DisposeAsync().AsTask();
         time.Advance(TimeSpan.FromSeconds(11));
         await Task.Delay(100);
         Assert.False(codex.Running.IsCompleted);
         Assert.Equal(update, stopping.IsCompleted);
+        Assert.Equal(saved, monitor.Current);
         if (!update) { Assert.Contains(log, l => l.Contains("waiting up to 90 s for Codex's app-server", StringComparison.Ordinal)); }
 
         release.SetResult();

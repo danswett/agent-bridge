@@ -51,7 +51,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return (ring.Id, ring.Since, blocker);
     }
     internal DateTimeOffset? WakeAt(string session) => ringer.WakeAt(session, Owed(session) is { } target &&
-        readers.Version(target) is { } version && Reconcile(target, version));
+        readers.Version(target) is { } version && Reconcile(target, version), Countable);
     bool Reconcile(DoorbellTarget target, long version) => !ringer.RecordedFor(target, version);
     internal string[] RingingSessions() => journal.RingingSessions();
     // Whether messageDelivery.mailbox is off, so every offer keeps the typed route; any mode string this host lacks is off.
@@ -142,8 +142,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var mail = journal.Mailbox(session);
         // #6192: a committed ("read") page stays replayable, so its fence stays until the entry leaves that state or its payload is trimmed (a failed trim keeps it); the session lock waits out an in-flight replay, as Commit's does.
         lock (store.SessionLock(session)) { foreach (var e in mail.Where(e => e.State is not ("mailboxed" or "read") || store.Trimmed(e.Id))) { authority.TryRemove(e.Id, out _); } }
-        var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: authority.TryGetValue(e.Id, out var a) ? a
-            : recover(e) is { } r ? authority[e.Id] = r : default((Func<bool> Current, Func<bool> Revoked)?))).ToArray();
+        var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: Known(e))).ToArray();
         var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
         if (revoked.Length == 0) { return Eligible(unread.Select(u => u.A)); }
         try { store.Commit(session, revoked); } catch (Exception x) when (x is InvalidOperationException or IOException) { return false; }
@@ -178,6 +177,11 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return known.All(a => !a.Revoked()) && known.Any(a => a.Current());
     }
 
+    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => authority.TryGetValue(e.Id, out var a) ? a
+        : recover(e) is { } r ? authority[e.Id] = r : null;
+    // #6813: what the reader would show by this message's own authority (Readable's rule); the doorbell counts only these.
+    bool Countable(MailboxEntry e) => Known(e) is { } a && !a.Revoked() && a.Current();
+
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
     // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
@@ -197,6 +201,6 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         bool Live() => Current is null || Current(target.Session) == target;
         var version = readers.Version(target);
         return ringer.Ring(target, position(target.Session), still: () => paste() && Live(), served: () => served(target.Session),
-            enter: () => enter() && Live(), reconcile: version is { } v && Reconcile(target, v));
+            enter: () => enter() && Live(), reconcile: version is { } v && Reconcile(target, v), readable: Countable);
     }
 }

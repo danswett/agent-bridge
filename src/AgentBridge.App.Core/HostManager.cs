@@ -198,7 +198,7 @@ public enum HostRunState { Unknown, Running, Starting, Stopped, Missing }
 // Installs and runs the host for the person at this machine: start at sign-in (the logon
 // task), start, stop and restart now, and how it is doing. Everything goes through the host's
 // own pipe when the host is there, and through Task Scheduler or a direct start when not.
-public sealed class HostManager
+public sealed partial class HostManager
 {
     readonly InstallLayout layout;
     readonly ILogonTasks tasks;
@@ -280,7 +280,7 @@ public sealed class HostManager
     }
 
     // Whether the host answers on its pipe now.
-    static bool TpmWaiting(string message) => message == DeviceKeyNotReadyException.StatusDetail
+    internal static bool TpmWaiting(string message) => message == DeviceKeyNotReadyException.StatusDetail
         || message.StartsWith(DeviceKeyNotReadyException.StatusDetail + "; PATH ", StringComparison.Ordinal);
 
     public async Task<bool> IsRunningAsync(CancellationToken ct = default)
@@ -331,6 +331,40 @@ public sealed class HostManager
 
     async Task StartAsync(UpdateRecovery? update, CancellationToken ct = default)
     {
+        while (true)
+        {
+            try { await StartOnceAsync(update, ct); return; }
+            catch (Exception e) when (update?.Stopped is { Marker: not null } stopped && RetryableStartFailure(e))
+            {
+                using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, stopped.Cancellation);
+                var retry = Task.Delay(TimeSpan.FromSeconds(3), Time, waiting.Token);
+                Log($"the host stopped for an update has not started again; recovery will retry: {e.Message}");
+                try { await retry; }
+                catch (OperationCanceledException) when (stopped.Cancellation.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(StoppedWhileStarting);
+                }
+            }
+        }
+    }
+
+    bool RetryableStartFailure(Exception e)
+    {
+        for (Exception? failure = e; failure is not null; failure = failure.InnerException)
+        {
+            if (failure is UnauthorizedAccessException or HostRefusedException
+                || failure is System.ComponentModel.Win32Exception { NativeErrorCode: 5 or 740 or 1314 }
+                || failure.HResult is unchecked((int)0x80070005) or unchecked((int)0x800702E4) or unchecked((int)0x80070522))
+            {
+                return false;
+            }
+        }
+        return HostInstalled && (!Elevated() || tasks.Exists(TaskName))
+            && e is IOException or TimeoutException or COMException or System.ComponentModel.Win32Exception or InvalidOperationException;
+    }
+
+    async Task StartOnceAsync(UpdateRecovery? update, CancellationToken ct)
+    {
         CancellationToken stop;
         CancellationTokenSource both;
         Task turn;
@@ -346,6 +380,7 @@ public sealed class HostManager
             await turn;
             try
             {
+                if (update?.Refused == true) { throw new OperationCanceledException("the installation host refused update recovery"); }
                 var recoveryMarker = update?.Stopped?.Marker;
                 if (update?.Stopped?.Host is { } h)
                 {
@@ -356,10 +391,11 @@ public sealed class HostManager
                     }
                     both.Token.ThrowIfCancellationRequested();
                 }
-                await StartNowAsync(both.Token, recoveryMarker);
+                await StartNowAsync(both.Token, recoveryMarker, update?.Ownership);
                 Interlocked.Exchange(ref startFailures, 0);
             }
-            catch (Exception e) when (e is TimeoutException or InvalidOperationException) { Interlocked.Increment(ref startFailures); throw; }
+            catch (Exception e) when (e is TimeoutException or InvalidOperationException or IOException or COMException or System.ComponentModel.Win32Exception)
+            { Interlocked.Increment(ref startFailures); throw; }
             finally { lifecycle.Release(); }
         }
         // Whatever the cancelled wait ended with: a look at the pipe cancelled mid-way can end in
@@ -380,10 +416,19 @@ public sealed class HostManager
     // Cancelled by each Stop, and replaced, so Starts under way or waiting give way to it.
     CancellationTokenSource startsCancel = new();
 
-    async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null)
+    async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null)
     {
         // Whatever starts it now, a stop asked for earlier is over (#106).
-        if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
+        if (ownership is { Stopped: false } reserved)
+        {
+            WithStopMarkerLock(() =>
+            {
+                if (ReadInstallStopMarker() != reserved.PriorStopMarker) { throw new OperationCanceledException(StoppedWhileStarting); }
+                ClearInstallOwnership(reserved.Id);
+                File.Delete(StopMarker);
+            });
+        }
+        else if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
         else { ClearStopped(); }
         if (await IsRunningAsync(ct)) { return; }
         if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
@@ -416,13 +461,13 @@ public sealed class HostManager
         start();
     });
 
-    void WithStopMarkerLock(Action action)
+    void WithStopMarkerLock(Action action, string operation = "started")
     {
         using var held = HostLauncherContract.LockStopMarker(layout.ProfileFolder, StopMarkerLockWait);
         if (held is null)
         {
-            Log($"the host was not started: its stop marker's lock ({HostLauncherContract.StopMarkerLock}) was held for {StopMarkerLockWait.TotalSeconds:0} s");
-            throw new InvalidOperationException($"the host was not started: {HostLauncherContract.StopMarkerLock} was held by another process for {StopMarkerLockWait.TotalSeconds:0} s; try again");
+            Log($"the host was not {operation}: its stop marker's lock ({HostLauncherContract.StopMarkerLock}) was held for {StopMarkerLockWait.TotalSeconds:0} s");
+            throw new InvalidOperationException($"the host was not {operation}: {HostLauncherContract.StopMarkerLock} was held by another process for {StopMarkerLockWait.TotalSeconds:0} s; try again");
         }
         action();
     }
@@ -439,7 +484,7 @@ public sealed class HostManager
         {
             throw new OperationCanceledException(StoppedWhileStarting);
         }
-        if (clear) { File.Delete(StopMarker); }
+        if (clear) { ClearInstallOwnership(marker); File.Delete(StopMarker); }
     });
 
     bool LauncherAlive() => CurrentLauncher() is { } pid && processes.IsRunning(pid);
@@ -507,6 +552,18 @@ public sealed class HostManager
     void MarkStopped()
     {
         if (marked) { return; } // A retry of this Stop must not overwrite a later Stop's marker.
+        if (stoppingInstall is { } owner)
+        {
+            WithStopMarkerLock(() =>
+            {
+                RequireInstallOwnership(owner);
+                stoppingInstall = owner with { Stopped = true };
+                WriteInstallOwnership(stoppingInstall);
+                File.WriteAllText(StopMarker, owner.Id);
+            });
+            (marked, stoppedMarker) = (true, owner.Id);
+            return;
+        }
         marked = true;
         var marker = stoppedMarker = Guid.NewGuid().ToString("N");
         try
@@ -531,6 +588,10 @@ public sealed class HostManager
 
     void ClearStopped()
     {
+        ClearInstallOwnership();
+        // A discarded Stop marker must not authorize recovery retries after a refused stop.
+        stoppedMarker = null;
+        if (stoppingInstall is { Stopped: true } discarded) { stoppingInstall = discarded with { Stopped = false }; }
         try { File.Delete(StopMarker); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
@@ -556,9 +617,15 @@ public sealed class HostManager
                 // Stop since this Start cleared it, and the task's run is not started past it. The
                 // launcher the run starts comes later, by Task Scheduler, so a Stop just after this
                 // can still be cleared by it as older (#478 review: accepted).
-                UnlessStopped(() => tasks.Run(TaskName));
+                var reconciled = false;
+                try { UnlessStopped(() => tasks.Run(TaskName)); }
+                catch (COMException e) when (e.HResult == unchecked((int)0x8004131F) && tasks.ObserveRunning(TaskName))
+                {
+                    reconciled = true;
+                }
                 ran = true;
                 deadline = Time.GetUtcNow() + StartTimeout;
+                if (reconciled) { Log("the host's logon task is already running; waiting for its host to answer"); }
             }
             if (await IsRunningAsync(ct)) { return; }
             if (Time.GetUtcNow() > deadline)
@@ -609,9 +676,10 @@ public sealed class HostManager
     Task? updateStop;
     Task? updateRestart;
     sealed record RecoveryStop(string? Marker, (int Pid, DateTimeOffset? Started)? Host, CancellationToken Cancellation);
-    sealed class UpdateRecovery { public RecoveryStop? Stopped; }
+    sealed class UpdateRecovery { public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused; }
     UpdateRecovery? updateRecovery;
     bool installing;
+    bool restoreUpdateHost;
     bool quitting;
     // Quitting gives up an update's waits for usage probes (never the probes), so Quit can start
     // a host already stopped for the update within its own short wait.
@@ -652,13 +720,23 @@ public sealed class HostManager
         if (waitForFiles) { await WaitForInstallationFilesAsync(preflight, fileBudget: fileBudget); }
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
-        var recovery = new UpdateRecovery();
+        var recovery = new UpdateRecovery { Ownership = new InstallOwnership(Guid.NewGuid().ToString("N"), userSid,
+            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null) };
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
             if (installing) { throw new UpdateUnderWayException(); }
-            begin();
+            WithStopMarkerLock(() =>
+            {
+                if (File.Exists(InstallOwnershipPath)) { throw new UpdateUnderWayException(); }
+                recovery.Ownership = recovery.Ownership with { PriorStopMarker = ReadInstallStopMarker() };
+                WriteInstallOwnership(recovery.Ownership);
+                try { begin(); }
+                catch { if (recovery.Ownership is { } begun) { ClearInstallOwnership(begun.Id); } throw; }
+            }, operation: "updated");
             installing = true;
+            restoreUpdateHost = restoreUpdateHost && updateRestart is { IsCompleted: false };
+            recovery.Stopped = restoreUpdateHost ? updateRecovery?.Stopped : null;
             updateRecovery = recovery;
             updateRestart = null;
             // On the thread pool, so Quit can wait for it from the UI thread.
@@ -666,13 +744,14 @@ public sealed class HostManager
             var giveUp = quit.Token;
             updateStop = stop = Task.Run(async () =>
             {
-                (int Pid, DateTimeOffset? Started)? own = await OwnPidAsync() is { } o ? (o, processes.StartedAt(o)) : null;
-                await OthersDoneAsync(own, giveUp, abandonUsageProbes);
+                await ReadInstallHostAsync(recovery);
+                var own = recovery.Ownership.Host?.Process;
+                await OthersDoneAsync(own, giveUp, abandonUsageProbes, recovery);
                 var durable = own is { } h && InstallationProbeOwnership.Profile(layout.DataRoot, layout.AppFolder, h.Pid, h.Started, Log) is not null;
                 await StopAsync(abandonUsageProbes || durable ? null : ProbeWait, CancellationToken.None, giveUp, own, recovery);
                 // Again just before the hand-over: every other host's hold is fresh, and one that
                 // let a probe start while this host was waited for is waited for too.
-                return await OthersDoneAsync(own, giveUp, abandonUsageProbes);
+                return await OthersDoneAsync(own, giveUp, abandonUsageProbes, recovery);
             });
         }
         try
@@ -680,32 +759,39 @@ public sealed class HostManager
             var settled = await stop;
             // The stop waits for probes and other profiles, minutes at most, after the last scan;
             // a process taking an image meanwhile refuses here and the host comes back (#2884 review).
-            await CheckInstallationFilesAsync(preflight, fileBudget, fresh: true);
-            // A host started from the package during that bounded file check was never held, and the
-            // scan passes the package's own processes: the update would end it mid-probe. One not
-            // held with a known start time, or since restarted under its pid, refuses (#2884 review);
-            // settled carries each start time as held, not as read once the holds were done (#3241).
-            if (PackageHosts().Where(p => settled.GetValueOrDefault(p) is not { } began || processes.StartedAt(p) != began)
-                .Select(p => (int?)p).FirstOrDefault() is { } arrived)
+            var reconcileUntil = Time.GetUtcNow() + ProbeWait;
+            while (true)
             {
-                throw new HostBusyException($"a host running from this installation (pid {arrived}) was not one held before the last file check, so nothing was installed; try again");
+                await CheckInstallationFilesAsync(preflight, fileBudget, fresh: true);
+                // Other hosts still require the exact held generation (#3241). Only a freshly
+                // reidentified own replacement can be stopped and scanned again.
+                var arrived = PackageHosts().Where(p => settled.GetValueOrDefault(p) is not { } began || processes.StartedAt(p) != began)
+                    .Select(p => (int?)p).FirstOrDefault();
+                if (arrived is null) { break; }
+                if (!await ReconcileInstallHostAsync(recovery, reconcileUntil, quit.Token, abandonUsageProbes))
+                {
+                    throw new HostBusyException($"a host running from this installation (pid {arrived}) was not one held before the last file check, so nothing was installed; try again");
+                }
+                settled = await OthersDoneAsync(recovery.Ownership.Host?.Process, quit.Token, abandonUsageProbes, recovery);
             }
             // Held while applying, so a Quit on another thread waits for it rather than finding the
             // host stopped and starting it under the update.
             lock (updating)
             {
                 if (quitting) { throw new OperationCanceledException("the app is quitting"); }
+                if (recovery.Ownership is { } owner) { WithStopMarkerLock(() => RequireInstallOwnership(owner, marker: true)); }
                 apply();
             }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
+            if (recovery.Ownership is { } aborted) { AbandonInstallOwnership(aborted.Id); }
             using var bound = new CancellationTokenSource(RecoveryReportTimeout, Time);
             Task? restart;
             lock (updating)
             {
                 updateStop = null;
-                restart = quitting ? null : updateRestart = Task.Run(() => StartAsync(recovery));
+                restart = quitting || recovery.Refused || !restoreUpdateHost ? null : updateRestart = Task.Run(() => StartAsync(recovery));
             }
             if (restart is null) { throw; }
             _ = ObserveUpdateRestartAsync(restart);
@@ -757,7 +843,7 @@ public sealed class HostManager
                 // A stop that failed or was refused still leaves the host to be started, or running.
                 try { await stop!; }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
-                await StartAsync(recovery);
+                if (restoreUpdateHost) { await StartAsync(recovery); }
             }).Wait(wait);
             if (!back) { log($"the host stopped for an update was not back within {wait.TotalSeconds:0} s"); }
         }
@@ -795,7 +881,7 @@ public sealed class HostManager
         {
             (starts, startsCancel) = (startsCancel, new CancellationTokenSource());
             generation = startsCancel.Token;
-            if (recovery is not null) { recovery.Stopped = new(null, null, generation); }
+            if (recovery is not null) { recovery.Stopped = new(recovery.Ownership is { Stopped: true } owner ? owner.Id : recovery.Stopped?.Marker, recovery.Stopped?.Host, generation); }
             waiting = CancellationTokenSource.CreateLinkedTokenSource(ct, hold);
             turn = lifecycle.WaitAsync(waiting.Token);
         }
@@ -806,10 +892,23 @@ public sealed class HostManager
             starts.Cancel();
             await turn;
         }
-        try { await StopNowAsync(probeWait, ct, hold, host); }
+        // A Stop made since the update saw its host (or a marker it cannot read) is that Stop's: the update neither restores nor undoes it.
+        var foreign = recovery is not null && File.Exists(StopMarker) && !Looks(() => ReadRecoveryMarker(StopMarker) == recovery.Stopped?.Marker); if (foreign) { host = null; }
+        try
+        {
+            stoppingInstall = recovery?.Ownership;
+            await StopNowAsync(probeWait, ct, hold, host, recovery is not null);
+        }
         finally
         {
-            if (recovery is not null) { recovery.Stopped = new(stoppedMarker, stopPossiblyAccepted ? stoppingHost : null, generation); }
+            if (foreign) { restoreUpdateHost = false; }
+            if (recovery is not null && stoppingInstall is { } owned)
+            {
+                recovery.Ownership = owned;
+                recovery.Stopped = new(stoppedMarker ?? (owned is { Stopped: true } ? owned.Id : marked ? null : recovery.Stopped?.Marker),
+                    stopPossiblyAccepted ? stoppingHost : recovery.Stopped?.Host, generation);
+            }
+            stoppingInstall = null;
             lifecycle.Release();
         }
     }
@@ -819,7 +918,7 @@ public sealed class HostManager
     // only then. Nothing in the app sets it.
     internal Action? StopQueued { get; set; }
 
-    async Task StopNowAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold, (int Pid, DateTimeOffset? Started)? host)
+    async Task StopNowAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold, (int Pid, DateTimeOffset? Started)? host, bool replacement)
     {
         try
         {
@@ -827,16 +926,17 @@ public sealed class HostManager
             stoppedMarker = null;
             stopPossiblyAccepted = false;
             stoppingHost = null;
+            if (installing && (host is not null || LauncherRunning())) { restoreUpdateHost = true; }
             // A host that answered when the update began but not now (its pipe hung, say) was never
             // held, nor asked to stop: still running, the update would end it, and a standalone Codex
             // probe with it, part-way through refreshing its sign-in (#197 E4). Refused, as a host
             // of the package that cannot be reached is, before the launcher is touched (#238 review).
-            if (!await StopHostAsync(probeWait, ct, hold) && host is { } h && processes.IsRunning(h.Pid)
+            if (!await StopHostAsync(probeWait, ct, hold, replacement) && host is { } h && processes.IsRunning(h.Pid)
                 && (h.Started is not { } began || processes.StartedAt(h.Pid) is not { } now || now == began))
             {
                 throw new HostBusyException($"this profile's host (pid {h.Pid}) could not be reached to stop it and is still running, so its usage probes cannot be held and nothing was stopped; try again later");
             }
-            await EndLauncherAsync(probeWait, ct, hold);
+            await EndLauncherAsync(probeWait, ct, hold, replacement);
         }
         // A refusal before stop was accepted must not suppress a crash restart. Once accepted,
         // or if the response was lost, keep the marker: the host may still be on its way out.
@@ -885,7 +985,7 @@ public sealed class HostManager
 
     // Through the host's pipe, as above, once its usage probes are done (#238). Whether it reached a
     // host and told it to stop: false when nothing answered, which is taken as no host running.
-    async Task<bool> StopHostAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default)
+    async Task<bool> StopHostAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default, bool replacement = false)
     {
         int? pid = null;
         var reached = false;
@@ -894,6 +994,7 @@ public sealed class HostManager
             var status = await ReadUpdateStatusAsync(await connect(ct), connect, ct);
             await using var ch = status.Channel;
             pid = status.Status.ProcessId;
+            if (stoppingInstall is { } owner) { stoppingInstall = ObserveInstallHost(owner, status.Hello, status.Status); }
             var stopping = (Pid: pid.Value, Started: processes.StartedAt(pid.Value));
             using (var holding = CancellationTokenSource.CreateLinkedTokenSource(ct, hold))
             {
@@ -912,10 +1013,11 @@ public sealed class HostManager
             // running, and a marker left then (the app ending, or the host crashing meanwhile) kept
             // a crashed host down (#238 review). Still before the stop, so a host that crashes while
             // stopping is not started again.
+            if (installing) { restoreUpdateHost = true; }
             MarkStopped();
             try
             {
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null), timeout: TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
@@ -966,11 +1068,12 @@ public sealed class HostManager
     // marker once its pipe is open (HostHandover.StoppedFromTheApp). One still there after the
     // start timeout is ended, and the host with it, which is in the launcher's kill-on-close job
     // (#420). A launcher an earlier run of the app started is found by its record.
-    async Task EndLauncherAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default)
+    async Task EndLauncherAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default, bool replacement = false)
     {
         var deadline = Time.GetUtcNow() + StartTimeout;
         while (LauncherRunning())
         {
+            if (installing) { restoreUpdateHost = true; }
             if (Time.GetUtcNow() > deadline)
             {
                 if (tasks.Exists(TaskName)) { tasks.Stop(TaskName); }
@@ -980,7 +1083,8 @@ public sealed class HostManager
             }
             if (await AnswersAsync(ct))
             {
-                await StopHostAsync(probeWait, ct, hold);
+                // A host the launcher brought up for an update is a planned replacement too (#6882).
+                await StopHostAsync(probeWait, ct, hold, replacement);
                 continue;
             }
             await Task.Delay(Poll, ct);
@@ -1061,16 +1165,22 @@ public sealed class HostManager
     internal static HashSet<int> HostsFromApp(string appFolder, IEnumerable<NativeHostProcesses.Observed> running) =>
         NativeHostProcesses.Serving(appFolder, running).Select(p => p.Pid).ToHashSet();
 
+    // Read-only, before anything is held, stopped or sent (the update's vetting and its first read
+    // of its own host): only its exhausted reconciliation is StatusUnreadable, which an accepted
+    // press may wait out. The same exhaustion in a Stop or another profile's hold is not.
     internal async Task<HostStatus> ReadStatusForUpdateAsync()
     {
-        var status = await ReadUpdateStatusAsync(await connect(CancellationToken.None), connect);
+        var channel = await connect(CancellationToken.None);
+        (LocalChannel Channel, HelloResult Hello, HostStatus Status) status;
+        try { status = await ReadUpdateStatusAsync(channel, connect); }
+        catch (HostBusyException e) { throw new HostBusyException(e.Message, e.InnerException) { StatusUnreadable = true }; }
         await using var ch = status.Channel;
         return status.Status;
     }
 
     // Only the read-only handshake/status may be repeated. The returned pipe also owns any
     // following probe hold or stop: never reconnect and replay an ambiguously accepted command.
-    async Task<(LocalChannel Channel, HostStatus Status)> ReadUpdateStatusAsync(
+    async Task<(LocalChannel Channel, HelloResult Hello, HostStatus Status)> ReadUpdateStatusAsync(
         LocalChannel channel, Func<CancellationToken, Task<LocalChannel>> reconnect, CancellationToken ct = default)
     {
         using var limit = new CancellationTokenSource(ProbeCallTimeout, Time);
@@ -1083,12 +1193,12 @@ public sealed class HostManager
             {
                 if (attempt > 0) { channel = await reconnect(linked.Token); }
                 connected = true;
-                await channel.HelloAsync(linked.Token);
+                var hello = await channel.HelloAsync(linked.Token);
                 var status = await channel.CallAsync<HostStatus>(HostOps.Status, timeout: ProbeCallTimeout, ct: linked.Token);
                 // An already-received reply can win CallAsync's cancellation race.
                 linked.Token.ThrowIfCancellationRequested();
                 keep = true;
-                return (channel, status);
+                return (channel, hello, status);
             }
             catch (Exception e) when (connected && e is (IOException and not LocalRefusedException or TimeoutException))
             {
@@ -1106,15 +1216,6 @@ public sealed class HostManager
         }
     }
 
-    async Task<int?> OwnPidAsync()
-    {
-        try
-        {
-            return (await ReadStatusForUpdateAsync()).ProcessId;
-        }
-        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException) { return null; }
-    }
-
     // Before an update (#238): Velopack ends every process in the package, the other profiles'
     // hosts too. A matching durable owner keeps refresh-capable probes outside the package with
     // their input and lease; older hosts still need live holds. They are left running: the update ends them once this host
@@ -1123,16 +1224,21 @@ public sealed class HostManager
     // was never held. own: this profile's host and its start time, which its own stop holds. The
     // package as settled, each host with the start time it was held under (this profile's as read
     // before its stop, none if unread, so one under its pid refuses).
-    async Task<Dictionary<int, DateTimeOffset?>> OthersDoneAsync((int Pid, DateTimeOffset? Started)? own, CancellationToken ct, bool abandonUsageProbes = false)
+    async Task<Dictionary<int, DateTimeOffset?>> OthersDoneAsync((int Pid, DateTimeOffset? Started)? own, CancellationToken ct, bool abandonUsageProbes = false, UpdateRecovery? recovery = null)
     {
         var deadline = Time.GetUtcNow() + ProbeWait;
         while (true)
         {
+            if (recovery is not null)
+            {
+                await ReconcileInstallHostAsync(recovery, deadline, ct, abandonUsageProbes);
+                own = recovery.Ownership.Host?.Process;
+            }
             var seen = await OthersHeldAsync(own?.Pid, deadline, ct, abandonUsageProbes);
             var package = PackageHosts();
             // A held host can end while another is held and its pid go to a host never held, which
             // the pid alone took for it (#3241): the start time it was held under tells them apart.
-            // Another profile's is held again; this profile's, which nothing here can hold, refuses.
+            // Another profile's is held again; an own replacement not reidentified above refuses.
             if (own is { Started: { } began } h && package.Contains(h.Pid) && processes.StartedAt(h.Pid) != began)
             {
                 throw new HostBusyException($"a host running from this installation (pid {h.Pid}) was not this profile's host held for the update, so nothing was installed; try again");
@@ -1401,7 +1507,13 @@ public sealed class WindowsLogonTasks : ILogonTasks
 public sealed class HostRefusedException(string reason) : InvalidOperationException(reason);
 
 // The host was not stopped: a usage probe tied to it is still finishing, or it could not say (#238).
-public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner);
+public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner)
+{
+    // The update's read-only status reconciliation, before anything was held, stopped or sent,
+    // ran out of reads or time (ReadStatusForUpdateAsync): transient status loss, unlike a probe,
+    // ownership, Stop or foreign-host refusal.
+    public bool StatusUnreadable { get; init; }
+}
 
 // Another update (Settings', or the automatic one) is stopping the host or being applied.
 public sealed class UpdateUnderWayException() : InvalidOperationException("an update is already being installed");

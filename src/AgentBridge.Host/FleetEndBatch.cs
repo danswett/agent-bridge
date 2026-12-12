@@ -6,10 +6,11 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-internal sealed record FleetEndBatchRequest(Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null);
+internal sealed record FleetEndBatchRequest(Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? ChiefOverride = null);
 internal sealed record FleetEndBatchResult(string Session, string Outcome, string? Reason = null);
 internal sealed record FleetEndBatchReceipt(Guid Request, IReadOnlyList<FleetEndBatchResult> Results, string? Reason = null);
-internal sealed record FleetEndBatchInput(int Version, Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null);
+internal sealed record FleetEndBatchInput(int Version, Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null, bool? ChiefOverride = null);
 internal sealed record FleetEndBatchReply(Guid Request, IReadOnlyList<AgentBridge.Protocol.FleetEndBatchResult> Results, string? Reason = null);
 
 internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
@@ -17,7 +18,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
     Func<AgentCredential, string> principal)
 {
     internal const string Op = "fleet.end.batch";
-    readonly SemaphoreSlim serial = new(1);
+    internal Action<string, Task>? LeaseAttempted { get; init; }
     internal async Task<FleetEndBatchReceipt> HandleAsync(AgentCredential caller, FleetEndBatchRequest request,
         Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? execute = null)
     {
@@ -32,40 +33,57 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
         AgentAuditEntry Entry(string target, string outcome, string reason) =>
             new("local", input.Request.ToString(), principal(caller), caller.Chain, Op, target, outcome, reason);
         FleetEndBatchResult Missing(string session) => new(session, "unproved", "unrecorded-result");
-        await serial.WaitAsync();
         try
         {
             var (denied, generation) = standing(caller, input.Grant);
             if (denied is not null) { return Refused(denied); }
             var digest = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
             { input, caller.Id, caller.Session, caller.RootPid, caller.RootStartUtc, generation })));
-            using var bindingLock = AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch"));
-            var (rows, complete) = GateAuditProjection.Load(folder);
-            if (!complete) { return Refused("audit-unavailable"); }
-            var recorded = rows.Where(r => r.Action == Op && r.Request == input.Request.ToString()).ToArray();
-            if (recorded.Length > 0)
+            using (await FleetEndGates.EnterAsync(folder, "end-batch-binding"))
+            using (AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch")))
             {
-                var intents = recorded.Where(r => r.Outcome == "reserved").ToArray();
-                if (intents.Length != 1 || intents[0].Reason != digest || recorded.Any(r => r.Principal != principal(caller)))
-                { return Refused("duplicate-id"); }
-                var terminals = recorded.Where(r => r.Outcome != "reserved").ToArray();
-                if (terminals.Any(r => !input.Sessions.Contains(r.Target, StringComparer.Ordinal) || !Valid(r.Outcome, r.Reason))
-                    || terminals.Select(r => r.Target).Distinct(StringComparer.Ordinal).Count() != terminals.Length)
-                { return Refused("audit-unavailable"); }
-                return new(input.Request, input.Sessions.Select(s => terminals.FirstOrDefault(r => r.Target == s) is { } row
-                    ? new FleetEndBatchResult(s, row.Outcome, row.Reason is { Length: > 0 } reason ? reason : null) : Missing(s)).ToArray());
+                var (rows, complete) = GateAuditProjection.Load(folder);
+                if (!complete) { return Refused("audit-unavailable"); }
+                var recorded = rows.Where(r => r.Action == Op && r.Request == input.Request.ToString()).ToArray();
+                if (recorded.Length > 0)
+                {
+                    var intents = recorded.Where(r => r.Outcome == "reserved").ToArray();
+                    if (intents.Length != 1 || intents[0].Reason != digest || recorded.Any(r => r.Principal != principal(caller)))
+                    { return Refused("duplicate-id"); }
+                    var terminals = recorded.Where(r => r.Outcome != "reserved").ToArray();
+                    if (terminals.Any(r => !input.Sessions.Contains(r.Target, StringComparer.Ordinal) || !Valid(r.Outcome, r.Reason))
+                        || terminals.Select(r => r.Target).Distinct(StringComparer.Ordinal).Count() != terminals.Length)
+                    { return Refused("audit-unavailable"); }
+                    return new(input.Request, input.Sessions.Select(s => terminals.FirstOrDefault(r => r.Target == s) is { } row
+                        ? new FleetEndBatchResult(s, row.Outcome, row.Reason is { Length: > 0 } reason ? reason : null) : Missing(s)).ToArray());
+                }
+                if (rows.Count(r => r.Action == Op && r.Outcome == "reserved") >= 4096) { return Refused("journal-full"); }
+                // Bind every target before any stop; missing results on replay are uncertainty, never permission to dispatch again.
+                if (!audit.Append(Entry(input.Request.ToString(), "reserved", digest))) { return Refused("audit-unavailable"); }
             }
-            if (rows.Count(r => r.Action == Op && r.Outcome == "reserved") >= 4096) { return Refused("journal-full"); }
-            // Bind every target before any stop; missing results on replay are uncertainty, never permission to dispatch again.
-            if (!audit.Append(Entry(input.Request.ToString(), "reserved", digest))) { return Refused("audit-unavailable"); }
-            var results = new List<FleetEndBatchResult>();
-            var recording = true;
-            foreach (var session in input.Sessions)
+            using var recording = new CancellationTokenSource();
+            var results = await Task.WhenAll(input.Sessions.Select(session => Task.Run(() => EndAsync(session))));
+            return new(input.Request, results);
+
+            async Task<FleetEndBatchResult> EndAsync(string session)
             {
-                if (!recording) { results.Add(Missing(session)); continue; }
+                try { return await DispatchAsync(session); }
+                catch (OperationCanceledException) when (recording.IsCancellationRequested) { return Missing(session); }
+            }
+            async Task<FleetEndBatchResult> DispatchAsync(string session)
+            {
                 var child = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{Op}/1|{input.Request}|{session}"))[..16]);
+                // Conflicting waiters must not occupy execution slots needed by independent targets.
+                using var requestLease = await FleetEndGates.RequestAsync(folder, child, recording.Token);
+                var sessionWait = FleetEndGates.SessionAsync(folder, session, recording.Token);
+                LeaseAttempted?.Invoke("session", sessionWait);
+                using var sessionLease = await sessionWait;
+                var dispatch = FleetEndGates.EnterAsync(folder, "end-batch-dispatch", permits: 8, recording.Token);
+                LeaseAttempted?.Invoke("dispatch", dispatch);
+                using var slot = await dispatch;
+                if (recording.IsCancellationRequested) { return Missing(session); }
                 FleetStopReceipt receipt;
-                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target)); }
+                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target, input.ChiefOverride)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
                     audit.Say("fleet end batch session outcome unproved: single-end failure");
@@ -80,14 +98,23 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                         "unconfirmed" when receipt.Reason is { Length: > 0 and <= 200 } => new(session, "unproved", receipt.Reason),
                         _ => new(session, "unproved", "invalid-receipt")
                     };
-                if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? ""))) { recording = false; result = Missing(session); }
-                results.Add(result);
+                using (await FleetEndGates.EnterAsync(folder, "end-batch-binding"))
+                {
+                    try
+                    {
+                        using var bindingLock = AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch"));
+                        if (!audit.Append(Entry(session, result.Outcome, result.Reason ?? ""), retryableLock: false, onFailure: recording.Cancel))
+                        { recording.Cancel(); return Missing(session); }
+                        return result;
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { recording.Cancel(); }
+                }
+                audit.Say("fleet end batch session outcome unproved: result commit unavailable");
+                return Missing(session);
             }
-            return new(input.Request, results);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { return Refused("audit-unavailable"); }
-        finally { serial.Release(); }
     }
     static bool Valid(string outcome, string? reason) => outcome is "ended" or "already-ended" ? string.IsNullOrEmpty(reason)
         : outcome is "refused" or "unproved" && reason is { Length: > 0 and <= 200 };
@@ -104,7 +131,7 @@ public sealed partial class FleetStopCommands
         {
             if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > 16384
                 || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
-                || data.EnumerateObject().Any(p => p.Name is not ("version" or "request" or "grant" or "sessions" or "target"))
+                || data.EnumerateObject().Any(p => p.Name is not ("version" or "request" or "grant" or "sessions" or "target" or "chiefOverride"))
                 || !data.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number)
             { throw new JsonException("invalid batch envelope"); }
             input = data.Deserialize<FleetEndBatchInput>(Json);
@@ -117,7 +144,7 @@ public sealed partial class FleetStopCommands
             audit.Say("fleet end batch refused: bad-argument");
             return new(input?.Request ?? Guid.Empty, [], "bad-argument");
         }
-        var result = await HandleBatchAsync(caller, new(input.Request, input.Grant, targets.Sessions, input.Target));
+        var result = await HandleBatchAsync(caller, new(input.Request, input.Grant, targets.Sessions, input.Target, input.ChiefOverride));
         return new(result.Request, result.Results.Select(row =>
         {
             if (row.Outcome == "refused" && !FleetEndCommands.Reasons.Contains(row.Reason, StringComparer.Ordinal))
@@ -133,9 +160,12 @@ public sealed partial class FleetStopCommands
 
     internal Task<FleetEndBatchReceipt> HandleBatchAsync(AgentCredential caller, FleetEndBatchRequest input,
         Func<string, string, Task<FleetEndCommands.TargetRead>>? readTarget = null) =>
-        (batch ??= new(folder, audit, (agent, item) => HandleAsync(agent, JsonSerializer.SerializeToElement(item, ProtocolJson.Options)),
+        (batch ??= new(folder, audit, (agent, item) => HandleCoreAsync(
+            new(credentials.PrincipalOf(agent), agent.Chain, "local", agent, null),
+            JsonSerializer.SerializeToElement(item, ProtocolJson.Options), ownsLeases: true),
             Standing, credentials.PrincipalOf)).HandleAsync(caller, input, readTarget is null ? null
-                : (agent, item) => HandleAsync(agent, JsonSerializer.SerializeToElement(item, ProtocolJson.Options), readTarget));
+                : (agent, item) => HandleCoreAsync(new(credentials.PrincipalOf(agent), agent.Chain, "local", agent, null),
+                    JsonSerializer.SerializeToElement(item, ProtocolJson.Options), readTarget, ownsLeases: true));
     (string?, long) Standing(AgentCredential caller, Guid grant)
     {
         GrantSubject subject;

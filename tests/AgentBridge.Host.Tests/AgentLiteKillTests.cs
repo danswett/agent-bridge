@@ -623,9 +623,13 @@ public sealed class AgentLiteKillTests : IDisposable
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"new AgentBridge\.Host\.Lite\.LiteKill\("));
         Assert.Contains("new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);", program);
-        Assert.Contains("LiteReceiver(liteKill, liteDeliver, log: Log)", program);
+        Assert.Contains("new AgentBridge.Host.Lite.FleetMode(liteKill, fleetFlags);", program);
+        Assert.Contains("LiteReceiver(liteMode, liteDeliver, log: Log)", program);
         Assert.Contains("LiteKill = liteKill,", program);
-        Assert.Contains("AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink,", program);
+        // The sender gets the kill switch and the fleet flags (liteMode, #6873) through the relay-messages seam (#5671), which is exactly ForHost while relayMessages is off.
+        Assert.Contains("RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink,", program);
+        Assert.Contains("? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic, outbox)",
+            File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Lite", "RelayMessageComposition.cs")));
         Assert.Contains("await liteKill.PushAsync(relay, hub, current.Token);", program);
         // The kill op is a host role's under trusted-peer enforcement, like agent.lite.send, and judged by the same channel rule.
         Assert.Contains("Lite.LiteReceiver.Op, Lite.LiteKill.Op,",File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "RemoteAuthorization.cs")));

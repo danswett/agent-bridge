@@ -329,7 +329,10 @@ mid-flight on the target host. Required behavior, with no new vendor hooks (toda
 - **Test (tests slice).** A red-first fake-host restart test drops the host mid-send and
   mid-launch and brings it back: one delivery and one launch, with the same ids, including drops
   just before and just after the irreversible effect but before it is journaled. It lands with the
-  durable receiver journal, sender outbox and launch queue, not in this doc PR. Keep an old worker
+  durable receiver journal, sender outbox and launch queue, not in this doc PR. First cut:
+  `tests/AgentBridge.Host.Tests/HostUpdateRestartTests.cs` drives the real relay sender, outbox,
+  lane and `LaunchStartQueue`; relay queue, receiver journal, outbox retry and launch queue are
+  fakes pending their lanes. Keep an old worker
   alive across candidate AND rollback start; a different-ID request cannot overlap its effects.
   Include missing acknowledgment/legacy-first-switch and PID reuse; complete census clears unknown,
   partial census cannot. Cleanup retains fencing; no draft submission/deletion/replay or update wait.

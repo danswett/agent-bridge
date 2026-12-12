@@ -25,8 +25,12 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         await CheckDeadlineAsync(false, faultedProof);
 
     [Fact]
-    public async Task A_stop_waiting_for_another_delivery_forces_termination_without_typing() =>
+    public async Task A_stop_waiting_for_another_delivery_times_out_without_termination() =>
         await CheckDeadlineAsync(false, typingBusy: true);
+
+    [Fact]
+    public async Task A_queued_stop_gets_a_full_grace_period_after_acquiring_the_typing_slot() =>
+        await CheckDeadlineAsync(false, queued: true);
 
     [Theory]
     [InlineData(false)]
@@ -46,8 +50,46 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
     public async Task Stop_during_a_committed_departure_is_busy_and_opens_nothing() =>
         await CheckDeadlineAsync(false, departureBlocked: true, committed: true);
 
+    [Theory, InlineData("draft"), InlineData("handoff"), InlineData("unreadable"), InlineData("late")]
+    [InlineData("repaint"), InlineData("input-repaint"), InlineData("mode-repaint"), InlineData("footer-repaint")]
+    public async Task An_occupied_or_unverified_input_box_voids_the_stop_without_keys_and_the_next_stop_ends(string composer)
+    {
+        foreach (var person in new[] { true, false })
+        {
+            using var f = new Fixture();
+            var repaint = composer.EndsWith("repaint", StringComparison.Ordinal);
+            var events = f.CopilotSession(Id, Pid);
+            Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+            if (!person || !repaint) { Fixture.Append(events, Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4)); }
+            f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+            await using var source = f.Source();
+            await source.RefreshAsync();
+            var injector = new StalledInjector { Keys = true, Screen = composer == "unreadable" ? null : composer == "draft" ? StalledInjector.Draft : StalledInjector.Empty, Worker = composer == "handoff" ? StalledInjector.Draft : null };
+            if (repaint)
+            {
+                injector.Screen = ["Progress frame A", .. StalledInjector.Empty]; injector.Worker = [.. injector.Screen];
+                injector.Worker[composer == "input-repaint" ? 2 : composer == "repaint" ? 0 : 4] =
+                    composer == "input-repaint" ? "\u276F person's draft" : composer == "mode-repaint" ? "Shell \u00B7 / commands" : composer == "footer-repaint" ? "/ commands \u00B7 ? help" : "Progress frame B";
+            }
+            var (gate, control, calls, voids) = (new DeliveryGate(), new Control(f), 0, 0);
+            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound });
+            string? confirm = null;
+            Task<StopResult> Stop() => stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D"), Confirm = confirm }, (_, _) =>
+            { if (++calls == (person ? 1 : 2) && composer == "late") { injector.Screen = StalledInjector.Draft; } return true; }, personConfirmation: person, voidDispatch: () => voids++);
+            if (person && repaint) { var first = await Stop(); Assert.Equal(StopOutcome.Confirm, first.Outcome); confirm = first.Confirm; }
+            var refused = await Stop();
+            if (composer is "repaint" or "footer-repaint") { Assert.Equal((StopOutcome.Ended, 1, 1, 0, 0), (refused.Outcome, injector.Writes, control.Terminations, voids, control.Handles)); continue; }
+            Assert.Equal((StopOutcome.Refused, StopService.ComposerRefusal, 1), (refused.Outcome, refused.Reason, voids));
+            Assert.Equal((0, 0, 0, person && repaint ? SessionStatus.Working : SessionStatus.Idle), (injector.Writes, control.Terminations, control.Handles, source.Get(Id)!.Status));
+            using (var quiet = gate.TryExclude(TimeSpan.FromSeconds(30), out _)) { Assert.NotNull(quiet); }
+            (injector.Screen, injector.Worker, injector.Exit) = (StalledInjector.Empty, null, () => { control.Exited = true; f.Processes.Exit(AgentKind.Copilot, Pid); });
+            if (person && repaint) { confirm = (await Stop()).Confirm; }
+            Assert.Equal((StopOutcome.Ended, 1, 0, 1), ((await Stop()).Outcome, injector.Writes, control.Terminations, voids));
+        }
+    }
+
     async Task CheckDeadlineAsync(bool agentError, bool? faultedProof = null, bool typingBusy = false, string? otherWorker = null,
-        bool unknownException = false, bool departureBlocked = false, bool committed = false)
+        bool unknownException = false, bool departureBlocked = false, bool committed = false, bool queued = false)
     {
         using var f = new Fixture();
         var events = f.CopilotSession(Id, Pid);
@@ -71,8 +113,10 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         if (faultedProof is not null) { injector.WorkerExited = proof.Task; }
         if (faultedProof == true) { proof.SetException(new IOException("fixture cannot observe worker exit")); }
         var control = new Control(f);
-        var gate = new DeliveryGate();
-        if (typingBusy) { await gate.WaitToTypeAsync(); }
+        var gate = new DeliveryGate { TypingQueued = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var ownsSlot = typingBusy || queued;
+        if (ownsSlot) { await gate.WaitToTypeAsync(); }
+        if (queued) { injector.Exit = () => { control.Exited = true; f.Processes.Exit(AgentKind.Copilot, Pid); }; }
         if (otherWorker is not null) { gate.MarkWorkerUncertain(otherWorker == "tracked" ? other.Task : null); }
         using var exclusion = departureBlocked ? gate.TryExclude(TimeSpan.FromSeconds(30), out _) : null;
         if (departureBlocked) { Assert.NotNull(exclusion); }
@@ -94,8 +138,19 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         var stopping = stopper.StopAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") });
         try
         {
+            if (queued)
+            {
+                await gate.TypingQueued.Task.WaitAsync(Bound);
+                clock.Advance(TimeSpan.FromMilliseconds(15));
+                gate.DoneTyping(); ownsSlot = false;
+            }
             if (!typingBusy && !departureBlocked) { await injector.Entered.Task.WaitAsync(Bound); }
-            if (!committed)
+            if (queued)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(10));
+                injector.Release.TrySetResult();
+            }
+            else if (!committed)
             {
                 await clock.Armed.Task.WaitAsync(Bound);
                 clock.Advance(TimeSpan.FromMilliseconds(20));
@@ -109,12 +164,18 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                 Assert.False(injector.Entered.Task.IsCompleted);
                 return;
             }
-            if (faultedProof is not null || unknownException || otherWorker is not null)
+            if (queued)
+            {
+                Assert.Equal((StopOutcome.Ended, false, 0, (Session?)null),
+                    (result.Outcome, result.Forced == true, control.Terminations, source.Get(Id)));
+                return;
+            }
+            if (typingBusy || faultedProof is not null || unknownException || otherWorker is not null)
             {
                 // Unknown worker proof never permits a kill or an ended result (#2910).
                 Assert.Equal(StopOutcome.Failed, result.Outcome);
                 Assert.Equal(0, control.Terminations);
-                Assert.Equal(1, control.Handles);
+                Assert.Equal(otherWorker is not null || !typingBusy ? 1 : 0, control.Handles);
                 Assert.NotNull(source.Get(Id));
                 if (otherWorker == "tracked")
                 {
@@ -122,7 +183,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                     while (Volatile.Read(ref control.Handles) != 0) { Assert.True(await control.Disposals.WaitAsync(Bound)); }
                     return;
                 }
-                if (otherWorker is not null) { return; }
+                if (typingBusy || otherWorker is not null) { return; }
                 using var wait = new CancellationTokenSource(TimeSpan.FromMilliseconds(20));
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => gate.WaitToTypeAsync(wait.Token));
                 if (faultedProof == false)
@@ -165,7 +226,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
             injector.Release.TrySetResult();
             proof.TrySetResult();
             other.TrySetResult();
-            if (typingBusy) { gate.DoneTyping(); }
+            if (ownsSlot) { gate.DoneTyping(); }
             await stopping.WaitAsync(Bound);
         }
     }
@@ -189,13 +250,22 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
 
     sealed class StalledInjector : IConsoleInjector
     {
+        public static readonly string[] Empty = [new('\u2500', 80), "\u276F ", new('\u2500', 80), "/ commands"], Draft = [Empty[0], "\u276F person's draft", Empty[2], "@ files"];
+        public string[]? Screen = Empty, Worker;
+        public bool Keys; public int Writes;
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Screen, null));
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task WorkerExited { get; set; } = Task.CompletedTask;
         public bool UnknownException { get; init; }
+        public Action? Exit { get; set; }
 
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
+            if (Keys && (plan.Proceed?.Invoke() ?? plan.Final?.Invoke()) is { } stop) { return new(InjectionStatus.NothingTyped, stop); }
+            if (Keys && plan.Sends.Any(s => s.Expect!.Any(r => (Worker ?? Screen)![r.Row] != r.Text) || s.Checks!.Any(c => !c.Passes(Worker ?? Screen!))))
+            { return new(InjectionStatus.NothingTyped, AgentBridge.Host.Delivery.Windows.WorkerInjector.ScreenChanged); }
+            if (Keys) { Writes++; Exit?.Invoke(); return new(InjectionStatus.Typed, "fixture wrote keys"); }
             Entered.TrySetResult();
             try { await Release.Task.WaitAsync(cancellationToken); }
             catch (OperationCanceledException e)
@@ -203,7 +273,8 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                 if (UnknownException) { throw new IOException("fixture cannot identify its worker"); }
                 throw new InjectorWorkerException(e, WorkerExited);
             }
-            return new InjectionResult(InjectionStatus.NothingTyped, "fixture released without typing");
+            Exit?.Invoke();
+            return new InjectionResult(Exit is null ? InjectionStatus.NothingTyped : InjectionStatus.Typed, "fixture released");
         }
     }
 
@@ -212,6 +283,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         public int Terminations;
         public int Handles;
         public int Opened;
+        public bool Exited;
         public SemaphoreSlim Disposals { get; } = new(0);
 
         public HeldOpen Open(int processId, DateTimeOffset startedAt)
@@ -226,7 +298,7 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         sealed class Held(Control owner, Fixture fixture) : IHeldProcess
         {
             public int Id => Pid;
-            public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(owner.Terminations > 0);
+            public Task<bool> WaitForExitAsync(TimeSpan timeout) => Task.FromResult(owner.Exited || owner.Terminations > 0);
 
             public string? Terminate()
             {

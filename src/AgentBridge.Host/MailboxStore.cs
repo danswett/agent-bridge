@@ -35,26 +35,54 @@ internal sealed partial class MailboxStore
     readonly TimeProvider time;
     readonly MailboxCaps caps;
     readonly string indexFolder;
+    readonly Func<long> scratchDebt;
     readonly object store = new();
     readonly ConcurrentDictionary<string, object> sessions = new(StringComparer.Ordinal);
     readonly HashSet<Guid> trimmed = [];
 
     internal MailboxStore(string folder, DeliveryJournal journal, DeliveryQueueStore queue, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
         : this(folder, journal, queue.Save, queue.Exists, queue.Remove,
-            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps) { }
+            () => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(folder))!).AvailableFreeSpace, log, time, caps, () => queue.ScratchDebt, queue.TryLoad,
+            () => queue.ProtectLegacyScratch(log))
+    { queue.CollectScratch(journal, log); }
 
     internal MailboxStore(string folder, DeliveryJournal journal, Func<DeliveryQueueItem, bool> save, Func<Guid, bool> exists,
-        Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null)
+        Action<Guid> remove, Func<long> freeDisk, Action<string> log, TimeProvider? time = null, MailboxCaps? caps = null, Func<long>? scratchDebt = null,
+        Func<Guid, DeliveryQueueItem?>? load = null, Action? protectScratch = null)
     {
         (this.journal, this.save, this.remove, this.freeDisk, this.log) = (journal, save, remove, freeDisk, log);
         this.time = time ?? TimeProvider.System;
         this.caps = caps ?? new();
-        indexFolder = PrivateFolder.Ensure(Path.Combine(folder, "mailbox"), "the mailbox index folder", "no mailbox index is written");
+        this.scratchDebt = scratchDebt ?? (() => 0);
+        indexFolder = Path.GetFullPath(Path.Combine(folder, "mailbox"));
+        void OpenIndex()
+        {
+            PrivateFolder.Ensure(indexFolder, "the mailbox index folder", "no mailbox index is written");
+            foreach (var marker in journal.ScratchHistoryAvailable && !journal.NeedsScratchEpoch ? [] : Directory.EnumerateFiles(indexFolder, "*.pending").ToArray())
+            { using var held = new FileStream(Path.ChangeExtension(marker, ".held"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None); held.Flush(true); }
+        }
+        _ = journal.VerifyScratchHistory(load);
+        if (protectScratch is not null && journal.NeedsScratchEpoch)
+        { journal.EstablishScratchEpoch(() => { OpenIndex(); protectScratch(); }); }
+        else if (journal.ScratchHistoryAvailable) { OpenIndex(); }
+        else { journal.ProtectScratch(OpenIndex); }
+        TransactionScratch.Collect(indexFolder, target => target.EndsWith(".json", StringComparison.Ordinal) &&
+            SessionId.IsMatch(target[..^5]), log);
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
         // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
         // blob; one a rejected record named is uncounted, so the disk floor bounds it). An uncertain journal cannot tell.
-        foreach (var marker in journal.Uncertain ? [] : Directory.EnumerateFiles(indexFolder, "*.pending"))
-        { if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id) && !journal.Routed(id)) { remove(id); } Forget(marker); }
+        // A missing-history hold remains until its body is gone or has an authenticated route, including when a prior
+        // version already removed its pending marker. Unverifiable legacy history cannot prove another UUID unreferenced.
+        foreach (var marker in !journal.ScratchHistoryAvailable || journal.Uncertain || !journal.VerifyScratchHistory(load) ? []
+            : Directory.EnumerateFiles(indexFolder, "*.pending").Concat(Directory.EnumerateFiles(indexFolder, "*.held"))
+                .Select(path => Path.ChangeExtension(path, ".pending")).Distinct())
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(marker), "N", out var id)) { continue; }
+            var hold = Path.ChangeExtension(marker, ".held");
+            if (!exists(id) || load?.Invoke(id) is { } item && journal.AuthenticatesStoredBody(item)) { Forget(hold); }
+            if (!journal.Routed(id) && !File.Exists(hold)) { remove(id); }
+            if (!File.Exists(hold)) { Forget(marker); }
+        }
         var entries = journal.Mailbox();
         trimmed.UnionWith(entries.Where(e => e.State != "mailboxed" && !exists(e.Id)).Select(e => e.Id));
         foreach (var session in entries.Select(e => e.Accepted.Session).Distinct().Where(s => SessionId.IsMatch(s)))
@@ -101,18 +129,23 @@ internal sealed partial class MailboxStore
             if (Total() + size > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0))
             { log($"mailbox offer refused: reason=storeFull class={senderClass}"); return MailboxAdmission.StoreFull; }
             var pending = Path.Combine(indexFolder, item.Request.ToString("N") + ".pending");
+            // A missing-history hold owns its markers and body: a failed retry of that UUID leaves all three in place.
+            var held = File.Exists(Path.ChangeExtension(pending, ".held"));
             try
             {
-                using (var marker = PrivateFolder.CreateNew(pending)) { marker.Flush(true); }
+                if (!held) { using var marker = PrivateFolder.CreateNew(pending); marker.Flush(true); }
                 if (!save(item)) { throw new InvalidDataException("Mailbox payload does not match its UUID."); }
             }
-            catch { Forget(pending); throw; }
+            catch { if (!held) { Forget(pending); } throw; }
             bool accepted;
             try { accepted = journal.Mailboxed(item, senderClass, priority, size, current); }
-            catch { if (!journal.Uncertain) { remove(item.Request); Forget(pending); } throw; }
+            catch { if (!journal.Uncertain && !held) { remove(item.Request); Forget(pending); } throw; }
             if (!accepted)
-            { remove(item.Request); Forget(pending); log("mailbox offer refused: reason=authorityChanged"); return MailboxAdmission.AuthorityChanged; }
-            Forget(pending);
+            {
+                if (!held) { remove(item.Request); Forget(pending); }
+                log("mailbox offer refused: reason=authorityChanged"); return MailboxAdmission.AuthorityChanged;
+            }
+            if (!held) { Forget(pending); }
             WriteIndex(item.Target);
             return MailboxAdmission.Queued;
         }
@@ -159,7 +192,8 @@ internal sealed partial class MailboxStore
         }
     }
 
-    long Total() => journal.Mailbox().Where(e => !trimmed.Contains(e.Id)).Sum(e => e.Size);
+    long Total() => checked(journal.Mailbox().Where(e => !trimmed.Contains(e.Id)).Sum(e => e.Size) +
+        scratchDebt() + TransactionScratch.Debt(indexFolder));
 
     void WriteIndex(string session, bool onlyIfStale = false)
     {
@@ -169,16 +203,13 @@ internal sealed partial class MailboxStore
             seq = "m" + e.M, id = e.Accepted.Header.Id, sender = e.Class, senderId = e.Accepted.Mailbox!.SenderId,
             priority = e.Accepted.Header.Priority, accepted = e.Accepted.RecordedAt, size = e.Size, state = e.State,
         }), ProtocolJson.Options);
-        var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             if (onlyIfStale && File.Exists(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes)) { return; }
-            using (var stream = PrivateFolder.CreateNew(temp)) { stream.Write(bytes); stream.Flush(true); }
-            File.Move(temp, path, overwrite: true);
+            TransactionScratch.Write(path, bytes, 1024 * 1024);
         }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException)
         { log($"mailbox index write failed ({x.GetType().Name}); the journal stays authoritative"); }
-        finally { Forget(temp); }
     }
 
     // Cleanup is never fatal: a stale marker or temp file is reconciled or ignored on the next start.

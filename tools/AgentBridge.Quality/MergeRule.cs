@@ -26,6 +26,7 @@ sealed class MergeRuleConfig
     public List<string> SensitivePaths { get; set; } = [];
     public SizeCapConfig? SizeCap { get; set; }
     public OutcomeGuardConfig? OutcomeGuard { get; set; }
+    public AutoArmConfig AutoArm { get; set; } = new();
 
     public static MergeRuleConfig Parse(string yaml)
     {
@@ -85,6 +86,7 @@ sealed class MergeRuleConfig
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         config.SizeCap?.Validate();
         config.OutcomeGuard?.Validate();
+        (config.AutoArm ??= new()).Validate(config);
         return config;
     }
 
@@ -326,9 +328,9 @@ static class MergeRule
         // independent review's success receipt on the head is the review requirement, and Copilot's
         // review is an optional extra. A change that needs that review needs a second one too, from
         // another model family, unless every sensitive file it touches is one that one review is
-        // enough for. A completed Copilot review is that other family (Quality's choice on #962,
-        // option a), and a Copilot error or timeout is not a verdict either way. The copilot-waived
-        // label is still accepted in the config but changes nothing.
+        // enough for. A completed Copilot review is never that other family (#2677, replacing
+        // Quality's choice on #962, option a). The copilot-waived label is still accepted in the
+        // config but changes nothing.
         var oneReview = config.CopilotWaiver.OneReviewPaths.Select(p => new Glob(p, ignoreCase: true)).ToList();
         var needsSecond = marked || (pr.FullyRead && (!pr.FilesComplete || sensitive.Any(f => !oneReview.Any(g => g.IsMatch(f)))));
         // A reviewer's failure in the second context blocks below whatever else is on the head
@@ -341,9 +343,9 @@ static class MergeRule
             && receipt is { State: "success" } && ModelFamily.IsMatch(receipt.Description ?? "")
             && second is { State: "success" } && string.Equals(second.Description, owner.Description, StringComparison.Ordinal);
         var families = realFamilies || ownerWaived;
-        // Copilot never replaces the first receipt; it only stands in for the second.
+        // Copilot never replaces either receipt (AGENTS.md rule 4: Copilot NEVER counts as a family).
         var waived = receipt?.State == "success"
-            && (!needsSecond || copilot || (second?.State == "success" && families));
+            && (!needsSecond || (second?.State == "success" && families));
         if (!waived)
         {
             if (receipt?.State == "success" && second?.State != "success")
@@ -443,12 +445,12 @@ static class MergeRule
             .Distinct(StringComparer.Ordinal).ToList();
     }
 
-    static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
+    internal static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
         (config.SecurityMarks.TitlePrefix.Length > 0 && pr.Title.TrimStart().StartsWith(config.SecurityMarks.TitlePrefix, StringComparison.OrdinalIgnoreCase))
         || pr.Labels.Any(l => config.SecurityMarks.Labels.Contains(l, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>The newest status in this context on the head from one of the review posters.</summary>
-    static StatusFact? LatestReceipt(MergeRuleConfig config, PullRequestFacts pr, string context) =>
+    internal static StatusFact? LatestReceipt(MergeRuleConfig config, PullRequestFacts pr, string context) =>
         string.IsNullOrWhiteSpace(context) ? null : pr.Statuses
             .Where(s => s.Context == context
                 && s.Creator is not null && config.IndependentReview.Posters.Contains(s.Creator, StringComparer.OrdinalIgnoreCase))

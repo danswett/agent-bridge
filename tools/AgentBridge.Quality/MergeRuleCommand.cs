@@ -1740,7 +1740,7 @@ static partial class MergeRuleCommand
             .Where(c => !string.IsNullOrWhiteSpace(c)).ToHashSet(StringComparer.Ordinal);
 
     /// <summary>Whether the newest receipt GraphQL shows isn't a listed poster's, so it may hide one that is.</summary>
-    static bool ReceiptsHidden(MergeRuleConfig config, PullRequestFacts facts)
+    internal static bool ReceiptsHidden(MergeRuleConfig config, PullRequestFacts facts)
     {
         var contexts = ReceiptContexts(config);
         return facts.Statuses.Any(s => contexts.Contains(s.Context)

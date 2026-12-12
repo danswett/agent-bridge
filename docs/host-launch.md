@@ -125,7 +125,8 @@ full working directory or session text is added.
 This releases only the connector's busy turn: it does not cancel or retry the underlying
 launch, prove it failed, answer a trust question, or change the launcher's start lock.
 Existing busy answers, press ordering and launch-request deduplication are unchanged.
-`LaunchStartQueue` remains unwired; its waiter `queue-timeout` is not changed here.
+Agent launches now wait for a start turn in `LaunchService` (`LaunchStartQueue`,
+[native-launcher.md](design/native-launcher.md) 4.1); that queue and its `queue-timeout` are separate from this busy turn.
 Fleet launches still pass through the HA launch route; its retirement is tracked in
 [HA retirement](https://github.com/danswett/agent-bridge/issues/5434).
 
@@ -484,7 +485,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    returned for a repeat, which starts nothing.
 2. Platform, agent-ha-bridge (G5), `launch.enabled`, and whether this process can start an
    agent on the desktop (`refused`); `LaunchProtocol.Check` (`refused`).
-3. A trust question waiting (`busy`). A resume not on the list while discovery is held
+3. A trust question waiting (`busy`; an agent's launch waits its start turn instead, up to
+   `launch.queue.waitSeconds`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
    launcher installed; a resume on the resume list (built only for a resume, above), or a person's

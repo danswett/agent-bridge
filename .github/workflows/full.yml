@@ -27,13 +27,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'workflow_run' && 'full-main' || format('full-{0}', github.sha) }}
+  # A CI completion that wasn't a push (the daily whole ring, #2567, or a critical release) tests nothing here, so it has a group
+  # of its own and never cancels a running FULL run.
+  group: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.event == 'push' && 'full-main' || format('full-run-{0}', github.run_id)) || format('full-{0}', github.sha) }}
   cancel-in-progress: true
 
 jobs:
   trigger:
     # Whether there is anything to test: a run by hand, or a CI run that was a green push to main. Every other job needs this and
-    # runs only when it says so, and full-gate says why when it didn't.
+    # runs only when it says so, and full-gate says why when it didn't. A CI completion that wasn't a push (the daily whole ring, #2567,
+    # or a critical release) skips every job, so the run ends skipped: a green no-op run would shadow the commit's real FULL run in
+    # release-full-run, which takes the newest run and passes over skipped ones.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -413,8 +418,9 @@ jobs:
     # The one result for this workflow, as quality-gate is for ci.yml (the catalog check requires this shape): it needs every other
     # job, runs whatever they did, and fails when any ended other than success, a skipped one included, so a FULL run whose lane
     # did not run is no pass. It passes only when the FAST run was not a green push to main, and then says there was nothing to test.
+    # It skips only with the trigger, whose own if: skips only a CI completion that wasn't a push.
     needs: [trigger, spikes, spikes-linux, pwa-e2e, pwa-ui]
-    if: always()
+    if: always() && needs.trigger.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

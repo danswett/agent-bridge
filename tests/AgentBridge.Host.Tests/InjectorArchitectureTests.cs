@@ -204,7 +204,7 @@ public sealed class InjectorArchitectureTests
                             !trackingWrapper && field.DeclaringType == typeof(StopService) && field.Name == "ExitKeys" ||
                             field.FieldType == typeof(KeyPlan) && field.DeclaringType!.Name.StartsWith('<'),
                         MethodBase planMember when planMember.DeclaringType == typeof(KeyPlan) =>
-                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed",
+                            !trackingWrapper && planMember.Name is "<Clone>$" or "set_Proceed" or nameof(KeyPlan.Pinned),
                         MethodBase keyMember when keyMember.DeclaringType == typeof(KeySend) => false,
                         MethodInfo factory when ContainsPlan(factory.ReturnType) => false,
                         // A ref, out or in helper can swap the plan, and a by-value helper can edit the list behind Sends.

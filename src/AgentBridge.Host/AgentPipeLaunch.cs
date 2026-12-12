@@ -237,10 +237,12 @@ public sealed class AgentPipeLaunch
         else if (result.Outcome is LaunchOutcome.Busy or LaunchOutcome.Refused)
         {
             if (Take(id) is not null) { gate.LaunchFinished(principal, request.Request); }
-            Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : "refused"));
+            Save(() => store.Refuse(key, result.Outcome == LaunchOutcome.Busy ? "busy" : result.Code == "queue-full" ? "queue-full" : "refused"));
             try { LocalApi.AuditRefusal(principal, caller.Chain, LaunchProtocol.Launch, data, audit, result.Reason ?? "the launch service refused", refusals); }
             catch (InvalidOperationException) { }
         }
+        // Nothing started for a launch whose start turn never came (#5551): settled failed with its code, its slot let go.
+        else if (result is { Outcome: LaunchOutcome.Failed, Code: "queue-timeout" }) { Finish(id, "queue-timeout", result); }
         else if (result.Outcome == LaunchOutcome.Failed) { Failed(id); }
         // Unconfirmed holds its slot only while followed. Registration, failure, or the end of following settles it.
         return result;
@@ -322,7 +324,10 @@ public sealed class AgentPipeLaunch
     static LaunchResult Told(LaunchRequestRecord r) => r.State switch
     {
         LaunchRequestState.Launched => new(LaunchOutcome.Started) { Session = r.Session },
+        LaunchRequestState.Refused when r.Code == "queue-full" => new(LaunchOutcome.Refused, "queue-full") { Code = "queue-full" },
         LaunchRequestState.Refused => new(r.Code == "busy" ? LaunchOutcome.Busy : LaunchOutcome.Refused, "this request was refused already; it is not launched again"),
+        // Its start turn never came, so nothing started: not unconfirmed (#5551).
+        LaunchRequestState.Failed when r.Code == "queue-timeout" => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" },
         LaunchRequestState.Failed when r.Code == "failed" => new(LaunchOutcome.Failed, "this request failed already; it is not launched again"),
         _ => new(LaunchOutcome.Unconfirmed, "whether this request started is not known; it is not launched again, so check the machine"),
     };

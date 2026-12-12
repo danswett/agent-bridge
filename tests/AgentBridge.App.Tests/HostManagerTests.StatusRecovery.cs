@@ -75,7 +75,15 @@ public sealed partial class HostManagerTests
         host.Start();
 
         if (refuse) { await Assert.ThrowsAsync<HostRefusedException>(() => m.StopAsync()); }
-        else { await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync()); }
+        else
+        {
+            // A Stop's own read is not the update's: only the update's first read may be waited out.
+            Assert.False((await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync())).StatusUnreadable);
+            connects = 0;
+            var applied = false;
+            Assert.True((await Assert.ThrowsAsync<HostBusyException>(() => m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false))).StatusUnreadable);
+            Assert.False(applied);
+        }
 
         Assert.Equal(refuse ? 2 : 3, connects);
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -168,7 +176,7 @@ public sealed partial class HostManagerTests
         host.Start();
 
         if (callerCancels) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => m.StopAsync(cancellation.Token)); }
-        else { await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync()); }
+        else { Assert.False((await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync())).StatusUnreadable); }
 
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.False(File.Exists(StopMarker));

@@ -72,7 +72,7 @@ public sealed class DeliveryDispatchPumpTests
         public Func<Task> Reading = () => Task.CompletedTask;
         public Func<Task> BeforeHandoff = () => Task.CompletedTask;
         public Func<Task<ReplyResult>> Sending = () => Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));
-        public Fake(Source? sessions = null, bool recovery = false, bool flag = true)
+        public Fake(Source? sessions = null, bool recovery = false, bool flag = true, bool startHeld = false)
         {
             Sessions = sessions ?? new();
             Flag = flag;
@@ -84,7 +84,7 @@ public sealed class DeliveryDispatchPumpTests
                     _ => { if (FailWrite) { throw new IOException("fake disk"); } Interlocked.Increment(ref Writes); }, _ => { }); },
                 () => new(new byte[32], _ => { }, _ => { }),
                 recovery: recovery ? _ => (() => true, () => false) : null);
-            Pump = new(Lane, Sessions, Logs.Enqueue);
+            Pump = new(Lane, Sessions, Logs.Enqueue, startHeld);
         }
         public bool Available => true;
         public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null,
@@ -562,28 +562,141 @@ public sealed class DeliveryDispatchPumpTests
     }
 
     [Fact]
-    public async Task A_held_stop_lets_what_is_drained_stay_delivered_then_stops_the_pump()
+    public async Task Releasing_a_failed_update_stop_rearms_pending_work_and_admission()
     {
         await using var f = new Fake();
         f.Offer(); await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
-        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { }) { StopHeld = f.Pump.BeginStop };
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(30), _ => { })
+        { StopHeld = f.Pump.BeginStop, StopAborted = f.Pump.AbortStop };
         f.Idle = false;
         var pending = f.Offer();
         await f.Pump.WhenIdleAsync();
         var lease = await stops.PrepareStopAsync();
         Assert.NotNull(lease);
-        lease.Dispose();
-        var writes = f.Writes;
-        var refused = f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true);
-        Assert.Equal(DeliveryOfferState.Refused, refused.State);
-        Assert.Contains("stopped", refused.Reason);
-        Assert.Equal(writes + 1, f.Writes);
+        f.Idle = true;
+        f.Sessions.Change();
         await f.Pump.WhenIdleAsync();
         Assert.Single(f.Sent);
-        Assert.True(f.Lane.HasPending("t"));
-        Assert.Equal(DeliveryOfferState.Pending, f.Lane.Offer(pending, "t", new("agent"), "body " + pending, () => true).State);
-        await f.Pump.DisposeAsync();
+        lease.Dispose();
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(2, f.Sent.Count);
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(pending, "t", new("agent"))!.State);
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        Assert.Equal(3, f.Sent.Count);
+    }
+
+    [Fact]
+    public async Task A_throwing_restart_handover_releases_the_fence_and_rearms_pending_work()
+    {
+        await using var f = new Fake { Idle = false };
+        var pending = f.Offer(); await f.Pump.WhenIdleAsync();
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Enqueue)
+        { StopHeld = f.Pump.BeginStop, StopAborted = f.Pump.AbortStop };
+        using var ending = new CancellationTokenSource();
+        var restart = new SettledRestart(null, () => { f.Idle = true; throw new IOException("fake handover"); },
+            ending.Cancel, ending.Token, ct => f.Gate.PrepareStopAsync(TimeSpan.FromSeconds(5), ct), stops.TryCommitRestart);
+        await Assert.ThrowsAsync<IOException>(() => restart.RunAsync(stops.RestartToken()));
+        Assert.False(ending.IsCancellationRequested);
+        await f.Pump.WhenIdleAsync();
+        f.Clock.Advance(TimeSpan.FromSeconds(2)); await f.Pump.WhenIdleAsync();
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(pending, "t", new("agent"))!.State);
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        Assert.Equal(2, f.Sent.Count);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_start_requested_during_or_after_quiescence_drains_without_another_event(bool during)
+    {
+        await using var f = new Fake(startHeld: true);
+        var pending = f.Offer();
+        f.Pump.BeginStop();
+        if (during) { f.Pump.Start(); }
+        await f.Pump.WhenIdleAsync();
+        Assert.Empty(f.Sent);
+        f.Pump.AbortStop();
+        if (!during)
+        {
+            await f.Pump.WhenIdleAsync();
+            Assert.Empty(f.Sent);
+            f.Pump.Start();
+        }
+        await f.Pump.WhenIdleAsync();
+        Assert.Equal(DeliveryOfferState.Delivered, f.Lane.Status(pending, "t", new("agent"))!.State);
+        Assert.Single(f.Sent);
+    }
+
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_throwing_abort_hook_is_logged_without_blocking_a_later_stop_or_hiding_the_handover_error(bool restart)
+    {
+        await using var f = new Fake();
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Enqueue)
+        { StopAborted = () => throw new InvalidOperationException("fake abort") };
+        if (restart)
+        {
+            var failure = new IOException("fake handover");
+            Assert.Same(failure, Assert.Throws<IOException>(() =>
+                stops.TryCommitRestart(stops.RestartToken(), () => throw failure)));
+        }
+        else
+        {
+            var lease = await stops.PrepareStopAsync();
+            Assert.NotNull(lease);
+            lease.Dispose();
+        }
+        using var next = await stops.PrepareStopAsync();
+        Assert.NotNull(next);
+        Assert.Contains(f.Logs, line => line.Contains("did not abort its stop: InvalidOperationException", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Aborting_a_planned_stop_never_clears_journal_or_worker_uncertainty(bool journal)
+    {
+        await using var f = new Fake { Idle = false };
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        var stops = new PlannedStops(f.Gate, TimeSpan.FromSeconds(5), f.Logs.Enqueue)
+        { StopHeld = f.Pump.BeginStop, StopAborted = f.Pump.AbortStop };
+        var lease = await stops.PrepareStopAsync();
+        Assert.NotNull(lease);
+        if (journal)
+        {
+            f.FailWrite = true;
+            Assert.Throws<IOException>(() => f.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true));
+            f.FailWrite = false;
+        }
+        else { f.Gate.MarkWorkerUncertain(null); }
+        var reason = f.Lane.DeliveryStopped;
+        f.Idle = true; lease.Dispose(); lease.Dispose();
+        f.Pump.AbortStop(); f.Sessions.Change(); f.Clock.Advance(TimeSpan.FromSeconds(20));
+        await f.Pump.WhenIdleAsync();
+        Assert.NotNull(reason);
+        Assert.Equal(reason, f.Lane.DeliveryStopped);
+        Assert.Empty(f.Sent);
+        if (journal)
+        {
+            Assert.Throws<InvalidOperationException>(() => f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true));
+        }
+        else { Assert.Equal(DeliveryOfferState.Refused, f.Lane.Offer(Guid.NewGuid(), "other", new("agent"), "later", () => true).State); }
+    }
+
+    [Fact]
+    public async Task Aborting_cannot_restart_a_faulted_or_disposed_pump()
+    {
+        await using var f = new Fake { BeforeHandoff = () => throw new IOException("fake worker") };
+        f.Offer(); await f.Pump.WhenIdleAsync();
+        var reason = f.Lane.DeliveryStopped;
+        f.Pump.BeginStop(); f.Pump.AbortStop();
+        Assert.Equal(reason, f.Lane.DeliveryStopped);
+        Assert.Empty(f.Sent);
+        await using var healthy = new Fake { Idle = false };
+        healthy.Offer(); await healthy.Pump.WhenIdleAsync();
+        healthy.Pump.BeginStop(); await healthy.Pump.DisposeAsync();
+        healthy.Idle = true; healthy.Pump.AbortStop(); healthy.Sessions.Change();
+        await healthy.Pump.WhenIdleAsync();
+        Assert.Empty(healthy.Sent);
+        Assert.Equal(DeliveryOfferState.Refused, healthy.Lane.Offer(Guid.NewGuid(), "t", new("agent"), "later", () => true).State);
     }
 
     [Fact]
@@ -639,11 +752,14 @@ public sealed class DeliveryDispatchPumpTests
         int Line(string statement) => At(@"^[ \t]*" + Regex.Escape(statement));
         var created = At(@"LiteComposition\.Create\(");
         var hook = Line("plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();");
+        var abort = Line("plannedStops.StopAborted = () => liteDeliver.Pump?.AbortStop();");
         var composition = Line("using var laneComposition = liteDeliver.Composition;");
         var pump = Line("await using var lanePump = liteDeliver.Pump;");
         Assert.True(created < hook && hook < composition && composition < pump);
+        Assert.True(hook < abort && abort < composition);
         Assert.True(Line("startGate.Serving();") < Line("lanePump?.Start();"));
         // The one assignment: a later one (null, or another hook) would replace it.
         At(@"\bStopHeld\s*(\?\?|\+|-)?=(?!=)");
+        At(@"\bStopAborted\s*(\?\?|\+|-)?=(?!=)");
     }
 }

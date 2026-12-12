@@ -53,7 +53,8 @@ public sealed class InboxReadOps
         if (attributed is null) { return Refuse("unattributed", Register, log); }
         if (attributed != session) { return Refuse("session-mismatch", Register, log); }
         if (reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound) { return refused; }
-        ops.Readers.Add(local, new(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0), name, ["read"]));
+        if (!ops.Readers.Add(local, new(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0), name, ["read"])))
+        { return Refuse("unavailable", Register, log); }
         log?.Invoke($"inbox reader registered: session={bound.Id}");
         return new { registered = true };
     }
@@ -109,15 +110,20 @@ internal sealed class InboxReaders : IInboxReaderAdverts
     internal void RegistrationAttempted(LocalChannel channel) => mcp.GetValue(channel, static _ => new());
     internal bool IsMcp(LocalChannel channel) => mcp.TryGetValue(channel, out _);
 
-    internal void Add(LocalChannel channel, InboxReaderAdvert advert)
+    internal bool Add(LocalChannel channel, InboxReaderAdvert advert)
     {
         RegistrationAttempted(channel);
+        bool added;
         lock (gate)
         {
-            if (!channel.IsOpen || !open.TryAdd(channel, advert.Incarnation)) { return; }
+            if (!channel.IsOpen) { return false; }
+            added = !open.TryGetValue(channel, out var previous);
+            open[channel] = advert.Incarnation;
+            if (previous is { } old && old != advert.Incarnation && !open.ContainsValue(old)) { Closed?.Invoke(old); }
             Advertised?.Invoke(advert);
         }
-        _ = channel.Closed.ContinueWith(_ => End(channel), TaskScheduler.Default);
+        if (added) { _ = channel.Closed.ContinueWith(_ => End(channel), TaskScheduler.Default); }
+        return true;
     }
 
     void End(LocalChannel channel)

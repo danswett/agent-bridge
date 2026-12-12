@@ -33,6 +33,7 @@ internal sealed partial class DeliveryLaneScheduler
         }
         try
         {
+            using var snapshot = BeginFence?.Invoke();
             var reason = TargetFailure?.Invoke(session) is not null ? null : await entry.Resume();
             var delivered = reason == ReplyResult.ResumeDelivered;
             lock (sync)
