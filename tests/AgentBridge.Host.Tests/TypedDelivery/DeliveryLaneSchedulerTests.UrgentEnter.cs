@@ -245,10 +245,12 @@ public sealed partial class DeliveryLaneSchedulerTests
             await scheduler.DeliverNextAsync(id);
         }
         var safe = mode is "owner" or "normal" or "partial";
-        Assert.Equal(safe ? mode == "owner" ? 2 : 1 : 0, console.Submits);
+        // Owner A (Dec 12): an agent's send whose own text was taken back out is offered again, so it too is typed.
+        Assert.Equal(safe ? 2 : 0, console.Submits);
         if (safe)
         {
-            Assert.Equal(SubmitKey.Enter, console.LastSubmit);
+            // The owner's steer took Enter; the agent's redelivered send after it went as the busy session's Queue.
+            Assert.Equal(mode == "owner" ? SubmitKey.Enter : SubmitKey.Queue, console.LastSubmit);
             Assert.Equal(AnswerOutcome.Delivered, (await owner.OfferAsync(next, proof, () => true))!.Outcome);
             Assert.Equal(mode != "owner", console.Cleared is not null);
             Assert.Equal(SessionStatus.Working, source.GetForDelivery(id)!.Status);

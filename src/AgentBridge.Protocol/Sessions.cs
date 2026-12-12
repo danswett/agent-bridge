@@ -1012,6 +1012,9 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     public Func<Task<string?>>? ResumeHandoff { get; init; }
     public const string ResumeDelivered = "delivered";
     public const string ResumeWatching = "watching";
+    // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
+    // parked sends may be offered again under fresh request ids; the originals stay unconfirmed.
+    public const string ResumeCleared = "cleared";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }
