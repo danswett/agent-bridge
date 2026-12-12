@@ -331,7 +331,7 @@ Each slice is planned at most 360 lines (`roster-contract.md` slice rule) and ad
 | 4 | Durable error store keyed by activation (D3) | `DurableSessionErrorTests.Error_survives_restart_and_not_a_new_activation` |
 | 5 | Relay admission `rosterDurableErrorV1`; publisher sends `errorSupport`/`error`/`activationId` (D3) | `RosterFieldsTests.Durable_error_members_need_the_capability` |
 | 6 | Reader synthesizes `observations`/`stale`; fixes #6646 (D1, D3) | `FleetListTests.SessionsByState_counts_a_durable_v1_row_as_its_state` |
-| 7 | `wait` axis with `awaitingAnswer` alias (D4) | `FleetPublisherTests.A_form_publishes_waiting_with_a_form_wait` |
+| 7 | `wait` axis with `awaitingAnswer` alias (D4) | `FleetPublisherTests.A_pending_form_is_a_form_wait_on_another_machines_roster_never_busy` |
 | 8 | Activity hint replaces `recentlyActive` (D4) | `RecentFleetActivityTests.An_activity_row_is_unknown_with_a_hint` |
 | 9 | Field-group shards on the cut-3 carrier and `registry.fieldGroups` fan-out (D2). **Deferred** (see Decision 2) | `RegistryGroupTests.A_reader_without_groups_still_gets_the_legacy_full_record` |
 | 10 | Publisher splits groups; reader cache merges by `epoch`/`seq` (D2). **Deferred** (see Decision 2) | `RelayRegistryCacheTests.A_group_from_another_revision_is_not_merged` |
