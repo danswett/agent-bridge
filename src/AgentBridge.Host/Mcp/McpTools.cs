@@ -165,10 +165,13 @@ public static class McpTools
         // Keep legacy MCP request keys stable across reconnects; the native route requires a UUID.
         var id = Guid.TryParseExact(request, "D", out var uuid) && uuid != Guid.Empty ? uuid : AgentPipeLaunch.LaunchId("mcp", request);
         var permissions = (string?)options["permissions"] switch { null or "Ask permission" => "ask", "Allow all" => "allowAll", var p => p };
+        // #6071 (N9): the role class's brief goes first; refused before anything is sent when the two together are too long.
+        var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
+        if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string)options["workspace"]!, (string)options["agent"]!, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: role is null ? (string?)options["effort"] : role.Effort,
-            Context: role is null ? (string?)options["context"] : role.Context, Permissions: permissions, Prompt: (string?)options["prompt"],
+            Context: role is null ? (string?)options["context"] : role.Context, Permissions: permissions, Prompt: prompt,
             DisplayRole: role?.Kind);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         try

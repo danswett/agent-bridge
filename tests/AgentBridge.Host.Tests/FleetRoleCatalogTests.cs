@@ -119,6 +119,23 @@ public sealed class FleetRoleCatalogTests : IDisposable
         Assert.True(launch is null != (problem is null));
     }
 
+    // #6071 (N9): the class's brief goes first, then a blank line and the caller's prompt; a class with no brief leaves the prompt as
+    // given; the two together over the prompt limit refuse.
+    [Fact]
+    public void A_role_brief_goes_ahead_of_the_prompt_and_both_must_fit_the_prompt_limit()
+    {
+        Write(Catalog);
+        var builder = FleetRoleCatalog.ForLaunch(Folder, "builder", null, null, null, null, null).Launch!;
+        var reviewer = FleetRoleCatalog.ForLaunch(Folder, "reviewer", null, null, null, null, null).Launch!;
+        Assert.Equal(("Work your lane.\nOne PR at a time.\n\nFix #42.", null), FleetRoleCatalog.WithBrief(builder, "Fix #42."));
+        Assert.Equal(("Work your lane.\nOne PR at a time.", null), FleetRoleCatalog.WithBrief(builder, null));
+        Assert.Equal(("Fix #42.", null), FleetRoleCatalog.WithBrief(reviewer, "Fix #42."));
+        Assert.Equal((null, null), FleetRoleCatalog.WithBrief(null, null));
+        var (composed, problem) = FleetRoleCatalog.WithBrief(builder, new string('x', AgentBridge.Protocol.LaunchProtocol.MaxPrompt - 20));
+        Assert.Null(composed);
+        Assert.Equal($"role brief and prompt together are over {AgentBridge.Protocol.LaunchProtocol.MaxPrompt} bytes", problem);
+    }
+
     [Fact]
     public void A_role_launch_fails_closed_when_the_catalog_is_unavailable()
     {
