@@ -20,7 +20,6 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     FakeTimeProvider clock = new(Make.T0);
     AppPreferences prefs = new();
     bool saveFails;
-    Func<AppPreferences, bool>? refuseSave;
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -33,30 +32,17 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         File.WriteAllText(layout.LauncherExe, "");
         processes.OnStart = () => throw new IOException("unexpected fake host start");
         manager = new(layout, tasks, processes, _ => throw new HostNotRunningException("fake absent host"), "test", "test")
-        {
-            Time = clock,
-            Elevated = () => false,
-            OtherProfiles = () => [],
-            PackageHosts = () => [],
-        };
-        connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Add)
-        {
-            Subscribes = false,
-            Time = clock,
-        };
+        { Time = clock, Elevated = () => false, OtherProfiles = () => [], PackageHosts = () => [] };
+        connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Add) { Subscribes = false, Time = clock };
         connection.Start();
         await connection.WhenConnectedAsync().WaitAsync(TimeSpan.FromSeconds(10));
         Create();
     }
 
-    void Create() => auto = new(package, connection, manager, () => prefs, p =>
-    {
-        if ((saveFails && p.UpdateTaken?.Contains(Other) == true) || refuseSave?.Invoke(p) == true)
-        { throw new IOException("fake preferences write failure"); }
-        prefs = p;
-    }, log.Add, _ => null, clock, new LockedDispatcher());
-    Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0,
-        new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
+    void Create() => auto = new(package, connection, manager, () => prefs,
+        p => prefs = saveFails && p.UpdateTaken?.Contains(Other) == true ? throw new IOException("fake preferences write failure") : p,
+        log.Add, _ => null, clock, new LockedDispatcher());
+    Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0, new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
     void Retained()
     {
         Assert.Equal(Request, auto.State.Request);
@@ -73,6 +59,11 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         prefs = AppPreferences.Load(path);
         clock = new(clock.GetUtcNow());
         Create();
+    }
+    void NothingCarriedOut(int departures)
+    {
+        Assert.False(package.Applied);
+        Assert.Equal(departures, channel.Departures);
     }
 
     [Theory]
@@ -103,19 +94,32 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    [Fact]
-    public async Task A_retained_press_is_recorded_as_interrupted_after_an_app_restart_and_never_installed()
+    // A retained press ends with the app: recorded as interrupted, never carried out after a
+    // restart, nor is completed work (handed over, applying, answered) replayed.
+    [Theory]
+    [InlineData("retained")]
+    [InlineData("handed-over")]
+    [InlineData("applying")]
+    [InlineData("answered")]
+    public async Task A_restart_ends_a_retained_press_and_never_replays_it(string state)
     {
         channel.FailAt = 1;
         await Press();
         Retained();
+        prefs = state switch
+        {
+            "handed-over" => prefs with { UpdateHandedOver = true },
+            "applying" => prefs with { UpdatedFrom = "0.1.0" },
+            "answered" => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
+            _ => prefs,
+        };
         Restart();
         Assert.Null(auto.State.Request);
-        Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request));
+        if (state == "retained") { Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request)); }
         channel.FailAt = null;
         await auto.TickAsync();
-        Assert.False(package.Applied);
-        Assert.Equal(0, channel.Departures);
+        Assert.Null(auto.State.Request);
+        NothingCarriedOut(0);
     }
 
     [Fact]
@@ -138,23 +142,26 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
+    // A departure is never replayed after a restart: one answered Waiting (whether or not the
+    // waiting result was saved before the app ended), or one whose answer was lost (terminal).
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_restart_never_replays_a_departure_without_a_durable_waiting_result(bool interrupted)
+    [InlineData("waiting")]
+    [InlineData("waiting-interrupted")]
+    [InlineData("lost")]
+    public async Task A_restart_never_replays_a_departure(string mode)
     {
         AppPreferences? inFlight = null;
         channel.OnDeparture = () => inFlight = prefs;
         channel.Departure = new(UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown);
+        channel.LoseDeparture = mode == "lost";
         await Press();
-        Retained();
-        if (interrupted) { prefs = inFlight!; }
+        if (mode == "lost") { Assert.Null(auto.State.Request); } else { Retained(); }
+        if (mode == "waiting-interrupted") { prefs = inFlight!; }
         Restart();
         Assert.Null(auto.State.Request);
-        channel.Departure = new(UpdateDepartOutcome.Committed);
-        await auto.TickAsync();
-        Assert.False(package.Applied);
-        Assert.Equal(1, channel.Departures);
+        (channel.Departure, channel.LoseDeparture) = (new(UpdateDepartOutcome.Committed), false);
+        if (mode == "lost") { await Press(); } else { await auto.TickAsync(); }
+        NothingCarriedOut(1);
     }
 
     [Fact]
@@ -187,39 +194,11 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Equal(Request, prefs.UpdateInstallAsked);
         Assert.DoesNotContain(Other, prefs.UpdateTaken ?? []);
         Assert.False(package.Applied);
-        saveFails = false;
-        channel.StatusUnavailable = false;
+        (saveFails, channel.StatusUnavailable) = (false, false);
         await auto.Ask(UpdateAskKind.Install, Other, Make.T0);
         Assert.Contains(Other, prefs.UpdateTaken ?? []);
     }
 
-    [Fact]
-    public async Task A_refused_cleanup_write_at_startup_neither_stops_the_updater_nor_loses_the_interruption()
-    {
-        channel.FailAt = 1;
-        await Press();
-        Retained();
-        refuseSave = _ => true;
-        Restart();
-        Assert.Equal(Request, prefs.UpdateInstallAsked);
-        refuseSave = null;
-        channel.FailAt = null;
-        await auto.TickAsync();
-        Assert.Null(prefs.UpdateInstallAsked);
-        Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request));
-        Assert.False(package.Applied);
-    }
-
-    [Fact]
-    public async Task A_refused_preferences_write_after_a_failed_install_does_not_leave_it_installing()
-    {
-        prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns, InstallWindowStart = "00:00", InstallWindowEnd = "00:00" };
-        package.OnApply = () => { refuseSave = _ => true; throw new IOException("fake failed apply"); };
-        await Press();
-        Assert.NotEqual(UpdatePhase.Installing, auto.State.Phase);
-        Assert.Equal("update failed; trying again soon, or at Restart to update", auto.State.Waiting);
-        Assert.Contains(log, line => line.Contains("installing 0.2.0 failed"));
-    }
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -229,51 +208,14 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         var path = Path.Combine(folder, "atomic.json");
         var before = new AppPreferences { UpdateTaken = [Request] };
         before.Save(path);
-        using var original = new FileStream(path, FileMode.Open, FileAccess.Read,
-            FileShare.Read | (blocked ? FileShare.None : FileShare.Delete));
+        using var original = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | (blocked ? FileShare.None : FileShare.Delete));
         var after = before with { UpdateInstallAsked = Other, UpdateTaken = [Request, Other] };
-        if (blocked) { Assert.Throws<IOException>(() => after.Save(path)); }
-        else { after.Save(path); }
+        if (blocked) { Assert.Throws<IOException>(() => after.Save(path)); } else { after.Save(path); }
         using var reader = new StreamReader(original);
         Assert.DoesNotContain(Other, reader.ReadToEnd());
         Assert.Equal(blocked ? null : Other, AppPreferences.Load(path).UpdateInstallAsked);
         Assert.Equal(blocked ? [Request] : new[] { Request, Other }, AppPreferences.Load(path).UpdateTaken);
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
-    }
-
-    [Theory]
-    [InlineData("handed-over")]
-    [InlineData("applying")]
-    [InlineData("answered")]
-    public async Task A_restart_does_not_replay_already_completed_work(string state)
-    {
-        channel.FailAt = 1;
-        await Press();
-        prefs = state switch
-        {
-            "handed-over" => prefs with { UpdateHandedOver = true },
-            "applying" => prefs with { UpdatedFrom = "0.1.0" },
-            _ => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
-        };
-        Restart();
-        channel.FailAt = null;
-        await auto.TickAsync();
-        Assert.Null(auto.State.Request);
-        Assert.False(package.Applied);
-        Assert.Equal(0, channel.Departures);
-    }
-
-    [Fact]
-    public async Task A_lost_departure_answer_is_terminal_and_cannot_replay_authority_after_restart()
-    {
-        channel.LoseDeparture = true;
-        await Press();
-        Assert.Null(auto.State.Request);
-        Restart();
-        channel.LoseDeparture = false;
-        await Press();
-        Assert.False(package.Applied);
-        Assert.Equal(1, channel.Departures);
     }
 
     [Theory]
@@ -288,22 +230,21 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         channel.FailAt = 1;
         await Press();
         Retained();
+        var s = channel.Status;
         channel.Status = change switch
         {
-            "account" => channel.Status with { Account = new("other", "other") },
-            "relay" => channel.Status with { Relay = new(RelayState.Connected, "https://other.invalid") },
-            "profile" => channel.Status with { Profile = "other" },
-            "folder" => channel.Status with { Folder = "other" },
-            "machine" => channel.Status with { Machine = channel.Status.Machine with { Id = "other" } },
-            "read-only" => channel.Status with { ReadOnly = "test restriction" },
-            _ => channel.Status,
+            "account" => s with { Account = new("other", "other") },
+            "relay" => s with { Relay = new(RelayState.Connected, "https://other.invalid") },
+            "profile" => s with { Profile = "other" },
+            "folder" => s with { Folder = "other" },
+            "machine" => s with { Machine = s.Machine with { Id = "other" } },
+            _ => s with { ReadOnly = "test restriction" },
         };
         channel.FailAt = null;
         await auto.TickAsync();
         Assert.Null(auto.State.Request);
         Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request));
-        Assert.False(package.Applied);
-        Assert.Equal(0, channel.Departures);
+        NothingCarriedOut(0);
         Assert.Empty(processes.Started);
     }
 
@@ -313,13 +254,12 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     public async Task Failed_apply_or_quit_never_starts_a_host_that_was_absent_before_apply(bool quitting)
     {
         var quitDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Task Apply() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("fake failed apply"),
-            preflight: _ =>
-            {
-                if (quitting && File.Exists(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker)))
-                { manager.Quit(TimeSpan.FromSeconds(10), log.Add); quitDone.SetResult(); }
-                return null;
-            });
+        Task Apply() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("fake failed apply"), preflight: _ =>
+        {
+            if (quitting && File.Exists(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker)))
+            { manager.Quit(TimeSpan.FromSeconds(10), log.Add); quitDone.SetResult(); }
+            return null;
+        });
         if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(Apply); await quitDone.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
         else { Assert.Equal("fake failed apply", (await Assert.ThrowsAsync<IOException>(Apply)).Message); }
         Assert.Empty(processes.Started);
@@ -338,10 +278,9 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         public string? Ready => "0.2.0";
         public string? PendingNotes => null;
         public bool Applied;
-        public Action? OnApply;
         public Task<string?> CheckAsync() => Task.FromResult<string?>("0.2.0");
         public Task DownloadAsync(Action<int> progress) => throw new InvalidOperationException("already downloaded");
-        public void ApplyAndRestart(string version, Action? handedOver = null) { OnApply?.Invoke(); Applied = true; handedOver?.Invoke(); }
+        public void ApplyAndRestart(string version, Action? handedOver = null) { Applied = true; handedOver?.Invoke(); }
     }
 
     sealed class MemoryHost : IClientChannel
@@ -350,10 +289,9 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public HostStatus Status = FakeHost.StatusOf() with { Account = new("test", "test-account"), Relay = new(RelayState.Connected, "https://relay.invalid") };
         public int? FailAt;
-        public bool StatusUnavailable;
+        public bool StatusUnavailable, LoseDeparture;
         int reads;
         public int Departures;
-        public bool LoseDeparture;
         public Action? OnDeparture;
         public readonly List<UpdateReport> Reports = [];
         public UpdateDepartResult Departure = new(UpdateDepartOutcome.Committed);
@@ -379,8 +317,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         {
             Departures++;
             OnDeparture?.Invoke();
-            if (LoseDeparture) { throw new IOException("fake lost departure answer"); }
-            return Departure;
+            return LoseDeparture ? throw new IOException("fake lost departure answer") : Departure;
         }
         public async Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
             (await RequestAsync(op, data, timeout, ct, progress), -1);

@@ -77,7 +77,6 @@ Transient host/status loss retries while the app runs, revalidating identity and
 An accepted press does not lapse; an Update now past its 15 minutes waits for quiet as on main (#6507).
 A TPM deferral waits as on main (#6586); an unrelated link failure after one, a host refusing the link,
 or an app restart ends the press as any other; a restart records it as interrupted. A lost departure answer is terminal.
-Other preferences writes the disk refuses are logged and kept in memory while the app runs; the restart record is retried.
 Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often

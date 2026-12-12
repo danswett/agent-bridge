@@ -61,13 +61,13 @@ public sealed partial class HostManagerTests
             await Apply();
             Assert.True(applied);
             Assert.Equal(0, connections);
-            Assert.Contains(pid, processes.Alive);
         }
         else
         {
             await Assert.ThrowsAsync<HostBusyException>(Apply);
             Assert.False(applied);
         }
+        Assert.Contains(pid, processes.Alive);
         Assert.Empty(processes.Killed);
     }
 

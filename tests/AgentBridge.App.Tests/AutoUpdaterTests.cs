@@ -5559,25 +5559,6 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_delivery_retry_the_disk_refuses_still_holds_off_while_the_app_runs()
-    {
-        updaterUi = new Recording([]);
-        InstallBetweenTurns();
-        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
-        auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p.UpdateDeliveryRetry is null ? p : throw new IOException("fake full disk"), log.Add, _ => null, time, updaterUi);
-        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
-        await auto.TickAsync();
-        Assert.Null(prefs.UpdateDeliveryRetry);
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host");
-        host.StopsWhenAsked();
-        time.Advance(TimeSpan.FromSeconds(59));
-        await auto.TickAsync();
-        Assert.False(updater.Applied);
-        Assert.Single(host.Sent(HostOps.Stop));
-    }
-
-    [Fact]
-    [Trait("Category", "Network")]
     public async Task A_delivery_retry_saves_no_private_feed_location_in_preferences()
     {
         updater.Source = "https://updates.example.test/private-feed?key=private-marker|True";
