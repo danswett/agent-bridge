@@ -1,6 +1,6 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design with bounded receipt retention, protected pending intent and S2 start-turn queuing of agent launches.**
+**Status: design with bounded receipt retention, protected pending intent, S2 start-turn queuing of agent launches and the S3a recheck while queued.**
 Section 4.1 notes the implemented sub-slices; the remaining plan is not implemented by them.
 No production launch route, setting, permission, grant or rollout changes with this note.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
@@ -87,8 +87,16 @@ longer stops holding queued launches. For now the hold is rechecked every
 delivery admission, so a planned departure or restart waits up to its timeout for
 them. A person's launch does not queue and is still told
 `busy`. A hold that begins after an agent launch's worktree is prepared still
-answers `busy`, as does a resume while discovery is held. Not yet done: C1's
-protected intent and restart re-queue (S4), S3's queued-path kill switch and
+answers `busy`, as does a resume while discovery is held. **S3a recheck while
+queued:** a waiting agent launch, queued or holding its turn behind a hold, asks
+its route's dispatch check again every `PollInterval` (the same side-effect-free
+check as at the slot: grant revoked or expired, credential, policy, launch kill
+switch); a refusal settles it `refused` with that reason at once, gives up its
+place and raises `RequestNotStarted`, nothing started, so the kill switch turned
+off settles every queued agent launch within one look. The legacy
+`agents.fleetLaunch` route has no dispatch check and is rechecked only at the
+slot. Not yet done: C1's
+protected intent and restart re-queue (S4), S3's
 remote source revalidation, the per-repository worktree mutex as a hold, and
 `position`/`queuedSince` in `launches status`.
 

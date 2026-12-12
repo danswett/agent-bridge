@@ -1279,7 +1279,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // #5551: an agent's launch takes a start turn, first in, first out, and keeps it while a trust or Bypass Permissions question or
     // held discovery would have made it busy, so later ones stay behind it; at its queue deadline it fails queue-timeout, nothing
     // started. A person's launch takes the slot alone and is still told busy. Returns holding `starting` unless it returns an outcome.
-    async Task<(LaunchStartQueue.Turn? Turn, LaunchResult? Outcome)> TakeTurnAsync(Plan plan, Guid key, bool agent, CancellationToken ct)
+    // S3: while it waits, queued or holding its turn, dispatch is asked again every PollInterval; a refusal (grant revoked, credential
+    // ended, policy, kill switch) settles it refused at once and gives up its place, nothing started.
+    async Task<(LaunchStartQueue.Turn? Turn, LaunchResult? Outcome)> TakeTurnAsync(Plan plan, Guid key, bool agent, Func<string?>? dispatch, CancellationToken ct)
     {
         if (!agent) { await starting.WaitAsync(ct); return (null, null); }
         var began = options.Time.GetTimestamp();
@@ -1287,25 +1289,85 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // The sooner of the wall-clock deadline and the budget by elapsed time, so a clock set back never lengthens the wait.
         TimeSpan Left() { var (wall, spent) = (until - options.Time.GetUtcNow(), Config.QueueWait - options.Time.GetElapsedTime(began)); return wall < spent ? wall : spent; }
         var timedOut = new LaunchResult(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
-        var entering = queue.EnterAsync(key, until, ct);
+        // A check that throws is refused as the slot's own throw is (RunAsync), but here as a proven no-start that gives up its place.
+        LaunchResult? Lost()
+        {
+            string? denied;
+            try { denied = dispatch?.Invoke(); }
+            catch (Exception e)
+            {
+                log($"launch {Short(key)}: the dispatch check failed while waiting to start: {e.GetType().Name}");
+                return Refused("the machine couldn't start the session");
+            }
+            if (denied is null) { return null; }
+            log($"launch {Short(key)}: refused while waiting to start: {denied}");
+            return Refused(denied);
+        }
+        using var leave = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var entering = queue.EnterAsync(key, until, leave.Token);
         if (!entering.IsCompleted) { log($"launch {Short(key)}: queued at position {queue.Position(key)?.Position}"); }
+        LaunchResult? lost = null;
+        var admitted = false;
+        try
+        {
+            while (!entering.IsCompleted && lost is null)
+            {
+                await Task.WhenAny(entering, Task.Delay(options.PollInterval, options.Time, leave.Token));
+                if (!entering.IsCompleted) { lost = Lost(); }
+            }
+            admitted = lost is null;
+        }
+        finally
+        {
+            // Every other way out gives up its place, and a turn granted meanwhile is handed straight on.
+            if (!admitted)
+            {
+                leave.Cancel();
+                if (entering.IsCompletedSuccessfully) { entering.Result.Dispose(); }
+            }
+        }
+        if (lost is not null) { return (null, lost); }
+        leave.Cancel();
         LaunchStartQueue.Turn turn;
         try { turn = await entering; }
         catch (LaunchQueueException e) { return (null, e.Code == "queue-full" ? new(LaunchOutcome.Refused, e.Code) { Code = e.Code } : timedOut); }
         // The deadline bounds the wait for the slot too, and is checked again once it is held: nothing starts past it.
         using var expiry = new CancellationTokenSource(TimeSpan.FromTicks(Math.Max(0, Left().Ticks)), options.Time);
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, expiry.Token);
+        // The slot is waited for a look at a time, so a launch holding its turn behind another's start is rechecked too.
+        async Task<LaunchResult?> SlotAsync()
+        {
+            using var giveUp = CancellationTokenSource.CreateLinkedTokenSource(bounded.Token);
+            var acquiring = starting.WaitAsync(giveUp.Token);
+            try
+            {
+                while (!acquiring.IsCompleted)
+                {
+                    await Task.WhenAny(acquiring, Task.Delay(options.PollInterval, options.Time, giveUp.Token));
+                    if (acquiring.IsCompleted || Lost() is not { } refused) { continue; }
+                    giveUp.Cancel();
+                    // Acquired in the same moment: let it go again.
+                    try { await acquiring; starting.Release(); }
+                    catch (OperationCanceledException) { }
+                    return refused;
+                }
+                await acquiring;
+                return null;
+            }
+            finally { giveUp.Cancel(); }
+        }
         try
         {
             for (var told = false; ; told = true)
             {
                 if (!told && starting.CurrentCount == 0) { log($"launch {Short(key)}: waiting to start: another launch is starting"); }
-                await starting.WaitAsync(bounded.Token);
+                if (await SlotAsync() is { } refusedAtSlot) { turn.Dispose(); return (null, refusedAtSlot); }
                 var question = BusyReason() is not null;
                 var late = Left() <= TimeSpan.Zero;
                 if (!late && !question && HeldFor(plan) is null) { return (turn, null); }
                 starting.Release();
                 if (late) { turn.Dispose(); return (null, timedOut); }
+                if (Lost() is { } refused) { turn.Dispose(); return (null, refused); }
                 if (!told) { log($"launch {Short(key)}: waiting to start: {(question ? "a launched agent is asking a startup question" : "session discovery is held")}"); }
                 await Task.Delay(options.PollInterval, options.Time, bounded.Token);
             }
@@ -1320,8 +1382,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending follow = null!;
         Pending? preparing = null;
         LaunchedWith launched;
-        var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, ct);
-        // queue-full or queue-timeout: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
+        var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct);
+        // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
         string? reservation = null, reserved = null;
         WorktreeResult? created = null;
