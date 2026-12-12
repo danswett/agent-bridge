@@ -10,19 +10,51 @@ internal sealed class FleetDecisionFields
     readonly Dictionary<string, (JsonElement Value, JsonElement Observation)> fields = new(StringComparer.Ordinal);
     string? publishedState;
 
-    internal static FleetDecisionFields Read(JsonElement row)
+    internal static FleetDecisionFields Read(JsonElement row, long revision = 0)
     {
         var result = new FleetDecisionFields();
-        if (Single(row, "stale") is not { ValueKind: JsonValueKind.False }
-            || Single(row, "observations") is not { ValueKind: JsonValueKind.Object } observations) { return result; }
+        var stale = Single(row, "stale");
+        var observations = Single(row, "observations");
+        // Decision 1 (#6397): a row from a widened-stamp publisher carries no observations envelope, so the reader builds one
+        // from its fieldObservedAt stamps. A row that says stale, or brings its own envelope, is read as it says.
+        if (stale is null && observations is null && Synthesized(row, revision) is { } built) { (stale, observations) = (False, built); }
+        if (stale is not { ValueKind: JsonValueKind.False } || observations is not { ValueKind: JsonValueKind.Object }) { return result; }
         result.publishedState = Single(row, "state") is { ValueKind: JsonValueKind.String } state ? state.GetString() : null;
         foreach (var member in Members)
         {
-            if (Single(row, member) is { } value && Single(observations, member) is { } observation)
+            if (Single(row, member) is { } value && Single(observations.Value, member) is { } observation)
             { result.fields.Add(member, (value.Clone(), observation.Clone())); }
         }
         return result;
     }
+
+    static readonly JsonElement False = JsonSerializer.SerializeToElement(false);
+
+    // Each decision member's stamp becomes {quality: known, revision: the record seq, source: the catalog's, observedAt: the
+    // stamp, expiresAt: the stamp plus its catalog freshness profile} (roster-contract.md profiles). No stamp, no observation.
+    static JsonElement? Synthesized(JsonElement row, long revision)
+    {
+        RosterFieldObservedAt? stamps;
+        try { stamps = RosterFieldObservedAt.Read(row); }
+        catch (InvalidDataException) { return null; }
+        if (stamps is null) { return null; }
+        var times = new Dictionary<string, DateTimeOffset>(stamps.Others ?? new Dictionary<string, DateTimeOffset>(), StringComparer.Ordinal) { ["state"] = stamps.State };
+        var built = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var member in Members)
+        {
+            if (!times.TryGetValue(member, out var at) || RosterFieldCatalog.Fields.FirstOrDefault(f => f.Name == member) is not { Name: not null } field) { continue; }
+            var lifetime = field.Freshness switch
+            {
+                'S' => TimeSpan.FromSeconds(3), 'L' => TimeSpan.FromSeconds(30), 'U' => TimeSpan.FromMinutes(5), 'T' => TimeSpan.FromMinutes(15),
+                _ => TimeSpan.FromSeconds(60),
+            };
+            built[member] = new { quality = "known", revision = Math.Max(0, revision), source = field.Source,
+                observedAt = Stamp(at), expiresAt = Stamp(at + lifetime) };
+        }
+        return built.Count == 0 ? null : JsonSerializer.SerializeToElement(built);
+    }
+
+    static string Stamp(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
     internal JsonElement? Get(string member, DateTimeOffset now)
     {
