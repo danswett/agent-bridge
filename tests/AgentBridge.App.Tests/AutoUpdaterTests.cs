@@ -4947,12 +4947,14 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await StartAsync();
         processes.OnStart = () => host.Start();
         // Quit from another thread just as the update is applied, which then fails: the host comes
-        // back once, not twice.
-        updater.OnApply = () => _ = Task.Run(() => manager.Quit(TimeSpan.FromSeconds(10), log.Add));
+        // back once, not twice. Whichever of the two brings it back, Quit has waited for it.
+        Task? quit = null;
+        updater.OnApply = () => quit = Task.Run(() => manager.Quit(TimeSpan.FromSeconds(10), log.Add));
         updater.ApplyFails = new InvalidOperationException("Update.exe is missing");
 
         await auto.TickAsync();
         await auto.RestartToUpdateAsync();
+        await quit!.WaitAsync(TimeSpan.FromSeconds(30));
 
         Assert.Single(host.Sent(HostOps.Stop));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the host back");
