@@ -634,6 +634,29 @@ public sealed class FleetLaunchCommandsTests
     }
 
     [Theory]
+    [InlineData("ask")]
+    [InlineData("allowAll")]
+    public async Task Legacy_started_replay_preserves_registration_and_permissions_without_inventing_remaining(string permissions)
+    {
+        var receipt = Receipt(true) with { Caps = null, Reason = "policy", Permissions = permissions };
+        var launches = 0;
+        var result = await Run(Flags, (op, _) =>
+        {
+            if (op == LaunchProtocol.Launch) { launches++; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)receipt : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal("started", result.Json.GetProperty("outcome").GetString());
+        Assert.True(result.Json.GetProperty("registered").GetBoolean());
+        Assert.Equal(Session.ToString("D"), result.Json.GetProperty("sessionId").GetString());
+        Assert.Equal(permissions, result.Json.GetProperty("permissions").GetString());
+        Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.False(result.Json.TryGetProperty("remaining", out _));
+        Assert.Equal(1, launches);
+    }
+
+    [Theory]
     [InlineData(null, "result")]
     [InlineData("result", "outcome")]
     [InlineData(null, "usage")]

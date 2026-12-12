@@ -73,6 +73,7 @@ public interface ISessionLauncher
     bool LaunchedSession(string session, SessionProcess? process) => false;
     // Available while RequestObserved or RequestRegistered handlers run, including late registration.
     bool RegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
+    bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) => false;
 
     // launch.trust.answer, for a person whose signed command the caller has checked: answers a
     // folder-trust question a launched agent is waiting on (trust, or quit).
@@ -263,7 +264,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
-    readonly Dictionary<Guid, Started> registering = [];
+    readonly Dictionary<Guid, Pending> registering = [];
     // Launches no longer followed whose process still runs with no session, at a question only a person at the
     // machine answers (#4742), each as it is listed from then on. Under pendingGate.
     readonly List<(Pending Launch, TrustQuestion Listed)> leftAsking = [];
@@ -331,10 +332,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public bool RegisteredLaunch(Guid request, string session, SessionProcess? process)
     {
-        Started? launch;
+        Pending? launch;
         lock (pendingGate) { launch = registering.GetValueOrDefault(request); }
         return launch is not null && process is { Id: > 0, StartedAt: not null }
-            && starter.Owns(launch, process.Id) == true && provenance.Matches(request, session, process);
+            && starter.Owns(launch.Started, process.Id) == true && provenance.Matches(request, session, process);
+    }
+
+    public bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process)
+    {
+        bool first;
+        lock (pendingGate) { first = registering.TryGetValue(request, out var launch) && launch.RegisteredProcess == process; }
+        return first && RegisteredLaunch(request, session, process);
     }
 
     // agent-ha-bridge's $script:BridgeResumeCacheLimit: how many of the newest sessions in
@@ -1931,6 +1939,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (launchedOn.ContainsKey(s.Id)) { continue; }
                 launchedOn[s.Id] = p.Started;
                 p.Bound = s.Id;
+                // Keep Candidate's accepted observation, including null, before Noted reads discovery again.
+                p.RegisteredProcess = process;
+                p.RegistrationObserved = true;
             }
             return s.Id;
         }
@@ -2087,8 +2098,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
         {
             Noted(p, id);
-            Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
-            WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));
+            WithRegistration(p, () =>
+            {
+                Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
+                RequestRegistered?.Invoke(p.Key, id);
+            });
         }
         if (result.Outcome == LaunchOutcome.Failed)
         {
@@ -2110,7 +2124,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     void WithRegistration(Pending p, Action notify)
     {
-        lock (pendingGate) { registering[p.Key] = p.Started; }
+        lock (pendingGate) { registering[p.Key] = p; }
         try { notify(); }
         finally { lock (pendingGate) { registering.Remove(p.Key); } }
     }
@@ -2121,6 +2135,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     void Noted(Pending p, string id)
     {
         var process = source.ProcessOf(id);
+        // Grant evidence keeps the first observation, even null; ordinary provenance still refines.
+        lock (pendingGate)
+        {
+            if (!p.RegistrationObserved)
+            {
+                p.RegisteredProcess = process;
+                p.RegistrationObserved = true;
+            }
+        }
         if (process is { StartedAt: not null })
         {
             try { provenance.Bound(p.Key, id, process); }
@@ -2541,6 +2564,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public volatile string? LiveId;
         // The session the restore record was told of (#780).
         public string? NotedId;
+        public bool RegistrationObserved;
+        public SessionProcess? RegisteredProcess;
         public volatile string? Declined;
         // A launcher that registers before its window is ready: whether the last look found it
         // ready, when its session registered, whether its launch has already answered for a

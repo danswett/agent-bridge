@@ -44,6 +44,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         FleetRemoteLaunchSender? remoteLaunch = null, Func<string?>? currentAccount = null)
     {
         credentials ??= new AgentCredentials(folder, "machine");
+        if (source is not null) { launcher.ProcessOf = source.ProcessOf; }
         launcher.FleetConfig ??= Running();
         var channel = new Chan();
         // One start time for the credential and the caller's process: Check refuses them more than 1 s apart, and two reads can straddle a stall (#2558).
@@ -1339,6 +1340,55 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, "ask")]
+    [InlineData(false, null)]
+    [InlineData(true, "ask")]
+    [InlineData(true, null)]
+    public async Task A_legacy_started_replay_without_caps_keeps_its_session_and_recorded_permission(bool exited, string? permissions)
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var (pipe, grant, store) = Granted(key, source: source);
+        RegistrationEvidence(pipe, source);
+        var first = await GrantedLaunch(pipe, GrantBody(grant));
+        Assert.Equal(LaunchOutcome.Started, first.Result.Outcome);
+        Assert.True(store.Transaction(state =>
+            (GrantStore.Next(state with { Counters = state.Counters! with
+                { Reservations = state.Counters.Reservations.Select(r => r with
+                    { Caps = null, Permissions = permissions, State = exited ? GrantReservationState.Exited : GrantReservationState.Committed,
+                        FinishedAt = exited ? r.AdmittedAt : null }).ToArray() } },
+                grant.Id, "grant.update"), new(GrantStoreProblem.None)), false).Usable);
+        Assert.True(store.Revoke(grant.Id, 1).Usable);
+
+        var replay = await GrantedLaunch(pipe, GrantBody(grant));
+
+        Assert.Equal(LaunchOutcome.Started, replay.Result.Outcome);
+        Assert.Equal(first.Result.Session, replay.Result.Session);
+        Assert.Equal(permissions, replay.Permissions);
+        Assert.Equal(permissions is not null, replay.Registered);
+        Assert.Null(replay.Caps);
+        Assert.Equal("policy", replay.Reason);
+        Assert.Equal(exited ? 0 : 1, replay.Usage!.Live);
+
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-"], folder, output, error, "fixture",
+            async (op, data) => op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
+                : JsonSerializer.SerializeToElement(await pipe.Handle(pipe.Channel, op,
+                    JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options),
+            new StringReader(GrantBody(grant).GetRawText()));
+        using var shown = JsonDocument.Parse(output.ToString());
+        Assert.Equal(permissions is null ? 7 : 0, exit);
+        Assert.Equal(permissions is null ? "unconfirmed" : "started", shown.RootElement.GetProperty("outcome").GetString());
+        Assert.Equal(permissions is not null, shown.RootElement.GetProperty("registered").GetBoolean());
+        Assert.Equal(Guid.Parse(first.Result.Session!).ToString("D"), shown.RootElement.GetProperty("sessionId").GetString());
+        Assert.Equal(permissions, shown.RootElement.TryGetProperty("permissions", out var shownPermissions) ? shownPermissions.GetString() : null);
+        Assert.False(shown.RootElement.TryGetProperty("remaining", out _));
+        Assert.Equal(1, launcher.Launches);
+        Assert.Equal("duplicate-id", (await GrantedLaunch(pipe, GrantBody(grant, prompt: "different"))).Reason);
+    }
+
+    [Theory]
     [InlineData(GrantLaunchOutcome.Unconfirmed, LaunchOutcome.Unconfirmed)]
     [InlineData(GrantLaunchOutcome.Failed, LaunchOutcome.Failed)]
     [InlineData(GrantLaunchOutcome.Refused, LaunchOutcome.Refused)]
@@ -2100,6 +2150,13 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData("valid", 0)]
     [InlineData("mixed-case", 0)]
     [InlineData("zero-usage", 0)]
+    [InlineData("legacy-replay", 0)]
+    [InlineData("grantless", 0)]
+    [InlineData("no-caps", 7)]
+    [InlineData("bad-hourly-cap", 7)]
+    [InlineData("bad-daily-cap", 7)]
+    [InlineData("bad-live-cap", 7)]
+    [InlineData("unknown-legacy-reason", 7)]
     [InlineData("refused", 5)]
     [InlineData("outcome", 7)]
     [InlineData("usage", 7)]
@@ -2121,8 +2178,15 @@ public sealed class AgentPipeLaunchTests : IDisposable
                 shape == "zero-usage" ? new(0, 0, 0) : new(1, 2, 1), new(3, 10, 6));
             if (shape == "refused") { peer = peer with { Result = new(LaunchOutcome.Refused), Registered = false,
                 Permissions = null, Usage = null, Caps = null, Reason = "scope" }; }
+            if (shape is "legacy-replay" or "no-caps") { peer = peer with { Caps = null, Reason = shape == "legacy-replay" ? "policy" : null }; }
+            if (shape == "unknown-legacy-reason") { peer = peer with { Caps = null, Reason = "private peer text" }; }
+            if (shape == "grantless") { peer = peer with { Generation = 0, Usage = null, Caps = null, Reason = null }; }
+            if (shape.StartsWith("bad-", StringComparison.Ordinal)) { peer = peer with { Reason = "policy" }; }
             var raw = JsonNode.Parse(JsonSerializer.Serialize(peer, ProtocolJson.Options))!.AsObject();
-            if (shape == "outcome") { raw["result"]!.AsObject().Remove("outcome"); }
+            if (shape == "bad-hourly-cap") { raw["caps"]!["hourly"] = 0; }
+            else if (shape == "bad-daily-cap") { raw["caps"]!["daily"] = 5001; }
+            else if (shape == "bad-live-cap") { raw["caps"]!["live"] = -1; }
+            else if (shape == "outcome") { raw["result"]!.AsObject().Remove("outcome"); }
             else if (shape == "usage") { raw.Remove("usage"); }
             else if (shape == "empty-usage") { raw["usage"] = new JsonObject(); }
             else if (shape is "hourly" or "daily" or "live") { raw["usage"]!.AsObject().Remove(shape); }
@@ -2146,17 +2210,18 @@ public sealed class AgentPipeLaunchTests : IDisposable
             }
             return Task.FromResult(JsonSerializer.SerializeToElement(raw));
         });
-        var input = SenderInput(s.Grant);
+        var input = shape == "grantless" ? SenderInput(s.Grant) with { Grant = Guid.Empty } : SenderInput(s.Grant);
         using var output = new StringWriter();
         using var error = new StringWriter();
         var submissions = 0;
+        FleetLaunchReceipt? received = null;
         var exit = await FleetLaunchCommands.RunAsync(["fleet", "launch", "--json", "-"], folder, output, error,
             "fixture", async (op, data) =>
             {
                 if (op != LaunchProtocol.Launch) { return JsonSerializer.SerializeToElement(new { }); }
                 submissions++;
-                return JsonSerializer.SerializeToElement(await s.Sender.SendAsync(s.Caller,
-                    Assert.IsType<FleetLaunchInput>(data), CancellationToken.None), ProtocolJson.Options);
+                received = await s.Sender.SendAsync(s.Caller, Assert.IsType<FleetLaunchInput>(data), CancellationToken.None);
+                return JsonSerializer.SerializeToElement(received, ProtocolJson.Options);
             }, new StringReader(JsonSerializer.Serialize(input, ProtocolJson.Options)));
         using var parsed = JsonDocument.Parse(output.ToString());
         var result = parsed.RootElement;
@@ -2164,10 +2229,17 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(expected == 0 ? "started" : expected == 7 ? "unconfirmed" : "refused", result.GetProperty("outcome").GetString());
         Assert.Equal(expected == 7, result.GetProperty("uncertain").GetBoolean());
         Assert.Equal(expected == 0, result.GetProperty("registered").GetBoolean());
+        if (shape.StartsWith("bad-", StringComparison.Ordinal) || shape is "no-caps" or "unknown-legacy-reason")
+        { Assert.Equal(LaunchOutcome.Unconfirmed, received!.Result.Outcome); }
+        if (expected == 0)
+        {
+            Assert.Equal(input.Request.ToString("D"), result.GetProperty("sessionId").GetString());
+            Assert.Equal("ask", result.GetProperty("permissions").GetString());
+        }
         Assert.Equal(1, submissions);
         Assert.Equal(1, s.Link.Calls);
         Assert.Equal(0, launcher.Launches);
-        if (expected == 0) { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
+        if (expected == 0 && shape is not ("legacy-replay" or "grantless")) { Assert.Equal(shape == "zero-usage" ? 3 : 2, result.GetProperty("remaining").GetProperty("hour").GetInt32()); }
         else { Assert.False(result.TryGetProperty("remaining", out _)); }
     }
 
@@ -2272,7 +2344,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             var peer = new FleetLaunchReceipt(sent.Request, sent.Grant, 1,
                 new(LaunchOutcome.Started, "free text from the peer") { Session = session.ToString("N"),
                     Launched = new LaunchedWith { Agent = "claude", Cwd = @"C:\peer\secret", Permissions = "ask" } },
-                "ask", true, null, null, null);
+                "ask", true, new(1, 2, 1), new(3, 10, 6), null);
             return Task.FromResult(JsonSerializer.SerializeToElement(peer, ProtocolJson.Options));
         });
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
@@ -2401,6 +2473,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
             Ledger?.Publish(new(request, result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, DateTimeOffset.UtcNow)
                 { Principal = principal, SourceRequest = source.Request });
         public Action<LaunchRequest, string, string>? BeforeTerminal, AfterTerminal;
+        public Func<string, SessionProcess?>? ProcessOf;
+        (Guid Request, string Session, SessionProcess? Process)? registration;
+        public bool RegisteredLaunch(Guid request, string session, SessionProcess? process) =>
+            registration is { } seen && seen.Request == request && seen.Session == session
+            && process is { Id: > 0, StartedAt: not null } && seen.Process == process;
+        public bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process) => RegisteredLaunch(request, session, process);
         public bool SkipTerminal;
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new LaunchOptions
         { Agents = [new() { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Models = ["small"], Efforts = ["medium"], Contexts = ["default"] },
@@ -2439,9 +2517,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
                   Statuses.Add(status); Ledger?.Publish(status); }
                 BeforeTerminal?.Invoke(request, peer, session);
                 using var held = TerminalFailure?.Invoke();
-                if (!SkipTerminal) { registered(session); }
-                AfterTerminal?.Invoke(request, peer, session);
-                if (RegisteredSession is not null) { RequestRegistered?.Invoke(Guid.Parse(request.Request), session); }
+                registration = (Guid.Parse(request.Request), session, ProcessOf?.Invoke(session));
+                try
+                {
+                    if (!SkipTerminal) { registered(session); }
+                    AfterTerminal?.Invoke(request, peer, session);
+                    if (RegisteredSession is not null) { RequestRegistered?.Invoke(Guid.Parse(request.Request), session); }
+                }
+                finally { registration = null; }
             }
             if (LateRegistration)
             {

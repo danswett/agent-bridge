@@ -104,6 +104,19 @@ error too, so an ordinary end never terminates a parked lane.
 - The only reason to resend an id is to ask again about the **same** operation
   (see [Uncertain outcomes](#uncertain-outcomes-never-auto-retry)). The same id with
   the same binding returns the recorded outcome and acts at most once.
+- A grant's Started evidence binds the process generation observed at the first
+  accepted registration, before readiness. Missing or changed identity cannot be
+  upgraded by a later discovery read; the grant remains unconfirmed.
+- A legacy Started record without a cap snapshot still replays its recorded
+  session and permissions, including null permissions, with `reason: policy`.
+  Caps remain null; current policy supplies no replacements and replay never
+  launches again, including after revocation. `fleet launch` shows a registered
+  replay as `started` (exit 0) with `reason` null and no `remaining`; a registered
+  receipt without caps and without that marker stays invalid (exit 7).
+  If recorded permissions are null, the replay stays unregistered: `fleet launch`
+  retains `sessionId` but reports `unconfirmed` (exit 7), without filling in
+  permissions or `remaining`.
+  Failed/refused/unconfirmed records retain their outcomes.
 - Dedupe memory is bounded per owner: **30 days and 4096 ids** (owner decision,
   Nov 20, 2026; https://github.com/danswett/agent-bridge/issues/2743). A full store
   refuses new admissions `duplicate-store-full`; it never evicts an unexpired binding.
@@ -265,6 +278,9 @@ including refusals. Batch end uses the text/`--json` shapes above.
 - A launch receipt missing `result.outcome`, or supplying incomplete usage counters
   (`hourly`, `daily`, `live`), is unconfirmed (exit 7), with no `remaining`.
   Raw peer fields are checked before the sender normalizes a remote receipt.
+  Invalid non-null caps are unconfirmed; a registered granted legacy receipt with no caps
+  must already carry the exact `policy` reason before normalization. Grantless
+  receipts carry neither caps nor a reason.
   Receipt field names are case-insensitive, but duplicate names differing only in case are rejected in the receipt root, `result` and `usage` objects.
   Submission may already have acted; the CLI does not retry.
 - Prompt text, tokens, secrets and raw command lines never appear in output or audit.
