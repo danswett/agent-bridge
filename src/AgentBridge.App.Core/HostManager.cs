@@ -936,7 +936,7 @@ public sealed partial class HostManager
             {
                 throw new HostBusyException($"this profile's host (pid {h.Pid}) could not be reached to stop it and is still running, so its usage probes cannot be held and nothing was stopped; try again later");
             }
-            await EndLauncherAsync(probeWait, ct, hold);
+            await EndLauncherAsync(probeWait, ct, hold, replacement);
         }
         // A refusal before stop was accepted must not suppress a crash restart. Once accepted,
         // or if the response was lost, keep the marker: the host may still be on its way out.
@@ -1068,7 +1068,7 @@ public sealed partial class HostManager
     // marker once its pipe is open (HostHandover.StoppedFromTheApp). One still there after the
     // start timeout is ended, and the host with it, which is in the launcher's kill-on-close job
     // (#420). A launcher an earlier run of the app started is found by its record.
-    async Task EndLauncherAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default)
+    async Task EndLauncherAsync(TimeSpan? probeWait, CancellationToken ct, CancellationToken hold = default, bool replacement = false)
     {
         var deadline = Time.GetUtcNow() + StartTimeout;
         while (LauncherRunning())
@@ -1083,7 +1083,8 @@ public sealed partial class HostManager
             }
             if (await AnswersAsync(ct))
             {
-                await StopHostAsync(probeWait, ct, hold);
+                // A host the launcher brought up for an update is a planned replacement too (#6882).
+                await StopHostAsync(probeWait, ct, hold, replacement);
                 continue;
             }
             await Task.Delay(Poll, ct);

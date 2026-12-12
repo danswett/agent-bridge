@@ -733,6 +733,35 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         }
     }
 
+    // A host the update reaches only once its launcher brings it up is told the same: a planned
+    // replacement (#6882), so it hands its approvals over too.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_update_stop_through_the_launcher_still_asks_for_a_planned_replacement()
+    {
+        var failures = 0;
+        var up = false;
+        var stopped = false;
+        bool? planned = null;
+        var m = new HostManager(manager.Layout, tasks, processes, ct => !up && ++failures > 0
+            ? throw new IOException("launcher between host runs")
+            : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct),
+            userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        { StartTimeout = TimeSpan.FromSeconds(5), Poll = TimeSpan.FromMilliseconds(10), PackageHosts = () => [] };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+        // Down for the update's first read, its stop and that stop's wait; the launcher brings it up after.
+        tasks.StillRunningWhile = () => { up |= failures >= 3; return !stopped; };
+        host.StopsWhenAsked(data => { planned = data.GetProperty("plannedReplacement").GetBoolean(); stopped = true; });
+        host.Start();
+        var applied = false;
+
+        await m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: true);
+
+        Assert.True(applied);
+        Assert.True(planned);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Failed_update_recovery_leaves_an_answering_host_alone_when_it_refused_the_stop()
