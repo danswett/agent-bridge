@@ -606,7 +606,8 @@ sender, which answers
 |---|---|---|
 | `delivered` | the target host typed it into the session | done |
 | `refused` | the target or device selector refused; identity diagnostics name the ID, other receiver reasons include `notReplyTarget`, `busy`, `composerNotEmpty`, `noSuchSession`, `rate`, ... | identity or rate refusal is final, no HA fallback; legacy fallback on `notReplyTarget` or `busy` only |
-| `undeliverable` | no channel to the target; **the message was not queued anywhere** and is never retried | fall back to Home Assistant |
+| `undeliverable` | no channel to the target and not held; **the message was not queued anywhere** and is never retried | fall back to Home Assistant |
+| `pending` with code `held: ...` | an agent's send whose target host is offline, or absent but seen by this sender within 24 h: the sending host holds it and sends it again, same request id, when that host is back (docs/message-delivery.md, "Hold (#6952 slice 2)") | wait; never resend or fall back |
 | `unconfirmed` | sent, but no acknowledgement; it may or may not have arrived, and a queued prompt may still be taken later | terminal: never resent, no Home Assistant fallback (docs/message-delivery.md, "Busy sends to Claude") |
 | `off` | the mode is off, killed, or no sender is wired; no channel was opened | legacy fallback to Home Assistant |
 
