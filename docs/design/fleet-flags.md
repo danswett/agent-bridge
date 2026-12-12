@@ -1,12 +1,12 @@
 # Fleet flags (#6873)
 
-**Status: slice 1a (record and host enforcement); the person-only set path ships in the next slice.** Owner ruling on #6873: the fleet-wide messaging off switch becomes a
+**Status: slices 1a and 1b (record, person-only set, host enforcement, host-to-host propagation).** Owner ruling on #6873: the fleet-wide messaging off switch becomes a
 fleet flag the owner flips in the app, honoured by every host. It replaces the fleet tools' GitHub variables `FLEET_MESSENGER` (messaging
 off) and `FLEET_RELAY_MSG` (relay transport off), kept as two named fields. It fails closed, and "on" never lifts a local kill.
 
 ## Record (v1)
 `fleet-flags.json` in the profile folder: `{"v":1,"version":N,"messaging":"on"|"off","relay":"on"|"off","setAt":"<ISO time>","origin":"<32-hex device ID>"}`.
-`version` is a positive integer, one above the last one this host read or wrote; each set replaces the file whole (temp file, then move)
+`version` is an integer from 1 to 2^53-1, one above the last one this host read, wrote or applied (a set past the last fails and writes nothing); each set replaces the file whole (temp file, then move)
 under a per-profile mutex. Extra fields are ignored; a different `v` is unknown. The host reads the file afresh on every check, with no cache.
 - Confirmed absent (file or directory not found), and none seen in this run: no restriction (both on). Any other read failure is not absence.
 - Unreadable, malformed, unknown `v`, not a file, or gone after one was read or written in this run: both **off** until a valid record is written.
@@ -22,12 +22,26 @@ same-host delivery does not need it, and remote launch and end read `messaging` 
 again. No new wire codes. The MCP setup at host start still reads `LiteKill.IsOn` only.
 
 ## Authority
-The next slice adds the only way to set it: a person-only op on the local pipe (the uncredentialed app, or the person's own host command line
-through `agent-bridge-host fleet flags set`), refused to agents, scripts, credentialed and remote callers. This is **not** a cryptographic person signature:
-no production person signer exists in the app today. Propagation (slice 1b) will be host-attested between trusted same-account hosts, like
+Set only through `fleet.flags.set` on the local pipe: the uncredentialed app, or the person's own host command line
+(`agent-bridge-host fleet flags set --messaging on|off --relay on|off`); agents, scripts, credentialed and remote callers are refused
+`person-only`. `agent-bridge-host fleet flags [--json]` shows the record without the host. This is **not** a cryptographic person signature:
+no production person signer exists in the app today. Propagation is host-attested between trusted same-account hosts, like
 `agent.lite.kill`, so a compromised same-account host could change the flag; LiteKill remains the stop the flag can never lift.
 
+## Propagation (slice 1b)
+Peer op `agent.fleet.flags` (host role only, RemoteAuthorization), data the whole v1 record. On its own 5 s loop, apart from the kill push so a slow flag peer never delays a kill, the running
+host sends its current valid record (never the default or an unreadable one) to each host the relay lists as present on the account and
+remembers, per peer, the record that peer acknowledged; a peer that leaves presence is forgotten, so on reconnecting it is told again.
+The receiver takes it only on LiteKill's rule (`LiteChannel.Untrusted`: a present same-account host whose channel key hashes to its id;
+otherwise `applied:false`), parses it with the file's strict reader (malformed: error, nothing changes), and writes
+it unchanged through `FleetFlags.Apply` (same lock, watermark and seen mark as a set, no new version) only when it is newer: higher
+`version`, or equal and greater `origin` (ordinal), against the greatest (version, origin) this host has read, set or applied, so a corrupted record cannot be rolled back. It
+answers `{applied, version, origin}` for its record after; the sender counts the peer told when that is not older than what it sent.
+Received records are not forwarded as such, but each host pushes its own current record, so a record spreads hop by hop and every pair
+of connected hosts ends on the same, greatest record; a host that was offline learns it from any peer that has it. A received record
+never touches LiteKill: "on" lifts only a flag-caused off, and "off" applies to the next check of every gate.
+
 ## Rollout
-Slice 1b pushes the record between same-account hosts (highest version wins). Slice 2 adds the app control and per-host confirmation.
+Slice 2 adds the app control and per-host confirmation.
 The fleet tools keep their `FLEET_MESSENGER`/`FLEET_RELAY_MSG` gates until every caller reads the flag; `FleetMessenger.psm1` and
 `FleetRelay.ps1` are deleted only after that.
