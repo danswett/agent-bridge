@@ -1460,6 +1460,20 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(first.Request, again.Request);
     }
 
+    // #5551 S3 row 3b: a remote launch that must prove its source at the slot is refused, nothing launched, on a launcher that cannot
+    // run that proof; it never launches on the admission attestation alone.
+    [Fact]
+    public async Task A_remote_launch_needing_a_slot_proof_is_refused_by_a_launcher_that_cannot_run_one()
+    {
+        using var key = P256KeyPair.Generate();
+        var (_, grant, subject) = RemoteGrant(key);
+        var pipe = Open(grantKey: key, grantOnly: true);
+        var asked = 0;
+        pipe.Launch.RemoteSlotProof = (_, _, _) => { asked++; return Task.FromResult(new SlotProof(null)); };
+        var receipt = await pipe.Launch.LaunchGrantedRemoteAsync(subject, RemoteInput(grant));
+        Assert.Equal((LaunchOutcome.Refused, 0, 0), (receipt.Result.Outcome, launcher.Launches, asked));
+    }
+
     [Theory]
     [InlineData("local", "policy")]
     [InlineData("unnamed", "scope")]

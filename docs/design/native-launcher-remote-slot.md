@@ -3,9 +3,15 @@
 **Status: proposed contract. Row 1 (codec only, not wired) is implemented in
 [LaunchSlotRevalidation](../../src/AgentBridge.AgentEnvelope/LaunchSlotRevalidation.cs);
 row 2's source responder is implemented in [LaunchSlotResponder](../../src/AgentBridge.Host/Lite/LaunchSlotResponder.cs),
-which answers `fleet.launch.revalidate` but no target asks it yet. Row 3a, the target's start-slot hook
-(`ISessionLauncher.RequireSlotProof`, run once just before the process starts), is implemented but nothing registers a proof.
-Rows 3b-4 and rollout remain unimplemented.**
+which answers `fleet.launch.revalidate`. Row 3a, the target's start-slot hook
+(`ISessionLauncher.RequireSlotProof`, run once just before the process starts), and row 3b, the target's challenger
+([LaunchSlotChallenger](../../src/AgentBridge.Host/Lite/LaunchSlotChallenger.cs), registered by the remote route through
+`AgentPipeLaunch.RemoteSlotProof`) are implemented; the host does not yet set `RemoteSlotProof`, because turning it on refuses
+every remote launch from a source without row 2 (fail closed, section 5), so rollout across mixed versions is its own decision.
+Row 3b holds the admitted grant generation and exact subject in memory (`FleetLaunchContext`); protected intent (parent C1/S4)
+carries them across a restart in row 4. On `live` the target's own dispatch checks run inside the answer's window, and the
+launcher asks that window once more just before the process starts (`SlotProof.StillFresh`); the proof is bounded by the
+remaining queue deadline, which wins (`failed queue-timeout`). Row 4 and rollout remain unimplemented.**
 Completes the design note in [issue 5669](https://github.com/danswett/agent-bridge/issues/5669),
 part of [native launcher 5292](https://github.com/danswett/agent-bridge/issues/5292).
 Refines [native-launcher.md sections 4.1 and 7](native-launcher.md#7-slice-plan), S3.
