@@ -208,15 +208,20 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
     }
 
-    // A connection as message custody sees it: the proven account and device, and approval as the
-    // roster re-tags it, so a device that goes pending is offered nothing more.
-    sealed class MessagePeer(Connection conn, CancellationToken disconnected) : IRelayMessagePeer
+    // A connection as message custody sees it: the proven account and device. Approval is read fresh from
+    // the shared roster for every subscribe, offer and ACK, as put admission does, so a removal made through
+    // another replica stops this socket too. A roster that cannot answer is unavailable, never approved.
+    sealed class MessagePeer(Connection conn, DeviceRoster roster, CancellationToken disconnected) : IRelayMessagePeer
     {
         public string Account => conn.Account.Id;
         public string Device => conn.DeviceId;
         public string Kind => conn.Kind;
         public CancellationToken Disconnected => disconnected;
-        public Task<bool> ApprovedAsync(CancellationToken ct) => Task.FromResult(!conn.Pending);
+        public async Task<bool> ApprovedAsync(CancellationToken ct)
+        {
+            try { return await roster.HostsApprovedAsync(conn.Account.Id, conn.DeviceId, conn.DeviceId, ct); }
+            catch (Exception e) when (!ct.IsCancellationRequested) { throw new IOException("device roster unavailable", e); }
+        }
         public Task SendAsync(object control, CancellationToken ct) => conn.SendJsonAsync(control);
     }
 
@@ -290,7 +295,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         // This socket's message custody: its worker offers only this device's own queued messages, and
         // the socket's end cancels and awaits it.
         using var gone = CancellationTokenSource.CreateLinkedTokenSource(aborted);
-        var messageSocket = messages.Attach(new MessagePeer(conn, gone.Token));
+        var messageSocket = messages.Attach(new MessagePeer(conn, deviceRoster, gone.Token));
         try
         {
             using var hints = conn.ReleaseHint ? await releaseHints.SubscribeAsync(data => conn.SendAsync(data, WebSocketMessageType.Text)) : null;

@@ -30,13 +30,14 @@ public class RelayMessageIngressTests
         return P256KeyPair.FromParameters([.. new byte[32 - d.Length], .. d], k.Public[1..33], k.Public[33..65]);
     }
 
-    static async Task<WebApplication> App(Store store, bool? enabled = true, bool enforce = true)
+    static async Task<WebApplication> App(Store store, bool? enabled = true, bool enforce = true, Store? devices = null)
     {
         var app = RelayApp.Build([], o =>
         {
             o.TokenKey = Convert.ToBase64String(new byte[32]);
             if (enabled is { } on) { o.Messages.Enabled = on; }
             o.Messages.Store = store;
+            if (devices is not null) { o.Roster.DevicesStore = devices; }
         }, b => b.Logging.ClearProviders());
         var roster = app.Services.GetRequiredService<DeviceRoster>();
         await roster.AppendAsync("7", new[] { "G", "H", "T" }.Select(l => World.Entry(l).Canonical()).ToArray());
@@ -226,8 +227,9 @@ public class RelayMessageIngressTests
         var queued = await sender.Ask(Put(request));
         Assert.Equal("queued", queued.GetProperty("state").GetString());
         Assert.Null(queued.GetProperty("error").GetString());
-        foreach (var bystander in new[] { sender, other })
-        { Assert.Null((await bystander.Ask(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }))).GetProperty("error").GetString()); }
+        Assert.Null((await sender.Ask(Subscribe)).GetProperty("error").GetString());
+        // G connects as a host but the roster holds it as a person device: it is not a message host.
+        Refused(await other.Ask(Subscribe), "not-approved");
         Assert.Equal(request, Assert.Single(await Queue(store).PendingAsync("7", World.Id("T"))).Message.Request);
         await using var target = await Socket.Open(app, "T");
         Assert.Null((await target.Ask(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }))).GetProperty("error").GetString());
@@ -238,6 +240,50 @@ public class RelayMessageIngressTests
         var ack = await target.Ask(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = World.Id("T"), session = "a" }));
         Assert.Equal(RelayMessageQueue.DeliveredToHost, ack.GetProperty("state").GetString());
         Assert.Empty(await Queue(store).PendingAsync("7", World.Id("T")));
+    }
+
+    static JsonElement Subscribe => JsonSerializer.SerializeToElement(new { t = "message-subscribe" });
+    static JsonElement Ack(Guid request) =>
+        JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = World.Id("T"), session = "a" });
+
+    // The hub's own pending tag is not refreshed by a roster append another replica commits, so approval
+    // must come from the shared roster on every subscribe, offer and ACK.
+    [Fact]
+    public async Task A_host_removed_through_another_replica_stops_subscribing_receiving_and_acking_and_custody_is_kept()
+    {
+        var store = new Store(); var devices = new Store();
+        await using var app = await App(store, devices: devices);
+        await using var replica = await App(store, devices: devices);
+        await using var target = await Socket.Open(app, "T");
+        Assert.Null((await target.Ask(Subscribe)).GetProperty("error").GetString());
+        World.Remove("elsewhereT", "G", "T", "T");
+        await replica.Services.GetRequiredService<DeviceRoster>().AppendAsync("7", [World.Entry("elsewhereT").Canonical()]);
+        var request = Guid.NewGuid();
+        await Queue(store).AcceptAsync("7", World.Id("T"),
+            new(request, World.Id("H"), "agent:sender", "a", Convert.FromBase64String(Capsule(request, "a"))));
+        Refused(await target.Ask(Subscribe), "not-approved");
+        Refused(await target.Ask(Ack(request)), "not-approved");
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.True(target.NothingDelivered);
+        Assert.Equal(request, Assert.Single(await Queue(store).PendingAsync("7", World.Id("T"))).Message.Request);
+    }
+
+    [Fact]
+    public async Task An_unreadable_roster_refuses_subscribe_offers_and_ack_and_keeps_custody()
+    {
+        var store = new Store(); var devices = new Store();
+        await using var app = await App(store, devices: devices);
+        await using var target = await Socket.Open(app, "T");
+        Assert.Null((await target.Ask(Subscribe)).GetProperty("error").GetString());
+        devices.FailReads = true;
+        var request = Guid.NewGuid();
+        await Queue(store).AcceptAsync("7", World.Id("T"),
+            new(request, World.Id("H"), "agent:sender", "a", Convert.FromBase64String(Capsule(request, "a"))));
+        Refused(await target.Ask(Subscribe), "unavailable");
+        Refused(await target.Ask(Ack(request)), "unavailable");
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.True(target.NothingDelivered);
+        Assert.Equal(request, Assert.Single(await Queue(store).PendingAsync("7", World.Id("T"))).Message.Request);
     }
 
     [Theory]
@@ -530,10 +576,11 @@ public class RelayMessageIngressTests
     sealed class Store : IRosterStore
     {
         public readonly MemoryRosterStore Inner = new();
-        public bool Fail, Block;
+        public bool Fail, Block, FailReads;
         public readonly TaskCompletionSource Writing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) => Inner.ReadAsync(name, ct);
+        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) =>
+            FailReads ? Task.FromException<StoredRoster?>(new IOException()) : Inner.ReadAsync(name, ct);
         public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
         {
             if (Fail) { throw new IOException(); }
