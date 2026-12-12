@@ -232,6 +232,9 @@ Apply these rules in order at one scope/view/activation and producer revision:
    general health; only then may a fresh working/waiting/idle/ending observation
    determine state. Omitted error remains unknown even with declared support;
    explicit null and its known host observation are required, never a side read.
+5. A legacy `awaitingAnswer` state is an alias for `waiting` with a form `wait`
+   axis ([Decision 4](roster-enrichment-decisions.md#decision-4-state-vocabulary));
+   readers normalize it, and it never adds a seventh state.
 
 The owning host persists `{kind,category,code,since}` and its committed revision
 in a durable record keyed by `activationId`, under the existing execution binding.

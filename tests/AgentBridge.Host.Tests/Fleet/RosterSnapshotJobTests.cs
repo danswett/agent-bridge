@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -26,10 +27,14 @@ public sealed class RosterSnapshotJobTests : IDisposable
     RosterSnapshotJob Job() => new(folder, roster, () => enabled, Log, time, boardOff: () => false);
     public void Dispose() => Directory.Delete(folder, recursive: true);
 
-    [Fact]
-    public async Task Awaiting_answer_survives_the_optional_snapshot_without_becoming_idle_or_unknown()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Awaiting_answer_survives_the_optional_snapshot_without_becoming_idle_or_unknown(bool formWait)
     {
-        var session = Roster.Machine.Sessions[0] with { State = "awaitingAnswer" };
+        // The board keeps printing awaitingAnswer for a form wait (Decision 4).
+        var session = formWait ? Roster.Machine.Sessions[0] with { State = "waiting", Wait = new(RosterWait.Form, Roster.Machine.Sessions[0].Since) }
+            : Roster.Machine.Sessions[0] with { State = "awaitingAnswer" };
         roster.Machines = [Roster.Machine with { Sessions = [session] }];
         await using var job = Job();
         await job.CycleAsync();

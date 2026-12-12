@@ -118,6 +118,20 @@ caps in [roster.md](roster.md#negotiated-registry-caps); they do not require neg
 Measure final serialized envelopes; reject oversize rather than trimming groups.
 Four descriptors/shards per page is a bound, not a minimum or a total roster cap.
 
+## Host page assembler (cut 6)
+
+[Issue 6121](https://github.com/danswett/agent-bridge/issues/6121): the host reads a machine's shard pages as one
+immutable unit of one revision (`RelayFleetRoster.Shards.cs`). The registry cache assembles a set only from
+pages sharing `epoch`, `seq`, `at`, `groups` and the view's `scope`, `generation`, `revision`, `complete` and
+`page.snapshot`, in index order and with no fixed page count (the pending frame and byte bounds still apply).
+A mixed set makes the reader resync. Assembly then requires every page to pass the carrier check at its own
+index, the projection scope `fleet-roster` (scope fence) and, when the device roster is known, a signature
+under the machine's serving host key (revocation fence: a revoked or unknown signer admits no page).
+Every group must be whole and every session group a row that passes the relay's own legacy row checks (catalog members and values, a string `node` and `since`) before any row is shown. A shard revision is re-assembled on every publication, never reused by bytes, and a device-roster change republishes, so a later revocation removes rows the reader already showed. Any refusal leaves the machine with no rows and
+incomplete, never a negative answer. Completeness is recorded per machine (`truncated`, from `view.complete`
+and the group count) and per page (`PageComplete`), never fleet-wide. Session groups become rows and the
+`launch` group the machine's launch offers; the `health` group is not yet read.
+
 ## Replay
 
 [roster-views.json](vectors/roster-views.json) is a hand-maintained oracle with one

@@ -438,6 +438,7 @@ public sealed partial class HostManager
     async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null)
     {
         // Whatever starts it now, a stop asked for earlier is over (#106).
+        string? restore = null;
         if (ownership is { Stopped: false } reserved)
         {
             WithStopMarkerLock(() =>
@@ -448,7 +449,12 @@ public sealed partial class HostManager
             });
         }
         else if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
-        else { ClearStopped(); }
+        else
+        {
+            restore = ReadParticipants();
+            ClearStopped();
+        }
+        await RestoreParticipantsAsync(restore, ct);
         if (await IsRunningAsync(ct)) { return; }
         if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
         if (tasks.Exists(TaskName)) { await RunTaskAsync(ct); return; }
@@ -696,7 +702,16 @@ public sealed partial class HostManager
     Task? updateStop;
     Task? updateRestart;
     sealed record RecoveryStop(string? Marker, (int Pid, DateTimeOffset? Started)? Host, CancellationToken Cancellation);
-    sealed class UpdateRecovery { public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused; }
+    sealed class UpdateRecovery
+    {
+        public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused;
+        // Every same-account profile that joined (#6497), each with the host generation held, and
+        // those asked to stop; one restoration of these is shared by a failed update and Quit.
+        public readonly SortedDictionary<string, (string Folder, int Pid, DateTimeOffset? Started)> Joined = new(StringComparer.OrdinalIgnoreCase);
+        public readonly Dictionary<string, (string Folder, int Pid, DateTimeOffset? Started)> Left = new(StringComparer.OrdinalIgnoreCase);
+        public Task? Restoring;
+        public string? Participants => Joined.Count == 0 ? null : string.Join(',', Joined.Keys);
+    }
     UpdateRecovery? updateRecovery;
     bool installing;
     bool restoreUpdateHost;
@@ -760,7 +775,7 @@ public sealed partial class HostManager
             updateRecovery = recovery;
             updateRestart = null;
             // On the thread pool, so Quit can wait for it from the UI thread.
-            // The other profiles' hosts first, which the update ends without a stop of their own.
+            // The other profiles' hosts first; same-account ones leave by their own stop before the hand-over.
             var giveUp = quit.Token;
             updateStop = stop = Task.Run(async () =>
             {
@@ -787,7 +802,20 @@ public sealed partial class HostManager
                 // reidentified own replacement can be stopped and scanned again.
                 var arrived = PackageHosts().Where(p => settled.GetValueOrDefault(p) is not { } began || processes.StartedAt(p) != began)
                     .Select(p => (int?)p).FirstOrDefault();
-                if (arrived is null) { break; }
+                if (arrived is null)
+                {
+                    // Participants leave only once nothing else keeps the update back; the files and
+                    // the package are looked at again after any of them stopped.
+                    Task<bool> participants;
+                    lock (updating)
+                    {
+                        if (quitting) { throw new OperationCanceledException("the app is quitting"); }
+                        // On the thread pool and as the update's stop, so Quit waits for it.
+                        updateStop = participants = Task.Run(() => StopParticipantsAsync(recovery, abandonUsageProbes, quit.Token));
+                    }
+                    if (!await participants) { break; }
+                    continue;
+                }
                 if (!await ReconcileInstallHostAsync(recovery, reconcileUntil, quit.Token, abandonUsageProbes))
                 {
                     throw new HostBusyException($"a host running from this installation (pid {arrived}) was not one held before the last file check, so nothing was installed; try again");
@@ -799,13 +827,14 @@ public sealed partial class HostManager
             lock (updating)
             {
                 if (quitting) { throw new OperationCanceledException("the app is quitting"); }
-                if (recovery.Ownership is { } owner) { WithStopMarkerLock(() => RequireInstallOwnership(owner, marker: true)); }
+                if (recovery.Ownership is { } owner) { WithStopMarkerLock(() => RecordParticipants(recovery, owner)); }
                 apply();
             }
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             if (recovery.Ownership is { } aborted) { AbandonInstallOwnership(aborted.Id); }
+            await RestoreLeftAsync(recovery);
             using var bound = new CancellationTokenSource(RecoveryReportTimeout, Time);
             Task? restart;
             lock (updating)
@@ -866,6 +895,7 @@ public sealed partial class HostManager
                 try { await stop!; }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { }
                 if (restoreUpdateHost) { await StartAsync(recovery); }
+                if (recovery is not null) { await RestoreLeftAsync(recovery); }
             }).Wait(wait);
             if (!back) { log($"the host stopped for an update was not back within {wait.TotalSeconds:0} s"); }
         }
@@ -1240,8 +1270,9 @@ public sealed partial class HostManager
 
     // Before an update (#238): Velopack ends every process in the package, the other profiles'
     // hosts too. A matching durable owner keeps refresh-capable probes outside the package with
-    // their input and lease; older hosts still need live holds. They are left running: the update ends them once this host
-    // has stopped. Every one is held again each round, so no hold lapses while another is waited
+    // their input and lease; older hosts still need live holds. A same-account one is stopped
+    // through its own delivery-fenced planned stop just before the hand-over (StopParticipantsAsync).
+    // Every one is held again each round, so no hold lapses while another is waited
     // for, and the package is looked at again once they are done: a host started during the wait
     // was never held. own: this profile's host and its start time, which its own stop holds. The
     // package as settled, each host with the start time it was held under (this profile's as read
@@ -1256,7 +1287,7 @@ public sealed partial class HostManager
                 await ReconcileInstallHostAsync(recovery, deadline, ct, abandonUsageProbes);
                 own = recovery.Ownership.Host?.Process;
             }
-            var seen = await OthersHeldAsync(own?.Pid, deadline, ct, abandonUsageProbes);
+            var seen = await OthersHeldAsync(own?.Pid, deadline, ct, abandonUsageProbes, recovery);
             var package = PackageHosts();
             // A held host can end while another is held and its pid go to a host never held, which
             // the pid alone took for it (#3241): the start time it was held under tells them apart.
@@ -1275,8 +1306,10 @@ public sealed partial class HostManager
 
     // One look at the package: every other host of it held until none is busy. The hosts held, each
     // with its start time.
-    async Task<Dictionary<int, DateTimeOffset?>> OthersHeldAsync(int? own, DateTimeOffset deadline, CancellationToken ct, bool abandonUsageProbes)
+    async Task<Dictionary<int, DateTimeOffset?>> OthersHeldAsync(int? own, DateTimeOffset deadline, CancellationToken ct, bool abandonUsageProbes, UpdateRecovery? recovery = null)
     {
+        var ownAccount = recovery?.Ownership.Host?.Account;
+        var joined = new Dictionary<string, (string Folder, int Pid, DateTimeOffset? Started)>(StringComparer.OrdinalIgnoreCase);
         var package = PackageHosts();
         var seen = new Dictionary<int, DateTimeOffset?>();
         var durableProfiles = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -1294,25 +1327,37 @@ public sealed partial class HostManager
         {
             foreach (var folder in OtherProfiles())
             {
-                if (durableProfiles.Any(profile => InstallationProbeOwnership.MatchesProfile(profile, folder))) { continue; }
+                // Durable ownership spares a probe wait, never the account check: a dead pipe is let
+                // through as before, but only a proved account is restored after the update.
+                var durable = durableProfiles.Any(profile => InstallationProbeOwnership.MatchesProfile(profile, folder));
                 var who = $"profile {Path.GetFileName(folder)}'s host";
                 LocalChannel ch;
                 // Nothing answering there; whether a host of the package went unreached is asked below.
                 try { ch = await ConnectTo(folder, ct); }
                 catch (Exception e) when (e is IOException or TimeoutException or HostErrorException or OperationCanceledException && !ct.IsCancellationRequested) { continue; }
                 int pid;
+                string? account;
                 try
                 {
                     var status = await ReadUpdateStatusAsync(ch, token => ConnectTo(folder, token), ct);
                     ch = status.Channel;
-                    pid = status.Status.ProcessId;
+                    (pid, account) = (status.Status.ProcessId, status.Status.Account?.AccountId);
                 }
-                catch (Exception e) when (e is IOException or TimeoutException or HostErrorException)
+                catch (Exception e) when (e is IOException or TimeoutException or HostErrorException || durable && e is HostBusyException)
                 {
                     await ch.DisposeAsync();
+                    if (durable) { continue; }
                     throw new HostBusyException($"{who} could not say whether a usage probe it started is still finishing, so nothing was stopped: {e.Message}");
                 }
                 if (!package.Contains(pid)) { await ch.DisposeAsync(); continue; }
+                // One transaction for the installation never crosses the signed-in account (#6497).
+                if (account != ownAccount)
+                {
+                    await ch.DisposeAsync();
+                    throw new HostBusyException($"{who} is signed in to another account than this profile's host, so nothing was stopped");
+                }
+                joined[Path.GetFileName(folder)] = (folder, pid, processes.StartedAt(pid));
+                if (durable) { await ch.DisposeAsync(); continue; }
                 // Read between its status and its holds through this same pipe, which answer only
                 // while it runs: the start time is that host's, not a later one's under its pid.
                 seen[pid] = processes.StartedAt(pid);
@@ -1324,6 +1369,7 @@ public sealed partial class HostManager
             {
                 throw new HostBusyException($"a host running from this installation (pid {missed}) could not be reached to hold its usage probes, so nothing was stopped");
             }
+            if (recovery is not null) { foreach (var (name, held) in joined) { recovery.Joined[name] = held; } }
             if (abandonUsageProbes) { return seen; }
             while (true)
             {

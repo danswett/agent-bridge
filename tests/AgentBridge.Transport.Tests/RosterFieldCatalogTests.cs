@@ -20,7 +20,9 @@ public sealed class RosterFieldCatalogTests
             "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished", "startedAt", "error", "screenIdle", "mainInputReady",
             "screenObservedAt", "compactions", "transcriptBytes", "transcriptBytesUnavailable", "effort", "contextTier",
             // #6398 Decision 3, behind rosterDurableErrorV1.
-            "activationId", "errorSupport"]));
+            "activationId", "errorSupport",
+            // #6397 Decision 4, behind rosterWaitV1.
+            "wait"]));
         Assert.All(RosterFieldCatalog.Fields, f => Assert.Contains(f.Freshness, "ESLVUT"));
         Assert.Equal(1, RosterFieldCatalog.Version);
     }
@@ -34,6 +36,7 @@ public sealed class RosterFieldCatalogTests
             ["claim"] = "rosterClaimV1", ["metadata"] = "rosterMetadataV1", ["fieldObservedAt"] = "rosterFieldObservedAt",
             ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
             ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1", ["durableError"] = "rosterDurableErrorV1",
+            ["wait"] = "rosterWaitV1",
         };
         var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
         Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));
@@ -75,6 +78,14 @@ public sealed class RosterFieldCatalogTests
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"errorSupport\":\"durable-v1\",\"error\":null", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"error\":{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"rate\",\"since\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"metadata\":7", "bad-record")]
+    // #6397 Decision 4: a waiting row may say it waits on a form; nothing else carries a wait.
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":{\"kind\":\"form\",\"since\":\"2026-12-11T00:00:00Z\"}", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"wait\":{\"kind\":\"form\",\"since\":\"2026-12-11T00:00:00Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"awaitingAnswer\"", ",\"wait\":{\"kind\":\"form\",\"since\":\"2026-12-11T00:00:00Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":{\"kind\":\"tool\",\"since\":\"2026-12-11T00:00:00Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":{\"kind\":\"form\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":{\"kind\":\"form\",\"since\":\"2026-12-11T00:00:00Z\",\"why\":\"x\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":null", "bad-record")]
     public void Every_vector_keeps_its_verdict(string id, string state, string extra, string verdict)
     {
         var json = $$"""{"v":1,"machine":"m1","epoch":"0123456789abcdef","seq":1,"at":"2026-12-11T00:00:00Z","truncated":false,"sessions":[{"id":{{id}},"node":"agent_bridge_aaaaaaaaaaaaaaaa","state":{{state}},"since":"2026-12-11T00:00:00Z"{{extra}}}]}""";
@@ -83,5 +94,22 @@ public sealed class RosterFieldCatalogTests
         try { got = RosterFields.Check(doc.RootElement, "m1", out _, out _, out _) ?? "ok"; }
         catch (InvalidOperationException) { got = "throws"; }
         Assert.Equal(verdict, got);
+    }
+    // R-F09 (#6407): the PWA registry reader takes its session members and states from a projection generated from this
+    // catalog, so a new admitted column or state can never be refused by a stale hand-kept list.
+    internal static string PwaProjection()
+    {
+        static string List(IEnumerable<string> items) => string.Join(",\n  ", items.Select(i => System.Text.Json.JsonSerializer.Serialize(i)));
+        return "// Generated from RosterFieldCatalog and RegistrySessionStates (src/AgentBridge.Protocol); do not edit by hand.\n"
+            + "// RosterFieldCatalogTests.The_pwa_projection_matches_the_catalog prints this file when they drift.\n"
+            + $"export const sessionMembers = Object.freeze([\n  {List(RosterFieldCatalog.Fields.Select(f => f.Name))},\n]);\n"
+            + $"export const sessionStates = Object.freeze([\n  {List(RegistrySessionStates.Known)},\n]);\n";
+    }
+
+    [Fact]
+    public void The_pwa_projection_matches_the_catalog()
+    {
+        var actual = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "testdata", "field-catalog.js")).Replace("\r\n", "\n");
+        Assert.True(actual == PwaProjection(), "pwa/js/roster/field-catalog.js is stale; replace it with:\n" + PwaProjection());
     }
 }

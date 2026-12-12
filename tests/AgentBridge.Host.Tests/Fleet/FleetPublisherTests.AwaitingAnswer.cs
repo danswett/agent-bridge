@@ -70,10 +70,12 @@ public sealed partial class FleetPublisherTests
     }
 
     [Theory]
-    [InlineData(SessionStatus.Working)]
-    [InlineData(SessionStatus.Waiting)]
-    [InlineData(SessionStatus.Idle)]
-    public async Task A_pending_form_is_awaiting_answer_on_another_machines_roster_never_busy(SessionStatus status)
+    [InlineData(SessionStatus.Working, false)]
+    [InlineData(SessionStatus.Waiting, false)]
+    [InlineData(SessionStatus.Idle, false)]
+    [InlineData(SessionStatus.Working, true)]
+    [InlineData(SessionStatus.Idle, true)]
+    public async Task A_pending_form_is_a_form_wait_on_another_machines_roster_never_busy(SessionStatus status, bool supportsWait)
     {
         source.Sessions = [NewSession(1) with { Status = status, Question = Ask(QuestionKind.Form) }];
         var registry = new SessionRegistry(time);
@@ -82,12 +84,18 @@ public sealed partial class FleetPublisherTests
         {
             Assert.Null(registry.Put("account", "publisher", record));
             return Task.CompletedTask;
-        }, relaySupportsAwaitingAnswer: true));
+        }, relaySupportsAwaitingAnswer: true, relaySupportsWait: supportsWait));
 
+        // Under rosterWaitV1 the wire says waiting plus a form wait; the legacy alias reads exactly the same (Decision 4).
+        var stored = JsonDocument.Parse(Assert.Single(registry.Read("account")).Json).RootElement;
+        var wire = (stored.TryGetProperty("record", out var inner) ? inner : stored).GetProperty("sessions")[0];
+        Assert.Equal(supportsWait ? "waiting" : "awaitingAnswer", wire.GetProperty("state").GetString());
+        Assert.Equal(supportsWait, wire.TryGetProperty("wait", out _));
         var machine = Assert.Single(await new Roster(registry).ReadAsync(default));
         Assert.Equal("publisher", machine.Id);
-        Assert.Equal("awaitingAnswer", Assert.Single(machine.Sessions).State);
-        Assert.Equal(source.Sessions[0].Question!.AskedAt, Assert.Single(machine.Sessions).Since);
+        var row = Assert.Single(machine.Sessions);
+        var asked = source.Sessions[0].Question!.AskedAt;
+        Assert.Equal(("waiting", asked, new FleetWait(RosterWait.Form, asked)), (row.State, row.Since, row.Wait));
         Assert.Empty(registry.Read("another-account"));
         Assert.DoesNotContain("private", Assert.Single(registry.Read("account")).Json);
     }

@@ -434,9 +434,21 @@ left by a crash mid-publish is deleted when the outbox is next opened.
 what is held: `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine
 sends are refused` once full; absent when the outbox is empty.
 
-Not in this slice: resending held items with the same request id, upgrading a
-held lost acknowledgement to `queued`, sender-bound receipt lookup from the
-outbox, and a way for a person to clear held or unreadable items. No relay, grant, pin or policy gate is added.
+Resend (#6952, §5a of no-restart-update-architecture.md, slice 1): an `<id>.idle` marker beside a held item
+means none of its attempts may have left. Each attempt first deletes the marker durably. When the last
+overlapping attempt ends, the marker is written only if the flight began clean (a fresh item, or one already
+idle) and every attempt was refused `peerOffline` before anything left; one possibly-left attempt keeps the item
+off resend for good, whatever later attempts do. Every 5 s `LiteSenderResend` sends each idle item again, one at
+a time, once its host is present for the same account: same request id, re-sealed for the principal it was
+first sealed with (this host, the sender session, its credential tag), same text and options, and `sentAt` from
+when custody took it. The custodial link re-checks, under the lock every attempt takes, that the item is still
+held and idle, so a stale resend is refused (`resendStale`) and never recreates released custody. The answer
+settles or keeps the item as for a first send. A script's item, or one held before items carried their principal
+(which still accepts its unchanged retry), is never resent. Today a fresh send to an offline host still releases
+its custody and answers `Undeliverable`, so nothing reaches the idle state yet.
+Not in this slice: holding a fresh send to an offline or briefly absent host instead of answering
+`Undeliverable` (#6952 slice 2), upgrading a held lost acknowledgement to `queued`, sender-bound receipt
+lookup from the outbox, and a way for a person to clear held or unreadable items. No relay, grant, pin or policy gate is added.
 
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 

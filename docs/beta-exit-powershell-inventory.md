@@ -194,7 +194,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/test-pages-workflow.ps1` | Enforce exact green-cut Pages wiring | CI and Quality catalog | Combined offline suite exercises native gate and rollback commands; native workflow-test retirement remains | [4956][i4956] | not started (retained) |
 | `quality/test-post-receipt.ps1` | Offline argument/signature/dry-run cases | CI and Quality catalog | Native receipt tests [PR 4965][p4965]; remaining fixture removal separate | [4952][i4952] | not started |
 | `quality/test-product-crash.ps1` | Assert crash/timeout diagnostic wiring | CI and Quality catalog | QA native executor/wiring tests | [4956][i4956] | not started |
-| `quality/test-product-retry.ps1` | Bounded, fail-closed retry fixtures | CI and Quality catalog | QA native retry/adapter parity tests | [4956][i4956] | not started |
+| `quality/test-product-retry.ps1` (retired) | Bounded, fail-closed retry fixtures | None; CI and the catalog run `ProductTestRetryTests` and `ProductTestShardsTests` | QA native retry/adapter parity tests | [4956][i4956] | retired |
 | `quality/test-product-shards.ps1` | Fake child-process shard executor cases | Retry fixtures, Quality catalog | QA native shard-executor tests | [4956][i4956] | not started |
 | `quality/test-public-results.ps1` | Public-artifact allow-list and identity cases | `CiPublicResultsTests` | QA native reconstruction parity tests | [4956][i4956] | not started |
 | `quality/test-red-minutes.ps1` | Offline run-list red-spell cases | CI and Quality catalog | Native red-spell tests [PR 5004][p5004]; script removal remains | [4956][i4956] | not started |

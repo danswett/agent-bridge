@@ -275,7 +275,7 @@ public sealed partial class FleetPublisherTests
 
     // Stuck-prompt evidence, owner decision A1 (fleet-session-registry.md, "Host-side evidence producer"): attention, openAsks and observedAt from
     // state the host already holds, sent only to a relay that advertises it, never guessed.
-    static Question Ask(QuestionKind kind, int? waiting = null) => new()
+    internal static Question Ask(QuestionKind kind, int? waiting = null) => new()
     { Id = "q1", Kind = kind, Message = "private question text", AskedAt = Fixture.T0, Waiting = waiting };
 
     static JsonElement[] Published(JsonElement record) => record.GetProperty("sessions").EnumerateArray().ToArray();
