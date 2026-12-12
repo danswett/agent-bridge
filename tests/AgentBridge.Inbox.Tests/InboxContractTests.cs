@@ -154,14 +154,44 @@ public sealed class InboxContractTests
         var r = await inbox.DispatchAsync(f.OperationId);
         Assert.Equal((expected, !provenNoEffect), (r.State, r.Reconciling));
     }
+    [Fact]
+    public async Task A_claimed_send_is_dispatched_once_survives_target_end_and_completes_by_compare_and_set()
+    {
+        var (inbox, f) = (Inbox(), F());
+        fake.SendGate = new();
+        await inbox.AdmitAsync(f, Person);
+        var (first, duplicate) = (inbox.DispatchAsync(f.OperationId), inbox.DispatchAsync(f.OperationId));
+        inbox.EndTarget("ls", E1);
+        Assert.Equal((S.Queued, true, 1), (await duplicate.WaitAsync(TimeSpan.FromSeconds(5))) is var held ? (held.State, held.Reconciling, fake.Calls.Count) : default);
+        Assert.Equal((S.Queued, true), (await inbox.DispatchAsync(f.OperationId)) is var during ? (during.State, during.Reconciling) : default);
+        fake.SendGate.SetResult(new(Outcome.Admitted, "native-1"));
+        Assert.Equal((S.ProviderAdmitted, S.ProviderAdmitted, 1), ((await first).State, (await inbox.DispatchAsync(f.OperationId)).State, fake.Calls.Count));
+    }
+
+    [Fact]
+    public async Task Concurrent_identical_admissions_are_accepted_once()
+    {
+        var (inbox, f) = (Inbox(), F());
+        fake.NegotiateGate = new();
+        var (a, b) = (inbox.AdmitAsync(f, Person), inbox.AdmitAsync(f, Person));
+        fake.NegotiateGate.SetResult();
+        Assert.Equal(((await a).Receipt, 1L), ((await b).Receipt, inbox.OwnerRevision));
+    }
+
     sealed class FakeAdapter : IInboxAdapter
     {
         public Dictionary<Cap, Capability> Declared = Enum.GetValues<Cap>().Where(c => c is not Cap.EffectTimeFencing).ToDictionary(c => c, _ => Capability.Supported);
         public Guid Epoch = E1;
         public List<string> Calls = [];
         public Func<AdapterResult> Next = () => new(Outcome.Admitted, "native-1");
-        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Declared, 256 * 1024), Epoch, new("t1", new HashSet<Guid> { Q1 })));
-        Task<AdapterResult> Call(string name) { Calls.Add(name); return Task.FromResult(Next()); }
+        public TaskCompletionSource? NegotiateGate;
+        public TaskCompletionSource<AdapterResult>? SendGate;
+        public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
+        {
+            if (NegotiateGate is { } gate) { await gate.Task; }
+            return new(new(Declared, 256 * 1024), Epoch, new("t1", new HashSet<Guid> { Q1 }));
+        }
+        Task<AdapterResult> Call(string name) { Calls.Add(name); return SendGate?.Task ?? Task.FromResult(Next()); }
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct) => Call("send");
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => Call("steer");
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => Call("cancel");

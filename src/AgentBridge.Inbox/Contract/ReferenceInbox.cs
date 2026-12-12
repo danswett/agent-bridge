@@ -14,47 +14,70 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
     readonly Dictionary<(Guid, long), Window> windows = [];
     readonly HashSet<(string, Guid?)> ended = [];
     readonly List<Origin> revisions = []; // revisions[i] is the person whose accepted input produced owner revision i + 1
+    readonly Lock gate = new(); // every state check and change; never held across an await
 
     public long OwnerRevision => revisions.Count;
     public async Task<(Receipt? Receipt, string? Refused)> AdmitAsync(EnvelopeFields body, Origin authenticatedOrigin)
     {
-        var env = Envelope.Create(body, authenticatedOrigin);
-        if (Existing(env) is { } existing) { return existing; }
-        var refused = Envelope.Validate(env, account, clock()) ?? Sequence(env) ?? Fence.Check(env, State(await Negotiate()), Effective(env));
-        if (refused is not null || Ended(env)) { return (refused is null ? new Receipt(TargetEnded) : null, refused); }
-        if (env.Origin.Kind == OriginKind.Person && env.Fields.Verb is Verb.Append or Verb.Steer or Verb.Answer) { revisions.Add(env.Origin); }
-        return Accept(env with { AcceptedAt = clock() }, new(env.Fields.Verb == Verb.CancelTurn ? CancelRequested : Queued));
+        var (env, n) = (Envelope.Create(body, authenticatedOrigin), await Negotiate());
+        lock (gate)
+        {
+            if (Existing(env) is { } existing) { return existing; }
+            var refused = Envelope.Validate(env, account, clock()) ?? Sequence(env) ?? Fence.Check(env, State(n), Effective(env));
+            if (refused is not null || Ended(env)) { return (refused is null ? new Receipt(TargetEnded) : null, refused); }
+            if (env.Origin.Kind == OriginKind.Person && env.Fields.Verb is Verb.Append or Verb.Steer or Verb.Answer) { revisions.Add(env.Origin); }
+            return Accept(env with { AcceptedAt = clock() }, new(env.Fields.Verb == Verb.CancelTurn ? CancelRequested : Queued));
+        }
     }
 
     public async Task<Receipt> DispatchAsync(Guid operationId)
     {
-        var op = ops[operationId];
-        var (f, r) = (op.Env.Fields, op.Receipt);
-        if (r.Reconciling || r.State is not (Queued or CancelRequested)) { return r; }
-        if (f.ExpiresAt <= clock()) { return op.Receipt = r.Move(Expired); }
-        if (f.SenderSequence - 1 > WindowOf(f).Mark) { return op.Receipt = r with { Reason = "held:sequence-gap" }; }
-        var n = await Negotiate();
-        if (Fence.Check(op.Env, State(n), Effective(op.Env)) is { } stale) { return op.Receipt = r.Move(RejectedStale, stale); }
-        if (ended.Contains((f.Destination.LogicalSessionId, n.RuntimeEpoch))) { return op.Receipt = r with { Reason = "held:target-ended" }; }
-        var unsupported = f.Verb is Verb.Append or Verb.Steer ? n.Capabilities.Missing(op.Env) : Capabilities.Unsupported((Cap)(int)f.Verb);
-        if (unsupported is not null) { return op.Receipt = r with { Reason = unsupported }; }
+        Op op;
+        Receipt r, claim;
+        lock (gate)
+        {
+            (op, r) = (ops[operationId], ops[operationId].Receipt);
+            if (r.Reconciling || r.State is not (Queued or CancelRequested)) { return r; }
+            if (op.Env.Fields.ExpiresAt <= clock()) { return op.Receipt = r.Move(Expired); }
+            if (op.Env.Fields.SenderSequence - 1 > WindowOf(op.Env.Fields).Mark) { return op.Receipt = r with { Reason = "held:sequence-gap" }; }
+        }
+        var (f, n) = (op.Env.Fields, await Negotiate());
+        lock (gate)
+        {
+            if (!ReferenceEquals(op.Receipt, r)) { return op.Receipt; }
+            if (Fence.Check(op.Env, State(n), Effective(op.Env)) is { } stale) { return op.Receipt = r.Move(RejectedStale, stale); }
+            if (ended.Contains((f.Destination.LogicalSessionId, n.RuntimeEpoch))) { return op.Receipt = r with { Reason = "held:target-ended" }; }
+            var unsupported = f.Verb is Verb.Append or Verb.Steer ? n.Capabilities.Missing(op.Env) : Capabilities.Unsupported((Cap)(int)f.Verb);
+            if (unsupported is not null) { return op.Receipt = r with { Reason = unsupported }; }
+            // §3 dispatch intent: the claim is a possible effect, so duplicates, expiry and EndTarget leave it alone.
+            claim = op.Receipt = r.Uncertain("dispatching");
+        }
         AdapterResult result;
         try { result = await Call(op.Env); }
-        catch (Exception error) when (error is not OutOfMemoryException) { return op.Receipt = r.Uncertain("outcome-unknown:" + error.GetType().Name); }
-        return op.Receipt = result switch
+        catch (Exception error) when (error is not OutOfMemoryException) { return Complete(op, claim, r.Uncertain("outcome-unknown:" + error.GetType().Name)); }
+        return Complete(op, claim, result switch
         {
             { Outcome: Outcome.Admitted } => r.Move(ProviderAdmitted, result.NativeId),
             { Outcome: Outcome.Stale, ProvenNoEffect: true } => r.Move(RejectedStale, result.Reason),
             { Outcome: Outcome.Refused or Outcome.Unsupported, ProvenNoEffect: true } => r with { Reason = result.Reason },
             _ => r.Uncertain(result.Reason ?? "outcome-unknown:" + result.Outcome),
-        };
+        });
+    }
+
+    // Compare-and-set: only the claim that made the call may settle it.
+    Receipt Complete(Op op, Receipt claim, Receipt next)
+    {
+        lock (gate) { return ReferenceEquals(op.Receipt, claim) ? op.Receipt = next : op.Receipt; }
     }
 
     // Proven runtime end settles never-dispatched work despite sequence gaps; effect gaps stay reconciling.
     public void EndTarget(string logicalSessionId, Guid runtimeEpoch)
     {
-        ended.Add((logicalSessionId, runtimeEpoch));
-        foreach (var op in ops.Values.Where(o => o.Receipt is { Reconciling: false, State: Queued or CancelRequested } && Ended(o.Env))) { op.Receipt = op.Receipt.Move(TargetEnded); }
+        lock (gate)
+        {
+            ended.Add((logicalSessionId, runtimeEpoch));
+            foreach (var op in ops.Values.Where(o => o.Receipt is { Reconciling: false, State: Queued or CancelRequested } && Ended(o.Env))) { op.Receipt = op.Receipt.Move(TargetEnded); }
+        }
     }
 
     bool Ended(Envelope e) => ended.Contains((e.Fields.Destination.LogicalSessionId, e.Fields.Destination.RuntimeEpoch));
