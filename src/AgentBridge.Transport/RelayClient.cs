@@ -300,7 +300,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     }.Uri;
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false)
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -317,7 +317,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
             await ws.ConnectAsync(new UriBuilder(SocketUri(relay)) { Query = "admit=1" }.Uri, ct);
             c = new RelayClient(ws, Wire.DeviceId(key.Public), relay);
             await c.SendTextAsync(new { t = "hello", token, pub = Wire.Hex(key.Public), name, kind, start = StartModes.Clean(start),
-                registry = new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
+                // Shard-carrier pages (cut 4, #6128) only for a reader that says it assembles them; none does in production yet.
+                registry = registryShards ? (object)new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true, shards = true }
+                    : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } }, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);
             var eph = Wire.Unhex(challenge.GetProperty("eph").GetString()!);
             var nonce = Wire.Unhex(challenge.GetProperty("nonce").GetString()!);

@@ -186,20 +186,20 @@ public sealed class RegistryPageSetTests
         List<Dictionary<string, object?>> parts = [
             new() { ["machine"] = "m", ["record"] = (Action)(() => throw new InvalidOperationException("must not serialize")) },
             new() { ["machine"] = "m" }];
-        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false]));
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false, false]));
         parts[0]["record"] = "page";
         // #6394: a reader that assembles sets gets one frame per page.
-        Assert.Equal(2, Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, true])).Count);
+        Assert.Equal(2, Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, true, false])).Count);
         parts.RemoveAt(1);
         parts[0]["record"] = "kept";
-        var bytes = Assert.Single(Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false])));
+        var bytes = Assert.Single(Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false, false])));
         using var record = JsonDocument.Parse(bytes);
         Assert.Equal("kept", record.RootElement.GetProperty("record").GetString());
         Assert.Equal(1, record.RootElement.GetProperty("part").GetInt32());
         Assert.Equal(1, record.RootElement.GetProperty("of").GetInt32());
         Assert.Equal("generation", record.RootElement.GetProperty("generation").GetString());
         Assert.Equal(1, record.RootElement.GetProperty("revision").GetInt64());
-        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), bytes.Length - 1, false]));
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), bytes.Length - 1, false, false]));
     }
 
     static JsonElement Companion(int seq, int rows = 1, bool truncated = true, string at = At)
@@ -261,7 +261,7 @@ public sealed class RegistryPageSetTests
     {
         var fit = typeof(RelayHub).GetMethod("FitRead", BindingFlags.Static | BindingFlags.NonPublic)!;
         List<byte[]> Read(List<Dictionary<string, object?>> parts, Dictionary<string, string> legacy) =>
-            Assert.IsType<List<byte[]>>(fit.Invoke(null, [parts, legacy, ("generation", 1L), RosterFields.MaxFrameBytes, 64]));
+            Assert.IsType<List<byte[]>>(fit.Invoke(null, [parts, legacy, ("generation", 1L), RosterFields.MaxFrameBytes, 64, false]));
         static string Of(byte[] frame) => JsonDocument.Parse(frame).RootElement.GetProperty("machine").GetString()!;
         var companion = Companion(1).GetRawText();
         List<Dictionary<string, object?>> Set(string machine, int pages, int bytes) => [.. Enumerable.Range(0, pages).Select(p =>

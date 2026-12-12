@@ -25,6 +25,8 @@ public static class RosterFields
     public static bool ReaderHandlesStale(JsonElement hello) => ReaderFlag(hello, "stale");
     // A reader that assembles page sets (#6394) is sent one frame per page instead of update-needed.
     public static bool ReaderHandlesPages(JsonElement hello) => ReaderFlag(hello, "pages");
+    // Cut 4 (#6128): a reader that also takes shard-carrier pages is sent them, one frame per page, instead of update-needed.
+    public static bool ReaderHandlesShards(JsonElement hello) => ReaderFlag(hello, "pages") && ReaderFlag(hello, "shards");
     static bool ReaderFlag(JsonElement hello, string flag) => hello.ValueKind == JsonValueKind.Object
         && hello.EnumerateObject().Count(p => p.NameEquals("registry")) == 1
         && hello.TryGetProperty("registry", out var caps) && caps.ValueKind == JsonValueKind.Object
@@ -214,6 +216,12 @@ public sealed class SessionRegistry(TimeProvider time)
                 staged[key] = s = s with { Truncated = s.Truncated || truncated };
                 if (s.Pages.Count < s.Count) { return null; }
                 (set, truncated, legacy) = ([.. s.Pages.Values], s.Truncated, s.Legacy);
+            }
+            // A shard set commits only whole: full part and group coverage, or nothing and the host republishes (cut 4).
+            if (fence is not null && RosterShardEnvelope.Coverage([.. set.Select(p => JsonDocument.Parse(p).RootElement)]) is { } incomplete)
+            {
+                staged.Remove(key);
+                return incomplete;
             }
             // An arriving set at or below the committed revision can never become visible.
             if (staged.TryGetValue(key, out var pending) && !Newer(pending.Epoch, pending.Seq, pending.At, epoch, seq, at)) { staged.Remove(key); }
