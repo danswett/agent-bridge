@@ -26,6 +26,7 @@ sealed class MergeRuleConfig
     public List<string> SensitivePaths { get; set; } = [];
     public SizeCapConfig? SizeCap { get; set; }
     public OutcomeGuardConfig? OutcomeGuard { get; set; }
+    public AutoArmConfig AutoArm { get; set; } = new();
 
     public static MergeRuleConfig Parse(string yaml)
     {
@@ -85,6 +86,7 @@ sealed class MergeRuleConfig
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         config.SizeCap?.Validate();
         config.OutcomeGuard?.Validate();
+        (config.AutoArm ??= new()).Validate(config);
         return config;
     }
 
@@ -443,12 +445,12 @@ static class MergeRule
             .Distinct(StringComparer.Ordinal).ToList();
     }
 
-    static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
+    internal static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
         (config.SecurityMarks.TitlePrefix.Length > 0 && pr.Title.TrimStart().StartsWith(config.SecurityMarks.TitlePrefix, StringComparison.OrdinalIgnoreCase))
         || pr.Labels.Any(l => config.SecurityMarks.Labels.Contains(l, StringComparer.OrdinalIgnoreCase));
 
     /// <summary>The newest status in this context on the head from one of the review posters.</summary>
-    static StatusFact? LatestReceipt(MergeRuleConfig config, PullRequestFacts pr, string context) =>
+    internal static StatusFact? LatestReceipt(MergeRuleConfig config, PullRequestFacts pr, string context) =>
         string.IsNullOrWhiteSpace(context) ? null : pr.Statuses
             .Where(s => s.Context == context
                 && s.Creator is not null && config.IndependentReview.Posters.Contains(s.Creator, StringComparer.OrdinalIgnoreCase))

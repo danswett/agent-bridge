@@ -10,8 +10,8 @@
     "oid": "1111111111111111111111111111111111111111",
     "status": { "contexts": [
       { "context": "merge-rule", "state": "SUCCESS", "description": "ok", "createdAt": "2026-12-11T10:00:00Z", "creator": { "login": "agent-bridge-merge-rule" } },
-      { "context": "independent-review", "state": "SUCCESS", "description": "Reviewed by gpt-6.1-sol; read in full, no findings", "createdAt": "2026-12-11T09:00:00Z", "creator": { "login": "agent-bridge-receipts" } },
-      { "context": "independent-review-2", "state": "SUCCESS", "description": "Reviewed by claude-sonnet-5.5; read in full, no findings", "createdAt": "2026-12-11T09:01:00Z", "creator": { "login": "agent-bridge-receipts" } }
+      { "context": "independent-review", "state": "SUCCESS", "description": "gpt-6.1-sol CLEAN FULL exact head (verdict file)", "createdAt": "2026-12-11T09:00:00Z", "creator": { "login": "agent-bridge-receipts" } },
+      { "context": "independent-review-2", "state": "SUCCESS", "description": "claude-sonnet-5.5 CLEAN FULL exact head (verdict file)", "createdAt": "2026-12-11T09:01:00Z", "creator": { "login": "agent-bridge-receipts" } }
     ] },
     "checkSuites": { "totalCount": 1, "nodes": [ {
       "app": { "slug": "github-actions", "databaseId": 15368 }, "workflowRun": { "databaseId": 9, "event": "pull_request", "workflow": { "name": "CI" } },

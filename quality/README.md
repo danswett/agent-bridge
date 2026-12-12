@@ -1950,21 +1950,29 @@ the existing Fleet dispatcher/feedback caller. Part of [the native form cut](htt
 request may be armed for squash auto-merge (owner, Dec 11: only a clean mechanical gate arms).
 FILE is a GraphQL pull request snapshot (merge-rule's fragment with its checks and each suite's
 `app { databaseId }`, plus `isCrossRepository`, `closingIssuesReferences`, `reviewThreads` with
-each first comment, and `files` with additions, deletions, changeType and a rename's or copy's
-`previousPath`); DIR supplies
+each first comment, `files` with additions, deletions, changeType and a rename's or copy's
+`previousPath`, and optionally `history`, the whole commit list oldest first with each commit's
+statuses); DIR supplies
 `quality/merge-rule.yml` and `quality/ruleset-main.json`. It prints `arm: yes head=<oid>` (exit 0),
 the head the arming step must pass as `expectedHeadOid`, or one `arm: no reason=<code>` line per
-refusal (exit 1); 2 is usage or unreadable input. A missing field, or a collection whose
-`totalCount` isn't what it returned, refuses (`incomplete`).
+refusal (exit 1); 2 is usage or unreadable input. A missing field or non-string title, a
+collection whose `totalCount` isn't what it returned, or a receipt context whose newest status
+isn't an allowed poster's (it may hide a failed receipt) refuses (`incomplete`).
 It refuses unless the pull request is open, ready, same-repository and into main with every
 ruleset check green on the exact head from its integration (`merge-rule` as the `status_poster`'s
-status, any other as a check run of the `integration_id`'s suite); for a new, copied or
-renamed-in `.ps1`, or a `.ps1` edit that adds lines; and on a hold label. The
+status, any other as a check run of the `integration_id`'s suite); with a closing reference
+but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (`independent-review`,
+`independent-review-2`) isn't clean, or an unresolved review thread's first comment
+contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460
+WHOLE (additions plus deletions), or 600 for a fix round (an allowed poster's receipt on an earlier
+commit of `history`), never more; on a hold label; and, for a sensitive change (a
+`sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
+both receipts are clean. Clean is matched positively (fail closed): state success, a description
+starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
+any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any case; Copilot never counts.
+A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing:
 the arming workflow follows once its App has contents and pull requests write.
-**Part 1 of 2, not sufficient to arm:** guards 1, 2, 4 and 7 (closing references, failed or NOT
-CLEAN receipts and P1 threads, size, the sensitive model pair) are not enforced yet, so every
-verdict ends `arm: no reason=incomplete-guards head=<oid>`; part 2 enforces them and drops it.
 
 ### Native wake watcher
 
