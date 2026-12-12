@@ -63,7 +63,6 @@ public sealed class AgentLiteSender(
         if (input.ReplyTo == Guid.Empty || input.ReplyTo is not null && (caller.Kind != "session" || !FleetSessionId.IsCanonical(caller.Session)))
         { return Out(LiteKind.Refused, "badReplyTo"); }
         if (string.IsNullOrEmpty(input.Text) || input.Text.Length > LiteReceiver.MaxText || string.IsNullOrEmpty(input.Session)) { return Out(LiteKind.Refused, Malformed); }
-        var data = Encoding.UTF8.GetBytes(input.Text);
         // Checked afresh, before anything is signed: a credential revoked or expired since the pipe call signs nothing.
         var script = caller.Kind == "script";
         if ((script ? !AgentCredentials.ValidScript(caller, machine)
@@ -95,6 +94,28 @@ public sealed class AgentLiteSender(
         var from = new LiteSender(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
             Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
             script ? "script" : "agent", script ? caller.Principal : null);
+        return await FlyAsync(from, input, request, peerId, account, key, Open, link.SendAsync, ct).ConfigureAwait(false);
+    }
+
+    // LiteSenderResend: a held item proven never to have left is sent again under its request id, re-sealed for the principal it was
+    // first sealed with (this host, its session and credential tag). A script's item, one held before items carried that, a host or
+    // account not present now, no custodial link, and messaging off all skip it (null); the receiver dedups by request id. The custodial
+    // link re-checks, atomically with the attempt, that the item is still held and idle (else refused CustodialLiteLink.Stale).
+    internal async Task<LiteOutcome?> ResendAsync(LiteCustodyItem item, CancellationToken ct)
+    {
+        bool Open() => mode is FleetMode fleet ? fleet.RelayOn : mode.On;
+        if (link is not CustodialLiteLink custodial || item is not { Kind: "agent", Credential: { } credential } || !mode.On || !Open() || item.Peer == link.Self || link.Account != item.Account
+            || !link.Presence.Any(p => p.Kind == "host" && p.Id == item.Peer) || signer() is not { } key || !Open()) { return null; }
+        var from = new LiteSender(item.Account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), item.Sender, instance, credential, "agent", "agent-bridge", "agent");
+        var input = new LiteSendInput(item.Peer, item.Session, item.Text, item.At.ToUnixTimeSeconds(), item.Priority, item.Reason, item.Request.ToString("D"), item.Topic, item.ReplyTo);
+        return await FlyAsync(from, input, input.Request!, item.Peer, item.Account, key, Open, custodial.ResendAsync, ct).ConfigureAwait(false);
+    }
+
+    async Task<LiteOutcome> FlyAsync(LiteSender from, LiteSendInput input, string request, string peerId, string account, (IEnvelopeSigner Sign, byte[] Point) key,
+        Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct)
+    {
+        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
+        var data = Encoding.UTF8.GetBytes(input.Text);
         byte[] envelope;
         var issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
@@ -128,7 +149,7 @@ public sealed class AgentLiteSender(
                 ["priority"] = input.Priority, ["reason"] = input.Reason, ["topic"] = input.Topic,
             };
             if (input.ReplyTo is { } replyTo) { message["replyTo"] = replyTo; }
-            var ack = await link.SendAsync(peerId, account, message, flight.Token).ConfigureAwait(false);
+            var ack = await send(peerId, account, message, flight.Token).ConfigureAwait(false);
             if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
             if (switchedOff || !Open()) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.

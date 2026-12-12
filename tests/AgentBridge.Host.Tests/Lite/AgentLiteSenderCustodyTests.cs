@@ -16,6 +16,7 @@ public partial class AgentLiteSenderTests
     sealed class Custody : ILiteSenderCustody
     {
         public readonly Dictionary<Guid, LiteCustodyItem> Held = [];
+        public readonly HashSet<Guid> Idled = [];
         public string? Refuse;
         public bool Hold(LiteCustodyItem item)
         {
@@ -23,7 +24,10 @@ public partial class AgentLiteSenderTests
             // Like the outbox, a held request id never takes another message.
             return Held.TryGetValue(item.Request, out var held) ? held with { At = item.At } != item ? throw new LiteCustodyException(LiteSenderOutbox.Reused) : false : Held.TryAdd(item.Request, item);
         }
-        public void Release(Guid request) => Held.Remove(request);
+        public void Release(Guid request) { Held.Remove(request); Idled.Remove(request); }
+        public void Attempting(Guid request) => Idled.Remove(request);
+        public void Idle(Guid request) { if (Held.ContainsKey(request)) { Idled.Add(request); } }
+        public bool IsIdle(Guid request) => Held.ContainsKey(request) && Idled.Contains(request);
     }
 
     static AgentLiteSender Custodial(Rig rig, ILiteSenderCustody custody) =>

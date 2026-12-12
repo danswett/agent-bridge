@@ -15,9 +15,10 @@ public sealed class LiteCustodyException(string code) : Exception("refused: " + 
 }
 
 // One cross-machine send in the sender host's custody: the request id and the immutable message, never the signed envelope,
-// which expires in 120 s and so cannot be the durable operation.
+// which expires in 120 s and so cannot be the durable operation. Credential, Kind and ReplyTo (from the first envelope) let the
+// host re-seal the same message under the same request id; an item without them (held before they existed) is never resent.
 public sealed record LiteCustodyItem(Guid Request, string Peer, string Account, string Session, string Sender, string Text,
-    string Priority, string? Reason, string? Topic, DateTimeOffset At);
+    string Priority, string? Reason, string? Topic, DateTimeOffset At, string? Credential = null, string? Kind = null, Guid? ReplyTo = null);
 
 public interface ILiteSenderCustody
 {
@@ -25,11 +26,18 @@ public interface ILiteSenderCustody
     // Only explicit release removes custody; an attempt's age never does.
     bool Hold(LiteCustodyItem item);
     void Release(Guid request);
+    // Before an attempt can leave: the request is no longer resendable (durably), so a crash mid-attempt never looks unsent.
+    void Attempting(Guid request) { }
+    // Every attempt so far is proven never to have left this host: the request may be resent under the same id.
+    void Idle(Guid request) { }
+    // Held and marked idle: no attempt of it may have left.
+    bool IsIdle(Guid request) => false;
 }
 
 // F02 slice 1 (#6399): the sender host's durable outbox, one DPAPI-protected file per request id in a private folder,
 // like the receiver's delivery queue. Bounded by count and bytes; full is a visible refusal, never a silent drop.
-// Nothing resends from it yet: a later slice retries the same request id from here and answers receipt lookups.
+// An `<id>.idle` marker beside an item means every attempt so far is proven never to have left: LiteSenderResend may resend it.
+// Its absence (an attempt in flight or of unknown fate, or an item from before markers existed) means it is never resent.
 public sealed class LiteSenderOutbox : ILiteSenderCustody
 {
     public const int MaxItems = 1024;
@@ -66,10 +74,56 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
         PrivateFolder.Ensure(path, "the sender custody folder", "no cross-machine message is sent");
         // A crash mid-publish leaves a temp file nothing counts. Only this host writes here, and Folder is first opened under the gate.
         foreach (var temp in Directory.EnumerateFiles(path, "*.tmp")) { try { File.Delete(temp); } catch (Exception e) when (Unavailable(e)) { } }
+        // An idle marker whose item was released (a crash between the two deletes) marks nothing.
+        foreach (var idle in Directory.EnumerateFiles(path, "*.idle"))
+        { if (!File.Exists(Path.ChangeExtension(idle, ".bin"))) { try { File.Delete(idle); } catch (Exception e) when (Unavailable(e)) { } } }
         for (var dir = path; dir != ancestor && Path.GetDirectoryName(dir) is { } parent; dir = parent) { sync(parent); }
         return path;
     }
     string FileOf(Guid request) => Path.Combine(Folder, request.ToString("N") + ".bin");
+    string IdleOf(Guid request) => Path.Combine(Folder, request.ToString("N") + ".idle");
+
+    public void Attempting(Guid request)
+    {
+        lock (gate)
+        {
+            try { if (File.Exists(IdleOf(request))) { File.Delete(IdleOf(request)); sync(Folder); } }
+            catch (Exception e) when (Unavailable(e)) { throw new LiteCustodyException(Unwritable); }
+        }
+    }
+
+    // Best effort: a marker that cannot be written leaves the item held and not resent, as before.
+    public void Idle(Guid request)
+    {
+        lock (gate)
+        {
+            try
+            {
+                if (!File.Exists(FileOf(request)) || File.Exists(IdleOf(request))) { return; }
+                using (PrivateFolder.CreateNew(IdleOf(request))) { }
+                sync(Folder);
+            }
+            catch (Exception e) when (Unavailable(e)) { }
+        }
+    }
+
+    public bool IsIdle(Guid request) { lock (gate) { try { return File.Exists(FileOf(request)) && File.Exists(IdleOf(request)); } catch (Exception e) when (Unavailable(e)) { return false; } } }
+
+    // Readable items marked idle: held, and no attempt of theirs may have left. Only marked items are read (decrypted).
+    public LiteCustodyItem[] Resendable()
+    {
+        lock (gate)
+        {
+            if (folder is null && !Directory.Exists(Path.Combine(profileFolder, "lite-outbox"))) { return []; }
+            List<LiteCustodyItem> items = [];
+            foreach (var idle in Directory.EnumerateFiles(Folder, "*.idle"))
+            {
+                try { items.Add(Read(Path.ChangeExtension(idle, ".bin"))); }
+                catch (Exception e) when (Unavailable(e)) { }
+            }
+            return [.. items];
+        }
+    }
 
     public bool Hold(LiteCustodyItem item)
     {
@@ -80,8 +134,11 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
                 var path = FileOf(item.Request);
                 if (File.Exists(path))
                 {
-                    // The same request id is the same operation: it may never carry another message.
-                    if (Read(path) with { At = item.At } != item) { throw new LiteCustodyException(Reused); }
+                    // The same request id is the same operation: it may never carry another message. An item held before items
+                    // carried their principal compares without it, and so stays one that is never resent.
+                    var held = Read(path);
+                    if (held with { At = item.At } != (held.Kind is null ? item with { Credential = null, Kind = null, ReplyTo = null } : item))
+                    { throw new LiteCustodyException(Reused); }
                     sync(Folder); return false;
                 }
                 var usage = ReadUsage();
@@ -113,7 +170,8 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
     {
         lock (gate)
         {
-            try { File.Delete(FileOf(request)); }
+            // The marker goes first: a crash between the deletes leaves an item that is held but not resent.
+            try { File.Delete(IdleOf(request)); File.Delete(FileOf(request)); }
             catch (Exception e) when (Unavailable(e)) { }
         }
     }
@@ -213,31 +271,44 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // Each request with attempts in flight. Custody is released only when the last one ends, so the id stays bound to its message
     // while any attempt may still answer, and a late answer cannot release a later operation that reused the id.
     // Fresh: this flight took the custody (an inherited item stays held). Left: some attempt may have reached the receiver's lane.
-    // Settled: an answer released it.
-    sealed class Flight { public int Out; public bool Fresh, Left, Settled; }
+    // Settled: an answer released it. Other: some attempt ended other than proven offline. Clean: when this flight began, no earlier
+    // attempt may have left (fresh, or marked idle); only a clean flight whose every attempt was proven offline marks the item idle.
+    sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean; }
+    public const string Stale = "resendStale";
     readonly Dictionary<Guid, Flight> flights = [];
 
     public string Self => inner.Self;
     public string Account => inner.Account;
     public IReadOnlyList<PresenceEntry> Presence => inner.Presence;
 
-    public async Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct)
+    public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct) => Send(peerId, account, request, false, ct);
+
+    // LiteSenderResend's attempt: it goes only while the item is still held and idle (every attempt clears the mark first), checked under the
+    // same lock every attempt takes, so a stale resend never reoffers ambiguous work or recreates released custody (refused Stale).
+    internal Task<LiteAck> ResendAsync(string peerId, string account, object request, CancellationToken ct) => Send(peerId, account, request, true, ct);
+
+    async Task<LiteAck> Send(string peerId, string account, object request, bool resend, CancellationToken ct)
     {
-        if (peerId == inner.Self || Item(peerId, account, request) is not { } item) { return await inner.SendAsync(peerId, account, request, ct); }
+        if (peerId == inner.Self || Item(peerId, account, request) is not { } item)
+        { return resend ? throw new LiteCustodyException(Stale) : await inner.SendAsync(peerId, account, request, ct); }
         Flight flight;
         lock (flights)
         {
+            if (resend && !custody.IsIdle(item.Request)) { throw new LiteCustodyException(Stale); }
             // Custody keeps an id bound to its message until explicit settlement.
             var fresh = custody.Hold(item);
-            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh }; }
+            var clean = fresh || custody.IsIdle(item.Request);
+            try { custody.Attempting(item.Request); }
+            catch { if (fresh && !flights.ContainsKey(item.Request)) { custody.Release(item.Request); } throw; }
+            if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh, Clean = clean }; }
             flight.Out++;
         }
         var id = item.Request.ToString("D");
         LiteAck? ack = null;
-        var left = true;
+        var (left, offline) = (true, false);
         try { return ack = await inner.SendAsync(peerId, account, request, ct); }
         // Both are raised before the channel carried anything.
-        catch (Exception e) when (e is LitePeerOfflineException or LitePeerNotTrustedException) { left = false; throw; }
+        catch (Exception e) when (e is LitePeerOfflineException or LitePeerNotTrustedException) { (left, offline) = (false, e is LitePeerOfflineException); throw; }
         finally
         {
             // Delivered, or a durable queued (the receiver flushed the payload and its journal record first, so it now holds the message),
@@ -252,10 +323,13 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
                 else if (left && !(ack is { Status: "refused" } &&
                     ((ack.Request == id && BeforeDelivery.Contains(ack.Code ?? "")) || ack is { Request: "", Code: LiteReceiver.Off })))
                 { flight.Left = true; }
+                flight.Other |= !offline;
                 if (--flight.Out == 0)
                 {
                     flights.Remove(item.Request);
                     if (flight.Settled || (flight.Fresh && !flight.Left)) { custody.Release(item.Request); }
+                    // A clean item whose every attempt here found its host offline is resent once the host returns.
+                    else if (!flight.Left && !flight.Other && flight.Clean) { custody.Idle(item.Request); }
                 }
             }
         }
@@ -271,7 +345,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             if (!Codec.TryBase64Url(data.GetProperty("envelope").GetString() ?? "", out var bytes)) { throw new InvalidDataException(); }
             var body = Envelope.Parse(bytes).Body;
             return new(Guid.ParseExact(body.Request, "D"), peerId, account, body.Target.Session ?? throw new InvalidDataException(), body.Principal.SenderId, text,
-                Optional("priority") ?? "normal", Optional("reason"), Optional("topic"), time.GetUtcNow());
+                Optional("priority") ?? "normal", Optional("reason"), Optional("topic"), time.GetUtcNow(), body.Principal.Credential, body.Principal.Kind,
+                data.TryGetProperty("replyTo", out var replyTo) && replyTo.ValueKind == JsonValueKind.String ? replyTo.GetGuid() : null);
 
             string? Optional(string name) => data.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
         }
