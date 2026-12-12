@@ -1,6 +1,6 @@
 # Native launcher: one reliable, fast launch path with no PowerShell
 
-**Status: design with bounded receipt retention, protected pending intent and an internal, unwired S2 scheduling foundation.**
+**Status: design with bounded receipt retention, protected pending intent and S2 start-turn queuing of agent launches.**
 Section 4.1 notes the implemented sub-slices; the remaining plan is not implemented by them.
 No production launch route, setting, permission, grant or rollout changes with this note.
 Answers the [Chief brief](https://github.com/danswett/agent-bridge/issues/3237#issuecomment-7399329326)
@@ -62,21 +62,35 @@ outlive its parent is in the path.
 
 ### 4.1 Durable host launch queue ([#2743](https://github.com/danswett/agent-bridge/issues/2743))
 
-**S2 scheduling foundation ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
-`Host.Delivery/Launch/LaunchStartQueue.cs` is an internal, in-memory start-turn
-component, not yet connected to any launch route. It grants exclusive disposable
-turns in admission order, reports one-based waiting positions and queue timestamps,
-and bounds waiting to 32 requests and 10 minutes (or smaller constructor limits).
-Caller deadlines may shorten that wait; expiration reports `queue-timeout` without
-granting a turn, and overflow reports `queue-full`. A blocked scheduler grants
-nothing until its caller clears the hold. It performs no launch, persistence,
-authorization, configuration, restart recovery or receipt publication.
-Production integration remains dependent on C1's protected intent and S3's slot
-revalidation. That adapter must admit and persist before scheduling, aggregate
-trust/discovery/worktree holds from lifecycle events, recheck authority before
-effects, map timeout to `failed queue-timeout`, and release its turn only when the
-existing start operation relinquishes ownership. Existing production busy
-refusals and all route-specific gates remain unchanged by this foundation.
+**S2 scheduling ([#5551](https://github.com/danswett/agent-bridge/issues/5551)).**
+`Host.Delivery/Launch/LaunchStartQueue.cs` is an in-memory start-turn component that
+grants exclusive disposable turns in admission order, reports one-based waiting
+positions and queue timestamps, and bounds waiting to 32 requests and 10 minutes
+(or smaller limits). Expiration reports `queue-timeout` without granting a turn,
+and overflow reports `queue-full`. `LaunchService.StartAsync` now takes a turn for
+every agent launch (local pipe, MCP, fleet granted or grantless, remote, role)
+before the start slot, after all admission and route gates (#1404) have passed.
+Holding its turn, a launch waits out a pending trust or Bypass Permissions
+question or held discovery instead of answering `busy`, so later ones stay behind
+it; it then rechecks dispatch authority, agent-ha-bridge and everything else
+before any effect, and releases the turn where the start slot is released. A
+launch still waiting at its deadline answers `failed queue-timeout` with nothing
+started; overflow answers `refused queue-full`; `AgentPipeLaunch` records both
+codes, and both raise `RequestNotStarted`, so a role launch's live-cap reservation
+is refunded; a fleet resume reports `failed queue-timeout`. The bounds are
+`launch.queue.maxQueued` and `launch.queue.waitSeconds` (Q5, at most the caps
+above), measured by both wall clock and elapsed time. The question's existing
+two-minute age rule (`TrustBusyFor`) still applies, so a question left unanswered
+longer stops holding queued launches. For now the hold is rechecked every
+`PollInterval`, an interim deviation from the event-driven rule below
+(`LaunchStartQueue.SetBlocked` is the intended event path). Queued launches hold
+delivery admission, so a planned departure or restart waits up to its timeout for
+them. A person's launch does not queue and is still told
+`busy`. A hold that begins after an agent launch's worktree is prepared still
+answers `busy`, as does a resume while discovery is held. Not yet done: C1's
+protected intent and restart re-queue (S4), S3's queued-path kill switch and
+remote source revalidation, the per-repository worktree mutex as a hold, and
+`position`/`queuedSince` in `launches status`.
 
 The `LaunchRequestStore` record becomes the queue. One record per principal-scoped request id moves through:
 

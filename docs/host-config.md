@@ -408,6 +408,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `launch.profiles` | `[]` | Agency profiles to offer: empty offers every one Agency lists; otherwise those of them named here (all, if none of them is listed) |
 | `launch.defaultProfile` | first | The profile a launch gets when it names none |
 | `launch.resumeCount` | `12` | How many resumable sessions to offer, up to 50; `0` offers none |
+| `launch.queue.maxQueued`, `launch.queue.waitSeconds` | `32`, `600` | Agent launches only: how many may wait, first in, first out, for their start turn (1 to 32), and how long one waits (1 to 600 s) while a launch ahead of it or a startup question or held discovery holds it. Beyond the bound a launch is `refused queue-full`; at the deadline it is `failed queue-timeout`, with nothing started. A person's launch is still `busy` |
 | `launch.agents.<id>.path` | found | The agent's executable, when it is not where it is usually found (PATH, then its installer's folder). A path that does not exist means the agent is not installed |
 | `launch.agents.<id>.model`, `effort`, `context` | none | What a launch that does not say is started with. None means the agent's own default. `agency` uses `copilot`'s |
 | `launch.agents.<id>.models`, `efforts`, `contexts` | built in | The values to offer, replacing the built-in lists (and, for models, those the machine's sessions are using). At most 64 each |
