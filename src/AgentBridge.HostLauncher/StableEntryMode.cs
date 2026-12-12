@@ -31,13 +31,26 @@ public static class StableEntryMode
             || !File.Exists(Path.Combine(root, "Update.exe"))
             || SlotEntry.RootForPayload(root) is not null) { return null; }
         // Only the root copies bootstrap. A payload's ordinary hostw retains its supervisor role.
-        using var launch = SlotEntry.Resolve(root, entry);
-        var info = new ProcessStartInfo(launch.Executable)
+        // A slot launcher hands host.restart back as Switch (HostLauncherContract): the pointer is
+        // read again and the active slot's launcher started, exactly once for each Switch, after
+        // the old one has ended and its slot lease is let go.
+        var resumed = false;
+        while (true)
         {
-            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = launch.Directory
-        };
-        foreach (var arg in args) { info.ArgumentList.Add(arg); }
-        return await (run ?? Start)(info).ConfigureAwait(false);
+            int code;
+            using (var launch = SlotEntry.Resolve(root, entry))
+            {
+                var info = new ProcessStartInfo(launch.Executable)
+                {
+                    UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = launch.Directory
+                };
+                foreach (var arg in args) { info.ArgumentList.Add(arg); }
+                if (entry == "agent-bridge-hostw.exe") { info.Environment[AgentBridge.Local.HostLauncherContract.StableEntryVariable] = resumed ? "switch" : "1"; }
+                code = await (run ?? Start)(info).ConfigureAwait(false);
+            }
+            if (entry != "agent-bridge-hostw.exe" || code != AgentBridge.Local.HostLauncherContract.Switch) { return code; }
+            resumed = true;
+        }
     }
 
     static async Task<int> Start(ProcessStartInfo info)
