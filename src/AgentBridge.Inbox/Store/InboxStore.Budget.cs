@@ -29,10 +29,11 @@ public sealed partial class InboxStore
     internal const int MaxRevisions = 12;
     const long Cell = 64, Int = 9, Id = 16, MaxBody = 256 << 10;
     // Worst-case encoded bytes per operation: the row (with its encrypted envelope) and its id/session indexes, the body's index entry, ahead
-    // and window rows with their indexes, a stream row with its index, the receipt row, and per revision a history row with its index plus an
-    // outbox row. Strings and the envelope at their admission bounds.
+    // and window rows with their indexes, a stream row with its index, the receipt row, the keeper journal row with its index, and per revision a
+    // history row with its index plus an outbox row. Strings and the envelope at their admission bounds.
     const long OpRows = (2 * Id + 64 + MaxNameBytes + MaxEnvelopeBytes + Sealing + 7 * Int + Cell) + (Id + Int + Cell) + (MaxNameBytes + Int + Cell)
-        + (Id + Int + 2 * Cell) + 4 * (Id + 2 * Int + Cell) + (Id + 2 * MaxNameBytes + 2 * Int + 2 * Cell) + (Id + MaxReasonBytes + 4 * Int + Cell) + (Id + Int + Cell);
+        + (Id + Int + 2 * Cell) + 4 * (Id + 2 * Int + Cell) + (Id + 2 * MaxNameBytes + 2 * Int + 2 * Cell) + (Id + MaxReasonBytes + 4 * Int + Cell) + (Id + Int + Cell)
+        + (2 * Id + 2 * MaxReasonBytes + 3 * Int + 2 * Cell);
     const long RevisionRows = (Id + 4 * Int + MaxReasonBytes + Cell) + (Id + 2 * Int + Cell) + (Id + 4 * Int + Cell);
     internal const long MetaPerOp = OpRows + MaxRevisions * RevisionRows;
     const int Answers = 2, Cancels = 2, Gaps = 4;
@@ -40,11 +41,16 @@ public sealed partial class InboxStore
     // WAL frames are 4120 bytes; a worst-case admission measured 84 (65 body overflow pages, envelope overflow, index/table pages and
     // splits), so 448 KiB (111 frames) keeps margin; a worst-case transition or ack stays well under 64 KiB. Both are pinned by a test.
     internal const long AdmissionWal = 448 << 10, ProgressWal = 64 << 10;
+    // §4 maintenance reservation, per migration transaction: MigrationBatch rewritten operations rows (leaf, overflow, free-list and
+    // pointer-map pages) plus their keeper rows stay inside it; a worst-case batch (largest envelopes) measured 79 frames (325 KB), pinned
+    // by a test.
+    internal const long MaintenanceWal = 2 << 20;
+    internal const int MigrationBatch = 64;
     // DB charge per store is max(physical, max(used pages, model) + reservations), so a page split inside the model charges nothing. The
     // model is BootstrapDb plus, per operation, its paged body, MetaPerOp and an envelope-overflow page, and Future (twice a revision's row
-    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 19 B-trees (17
+    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 21 B-trees (19
     // schema objects, sqlite_schema, sqlite_sequence) each with up to 4 levels of one partly filled page, and the auto_vacuum pointer-map
-    // pages (one per 819, at most 41 under max_page_count): 117 of 128 pages. A live receipt reserves Future per unwritten revision, so a
+    // pages (one per 819, at most 41 under max_page_count): 125 of 128 pages. A live receipt reserves Future per unwritten revision, so a
     // transition only moves bytes from reservation to model; transitions never refuse. Each session's DB reserve covers its protected
     // answers' paged bodies and every protected answer's and cancel's rows and revisions (OpDb); a retained row keeps its share, acked or
     // not, until GC, and only a body (freed at settle) returns early.
@@ -55,14 +61,14 @@ public sealed partial class InboxStore
     static long Paged(long bytes) => (bytes + Page - 5) / (Page - 4) * Page;
     internal const long BootstrapDb = 512 << 10, BootstrapWal = 256 << 10, ShmPerStore = 32 << 10;
     static string Reserved => $"""
-        SELECT (SELECT coalesce(sum(payload_bytes), 0) FROM operations), (SELECT coalesce(sum(meta_bytes), 0) FROM operations),
+        SELECT (SELECT coalesce(sum(payload_bytes), 0) FROM operations), (SELECT coalesce(sum(max(meta_bytes, $8)), 0) FROM operations),
             coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0),
             (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
             (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()), coalesce(sum(max(0, $2 - d)), 0),
             (SELECT coalesce(sum(($4 - revision) * $5), 0) FROM receipts WHERE state IN ({Live})),
             $6 + (SELECT coalesce(sum((o.payload_bytes + 4091) / 4092 * 4096 + $7 + r.revision * $5), 0) FROM operations o JOIN receipts r ON r.op = o.id)
             FROM (SELECT
-            sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes ELSE 0 END) m,
+            sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) THEN max(o.meta_bytes, $8) ELSE 0 END) m,
             sum(CASE WHEN o.verb IN (2, 3) THEN (o.payload_bytes + 4091) / 4092 * 4096 + $3 ELSE 0 END) d
             FROM operations o JOIN receipts r ON r.op = o.id GROUP BY o.session HAVING sum(r.acked = 0) > 0)
         """;
@@ -87,7 +93,8 @@ public sealed partial class InboxStore
 
     public StoreUsage Usage() { lock (gate) { return Measure(); } }
 
-    StoreUsage Measure()
+    // metaFloor prices every operation's metadata at no less than it, so a migration that reprices rows can be checked before it writes.
+    StoreUsage Measure(long metaFloor = 0)
     {
         var u = new StoreUsage(0, 0, 0, 0, 0, 0, 0);
         foreach (var file in Directory.Exists(root) ? Directory.EnumerateDirectories(root).Select(d => Path.Combine(d, "inbox.db")).Where(File.Exists) : [])
@@ -106,6 +113,7 @@ public sealed partial class InboxStore
             c.Parameters.AddWithValue("$5", Future);
             c.Parameters.AddWithValue("$6", BootstrapDb);
             c.Parameters.AddWithValue("$7", OpModel);
+            c.Parameters.AddWithValue("$8", metaFloor);
             using var r = c.ExecuteReader();
             r.Read();
             // Free pages are reusable by this store only: they absorb its own reservations, never another store's.

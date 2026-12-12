@@ -100,10 +100,10 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 | --- | --- | --- |
 | `incomplete` | No live ID match was observed and a live machine in scope published a truncated list, so absence is unknown | `machines`: ids |
 | `unverified` | A live unverified match without own-account messaging trust exists, even beside a verified match | `machines`: `{ machine, online }`, no node |
-| `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust?, sessionRole?, sessionRoleTrust?, startedAt?, activity? }` |
+| `ambiguous` | Two or more verified or own-account messaging live matches, including on one machine | `candidates`: `{ id, node, machine, state, since, online, model?, trust?, sessionRole?, sessionRoleTrust?, startedAt?, activity?, wait? }` |
 | `notFound` | No live match, and either every machine in scope is fresh, complete and trusted (`basis: "coverage"`) or a current trusted row records the ID ended (`basis: "terminal"`). A machine offline for over 24 hours by `lastSeen` is lapsed and excluded from `coverage` when at least one other machine covers | `basis`; `lapsed`: machine ids, only when any was excluded; no session |
 | refusal | No trusted answer; each code names the missing evidence | `refused: coverageUnknown` (no row proves the ID ended, and a machine in scope is offline but not lapsed, unrecorded or untrusted, or only lapsed machines are in scope); `refused: targetUnreachable` (a matching row that is stale, not ended or cached from an offline machine, lapsed or not); `refused: lookupUnavailable` (registry read failure); publication lag exhausts as `refused: registryIncomplete` |
-| `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust?, sessionRole?, sessionRoleTrust?, startedAt?, activity? }` |
+| `found` | One verified live match or one own-account messaging live match, with or without a `machine` filter | `session`: `{ id, node, machine, state, since, online, model?, sessionId?, trust?, sessionRole?, sessionRoleTrust?, startedAt?, activity?, wait? }` |
 
 - Every machine object, session and candidate above also carries optional `machineName` under the same rules as `fleet.list`; `incomplete` remains an array of IDs. A display name is never a machine pin.
 - Exact-ID reads require the latest local publication through completion and retry transient read failures at 1, 2 and 4 seconds, not sends or authority/account refusals; see [bounded lookup recovery](../design/local-fleet-registry.md). Existing CLI JSON envelopes and exits remain: ID `sessions find` reports `notFound` in its refusal reason (exit 5), while `send` uses code `notFound` (exit 1). Queued/unconfirmed send exits remain 6/2.
@@ -129,6 +129,9 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 `displayRole` is an exclusive, exact normalized string: `lead`, `builder`, `reviewer` or
 `helper`, never trimmed, case-folded or inferred. Optional `state` is exactly `working`,
 `waiting`, `idle`, `ending`, `awaitingAnswer`, `agents`, `shell`, `errored` or `parked`.
+`awaitingAnswer` is an alias for `waiting` rows with a form `wait`; candidates, `fleet.list`
+rows and `fleet.find` sessions report such a row as `state: "waiting"` with
+`wait: { kind: "form", since }` ([Decision 4](../design/roster-enrichment-decisions.md)).
 Combining this selector with `sessionId`, `machine`, `name` or `machineName`
 refuses before the roster read. `include: "content"` exposes
 candidate names under the same gate as `fleet.list`; otherwise `name` is omitted.

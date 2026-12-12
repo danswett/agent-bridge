@@ -16,6 +16,9 @@ const optionId = (v) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]
 const unavailable = (v) => ['path-unavailable', 'not-a-file', 'not-found', 'access-denied', 'io-error', 'invalid-path'].includes(v);
 const laneError = (v) => members(v, ['kind', 'code', 'reason']) && Object.keys(v).length === 3
   && v.kind === 'not-responding' && v.code === 'lane-parked' && ['composer-unverified', 'foreign-draft'].includes(v.reason);
+// The wait axis (Decision 4): a waiting row's closed form wait, nothing else.
+const wait = (s) => s.state === 'waiting' && members(s.wait, ['kind', 'since']) && Object.keys(s.wait).length === 2
+  && s.wait.kind === 'form' && typeof s.wait.since === 'string' && s.wait.since.length <= 40 && !Number.isNaN(Date.parse(s.wait.since));
 const hex16 = (v) => typeof v === 'string' && /^[0-9a-f]{16}$/.test(v);
 const members = (v, allowed) => v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).every((k) => allowed.includes(k));
 const contextUse = (v) => members(v, ['windowTokens', 'usedTokens', 'percent', 'coverage']) && Object.keys(v).length === 4
@@ -51,6 +54,7 @@ function schema(r, machine) {
       && (s.transcriptBytesUnavailable === undefined || (s.transcriptBytes === undefined && unavailable(s.transcriptBytesUnavailable)))
       && (s.effort === undefined || optionId(s.effort)) && (s.contextTier === undefined || optionId(s.contextTier))
       && (s.contextUse === undefined || contextUse(s.contextUse))
+      && (s.wait === undefined || wait(s))
       && typeof s.since === 'string' && isUtc(s.since)
       && (!Object.hasOwn(s, 'startedAt') || (typeof s.startedAt === 'string' && s.startedAt.length === 20 && isUtc(s.startedAt)))
       && (s.name === undefined || (typeof s.name === 'string' && /^[\x20-\x7e]{1,64}$/.test(s.name))));
