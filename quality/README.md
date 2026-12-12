@@ -945,6 +945,14 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      retains the family prefix. Only the exact legacy conditional is mapped back to
      `product`. Known pending placeholders are not evidence; a completed placeholder
      must be skipped and cannot replace older tested product evidence.
+     **Each run is judged with its own commit's list** (#6961): `main_green.jobs` and `leg_families` come from
+     `quality/merge-rule.yml` at the run's `head_sha` (one contents read per commit, on the App's `contents: read`), so renaming or
+     splitting a job holds no run that predates the change. If that file can't be read or parsed, or names another workflow, today's
+     list judges the run, as before, so a failed read never passes a run today's list would hold; the log says so. Only a good read is
+     kept: a failed one is tried once more the next time that commit is judged (at most two reads per commit per evaluation). The same
+     list decides whether a run is usable evidence at all, so a job required only today, still going, doesn't pass a run over to older
+     evidence. This is historical policy by design: a run whose own list was shorter is judged by that list. A minimum that must apply
+     retroactively (a security requirement older runs never had) would need an explicit policy epoch, which is not implemented.
      Optional `main_green.leg_families` adds lists of exact alternative check names to
      the universal `jobs`: exactly one complete family must be present and successful.
      Missing, mixed, extra or skipped legs cannot substitute for that family. An absent

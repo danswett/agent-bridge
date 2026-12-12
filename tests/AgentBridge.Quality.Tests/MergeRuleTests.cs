@@ -1076,6 +1076,103 @@ public partial class MergeRuleTests
         finally { File.Delete(config); }
     }
 
+    // #6961's incident: main's newest run predates the split of light, so main_green as its own commit had it judges it, not the new list.
+    // Its own list still holds a red job. Unreadable, unparsable, not base64 or for another workflow, today's list judges it (held), after
+    // one retry. A valid but shorter own list is intentional historical policy: the run is judged by what was required when it ran.
+    [Theory]
+    [InlineData("own", "light", "success", "success", null)]
+    [InlineData("own", "light", "failure", "failure", "named job light is not green")]
+    [InlineData("reduced", "app (win-x64)", "failure", "success", null)]
+    [InlineData(null, "light", "success", "failure", "named job light-node is not green")]
+    [InlineData("jobs: [", "light", "success", "failure", "named job light-node is not green")]
+    [InlineData("workflow: other.yml", "light", "success", "failure", "named job light-node is not green")]
+    [InlineData("!base64 not*base64", "light", "success", "failure", "named job light-node is not green")]
+    public void A_main_run_is_judged_with_main_green_at_its_own_commit(string? own, string job, string conclusion, string state, string? why)
+    {
+        var (posted, output, asked) = JudgedAtOwnCommit(new() { [5] = Jobs(OldJobs, j => j == job ? conclusion : "success") }, (_, original) => own switch
+        {
+            null => null,
+            "own" => original,
+            "reduced" => original.Replace("jobs: [light, app (win-x64), app (win-arm64),", "jobs: [light,", StringComparison.Ordinal),
+            "jobs: [" => original.Replace("jobs: [light,", "jobs: light,", StringComparison.Ordinal),
+            "workflow: other.yml" => original.Replace("workflow: ci.yml", own, StringComparison.Ordinal),
+            _ => own,
+        });
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        if (why is not null) { Assert.Contains(why, posted, StringComparison.Ordinal); }
+        Assert.Equal(Enumerable.Repeat(C(5), own is "own" or "reduced" ? 1 : 2), asked);
+        Assert.Equal(own is not ("own" or "reduced"), output.Contains("judged with today's main_green", StringComparison.Ordinal));
+    }
+
+    // A failed read is not kept: the next time the commit is judged it is read again, and its own list then judges the run.
+    [Fact]
+    public void A_failed_read_of_main_green_at_a_commit_is_retried_and_its_own_list_then_judges()
+    {
+        var (posted, output, asked) = JudgedAtOwnCommit(new() { [5] = Jobs(OldJobs) }, (read, original) => read == 1 ? null : original);
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Equal([C(5), C(5)], asked);
+        Assert.DoesNotContain("judged with today's main_green", output, StringComparison.Ordinal);
+    }
+
+    // The newest run passed everything its own commit required; light-node, required only today, is still going. Today's list would pass the
+    // run over to an older red one; its own list keeps it as the evidence, judged green.
+    [Fact]
+    public void A_job_required_only_today_still_going_does_not_pass_a_run_over_to_older_red_evidence()
+    {
+        var (posted, _, asked) = JudgedAtOwnCommit(new()
+        {
+            [6] = Jobs([.. OldJobs, "light-node"], _ => "success", j => j == "light-node" ? "in_progress" : "completed"),
+            [5] = Jobs(["light-node", "light-dotnet", "light-pwa", .. OldJobs[1..]], j => j == "light-node" ? "failure" : "success"),
+        }, (_, original) => original);
+        Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Equal([C(6)], asked);
+    }
+
+    // Leg families come from the run's own commit too: a leg its own families name is no unexpected leg, though today's would call it one.
+    [Theory]
+    [InlineData(true, "success")]
+    [InlineData(false, "failure")]
+    public void A_main_run_is_judged_with_the_leg_families_at_its_own_commit(bool readable, string state)
+    {
+        var (posted, _, _) = JudgedAtOwnCommit(new() { [5] = Jobs([.. OldJobs, "ha (two)"]) },
+            (_, original) => readable ? original.Replace("jobs: [light,", "leg_families: [[ha (two)]], jobs: [light,", StringComparison.Ordinal) : null,
+            original => original.Replace("jobs: [light,", "leg_families: [[ha (one)]], jobs: [light,", StringComparison.Ordinal));
+        Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+        Assert.Equal(!readable, posted.Contains("unexpected leg ha (two)", StringComparison.Ordinal));
+    }
+
+    static readonly string[] OldJobs = ["light", "app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "plan"];
+
+    static string C(long run) => $"c{run}".PadRight(40, '0');
+
+    static (string Name, string Status, string Conclusion)[] Jobs(string[] names, Func<string, string>? conclusion = null, Func<string, string>? status = null) =>
+        [.. names.Select(n => (n, status?.Invoke(n) ?? "completed", n == "plan" ? "success" : conclusion?.Invoke(n) ?? "success"))];
+
+    // Main's runs (newest is the highest id) under today's split light list (or `today`'s, from the unsplit file), each commit's own merge-rule.yml as
+    // `own` gives it for the nth read (null fails the read; "!base64 " sends the rest as the content verbatim): what was posted, said and read.
+    static (string Posted, string Output, List<string> Asked) JudgedAtOwnCommit(Dictionary<long, (string Name, string Status, string Conclusion)[]> runs,
+        Func<int, string, string?> own, Func<string, string>? today = null)
+    {
+        var config = WriteConfig();
+        var original = File.ReadAllText(config);
+        var asked = new List<string>();
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRuns([.. runs.Keys.OrderDescending().Select(id => (id, "completed", (string?)"success", 1))]),
+            jobsByRun: runs.ToDictionary(r => r.Key, r => JsonSerializer.Serialize(new { total_count = r.Value.Length,
+                jobs = r.Value.Select((j, i) => new { id = i + 1, name = j.Name, status = j.Status, conclusion = j.Status == "completed" ? j.Conclusion : null, run_attempt = 1 }) })),
+            mainHead: C(runs.Keys.Max()))
+        {
+            MergeRuleAt = sha => { asked.Add(sha); return own(asked.Count, original); },
+        };
+        try
+        {
+            var split = original.Replace("jobs: [light,", "jobs: [light-node, light-dotnet, light-pwa,", StringComparison.Ordinal);
+            File.WriteAllText(config, today?.Invoke(original) ?? split);
+            var output = new StringWriter();
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain);
+            return (Assert.Single(github.Posted), output.ToString(), asked);
+        }
+        finally { File.Delete(config); }
+    }
     [Fact]
     public void Sensitive_paths_match_whatever_the_case() =>
         Assert.Equal("failure", MergeRule.Evaluate(Config, MainGreen, Pr(["SRC/agentbridge.transport/Channel.cs"]))!.State);
@@ -2026,8 +2123,9 @@ public partial class MergeRuleTests
                 var output = new StringWriter();
                 Assert.Equal(0, MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain));
                 var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
-                // Includes the marker read; pending and completion share one SHA checkpoint snapshot.
-                Assert.Equal(run == 0 ? 27 : 25, calls);
+                // Includes the marker read and main_green at the main run's commit (read, then retried once: the fake has no file there);
+                // pending and completion share one SHA checkpoint snapshot.
+                Assert.Equal(run == 0 ? 29 : 27, calls);
                 Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
                 Assert.Single(output.ToString().Split('\n'), line => line.StartsWith("GitHub API calls:", StringComparison.Ordinal));
                 Assert.Equal(2 * (run + 1), github.Posted.Count);
@@ -2050,7 +2148,7 @@ public partial class MergeRuleTests
             var before = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count;
             Assert.Equal(0, MergeRuleCommand.Run(args, output, github, OnMain));
             var calls = github.Queries.Count + github.RestPaths.Count + github.Posted.Count + github.Checkpoints.Count - before;
-            Assert.Equal(5, calls);
+            Assert.Equal(7, calls);
             Assert.Contains("duplicate sweep coalesced", output.ToString(), StringComparison.Ordinal);
             Assert.Contains($"GitHub API calls: {calls}.", output.ToString(), StringComparison.Ordinal);
             Assert.Single(github.Posted);
@@ -5861,6 +5959,8 @@ public partial class MergeRuleTests
     sealed class FakeGitHub(string one, string[]? listed = null, string statuses = "[]", IReadOnlyDictionary<int, string>? byNumber = null, string? files = null, bool failChecks = false, bool listFailsAfterFirstPage = false, bool failStatuses = false, string? mainRuns = null, bool failMain = false, string? mainJobs = null, string? mainHead = null, string[]? mainJobPages = null, IReadOnlyDictionary<long, string>? jobsByRun = null, string[]? mainRunPages = null, string annotations = "[]", IReadOnlyDictionary<long, string>? unreadableRuns = null, IReadOnlyDictionary<long, int>? unreadableTimes = null, int restDelayMs = 0, Func<string, int>? restDelayFor = null, int overlapOf = 0, Func<string, bool>? overlapOn = null, IReadOnlyDictionary<long, string>? planRecords = null, (string Sha, string Runs)? changeAfterLookup = null, Action<string>? beforeRest = null, Action<string>? onPost = null, string? mainCommits = null) : IGitHub
     {
         public Func<string, string>? CommitHistoryFor { get; init; }
+        /// <summary>quality/merge-rule.yml at a commit (the ref asked for); null, or unset, fails the read; "!base64 " sends the rest as the content.</summary>
+        public Func<string, string?>? MergeRuleAt { get; init; }
         public bool RespectLightQueries { get; init; } = true;
         public List<string> Posted { get; } = [];
         public List<(string Sha, string State, string Generation)> Checkpoints { get; } = [];
@@ -5990,6 +6090,10 @@ public partial class MergeRuleTests
         JsonDocument RestCore(string path)
         {
             restPaths.Add(path);
+            if (path.Contains("/contents/quality/merge-rule.yml?ref=", StringComparison.Ordinal))
+                return MergeRuleAt?.Invoke(path[(path.LastIndexOf('=') + 1)..]) is { } yaml
+                    ? JsonDocument.Parse(JsonSerializer.Serialize(new { encoding = "base64", content = yaml.StartsWith("!base64 ", StringComparison.Ordinal) ? yaml[8..] : Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(yaml)) }))
+                    : throw new InvalidOperationException("gh: Not Found (HTTP 404)");
             if (path.Contains("/commits?sha=", StringComparison.Ordinal))
                 return JsonDocument.Parse(CommitHistoryFor?.Invoke(path) ?? mainCommits ?? throw new InvalidOperationException("unexpected commit history read"));
             if (path.Contains("/git/ref/heads/", StringComparison.Ordinal))
