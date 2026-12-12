@@ -234,7 +234,8 @@ suites:
     runner: local
     project: tests/AgentBridge.Host.Core.Tests
     # FleetLoadTests reads the shared limits file and checks its schema (#1587), which the graph cannot see.
-    triggers: [docs/fleet-load-limits.json]
+    # UpdateComponentTableTests reads the no-restart design's component table and the src/ folders (#6371 U1).
+    triggers: [docs/fleet-load-limits.json, docs/design/no-restart-update-architecture.md, AgentBridge.slnx]
     command: dotnet test tests/AgentBridge.Host.Core.Tests -c Release
     where: ci.yml product
     baseline: { tests: 402, seconds: 7 }
