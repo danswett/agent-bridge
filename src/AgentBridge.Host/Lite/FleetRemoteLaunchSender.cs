@@ -36,6 +36,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
     // warm-up retry as unconfirmed.
     public static readonly TimeSpan CallerWait = TimeSpan.FromMinutes(8);
     public IScopedFleetRoster? AvailabilityRoster { get; init; }
+    public LaunchSlotResponder? SlotResponder { get; init; }
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly LocalApi.RefusalAudits refusals = new(clock ?? TimeProvider.System);
 
@@ -93,6 +94,8 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         // A warm-up retry is the same operation: it goes only from the same account and device to the same target device.
         if (pin is { } same && (account != same.Account || link.Self != same.Self)) { return Refuse("policy"); }
         GrantSubject subject;
+        // S3 row 2: the caller is verified alive at or after this instant (LaunchSlotResponder.Remember).
+        var aliveAt = time.GetUtcNow();
         try { subject = FleetGrantLaunch.Subject(credentials, account, link.Self, caller, FleetGrantLaunch.Ungranted(input)); }
         catch (FleetLaunchDenied) { return Refuse("policy"); }
         var signed = signer();
@@ -131,10 +134,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         if (available is not null && !available.Contains(device)) { return Refuse("target-offline"); }
 
         // Generation 0: the sender never learns the grant generation (person-only state); the receiver fences on its own (G5).
+        var payloadSha = FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options));
         var body = new FleetActionBody(account, link.Self, FleetActionEnvelope.SubjectDigest(subject.Account, subject.SourceHost,
             subject.Session, subject.Credential, subject.ProcessInstance.Pid, subject.ProcessInstance.StartedAt.UtcTicks), device,
             FleetActionEnvelope.LaunchAction, input.Grant.ToString("D"), 0, input.Request, FleetActionEnvelope.NewNonce(),
-            time.GetUtcNow() + Lifetime, FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)));
+            time.GetUtcNow() + Lifetime, payloadSha);
         JsonElement request;
         try
         {
@@ -147,6 +151,9 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
                 : JsonSerializer.SerializeToElement(new { envelope, launch = input, signPoint = point }, ProtocolJson.Options);
         }
         catch (ArgumentException) { return Refuse("policy"); }
+        // S3 row 2: the target revalidates this exact binding at its start slot; the binding is the admitted payload's digest.
+        SlotResponder?.Remember(new(account, source, device, input.Request, payloadSha, input.Grant, new(subject.Account, subject.SourceHost,
+            subject.Session, subject.Credential, subject.ProcessInstance.Pid, subject.ProcessInstance.StartedAt)), caller, FleetGrantLaunch.Ungranted(input), aliveAt);
 
         // From here a request may have reached the peer: any failure, a cancel, or a kill while waiting is unconfirmed, never a resend with a fresh nonce.
         using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
