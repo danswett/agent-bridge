@@ -852,8 +852,8 @@ public sealed class HostManager
             starts.Cancel();
             await turn;
         }
-        // A Stop made since the update saw its host is that Stop's: the update neither restores nor undoes it.
-        if (recovery is not null && File.Exists(StopMarker) && Looks(() => ReadRecoveryMarker(StopMarker) != recovery.Stopped?.Marker)) { (host, restoreUpdateHost) = (null, false); }
+        // A Stop made since the update saw its host (or a marker it cannot read) is that Stop's: the update neither restores nor undoes it.
+        if (recovery is not null && File.Exists(StopMarker) && !Looks(() => ReadRecoveryMarker(StopMarker) == recovery.Stopped?.Marker)) { (host, restoreUpdateHost) = (null, false); }
         try { await StopNowAsync(probeWait, ct, hold, host, recovery is not null); }
         finally
         {
