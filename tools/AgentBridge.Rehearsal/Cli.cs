@@ -97,6 +97,8 @@ internal static class Cli
             Usage: "soak collect <session id> --out <zip>: a session's raw transcripts and its sub-agents', zipped"),
         new("soak resumable", Options: ["--url", "--token-file", "--slug"], Required: ["--token-file"],
             Usage: "soak resumable --token-file <file> [--url] [--slug]: agent-ha-bridge's resume list (from Home Assistant) beside the host's (launch.options), as the shadow compares them"),
+        new("console-gate self-test", Options: ["--injector", "--work", "--copilot", "--claude", "--codex", "--timeout"], Required: ["--injector"],
+            Usage: "console-gate self-test --injector <agent-bridge-injector.exe> [--work <dir>] [--copilot|--claude|--codex <command line>] [--timeout <s, 120>]: real Copilot, Claude and Codex consoles each sent one line and judged from their screens; refuses off a marked disposable test VM (docs/console-gate.md)"),
     ];
 
     public static Parsed Parse(IReadOnlyList<string> argv)
