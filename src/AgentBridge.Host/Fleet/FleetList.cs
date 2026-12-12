@@ -18,6 +18,7 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [property: JsonIgnore] (string Epoch, long Seq, DateTimeOffset At)? Order = null)
 {
     [JsonIgnore] internal string? MessagingTrust { get; init; }
+    [JsonIgnore] internal bool ConnectionUnavailable { get; init; }
     [JsonIgnore] internal bool Rehydrated { get; init; }
     JsonElement? launch;
     [JsonIgnore] public JsonElement? Launch { get => Online && HasRegistryRecord ? launch : null; init => launch = value; }
@@ -37,6 +38,8 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [property: JsonIgnore] string? StartedAt = null)
 {
     [JsonIgnore] internal FleetDecisionFields? Decisions { get; init; }
+    [JsonIgnore] public RosterSessionHealth? HealthData { get; init; }
+    [JsonIgnore] public ContextWindowUse? ContextUse { get; init; }
 }
 
 public interface IFleetRoster
@@ -53,6 +56,7 @@ public sealed record FleetRosterSnapshot(string FleetScope, IReadOnlyList<FleetM
 public interface IScopedFleetRoster : IFleetRoster
 {
     Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct);
+    Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct) => ReadScopedAsync(ct);
     Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(ct);
 }
 
@@ -73,7 +77,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
     readonly Dictionary<string, (FleetMachine Machine, long Seen)> cache = new(StringComparer.Ordinal);
 
     public RelayFleetRoster(Func<RosterVerifier?>? verifiedRoster = null, TimeProvider? time = null, object? accountGate = null, Func<string?>? currentAccount = null,
-        Func<RosterVerifier?>? verifiedHealth = null, Action<string>? log = null)
+        Func<RosterVerifier?>? verifiedHealth = null, Action<string>? log = null, string? checkpointPath = null)
     {
         signedRoster = verifiedRoster;
         healthRoster = verifiedHealth ?? verifiedRoster;
@@ -81,6 +85,9 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         clock = time ?? TimeProvider.System;
         this.accountGate = accountGate ?? new();
         ReadMetrics = new(log ?? HostLog.Write);
+        this.checkpointPath = checkpointPath;
+        retentionLog = log ?? HostLog.Write;
+        RestoreCheckpoint();
     }
 
     // design/fleet-session-registry.md "Offline machines and the cache": a machine's last accepted
@@ -130,7 +137,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         }
     }
 
-    // A new connection may be another account's, so nothing cached carries over.
+    // Only the same authenticated account may retain display history across connections.
     public void Attach(RelayClient? connection)
     {
         connection?.StartRegistryStream();
@@ -143,7 +150,10 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         lock (cache)
         {
             if (relay is { } previous) { previous.RegistryChanged -= Refresh; previous.PresenceChanged -= PresenceUpdated; }
-            cache.Clear(); removed.Clear(); reduced = new(StringComparer.Ordinal); previousRegistry = null; publicationError = null; Volatile.Write(ref published, null); connectionEpoch++;
+            var account = connection?.AccountId ?? currentAccount?.Invoke();
+            if (string.IsNullOrWhiteSpace(account) || account != Volatile.Read(ref retained)?.View.Account)
+            { cache.Clear(); previousRegistry = null; Volatile.Write(ref retained, null); }
+            removed.Clear(); reduced = new(StringComparer.Ordinal); publicationError = null; Volatile.Write(ref published, null); connectionEpoch++;
             Volatile.Write(ref relay, connection);
             if (connection is not null) { connection.RegistryChanged += Refresh; connection.PresenceChanged += PresenceUpdated; }
         }
@@ -164,7 +174,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             var current = Volatile.Read(ref relay);
             var epoch = connectionEpoch;
             var view = Volatile.Read(ref published);
-            return current is null ? null : new(current.AccountId, view?.Presence.Presence ?? [],
+            return current is null ? null : new(current.AccountId, view?.Presence.Presence ?? current.Snapshot.Presence,
                 ct => ReadMeasuredAsync(current, view, ct), () => epoch == Volatile.Read(ref connectionEpoch) && ReferenceEquals(current, Volatile.Read(ref relay)),
                 (id, machine, ct) => ReadMeasuredAsync(current, view, ct, id, machine));
         }
@@ -238,7 +248,9 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 sessions.Add(reuse?.Invoke(sessions.Count, s) ?? ReadSession(s));
             }
             launch = hasRegistryRecord && r.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
-            healthRecord = hasRegistryRecord && r.TryGetProperty("health", out _) ? r.Clone() : null;
+            // An assembled page set (RelayRegistryCache) keeps its signed page 0 as `head`, used only for the same order.
+            healthRecord = hasRegistryRecord && r.TryGetProperty("health", out _) ? (r.TryGetProperty("head", out var head) && head.ValueKind == JsonValueKind.Object
+                && new[] { "epoch", "seq", "at" }.All(k => head.TryGetProperty(k, out var x) && r.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText()) ? head : r).Clone() : null;
         }
         return new FleetMachine(id, !stale && header.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(header), HasRegistryRecord: hasRegistryRecord, Order: order)
         { Rehydrated = stale, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null };
@@ -254,7 +266,13 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
             s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null,
             s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
-        { Decisions = FleetDecisionFields.Read(s) };
+        { Decisions = FleetDecisionFields.Read(s), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s) };
+
+    // Only the closed, valid measurement (roster.md "contextUse"); anything else is unknown.
+    static ContextWindowUse? ReadContextUse(JsonElement s) =>
+        RosterModelContext.Valid(s) && s.TryGetProperty("contextUse", out var use)
+            ? new(use.GetProperty("windowTokens").GetInt64(), use.GetProperty("usedTokens").GetInt64(), use.GetProperty("percent").GetDouble(), use.GetProperty("coverage").GetString()!)
+            : null;
 
     static SessionEvidence? ReadDisplayEvidence(JsonElement row)
     {
@@ -325,6 +343,14 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RosterFieldObservedAt? FieldObservedAt = null)
 {
     static readonly JsonElement True = JsonSerializer.SerializeToElement(true);
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Model { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Compactions { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? TranscriptBytes { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TranscriptBytesUnavailable { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Effort { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ContextTier { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SessionId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ContextWindowUse? ContextUse { get; init; }
 
     // A row from an offline machine is only ever its cached last copy, so it is always stale.
     [JsonExtensionData] public Dictionary<string, JsonElement>? EvidenceFields
@@ -344,6 +370,7 @@ public sealed record FleetListMachine(string Machine, string State,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MachineHealth? Health = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, int>? SessionsByState = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? ConnectionUnavailable { get; init; }
     // Audit item 5: the host-level attention item while that host has stopped lane delivery; gone once it resumes or goes stale.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Attention => (Health?.LaneDelivery?.Attention, Health?.DevBoxKeepAwake) switch
     {
@@ -364,6 +391,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     public const string FindOp = "fleet.find";
     IFleetRoster? RoutingRoster => messagingRoster ?? roster;
     internal IScopedFleetRoster? WarningRoster => roster as IScopedFleetRoster;
+    internal bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
     internal Func<TimeSpan, CancellationToken, Task> LookupRetryDelay { get; init; } = Task.Delay;
     internal Action<string> LogLookup { get; init; } = HostLog.Write;
 
@@ -466,6 +494,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
         var outcome = "unavailable";
         using var pin = sessionId is not null ? RegistryReads.PinAccount() : null;
+        // A client that hangs up ends the wait: no further registry read or backoff runs for it (#6877).
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task UntilGone(Task work)
+        {
+            if (await Task.WhenAny(work, channel.Closed) != work) { gone.Cancel(); throw new OperationCanceledException(gone.Token); }
+            await work;
+        }
         try
         {
             for (var attempt = 0; ; attempt++)
@@ -475,7 +510,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 {
                     // A negative ID answer needs the current publication, not an earlier usable capture.
                     using var fresh = RegistryReads.Scope(sessionId is not null || IsFresh(data));
-                    var snapshot = sessionId is null ? await scoped.ReadScopedAsync(ct) : await scoped.ReadForIdAsync(sessionId, machine, ct);
+                    var read = sessionId is null ? scoped.ReadScopedAsync(gone.Token) : scoped.ReadForIdAsync(sessionId, machine, gone.Token);
+                    await UntilGone(read);
+                    var snapshot = await read;
                     if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
                     var pending = "found";
                     var found = discovery is null ? Find(snapshot, sessionId!, machine, out pending) : Discover(snapshot, discovery);
@@ -488,7 +525,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 {
                     if (attempt < 3)
                     {
-                        await LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), ct);
+                        await UntilGone(LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), gone.Token));
                         // A credential revoked or ended during backoff gets no further reads.
                         if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
@@ -507,12 +544,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 { throw new InvalidOperationException($"fleet.find registry-get: {e.Message}", e); }
             }
         }
+        catch (OperationCanceledException) when (gone.IsCancellationRequested) { outcome = "cancelled"; throw; }
         finally { if (sessionId is not null) { LogLookup("fleet.find outcome=" + outcome); } }
     }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
     // A row or coverage refusal may clear with the next publication, so it gets the same bounded backoff as an outage.
-    static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
+    internal static bool TransientLookup(Exception e) => e is IOException or HttpRequestException or TimeoutException or LiteFleetRoster.ReconnectPending
         || e is InvalidOperationException && (e.Message is "refused: " + FleetLookupOutcome.CoverageUnknown or "refused: " + FleetLookupOutcome.TargetUnreachable or PublicationPending
             || !e.Message.StartsWith("refused: local fleet registry unavailable: unsupported", StringComparison.Ordinal)
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
@@ -571,7 +609,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     AgentCredential Authorize(IProtocolChannel channel, string op, AgentAuditLog? auditLog)
     {
         credentials?.CheckScriptOperation(channel, op);
-        if (credentials is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
+        if (credentials is null || !PlatformSupported) { throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
         if (credentials.Of(channel) is not { } caller)
         {
             throw new InvalidOperationException($"refused: {op} is for an agent connection that has passed agent.hello");
@@ -587,7 +625,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     object Complete(AgentCredential caller, object result) { credentials!.CompleteFleetRead(caller, result); return result; }
 
-    async Task<FleetRosterSnapshot> ReadAsync(CancellationToken ct) => RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadScopedAsync(ct)
+    async Task<FleetRosterSnapshot> ReadAsync(CancellationToken ct) => RoutingRoster is IScopedFleetRoster scoped ? await scoped.ReadDisplayAsync(ct)
         : new FleetRosterSnapshot("", await RoutingRoster!.ReadAsync(ct));
 
     async Task<object> ListAsync(bool withNames, AgentCredential caller, Laps laps, CancellationToken ct)
@@ -616,12 +654,19 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             m.Id, s.Node, s.State, s.Since, Math.Max(0, (long)(now - s.Since).TotalSeconds), m.Online, withNames ? s.Name : null, m.Name, s.Evidence, m.MessagingTrust,
             // A role only from a live row: a cached one says nothing about the session now.
             m.Online ? s.SessionRole : null, RoleTrust(m, m.Online ? s.SessionRole : null), m.Online ? s.DisplayRole : null,
-            s.FieldObservedAt?.Visible(withNames && s.Name is not null, m.Online && s.SessionRole is not null, m.Online && s.DisplayRole is not null)))).ToList(),
+            s.FieldObservedAt?.Visible(withNames && s.Name is not null, m.Online && s.SessionRole is not null, m.Online && s.DisplayRole is not null))
+        {
+            Model = RosterModelContext.ValidModel(s.Model) ? s.Model : null, Compactions = s.HealthData?.Compactions,
+            TranscriptBytes = s.HealthData?.TranscriptBytes, TranscriptBytesUnavailable = s.HealthData?.TranscriptBytesUnavailable,
+            Effort = s.HealthData?.Effort, ContextTier = s.HealthData?.ContextTier,
+            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null,
+        })).ToList(),
         ProjectMachines(machines, now));
 
     static List<FleetListMachine> ProjectMachines(IReadOnlyList<FleetMachine> machines, DateTimeOffset now, DateTimeOffset? decisionAt = null) =>
         machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
             m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated,
             m.Online && m.HasRegistryRecord && m.Order is { } order && (order.At - now).Duration() <= MachineHealth.LiveWindow
-                ? m.Health?.Fresh(now) : null, DecisionCounts(m, now, decisionAt))).ToList();
+                ? m.Health?.Fresh(now) : null, DecisionCounts(m, now, decisionAt))
+            { ConnectionUnavailable = m.ConnectionUnavailable ? true : null }).ToList();
 }

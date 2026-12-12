@@ -15,7 +15,6 @@ namespace AgentBridge.Host.Core;
 // locks, renames or deletes anything, and never lists agent-ha-bridge's hook spool.
 public sealed class SessionSource : ISessionSource, IRestoreMarks
 {
-    const int MaxSessions = 250;
     static readonly TimeSpan TranscriptSearchCache = TimeSpan.FromSeconds(30);
     static readonly TimeSpan WakeDebounce = TimeSpan.FromMilliseconds(50);
     static readonly TimeSpan IdleRecovery = TimeSpan.FromSeconds(15);
@@ -481,7 +480,6 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         List<DiscoveredSession> found;
         var release = false;
         DiscoveryHeld? held = null;
-        var overflow = new List<AgentKind>();
         var replaced = new HashSet<string>(StringComparer.Ordinal);
         if (discover)
         {
@@ -521,25 +519,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // first, a reader saw it neither listed nor held, and a resume started a second CLI on its transcript.
                 replaced.UnionWith(gone.Where(live.Contains));
                 gone.RemoveAll(replaced.Contains);
-                // Admissions before row changes: readers and launch skip _pass, so an omitted live session already holds.
-                var listed = _entries.Keys.Except(gone).ToHashSet(StringComparer.Ordinal);
-                var slots = MaxSessions - listed.Count;
                 var admitted = new List<DiscoveredSession>();
                 foreach (var candidate in found.DistinctBy(f => f.Id))
                 {
-                    if (!listed.Contains(candidate.Id))
-                    {
-                        // An omitted process stays a resume guard while it runs, across passes and restarts (Save).
-                        if (slots == 0 && _hostId is not null) { (_remembered ??= []).RemoveAll(s => s.Id == candidate.Id); _remembered.Add(candidate); _omitted.Add(candidate.Id); }
-                        if (slots == 0) { overflow.Add(candidate.Agent); continue; }
-                        slots--;
-                    }
                     admitted.Add(candidate);
                 }
                 found = admitted;
             }
             held = HeldBy(observed);
-            if (overflow.Count > 0) { held = WithUnread(held, overflow, $"the {MaxSessions}-session roster limit was reached"); }
             // A hold that begins is said at once. One that ends, or lets an agent go, waits until
             // the sessions this pass found are listed: a session the hold kept unseen (its
             // registration unreadable until now) is otherwise neither listed nor held for a

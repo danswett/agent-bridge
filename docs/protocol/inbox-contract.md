@@ -232,6 +232,23 @@ No exactly-once claim covers keeper/runtime loss without durable correlated quer
 
 Host-side custody, dedup and fencing require no new vendor hooks. Missing evidence remains unknown; capabilities are qualified, never promised from a send return.
 
+**Staged Copilot adapter:** `Host.Delivery/Inbox/CopilotInboxAdapter.cs` contains only
+the fake-qualified SDK input mapping: normal `Send` uses `enqueue`; urgent `Steer`
+uses `immediate`, never abort. `InboxDispatch` is a validated-envelope projection;
+its fingerprint comes from authenticated ingress, never a body prefix.
+`IInboxInputGate` is the minimal shared ownership/fence lease seam, not a new
+ownership store: missing/legacy rows cannot grant a lease. Neither it nor
+`ICopilotSdkInput` has a production implementation or registration in this cut.
+Legacy reply, planner, detector and doorbell routes are unchanged. Replay protection
+is bounded to this adapter's lifetime (128 attempt fingerprints/results, without
+retaining settled plaintext); exhaustion is explicitly unsupported, not transient
+backpressure. Durable keeper
+replay, ingestion/query, applied receipts, effect-time fencing, answers and cancel
+remain unsupported. A native ID proves only provider admission; missing IDs,
+all non-fatal SDK failures and cancellation after handoff remain reconciling.
+Lease-release failures are explicit and preserve any known native admission ID.
+This does not activate headless input or qualify restart, concurrent-UI or live SDK behavior.
+
 | Runtime | Best achievable with current API | Residual / detection |
 |---|---|---|
 | Copilot steer | `send({mode:"immediate"})` before next LLM request [R1] | Silent fallback if turn ends; without correlated in-turn evidence stay provider-admitted, boundary unknown, never claim applied/next-turn. |

@@ -100,6 +100,24 @@ public sealed class UsageProbeTests : IDisposable
 
     string Seen => Path.Combine(f.Root, "profile", "usage-claude-account.json");
 
+    [Fact]
+    public async Task A_refresh_capable_Claude_probe_hands_its_account_lease_to_durable_custody()
+    {
+        ClaudeSaved(Now.AddMinutes(-20));
+        ClaudeScript(refresh: true);
+        string LeaseFile(string key) => Path.Combine(f.Root, key + ".lock");
+        var claude = new ClaudeUsageCollector(Options(), time, Probes(leaseFile: LeaseFile), Log);
+
+        await claude.CollectAsync();
+        await Settled(claude);
+
+        var command = Assert.Single(UsageProbesStarted).Command;
+        var custody = Assert.IsType<ProbeCustody>(command.Custody);
+        Assert.False(command.Stdio);
+        Assert.Equal(LeaseFile(UsageProbes.LeaseKey(AgentKind.Claude, f.ClaudeHome)), custody.LeaseFile);
+        Assert.NotNull(custody.Handed);
+    }
+
     // What claude auth logout (Claude Code 2.1.317) leaves: the account and its reading gone, the rest kept.
     void ClaudeLoggedOut() => File.WriteAllText(AccountPath, """{"numStartups":3,"theme":"dark"}""");
 
@@ -1012,6 +1030,8 @@ public sealed class UsageProbeTests : IDisposable
     public async Task Stopping_the_host_waits_for_a_Codex_probe_unless_it_is_an_update(bool update)
     {
         CodexUsed();
+        var transcript = f.CodexTranscript("t");
+        Fixture.Append(transcript, Codex.Event(new { type = "token_count", rate_limits = new { primary = new { used_percent = 33.0, window_minutes = 300 } } }, 1));
         var release = new TaskCompletionSource();
         var server = AppServer(s => s.Before["account/rateLimits/read"] = release.Task);
         var codex = new CodexUsageCollector(Options(), time, Probes(), Log);
@@ -1019,12 +1039,15 @@ public sealed class UsageProbeTests : IDisposable
         await monitor.PassAsync();
         await Until(() => server.Received.Any(r => r.Method == "account/rateLimits/read"));
 
+        var saved = monitor.Current;
+        Assert.NotEmpty(saved.Report.Agents);
         if (update) { monitor.AbandonProbesForUpdate(); }
         var stopping = monitor.DisposeAsync().AsTask();
         time.Advance(TimeSpan.FromSeconds(11));
         await Task.Delay(100);
         Assert.False(codex.Running.IsCompleted);
         Assert.Equal(update, stopping.IsCompleted);
+        Assert.Equal(saved, monitor.Current);
         if (!update) { Assert.Contains(log, l => l.Contains("waiting up to 90 s for Codex's app-server", StringComparison.Ordinal)); }
 
         release.SetResult();

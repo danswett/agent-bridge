@@ -139,6 +139,7 @@ public sealed class DoorbellTests : IDisposable
     {
         using var journal = Journal(); var (store, ringer) = Open(journal);
         var first = Item(); var second = Item(); store.Accept(first, "agent", "normal"); store.Accept(second, "agent", "normal");
+        var third = Item(); store.Accept(third, "agent", "normal");
         void ReRings(params int[] minutes)
         {
             foreach (var m in minutes)
@@ -152,7 +153,6 @@ public sealed class DoorbellTests : IDisposable
         time.Advance(TimeSpan.FromMinutes(60)); Assert.Equal("rung", ringer.Ring(target, ++position)); time.Advance(TimeSpan.FromMinutes(5));
         store.Commit(S, [new(first.Request, "read")]); time.Advance(TimeSpan.FromMinutes(5));
         Assert.True(ringer.Sighted(target, composer.Typed[^1], ++position)); ReRings(5);
-        var third = Item(); store.Accept(third, "agent", "normal");
         store.Commit(S, [new(second.Request, "dropped", "purged")]);
         ReRings(30);
         store.Commit(S, [new(third.Request, "read")]);
@@ -160,6 +160,38 @@ public sealed class DoorbellTests : IDisposable
         store.Accept(Item(), "agent", "normal");
         Assert.Equal("rung", RingAndSettle(ringer));
         Assert.Equal(9, composer.Typed.Count);
+    }
+
+    [Fact]
+    public void Fresh_mail_never_inherits_a_settled_notifications_delay_and_a_pending_hint_still_fences_it()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("rung", RingAndSettle(ringer));
+        store.Accept(Item(), "agent", "normal");
+        Assert.Null(ringer.WakeAt(S));
+        Assert.Equal("rung", ringer.Ring(target, ++position));
+        Assert.Equal(Doorbell.Format(new(1, 2, 1, 2, S)), composer.Typed[^1]);
+        store.Accept(Item(), "agent", "normal");
+        time.Advance(TimeSpan.FromHours(2));
+        Assert.Equal("doorbell-parked", ringer.Ring(target, ++position));
+        Assert.Equal(2, composer.Typed.Count);
+        Assert.All(journal.Mailbox(S), e => Assert.Equal("mailboxed", e.State));
+    }
+
+    [Fact]
+    public void Reopening_a_settled_hint_reconciles_unread_state_without_reusing_its_old_delay()
+    {
+        using (var journal = Journal())
+        {
+            var (store, ringer) = Open(journal); store.Accept(Item(), "agent", "normal");
+            Assert.Equal("rung", RingAndSettle(ringer));
+        }
+        using var reopened = Journal(lines.ToArray()); var (_, recovered) = Open(reopened);
+        Assert.Null(recovered.WakeAt(S));
+        Assert.Equal("rung", RingAndSettle(recovered));
+        Assert.Equal(2, composer.Typed.Count);
+        Assert.Equal("mailboxed", Assert.Single(reopened.Mailbox(S)).State);
     }
 
     [Fact]

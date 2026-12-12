@@ -29,6 +29,7 @@ internal sealed class OwnerReplyQueue
     readonly Func<OwnerReplyAuthority, bool> authorized;
     readonly Func<string, string?> launchHeld;
     readonly Action<string> log;
+    internal Action? BeforeAdmission { get; init; }
     internal OwnerReplyQueue(LaneComposition lane, ISessionSource source, ISessionReplier replier,
         IConsoleInjector injector, Func<string?> account, Func<OwnerReplyAuthority, bool> authorized,
         Func<string?> readOnly, Func<string, string?> launchHeld, Action<string>? log = null)
@@ -37,6 +38,7 @@ internal sealed class OwnerReplyQueue
         this.account = account; this.authorized = authorized; this.readOnly = readOnly; this.launchHeld = launchHeld;
         this.log = log ?? (_ => { });
         lane.OwnerRecovery = Recovery;
+        if (replier is ReplyService { History: PersonReplyHistory history }) { history.Observe(lane); }
     }
 
     internal async Task<ReplyResult?> OfferAsync(ReplyRequest request, OwnerReplyAuthority authority, Func<bool> ingress)
@@ -60,6 +62,14 @@ internal sealed class OwnerReplyQueue
             source.GetForDelivery(request.Id)?.Agent != AgentKind.Copilot)) { return null; }
         if (unsupported) { return Refuse("a queued text reply cannot become a clear or attachment reply"); }
         if (known is not null) { return Result(lane.Offer(id, request.Id, sender, request.Text ?? "", () => false)); }
+        // A direct delivery leaves only a person claim; after a restart its retry must not become new lane work (#6411).
+        ReplyResult? Prior()
+        {
+            try { return (replier as ReplyService)?.History?.Find(request, authority.Peer, request.Intent == ReplyIntent.Steer); }
+            catch (Exception e) when (e is not OutOfMemoryException)
+            { return new(AnswerOutcome.Unconfirmed, $"durable reply history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }; }
+        }
+        if (Prior() is { } prior) { return prior; }
         if (source.GetForDelivery(request.Id) is not { Question: null, Status: SessionStatus.Idle or SessionStatus.Working } live ||
             source.ProcessOf(request.Id) is not { Id: > 0, StartedAt: not null } process || live.ProcessId != process.Id)
         { return Refuse("the session is not available for a queued reply"); }
@@ -75,12 +85,15 @@ internal sealed class OwnerReplyQueue
         { log($"owner reply screen unavailable ({e.GetType().Name}); no keys sent"); }
         if (screen?.Rows is { } rows && SubmitGuard.ReadCopilot(rows) is { Seen: true, Problem: not null })
         { return await replier.ReplyAsync(request, authority.Peer); }
+        BeforeAdmission?.Invoke();
         var saved = new DeliveryQueueItem(id, request.Id, request.Id, sender, DeliveryEnvelope.NormalizeBody(request.Text ?? ""),
             acceptedAccount, process, lane.Time.GetUtcNow()) { Owner = authority };
         var fence = Recovery(saved);
         var accepting = true;
         bool Current() => fence.Current() && (!accepting || ingress());
-        try { return Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved)); }
+        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved)));
+        try { return replier is ReplyService { History: { } history }
+            ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit(); }
         finally { accepting = false; }
     }
 

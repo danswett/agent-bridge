@@ -19,7 +19,7 @@ public sealed class RelayRegistryStreamTests
         public readonly TaskCompletionSource<string> Failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly RelayRegistryStream Stream;
         public int Subscriptions, Gets;
-        public Fixture()
+        public Fixture(bool retry = false)
         {
             Stream = new(_ => { Subscriptions++; return Task.CompletedTask; }, _ =>
             {
@@ -27,12 +27,29 @@ public sealed class RelayRegistryStreamTests
                 var done = new TaskCompletionSource<IReadOnlyList<JsonElement>>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Reads.Writer.TryWrite(done);
                 return done.Task;
-            }, why => Failed.TrySetResult(why));
+            }, why => Failed.TrySetResult(why), retryOnFailure: retry);
             Stream.Changed += () => Updates.Writer.TryWrite(Stream.Snapshot);
         }
         public async Task<TaskCompletionSource<IReadOnlyList<JsonElement>>> NextRead() => await Reads.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         public async Task<RelayRegistrySnapshot?> NextUpdate() => await Updates.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         public async Task Stop() { Stream.Stop(); await Stream.Completion.WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Fact]
+    public async Task Failed_subscription_restarts_once_and_recovers_without_replacing_the_socket()
+    {
+        var f = new Fixture(retry: true);
+        try
+        {
+            f.Stream.Start(true);
+            (await f.NextRead()).SetException(new IOException("read failed"));
+            Assert.Null(await f.NextUpdate());
+            (await f.NextRead()).SetResult([End()]);
+            Assert.NotNull(await f.NextUpdate());
+            Assert.Null(f.Stream.Error);
+            Assert.Equal(2, f.Subscriptions);
+        }
+        finally { await f.Stop(); }
     }
 
     [Fact]
@@ -325,6 +342,23 @@ public sealed class RelayRegistryStreamTests
             .GetField("registryStream", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client));
         typeof(RelayRegistryStream).GetProperty(nameof(RelayRegistryStream.Completion))!.SetValue(stream, completion);
         return client;
+    }
+
+    [Fact]
+    public async Task Registry_subscription_failure_does_not_abort_the_shared_socket()
+    {
+        using var socket = new ClientWebSocket();
+        var client = ClientWithCompletion(socket, Task.CompletedTask);
+        try
+        {
+            var stream = Assert.IsType<RelayRegistryStream>(typeof(RelayClient)
+                .GetField("registryStream", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client));
+            var failed = Assert.IsType<Action<string>>(typeof(RelayRegistryStream)
+                .GetField("failed", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(stream));
+            failed("invalid registry baseline");
+            Assert.Equal(WebSocketState.None, socket.State);
+        }
+        finally { await client.DisposeAsync(); }
     }
 
     [Fact]

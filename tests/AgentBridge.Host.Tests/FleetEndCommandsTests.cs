@@ -96,6 +96,42 @@ public sealed class FleetEndCommandsTests
         Assert.Contains("bad-argument", result.Error);
     }
 
+    // Phase 1 (#6409): the all-zero grant reaches the host's record-backed end (host-launch.md, Stopping), single and batch.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_all_zero_grant_sends_a_record_backed_end_for_canonical_ids(bool batch)
+    {
+        using var output = new StringWriter();
+        var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", Guid.Empty.ToString(),
+            batch ? "--session-id" : "--session", Ids[0], "--json"], "unused", output, new StringWriter(), "fixture-token", (op, data) =>
+        {
+            calls.Add((op, data));
+            if (op is Ops.Hello or AgentProtocol.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            object receipt = batch ? new BatchReceipt(request, [new(Ids[0], "ended", null)])
+                : new FleetStopReceipt(request, Guid.Empty, 0, "ended", null, SessionId: Ids[0]);
+            return Task.FromResult(JsonSerializer.SerializeToElement(receipt, ProtocolJson.Options));
+        });
+        Assert.Equal(0, exit);
+        Assert.Equal(Guid.Empty, batch ? Assert.IsType<BatchRequest>(calls[^1].Data).Grant : Assert.IsType<FleetStopInput>(calls[^1].Data).Grant);
+        Assert.Equal(batch ? "completed" : "ended", JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("outcome").GetString());
+    }
+
+    // The host ends by record only by exact canonical id, so a 16-hex alias with the all-zero grant refuses before authentication.
+    [Theory]
+    [InlineData("--session", "0000000112344567")]
+    [InlineData("--session-id", "00000001-1234-4567-89ab-0123456789ab", "--session-id", "0000000212344567")]
+    public async Task The_all_zero_grant_with_a_derived_id_refuses_before_authentication(params string[] selectors)
+    {
+        using var error = new StringWriter();
+        var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", Guid.Empty.ToString(),
+            .. selectors, "--json"], "unused", new StringWriter(), error, "fixture-token",
+            (op, data) => { calls.Add((op, data)); return Task.FromResult(default(JsonElement)); });
+        Assert.Equal(2, exit);
+        Assert.Empty(calls);
+        Assert.Contains("bad-argument", error.ToString());
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(201)]
@@ -164,9 +200,11 @@ public sealed class FleetEndCommandsTests
     }
 
     [Theory]
-    [InlineData(true, 0)]
-    [InlineData(false, 7)]
-    public async Task A_slow_batch_waits_for_all_results_without_changing_the_legacy_timeout(bool batch, int exit)
+    [InlineData(true, 20, 0)]
+    [InlineData(false, 20, 0)]
+    [InlineData(true, 46, 0)]
+    [InlineData(false, 46, 7)]
+    public async Task End_waits_for_queued_graceful_stops_but_single_end_still_has_a_receipt_deadline(bool batch, int seconds, int exit)
     {
         var time = new FakeTimeProvider();
         await using var channel = new SlowEndChannel(time);
@@ -175,12 +213,12 @@ public sealed class FleetEndCommandsTests
         var running = FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", grant.ToString(),
             batch ? "--session-id" : "--session", Ids[0], "--json"], "unused", output, error, "fixture", null,
             connect: _ => Task.FromResult<IClientChannel>(channel));
-        time.Advance(TimeSpan.FromSeconds(20));
+        time.Advance(TimeSpan.FromSeconds(seconds));
         object receipt = batch ? new BatchReceipt(request, [new(Ids[0], "ended")])
             : new FleetStopReceipt(request, grant, 1, "ended", null, SessionId: Ids[0]);
         channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = receipt }, ProtocolJson.Options));
         Assert.Equal(exit, await running.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.Equal(batch ? "completed" : "unconfirmed",
+        Assert.Equal(batch ? "completed" : exit == 0 ? "ended" : "unconfirmed",
             JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("outcome").GetString());
     }
 

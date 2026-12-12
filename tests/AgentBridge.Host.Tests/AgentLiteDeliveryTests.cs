@@ -99,7 +99,7 @@ public sealed class AgentLiteDeliveryTests
             var launch = Launches.Capture(id);
             return () => FenceCurrent && launch is not null && Launches.Capture(id) == launch;
         },
-            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
+            account: lane is null && composition is null ? null : () => Account) { Receiver = new(new string('a', 32), "profile"), Lane = lane, Composition = composition, Notices = notices, Drivers = Drivers, ClaudeBusyQueue = () => BusyQueueThrows ? throw new InvalidOperationException("settings") : BusyQueue, EmptyComposerOnly = LiteComposition.StrictComposer(Launches), BusyStore = Store, Watcher = Watch ? new BusyQueueWatcher(Store, Clock) : null, ArmKeeper = KeepArm ? new BusyQueueArmKeeper(Store, Clock) : null };
         public void Launch(string permissions) => Launches.Launched(Target, new LaunchedWith { Agent = "copilot", Permissions = permissions });
         string? ILiteLaunches.PermissionsOf(string session) => Launches.PermissionsOf(session);
         bool ILiteLaunches.HasForcedAskProof(string session) => true;
@@ -418,15 +418,18 @@ public sealed class AgentLiteDeliveryTests
     [Theory]
     [InlineData(AgentKind.Copilot)]
     [InlineData(AgentKind.Claude)]
-    public async Task An_ask_launch_without_isolation_proof_never_types_a_message(AgentKind agent)
+    public async Task An_ask_launch_receives_through_the_launched_grant_without_forced_ask_proof(AgentKind agent)
     {
         const string text = "private body not permitted in gate audits";
         var f = new Fixture { Agent = agent, Rows = agent == AgentKind.Claude ? ClaudeBox : EmptyBox };
         f.Launch(LaunchProtocol.Ask);
-        var deliver = new LiteDeliver([new ForcedAskGate(f.Launches)], f, f, f, f.Log.Add, f.Clock);
-        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(Envelope(text), text, default));
-        Assert.Empty(f.Typed);
-        Assert.Contains(f.Log, line => line.Contains("forcedAskUnproven", StringComparison.Ordinal));
+        var settings = new AgentMessagingSettings { Remote = f.Remote, AllowAllLaunchedTargets = true };
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(f.Launches, () => settings)], f, f, f, f.Log.Add, f.Clock);
+        Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(Envelope(text), text, default));
+        Assert.Single(f.Typed);
+        settings = settings with { AllowAllLaunchedTargets = false };
+        Assert.Equal(new LiteDelivery(false, LiteCodes.NotReplyTarget), await deliver.DeliverAsync(Envelope(text, Guid.NewGuid().ToString()), text, default));
+        Assert.Single(f.Typed);
         Assert.DoesNotContain(f.Log, line => line.Contains(text, StringComparison.Ordinal));
     }
 
@@ -1980,7 +1983,7 @@ public sealed class AgentLiteDeliveryTests
         var f = new Fixture { AllowAllTargets = true }; f.Launch(LaunchProtocol.AllowAll);
         const string text = "private message excluded from gate audits";
         Assert.False((await Send(f, text)).Typed);
-        Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: refused: the allow-all session is not a live launch here with an enabled grant", StringComparison.Ordinal));
+        Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: refused: the session is not a live launch here with an enabled grant", StringComparison.Ordinal));
         f.AllowAllTargetSessions = [Target];
         Assert.True((await Send(f, text)).Typed);
         Assert.Contains(f.Log, l => l.Contains($"request {Req} gate AllowlistedAllTargetsGate: allowed", StringComparison.Ordinal));
@@ -2074,11 +2077,36 @@ public sealed class AgentLiteDeliveryTests
         Assert.True(Assert.Single(f.Typed).RequireEmptyBox);
     }
     [Fact]
-    public async Task With_the_flag_off_a_claude_box_with_text_is_typed_as_before_and_the_replier_is_not_told_to_require_an_empty_box()
+    public async Task With_the_flag_off_an_allow_all_claude_box_with_text_is_typed_as_before_and_the_replier_is_not_told_to_require_an_empty_box()
     {
-        var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], "> Try \"fix lint errors\"", .. ClaudeBox.Skip(2)] }; f.Launch(LaunchProtocol.Ask);
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], "> Try \"fix lint errors\"", .. ClaudeBox.Skip(2)] }; f.LaunchGranted();
         Assert.True((await Send(f)).Typed);
         Assert.False(Assert.Single(f.Typed).RequireEmptyBox);
+    }
+    // #6176 P1: an Ask launch never has a person's draft sent with a relayed message, lane or no lane: its Claude box must be empty at preflight and in the typing slot.
+    [Theory]
+    [InlineData("> half a thought")]
+    [InlineData("> Try \"fix lint errors\"")]
+    public async Task With_the_flag_off_an_ask_claude_box_holding_a_draft_is_refused_composerNotEmpty_with_no_keys(string row)
+    {
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = [ClaudeBox[0], row, .. ClaudeBox.Skip(2)] }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await Send(f));
+        Assert.Empty(f.Typed);
+    }
+    [Fact]
+    public async Task With_the_flag_off_an_empty_ask_claude_box_is_typed_and_the_replier_must_still_see_it_empty_and_idle_in_the_typing_slot()
+    {
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox }; f.Launch(LaunchProtocol.Ask);
+        Assert.True((await Send(f)).Typed);
+        var reply = Assert.Single(f.Typed);
+        Assert.True(reply.RequireEmptyBox && reply.RequireIdle);
+    }
+    [Fact]
+    public async Task With_the_flag_off_an_ask_claude_that_is_working_is_still_refused_busy()
+    {
+        var f = new Fixture { Agent = AgentKind.Claude, Rows = ClaudeBox, Status = SessionStatus.Working }; f.Launch(LaunchProtocol.Ask);
+        Assert.Equal(new LiteDelivery(false, "busy"), await Send(f));
+        Assert.Empty(f.Typed);
     }
     // #4791: with the flag off too, words under a labeled rule are refused. This is also the check that the real profile's config files are untouched.
     [Fact]

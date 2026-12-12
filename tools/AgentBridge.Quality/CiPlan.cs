@@ -15,12 +15,13 @@ static partial class CiPlan
     const string Plan = "plan";
     const string Gate = "quality-gate";
     const string AppGate = "app-gate";
+    static readonly string[] ShadowJobs = ["app-shards", "app-shards-join"];
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
     const string WholeRing = "whole-ring";
-    // Jobs that deliver rather than check, so quality-gate doesn't wait on them, each with the jobs
-    // it follows.
+    // Jobs that deliver or report rather than check, so quality-gate doesn't wait on them, each with
+    // the jobs it follows.
     static readonly Dictionary<string, string[]> DeliveryNeeds = new(StringComparer.Ordinal)
     {
         [PublishGate] = [Gate],
@@ -28,6 +29,7 @@ static partial class CiPlan
         ["publish"] = [PublishGate, "sign"],
         ["attest"] = ["publish"],
         ["relay-image-sarif"] = ["product"],
+        ["ring-drift"] = [Gate, AppGate],
     };
     static readonly HashSet<string> Delivery = new(DeliveryNeeds.Keys, StringComparer.Ordinal);
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
@@ -133,6 +135,18 @@ static partial class CiPlan
         // A split packaging gate keeps PR checks and releases intact without putting packaging
         // on main's required quality path. Consolidated workflows use the same checks below.
         var appGateId = jobs.ContainsKey(AppGate) ? AppGate : Gate;
+        foreach (var id in ShadowJobs.Where(jobs.ContainsKey))
+        {
+            if (id == "app-shards" && (!Needs(jobs[id]).ToHashSet().SetEquals(["plan", "app-pack"]) ||
+                Expression(Scalar(jobs[id], "if") ?? "") != "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'"))
+                Add("ci.yml app-shards must follow app-pack and run only when the plan selects app");
+            if (Scalar(jobs[id], "continue-on-error") != "true")
+                Add($"ci.yml {id} must remain a nonblocking shadow until three main comparisons prove parity");
+            if (Steps(jobs[id]).Any(step => Scalar(step, "continue-on-error") != "true"))
+                Add($"ci.yml {id} must handle failures at step level so its check run remains nonblocking");
+            if (jobs.TryGetValue(appGateId, out var releaseGate) && Needs(releaseGate).Contains(id))
+                Add($"ci.yml {appGateId} must not wait on shadow job {id}");
+        }
 
         // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
@@ -167,7 +181,7 @@ static partial class CiPlan
             }
         }
         // product's Arm64 leg went to main before tiers did, pinned with its runners below (#1249).
-        foreach (var (id, job) in jobs.Where(j => j.Key != "product" && !pullRequestOff.Contains(j.Key)))
+        foreach (var (id, job) in jobs.Where(j => j.Key != "product" && !pullRequestOff.Contains(j.Key) && !ShadowJobs.Contains(j.Key)))
             if (Legs(id, job) is (var all, var onPullRequests))
                 foreach (var leg in all.Except(onPullRequests).Where(l => !postMerge.Contains(l)))
                     Add($"ci.yml job {id} leaves {leg} to main, but the catalog doesn't make it post-merge");
@@ -176,7 +190,7 @@ static partial class CiPlan
         // shape, so the whole ring runs it whatever the plan says, and quality-gate can tell from
         // the job's own output whether it had to run.
         var gated = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var (id, job) in jobs)
+        foreach (var (id, job) in jobs.Where(j => !ShadowJobs.Contains(j.Key)))
         {
             var condition = Expression(Scalar(job, "if") ?? "");
             if (!ReadsPlan().IsMatch(condition))
@@ -290,7 +304,7 @@ static partial class CiPlan
             // on main after the gate, stay out; a check placed
             // downstream of the gate (needs: quality-gate) could fail after it passed, so it's
             // reported too.
-            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key)
+            foreach (var (id, job) in jobs.Where(j => j.Key is not (Gate or Plan or AppGate) && !Delivery.Contains(j.Key) && !ShadowJobs.Contains(j.Key)
                 && !(appGateId == AppGate && j.Key is "app-pack" or "app" or "app-installer")))
                 if (!gateNeeds.Contains(id))
                     Add($"ci.yml job {id} isn't in {Gate}'s needs, so its result wouldn't count (only {string.Join(", ", Delivery.Order(StringComparer.Ordinal))} may stay out)");

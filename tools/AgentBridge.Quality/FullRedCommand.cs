@@ -125,7 +125,7 @@ static class FullRedCommand
         var safe = Regex.Replace(name, "[^A-Za-z0-9 ._()/-]", "?");
         return safe[..Math.Min(80, safe.Length)];
     }
-    static string ExecuteGh(IReadOnlyList<string> args)
+    internal static string ExecuteGh(IReadOnlyList<string> args)
     {
         // Inherit GH_TOKEN unchanged: full-red.yml grants only its existing workflow permissions.
         var start = new ProcessStartInfo("gh") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };

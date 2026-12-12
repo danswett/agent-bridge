@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.Launch;
@@ -53,6 +54,9 @@ internal sealed class LaunchProvenance
             unavailable = true;
             log("launch provenance could not be read; adoption and further launches are refused");
         }
+        var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        if (!unavailable && Directory.Exists(folder))
+        { TransactionScratch.Collect(folder, target => target == Path.GetFileName(path), log); }
     }
 
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
@@ -319,15 +323,11 @@ internal sealed class LaunchProvenance
     void Save()
     {
         if (path is null) { committed?.Invoke(); return; }
-        var partial = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             var bytes = JsonSerializer.SerializeToUtf8Bytes(origins, Json);
             if (bytes.Length > MaxBytes) { throw new IOException("launch provenance exceeds its size limit"); }
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-            using (var stream = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            { stream.Write(bytes); stream.Flush(flushToDisk: true); }
-            File.Move(partial, path, overwrite: true);
+            TransactionScratch.Write(path, bytes, MaxBytes + 4096, sharedFolder: true);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -335,7 +335,6 @@ internal sealed class LaunchProvenance
             log("launch provenance could not be saved; adoption and further launches are refused");
             throw new InvalidOperationException("refused: launch provenance could not be saved", e);
         }
-        finally { if (File.Exists(partial)) { File.Delete(partial); } }
         committed?.Invoke();
     }
 }

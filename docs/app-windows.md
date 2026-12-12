@@ -90,7 +90,8 @@ bounded to 16 exceptions and 8192 characters total; no exception messages are re
 Each profile keeps owned `runs/<profile>/run-marker.<id>.json` records under `Paths.AppData`
 (the demo uses `runs/demo`). A per-record lifetime file lease spans Windows sessions;
 startup captures only the latest abandoned run in `RunMarker.Previous`, never a running
-copy's evidence. All abandoned records are reclaimed only after the new marker is durable.
+copy's evidence. All abandoned records are reclaimed only after the new marker and
+the selected run's strict recovery report are durable; failed report storage preserves the markers.
 Recovery leases span selection, replacement and cleanup. Cleanup failures are returned
 as `RecoveryWarnings` and written to `app.log`; the new marker stays owned and usable.
 Empty/corrupt records count as unclean. Marker writes flush a
@@ -138,8 +139,9 @@ if the dialog cannot open, the offer stays pending for the next ready foreground
 The recovery review starts expanded and shows the exact structured report; optional
 notes, screenshots and session turns are hidden. With an available sender the report is
 sent once as soon as it is gathered, with no Send button (#6741); closing the dialog lets
-that upload finish, and a failure offers Try again where permitted. A clean run, demo or
-self-test does not offer a recovery report. The existing recipient-key, upload setting and
+that upload finish. Proven-unsent failures wait for a later foreground launch; uncertain
+uploads are retained without automatic replay. A clean run can offer retained pending
+custody; demo and self-test runs do not offer recovery. The existing recipient-key, upload setting and
 accepting-relay checks remain: when unavailable, the notice says the report was not sent and
 why (no feedback key issued yet, upload off in Settings, or service unreachable) and offers
 Close only, without collecting other feedback sources.
@@ -501,8 +503,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   restarted is still starting: Stop writes a marker (`host.stopped` in the profile's folder)
   that the launcher checks after every host exit and every wait before starting the host again.
   It is written just before the host is asked to stop (or when no host answers). Ordinary
-  Stop and Restart first wait for the host's usage probes; local Restart to update skips that
-  app-side wait. A host that crashes during a probe wait, or while the app quits during it,
+  Stop and Restart first wait for the host's usage probes; installs, including local Restart to
+  update, skip that app-side wait only with verified installation ownership (#6482).
+  A host that crashes during a probe wait, or while the app quits during it,
   is still started again; the Stop then says the host ended unexpectedly
   rather than that nothing was stopped, but only when its process has gone and nothing answers
   on its pipe (a host whose process is still there but no longer answers is reported as not
@@ -614,6 +617,14 @@ controls consume that same contract; this extraction does not disable or remove 
 * Pack id `AgentBridgeApp`, installed in `%LOCALAPPDATA%\AgentBridgeApp`. Not
   `%LOCALAPPDATA%\AgentBridge`: that is the host's data root (device keys, accounts,
   config, logs), and Velopack deletes its install folder on uninstall.
+  Install and update hooks add the stable `current` directory to the per-user PATH,
+  so `agent-bridge-host` works in a new terminal without admin rights. Reinstalling
+  does not duplicate it; the default installed app also checks it on startup to
+  repair older installs. Uninstall removes only that installation's entries.
+  Other PATH entries and expandable values are preserved. Windows is notified
+  after a change; already-open terminals may retain their inherited PATH.
+  Portable copies never register PATH.
+  Agent-session lifecycle refusals apply, and registration failures are logged.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
   update the app starts has stopped the host already, but local Restart to update can skip
@@ -631,7 +642,8 @@ controls consume that same contract; this extraction does not disable or remove 
   Codex happens to be refreshing its sign-in, the person may have to sign in to Codex again.
   Keeping the probe alive across those is #974. The same holds for uninstall, whose hook has
   30 s, and which then goes on.
-  There is no `OnAfterUpdateFastCallback` (#497, #1167). It used to start the host through its
+  `OnAfterUpdateFastCallback` only registers PATH, never starts the host (#497, #1167).
+  It used to start the host through its
   logon task and wait up to 10 s for it, but Velopack 1.2.161 ends every process in the package
   as soon as a hook exits (`run_hook` in its `windows/util.rs`), so that host never survived.
   Observed in Velopack's own log on one machine (`velopack_AgentBridgeApp.log`, 49 updates), that
@@ -913,12 +925,12 @@ controls consume that same contract; this extraction does not disable or remove 
     and its own "Restart to update now?" dialog (the phone's confirmation stands in), but nothing
     else: another profile running, a build folder, the probes' hold and the checked package copy
     all apply, and it leaves only through the host's #805 quiet lease, so it never stops the host
-    while an answer or reply is being typed. Once confirmed, turns, questions and approvals never
-    hold the update, even if the snapshot changes (owner correction, 2026-11-30 in the protocol).
+    while an answer or reply is being typed. Once durably accepted, turns, questions and approvals never
+    hold the update within its consent window, even after a quiet-machine press without a dialog (#6513 in the protocol).
     What was confirmed covers the machine for 15 minutes from its signature; after that the press is kept and installs only at a quiet moment (#6507). A press signed on that device within two minutes, `permissions.remoteManage` on, and
     one restart in six hours of its own, then the two in six hours it shares with a remote restart
-    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a turn running, a
-    question waiting, the sessions unknown, or a Codex usage check, held at most 11 minutes), and
+    (owner, #1161). While it waits the devices see why as a code (`waitingCode`: a Codex usage
+    check, held at most 11 minutes; older hosts may also report session-activity holds), and
     how it ended as one too (`last.code`), which they word themselves; the app's log names the
     device that pressed it and what it went over.
     On this app's Machines page, another machine reporting `installing` with `requestNow`
@@ -1119,22 +1131,31 @@ controls consume that same contract; this extraction does not disable or remove 
     Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
     This path never stops a service or self-elevates; it does not replace the later slot design.
-  * **Usage probes hold ordinary Stop, Restart and nonlocal installs** (#238): before those,
+  * **Usage probes hold ordinary Stop, Restart and unverified-owner installs** (#238, #6482): before those,
     the app asks the host to hold its
     usage probes (`host.probes.hold`) and waits until no Codex app-server it started to read
     Codex's allowance is still answering or in its grace: cutting an app-server's input mid-refresh
     can sign Codex out, which its custodian guards against when the host goes first (#6729). A host
     that cannot say, or is still busy
     after 11 minutes, is neither stopped nor ended; the stop fails and says why.
-    Local Restart to update skips these app-side waits and other profiles' holds; new hosts also
-    skip their shutdown probe drain for that install. Older hosts can still drain for 60 + 30
+    Installs, including local Restart to update, skip these app-side waits and other profiles'
+    holds only with verified installation ownership; no owner, missing/stale records or mixed
+    verified/unverified hosts retain the live hold and refuse an unreadable one.
+    New hosts can skip their shutdown probe drain for a verified install. Older hosts can still drain for 60 + 30
     seconds and exceed the 10-second host-exit timeout, failing before apply and retrying.
     The delivery/typing stop lease and package/file checks remain. A host that refuses the stop
     because a delivery or typing outlasted its 15-second fence is still running and nothing it typed
-    is cut; an install going ahead by itself keeps its press and starts no backoff for it (#6493),
-    and waits as below. Repeated delivery refusals keep that install queued; the delivery hold is
-    logged when the refused release changes, not once per retry. Local Restart to update and
-    an Update now whose host has already departed still report stop failures. An install going
+    is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
+    This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
+    never its private location or a process-local change counter, separately from failed-update backoff; old device
+    presses still end on app restart rather than authorizing an install over unobserved sessions.
+    Local Restart to update releases the updater while waiting, pins its release and source, and
+    retries once after at most five minutes, checking the package and machine and asking for fresh
+    confirmation. Cancel restart in the banner ends that wait without stopping the host.
+    A fresh signed Update now keeps its immediate/departure rules, without inheriting that backoff.
+    Repeated delivery refusals keep that install queued; the delivery hold is logged when the
+    refused release changes, not once per retry. An Update now whose host has already departed
+    and unrelated stop failures still report failure. An install going
     ahead by itself (a device's Install, or Install between turns)
     waits a tick at a time for that, its `waiting` line saying "*why*; it installs once that is
     done", and is checked again once the host has answered (the press, the machine's refusals,
@@ -1151,6 +1172,10 @@ controls consume that same contract; this extraction does not disable or remove 
     the update (this profile's, already stopped) rather than being taken for the held one.
     Quitting gives up those waits, never a
     probe. Quit's bounded recovery attempt can time out before the host returns (see below).
+    Delivery needs no new updater journal: accepted queued payloads are already flushed to the
+    protected delivery queue before acceptance. The stop fence waits for active typing's durable
+    result before stopping the pump; the next host restores only authenticated pending IDs under
+    fresh account/process authority. Completed or ambiguous sends are never replayed.
   * **Never at startup:** Velopack applies a downloaded release by itself whenever the exe starts,
     by default, a second start that only shows the window included, stopping every process in the
     package. `Program` turns that off (`SetAutoApplyOnStartup(false)`); the release waits for
@@ -1219,7 +1244,11 @@ controls consume that same contract; this extraction does not disable or remove 
     however recently a press was answered. A check from Settings that succeeds meanwhile ends the
     hold (#934), unless its answer is a copy older than the refusal (the machine's shared one, or
     the CDN's, #927), and a change of source (Include pre-releases, `feed.txt`) drops it. A press from a
-    device in the meantime is answered with the refusal and retry time without asking the feed.
+    device to Check in the meantime is answered with the refusal and retry time without asking
+    the feed. A queued Install stays queued through the hold and resumes at its end without
+    another press. An already-downloaded package may still install under the ordinary guards
+    without asking the feed again; cache/CDN fallback keeps discovery's existing validation,
+    freshness and service-limit rules.
     A known-current machine with nothing newer pending or found keeps that knowledge across
     consecutive refused presses, including a fresh process loaded from persisted `Current`
     before any check succeeds: those presses report `refused`, not `failed`. A real failed
@@ -1231,9 +1260,9 @@ controls consume that same contract; this extraction does not disable or remove 
     durable retry deadline too, not a second 30-minute schedule. A queued Install and its
     downloaded target stay queued while discovery retries; nothing installs on the strength
     of the failed recheck. A successful fresh check resumes the ordinary download and install
-    guards, and a source change drops the old source's hold. Update now keeps its original
-    expiry, and an app restart still refuses an unfinished press rather than replaying it.
-    Rate-limit refusals still answer a device's press immediately, as above. Discovery's
+    guards, and a source change drops the old source's hold. An accepted Update now stays queued
+    past its 15 minutes; an app restart still refuses an unfinished press rather than replaying it.
+    Rate-limit refusals still answer a device's Check immediately, as above. Discovery's
     existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually
     downloaded is applied (`IUpdater.Ready`), checked again immediately before the host stops: a
@@ -1265,6 +1294,14 @@ controls consume that same contract; this extraction does not disable or remove 
     that Stop's marker even if the earlier Stop's reply was lost. A refusal leaves its host alone.
     Quitting gives up probes and applies nothing; its 25-second bound logs a timeout or failure,
     not guaranteed recovery. If the app exits first, its next start or logon task starts the host.
+    A logon task that races Start and reports an already-running instance is re-observed, then
+    its host must answer before recovery succeeds. A transient startup failure after the update's
+    Stop is logged and retried every three seconds while the app runs, including after the
+    reporting deadline; it never reapplies the update or nests another recovery operation.
+    Retry waits release the lifecycle turn so an ordinary Start can still report its own result.
+    Permission, elevation and host refusals remain terminal rather than being retried.
+    A refused Stop that discards its marker grants no recovery retries, even if the host stops
+    answering; its original refusal is still reported.
   * Only the app's own timer checks and downloads, and only a person's press installs (Restart to
     update here, or Install on another of their devices, below), unless When an update is ready is
     Install between turns, so nothing an agent can reach does. A development copy and the demo

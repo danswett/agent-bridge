@@ -51,7 +51,7 @@ concurrency:
 jobs:
   # CI runs can finish out of push order, and main moves faster than CI finishes. So the newest
   # green commit deploys, and a run is skipped only when its commit is already live or older than
-  # the live one (quality/pages-gate.ps1). The live commit is the APP_VERSION its config.js serves.
+  # the live one (native pages-gate). The live commit is the APP_VERSION its config.js serves.
   gate:
     runs-on: ubuntu-latest
     permissions:
@@ -62,7 +62,7 @@ jobs:
       deploy: ${{ steps.decide.outputs.deploy }}
       sha: ${{ steps.decide.outputs.sha }}
     steps:
-      # The default branch's copy of the gate script, never the commit being judged.
+      # The default branch's gate, never the commit being judged.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -103,7 +103,19 @@ jobs:
               if (-not $row) { return $null }
               [pscustomobject]@{ Id = $row.Id; Conclusion = $row.Conclusion; jobs = @((Read-Api "repos/$env:GITHUB_REPOSITORY/actions/runs/$($row.Id)/jobs?filter=latest&per_page=100").jobs) }
             }
-            $candidate = & quality/pages-candidate.ps1 -Runs $runs -GetFull $getFull
+            $candidateFile = New-TemporaryFile
+            $fullRuns = @{}
+            try {
+              do {
+                @{ runs = $runs; full = $fullRuns } | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $candidateFile.FullName
+                $candidateJson = & dotnet $quality pages-candidate --input $candidateFile.FullName --manifest quality/pages-jobs.json
+                if ($LASTEXITCODE) { throw 'pages-candidate-evaluation-failed' }
+                $candidate = $candidateJson | ConvertFrom-Json
+                if ($candidate.lookup) { $fullRuns[$candidate.lookup] = & $getFull $candidate.lookup }
+              } while ($candidate.lookup)
+            } finally {
+              Remove-Item -LiteralPath $candidateFile.FullName
+            }
             if (-not $candidate.sha) {
               Write-Host $candidate.reason; 'deploy=false' >> $env:GITHUB_OUTPUT; exit 0
             }
@@ -142,7 +154,10 @@ jobs:
                 $status = $compare.status; $files = @($compare.files.filename)
               }
             } catch { Write-Warning 'live-version-unreadable' }
-            $verdict = & quality/pages-gate.ps1 -Head $head -Live $live -Status "$status" -MainStatus $mainStatus -Files $files -RollbackStatus $rollbackStatus
+            # Option-like root paths cannot affect Pages and must not enter CLI option parsing.
+            $files = @($files | Where-Object { $_ -notlike '--*' })
+            $verdict = @(& dotnet $quality pages-gate --head $head --live $live --status "$status" --main-status "$mainStatus" --rollback-status "$rollbackStatus" --files @files)
+            if ($LASTEXITCODE -ne 0) { throw 'pages-gate-evaluation-failed' }
             Write-Host $verdict[1]
             "sha=$head" >> $env:GITHUB_OUTPUT
             "### Pages candidate $head ($($verdict[1]))" >> $env:GITHUB_STEP_SUMMARY

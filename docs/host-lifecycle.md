@@ -63,6 +63,17 @@ exclusion but never a committing or committed one, which answers Busy. It fails
 closed on the same proof: while any failed worker is unproven it never terminates
 or reports ended, and keeps the PID handle (and its own typing fence) until proof.
 
+The Velopack host-update and settled-restart paths quiesce the delivery pump only
+after acquiring the delivery fence. A failed apply releases its stop lease; a
+throwing restart handover aborts its pump stop and releases the restart fence.
+Both return the existing pump from Quiescing to Running and re-arm accepted
+pending work, including due mailbox looks, without requiring another session
+change. A start requested during quiescence waits until the abort. Quiescence
+keeps event subscriptions; disposal and pump faults enter Stopped permanently.
+Aborting never clears journal, worker or host-run pump uncertainty. Abort-hook
+failures are logged without blocking stop release or hiding a handover failure.
+This is separate from the committed lifecycle guard below.
+
 Quiet means **no delivery/mutation in flight and no typing now**. Running turns,
 questions and session `Working`/`Idle` state are not consulted. #819 and #801
 must not add an `AutoUpdater.IdleFor`/whole-session idle test or another fence.
@@ -264,10 +275,11 @@ halt of the current newest release.
 
 **Emergency path (#1307):** edit `ops/halts.json` through a reviewed PR, adding the
 affected canonical version without removing existing halts. Quality merges it;
-`.github/workflows/halts-upload.yml` runs on that policy change on `main`, without
-a checkout or build. It fetches the policy and `build/validate-halt-list.ps1` from
-the same current main commit, dot-sources the validator, and runs
-`Assert-ReleaseHaltList` before any release access. Invalid input uploads nothing.
+`.github/workflows/halts-upload.yml` runs on that policy change on `main`. It resolves
+current main, checks out that exact commit without persisted credentials, restores
+the product dependency cache and builds the native Quality tool. It runs
+`validate-halt-list --path ops/halts.json` from that same checkout before any release
+access. Invalid input or a failed build uploads nothing.
 It replaces the client-selected release's `halts.json` with `--clobber`: the highest
 canonical numeric `v0.1.N` among the anonymous API's newest 100 releases, skipping
 drafts and including pre-releases. Metadata reads are deliberately anonymous like

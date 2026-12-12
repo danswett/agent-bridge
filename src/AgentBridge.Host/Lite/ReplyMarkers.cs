@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.AgentEnvelope;
 
 namespace AgentBridge.Host.Lite;
 
@@ -24,6 +25,19 @@ public sealed class ReplyMarkers(string profileFolder, Func<string?> account, Ti
     }
 
     internal bool NotSent(Guid correlation) => Open().NotSent(correlation);
+
+    internal string? Claim(Guid correlation, VerifiedEnvelope reply, Func<string, SessionProcess?> process, bool replay = false)
+    {
+        if (account() != reply.Body.Account || reply.Body.Principal.Kind != "agent") { return "replyMarkerBinding"; }
+        try
+        {
+            var body = reply.Body;
+            return Open().Claim(correlation, Guid.Parse(body.Request), body.Account, body.Principal.Machine,
+                body.Principal.Session, body.Target.Session ?? "", process, replay);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+        { return "replyMarkerUnwritable"; }
+    }
 
     // #6430: production settlement goes through this wrapper; the receive path supplies evidence attributed to the exact
     // delivered request, never a transport ACK or a generic Working event.

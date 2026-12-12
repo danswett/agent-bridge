@@ -277,16 +277,20 @@ public sealed partial class MailboxActivationTests : IDisposable
     readonly Typed typed = new(); string mode = MessageDeliverySettings.All;
     int ttl = 60; bool laneOn = true, failing; DeliveryJournal? journal; DeliveryGate gate = null!; readonly List<string> logs = []; MailboxReader? opened;
     bool fleet; Func<string, bool>? fleetProof; (bool? Idle, bool? Empty) laneBox = (true, true); InboxReaderAdverts adverts = null!;
+    InboxReadOps inbox = null!; ProvenReaderGate readerProof = null!;
         Action<string>? onLog; void Log(string line) { logs.Add(line); onLog?.Invoke(line); }
 
-    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false)
+    (LaneComposition Lane, DeliveryDispatchPump Pump) Open(bool reader, bool readOnly = false, bool mailbox = true, string profile = "default", bool held = false,
+        IEnumerable<DeliveryJournalRecord>? replay = null)
     {
         var profileFolder = Path.Combine(root, profile);
         gate = new DeliveryGate(time); adverts = new InboxReaderAdverts(source);
+        inbox = new InboxReadOps(() => opened, adverts);
+        readerProof = new(adverts);
         Func<DeliveryQueueItem, (Func<bool>, Func<bool>)> recovery = _ => (() => true, () => false);
         var lane = new LaneComposition(() => new() { LaneDelivery = laneOn }, () => true, gate, typed,
             new((_, _) => Task.FromResult(laneBox), time), profileFolder, _ => { }, time,
-            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
+            () => journal = new DeliveryJournal(new byte[32], _ => { if (failing) { throw new IOException("disk"); } }, _ => { }, replay, time: time), () => new DeliveryJournal(new byte[32], _ => { }, _ => { }), recovery: recovery) { OpenMailbox = !mailbox ? (_, _) => null : LiteComposition.Mailbox(source, console, profileFolder, () => new() { Mailbox = mode, TtlMinutes = ttl }, recovery, () => "account", gate, adverts, r => opened = r, time, Log,
                 (_, _, _) => true, () => readOnly ? "read-only" : null, id => fleetProof?.Invoke(id) ?? fleet) };
         Assert.Equal(LaneStatus.Ready, lane.Resolve().Status); if (reader) { adverts.Read(First); }
         return (lane, new DeliveryDispatchPump(lane, source, logs.Add, startHeld: held));
@@ -423,6 +427,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         var status = lane.Status(request, S, new("peer"))!;
         Assert.Equal((DeliveryOfferState.Queued, true, new DeliveryDeferral("lane-parked", rang)), (status.State, status.Overdue, status.Deferral));
         Assert.Equal(rang, lane.ReadDeferral(S)!.Since);
+        Assert.Equal("mailbox-unavailable", lane.ReadDeferral(S)!.Blocker);
     }
 
     // #6191: a failed inbox commit or sweep append latches the host's delivery gate before it returns.

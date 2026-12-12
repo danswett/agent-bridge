@@ -226,8 +226,6 @@ function Start-Process {
     if (Test-Path -LiteralPath $ready) { Get-Process -Id ([int](Get-Content -LiteralPath $ready)) -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.WaitForExit(10000) } }
     $text = Get-Content -LiteralPath $log -Raw
     Check ($ended -and $shell.ExitCode -eq 124 -and "$text".Contains($failLine)) 'a running worker failure line is in the job log before a job timeout ends the shard'
-    $held = & { . (Join-Path $PSScriptRoot 'rerun-known-flakes.ps1'); Get-ContractHold "$text" 'product (windows-latest, 4/4)' }
-    Check ("$held" -like '*typed-delivery contract failure*') 'that timed-out job log then keeps the contract failure red with no rerun'
 }
 finally {
     Pop-Location
