@@ -65,6 +65,39 @@ public sealed partial class HostManagerTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Network")]
+    public async Task A_durable_probe_owner_still_proves_its_account_over_a_live_pipe(bool sameAccount)
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", sameAccount ? "1" : "2"));
+        AgentBridge.Host.Core.Usage.InstallationProbeOwnership.Register(manager.Layout.DataRoot, app,
+            Path.Combine(manager.Layout.DataRoot, "other"), 4343, Make.T0.AddSeconds(1));
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+        var applied = false;
+        var journal = Path.Combine(manager.Layout.ProfileFolder, "host.update.json");
+
+        if (sameAccount)
+        {
+            await m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false);
+            Assert.Contains("\"Participants\":\"other\"", File.ReadAllText(journal));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<HostBusyException>(() => m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false));
+            Assert.Empty(host.Sent(HostOps.Stop));
+            Assert.False(File.Exists(journal));
+        }
+
+        Assert.Equal(sameAccount, applied);
+        // Durable ownership spares the probe wait either way.
+        Assert.Empty(other.Sent(HostOps.ProbeHold));
+        Assert.Empty(other.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+    }
+
+    [Theory]
     [InlineData("another-account")]
     [InlineData("signed-out")]
     [InlineData("unreachable")]

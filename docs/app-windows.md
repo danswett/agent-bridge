@@ -1206,6 +1206,8 @@ controls consume that same contract; this extraction does not disable or remove 
     after the update starts its host again (its logon task, else its launcher) unless that profile
     was stopped since or its pipe answers. Its app is not restored, so another profile's app
     still refuses, as does a host no pipe proves.
+    A durable probe owner is spared the hold, never the account check; one whose pipe is dead
+    goes on as before but is not restored.
     A demo app is a separate blocking instance, even when it names the updating profile.
     An Install pressed on
     another device also waits while the host is not running or its sessions are not yet read in

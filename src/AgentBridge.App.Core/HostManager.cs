@@ -1276,14 +1276,15 @@ public sealed partial class HostManager
             if (InstallationProbeOwnership.MatchesProfile(profile, layout.ProfileFolder)) { continue; }
             seen[pid] = started;
             durableProfiles.Add(profile);
-            joined.Add(Path.GetFileName(profile));
         }
         var reached = new List<(string Who, LocalChannel Channel)>();
         try
         {
             foreach (var folder in OtherProfiles())
             {
-                if (durableProfiles.Any(profile => InstallationProbeOwnership.MatchesProfile(profile, folder))) { continue; }
+                // Durable ownership spares a probe wait, never the account check: a dead pipe is let
+                // through as before, but only a proved account is restored after the update.
+                var durable = durableProfiles.Any(profile => InstallationProbeOwnership.MatchesProfile(profile, folder));
                 var who = $"profile {Path.GetFileName(folder)}'s host";
                 LocalChannel ch;
                 // Nothing answering there; whether a host of the package went unreached is asked below.
@@ -1297,9 +1298,10 @@ public sealed partial class HostManager
                     ch = status.Channel;
                     (pid, account) = (status.Status.ProcessId, status.Status.Account?.AccountId);
                 }
-                catch (Exception e) when (e is IOException or TimeoutException or HostErrorException)
+                catch (Exception e) when (e is IOException or TimeoutException or HostErrorException || durable && e is HostBusyException)
                 {
                     await ch.DisposeAsync();
+                    if (durable) { continue; }
                     throw new HostBusyException($"{who} could not say whether a usage probe it started is still finishing, so nothing was stopped: {e.Message}");
                 }
                 if (!package.Contains(pid)) { await ch.DisposeAsync(); continue; }
@@ -1310,6 +1312,7 @@ public sealed partial class HostManager
                     throw new HostBusyException($"{who} is signed in to another account than this profile's host, so nothing was stopped");
                 }
                 joined.Add(Path.GetFileName(folder));
+                if (durable) { await ch.DisposeAsync(); continue; }
                 // Read between its status and its holds through this same pipe, which answer only
                 // while it runs: the start time is that host's, not a later one's under its pid.
                 seen[pid] = processes.StartedAt(pid);
