@@ -6839,7 +6839,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await StartAsync();
         prefs = prefs with
         {
-            UpdateInstallAsked = Press,
+            UpdateInstallPress = new(Press),
             UpdateCheckAsked = "5d0c1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
             LastUpdate = new UpdateResult { Outcome = UpdateOutcome.Updated, Request = Press, At = time.GetUtcNow() },
         };

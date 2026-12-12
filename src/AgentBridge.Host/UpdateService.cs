@@ -613,6 +613,8 @@ public sealed class UpdateService
         {
             UpdateNowRecord.Entry? entry;
             lock (gate) { entry = record.Find(request, time.GetUtcNow()); }
+            // Committed before, its answer lost: the same answer, never a second departure.
+            if (entry is { Done: true, Transition: { } left }) { return UpdateDeparture.Committed(left); }
             if (entry is not { Outcome: "accepted", Command: { } command, Done: false }
                 || parts.Manage.Reverify(command, UpdateProtocol.NowAction, entry.By) is not { } signed
                 || signed.Request != request
@@ -628,6 +630,10 @@ public sealed class UpdateService
             // (the update is offered again for a new press).
             if (!record.Consume(request)) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
             result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), cancellationToken);
+            if (result.Outcome == UpdateDepartureOutcome.Committed && !record.Committed(request, result.Transition, time.GetUtcNow()))
+            {
+                log($"update now {request[..8]}: its commit could not be recorded; asked again, it is answered changed");
+            }
             if (result.Outcome == UpdateDepartureOutcome.Waiting && !record.Restore(request))
             {
                 result = UpdateDeparture.Refused(ManageReason.Unavailable);

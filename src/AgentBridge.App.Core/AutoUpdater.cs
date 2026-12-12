@@ -232,10 +232,9 @@ public sealed class AutoUpdater
     readonly object asks = new();
     string? checkRequest;
     string? installRequest;
-    // An accepted press's original identity, revalidated on each retry while this app runs (Resume ends it).
-    sealed record AcceptedUpdate(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
-    AcceptedUpdate? accepted;
-    AcceptedUpdate? Identity(string request, HostStatus? s) => s is null ? null : new(request, s.Account?.AccountId, s.Relay.Url, s.Profile, s.Folder, s.Machine.Id, manager.Layout.ProfileFolder);
+    // An accepted press's original identity, revalidated on each retry, by the next start too (Resume).
+    UpdateAcceptedOn? accepted;
+    UpdateAcceptedOn? Identity(string request, HostStatus? s) => s is null ? null : new(request, s.Account?.AccountId, s.Relay.Url, s.Profile, s.Folder, s.Machine.Id, manager.Layout.ProfileFolder);
     string? acceptedHostFailure;
     string? installVetted;
     string? installTpmDeferred;
@@ -309,36 +308,51 @@ public sealed class AutoUpdater
         if (this.updater.InstalledVersion is not null && this.updater.Ready is { } downloaded) { Downloaded(downloaded); }
     }
 
-    // The presses the app before this start had taken and not finished (UpdateInstallAsked,
-    // UpdateCheckAsked). One an update answered was reported by Announce, with its request; the
-    // other is ended as Restarted (the install first, there being one last outcome), not carried
-    // out now: an install pressed hours ago must not go ahead on sessions never watched for it.
+    // The presses the app before this start had taken and not finished (UpdateInstallPress,
+    // UpdateCheckAsked). One an update answered was reported by Announce, with its request. An
+    // accepted install press (D2) is carried out now, through the same ticks, unless its update was
+    // handed over or applied, or it is past its life: a plain Install past UpdateProtocol.Lapses
+    // (it was never watched for since), an Update now past its signed life. Anything else is
+    // ended as Restarted (the install first, there being one last outcome).
     void Resume()
     {
         var p = prefs();
         var journal = p.UpdateInProgress;
-        if (journal is null && p.UpdateInstallAsked is null && p.UpdateCheckAsked is null) { return; }
-        var left = new[] { p.UpdateInstallAsked, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request);
-        var interrupted = left is not null || journal is not null;
+        var press = p.UpdateInstallPress;
+        if (journal is null && press is null && p.UpdateCheckAsked is null) { return; }
+        var now = time.GetUtcNow();
+        var open = press is { At: { } at } && press.Request != p.LastUpdate?.Request && !p.UpdateHandedOver && p.UpdatedFrom is null;
+        string? ended = null, code = null;
+        if (!open) { ended = Restarted; }
+        else if (press!.Now is { } terms) { if (now >= terms.Until) { (ended, code) = (Expired, ManageReason.Expired); } }
+        else if (now - press.At > UpdateProtocol.Lapses) { ended = Lapsed; }
+        var resumes = ended is null;
+        var left = new[] { resumes ? null : press?.Request, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request);
+        var interrupted = left is not null || (journal is not null && !(resumes && journal.Request == press!.Request));
         // Consume the journal and record the interruption together: another process loss must not
         // erase it, nor may saved progress revive an install or claim it succeeded.
         save(p with
         {
-            UpdateInstallAsked = null,
+            UpdateInstallPress = resumes ? press : null,
             UpdateCheckAsked = null,
             UpdateInProgress = null,
             LastUpdate = !interrupted ? p.LastUpdate : new UpdateResult
             {
                 Outcome = left is not null ? UpdateOutcome.Refused : UpdateOutcome.Failed,
-                Reason = left is not null ? Restarted : "the app on this machine restarted before the update work finished",
+                Reason = left is null ? "the app on this machine restarted before the update work finished" : left == press?.Request ? ended : Restarted,
+                Code = left == press?.Request ? code : null,
                 From = journal?.From ?? updater.InstalledVersion,
                 To = journal?.To,
                 Request = left ?? journal?.Request,
                 Step = journal?.Phase.ToString().ToLowerInvariant(),
-                At = time.GetUtcNow(),
+                At = now,
             },
         });
         if (interrupted) { log("update: interrupted work from before the app restarted was not carried out"); }
+        if (!resumes) { return; }
+        lock (asks) { (installRequest, installNow, installBy, accepted) = (press!.Request, press.Now, press.Now is null ? null : press.By, press.On); }
+        checkNow = true;
+        log($"update: {(press.Now is not null ? "update now" : "install")} accepted before the app restarted is carried out");
     }
 
     // The presses being carried out, kept in the preferences for Resume.
@@ -347,14 +361,16 @@ public sealed class AutoUpdater
         string? install, check;
         lock (asks) { (install, check) = (installRequest, checkRequest); }
         var p = prefs();
-        if (p.UpdateInstallAsked != install || p.UpdateCheckAsked != check) { save(p with { UpdateInstallAsked = install, UpdateCheckAsked = check }); }
+        var press = install is null ? null : p.UpdateInstallPress?.Request == install ? p.UpdateInstallPress : new UpdatePress(install);
+        if (p.UpdateInstallPress != press || p.UpdateCheckAsked != check) { save(p with { UpdateInstallPress = press, UpdateCheckAsked = check }); }
     }
 
     // A press taken on is saved, with the presses, before ownership is reported. The app's SaveTaken
     // throws when the disk refuses it, and the press is not taken (UpdateReporter retries).
     public Action<AppPreferences> SaveTaken { private get; init; }
-    void Take(string request, string? install, string? check) => SaveTaken(prefs() with
-        { UpdateInstallAsked = install, UpdateCheckAsked = check, UpdateTaken = [.. (prefs().UpdateTaken ?? []).Append(request).TakeLast(TakenKept)] });
+    // press: the install press taken, its one record (UpdateInstallPress); null keeps the one there.
+    void Take(string request, string? check, UpdatePress? press = null) => SaveTaken(prefs() with
+        { UpdateInstallPress = press ?? prefs().UpdateInstallPress, UpdateCheckAsked = check, UpdateTaken = [.. (prefs().UpdateTaken ?? []).Append(request).TakeLast(TakenKept)] });
 
     // The release found and downloaded, waiting for a person to install it.
     public string? Pending { get; private set; }
@@ -581,7 +597,7 @@ public sealed class AutoUpdater
         if (taken.Contains(request)) { return Task.CompletedTask; }
         if (now is null && at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
         {
-            Take(request, installRequest, checkRequest);
+            Take(request, checkRequest);
             log("update: a press that had lapsed was not carried out");
             Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired);
             return Task.CompletedTask;
@@ -598,7 +614,7 @@ public sealed class AutoUpdater
                 // Only a press taken on a connected link is bound: one taken while it reconnects
                 // (a TPM retry, #6586) is refused as before.
                 var incoming = host.State == LinkState.Connected ? Identity(request, host.Status) : null;
-                Take(request, request, checkRequest);
+                Take(request, checkRequest, new UpdatePress(request, at, now, now is null ? null : by, incoming));
                 installRequest = request;
                 accepted = incoming;
                 acceptedHostFailure = null;
@@ -607,7 +623,7 @@ public sealed class AutoUpdater
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
-            else { Take(request, installRequest, request); checkRequest = request; }
+            else { Take(request, request); checkRequest = request; }
         }
         Keep();
         log($"update: {(now is not null ? "update now" : kind == UpdateAskKind.Install ? "install" : "check")} asked for");

@@ -130,7 +130,7 @@ public sealed class UpdateAcceptanceTests
         Assert.Equal(session.Status, restored.Status);
         Assert.Equal(session.Activity.Response, restored.Activity!.Response);
         Assert.True(new UpdateNowRecord(f.Root, Now, _ => { }).Find(request, Now)!.Done);
-        Assert.Equal(ManageReason.Changed, (await updates.DepartAsync(request)).Code);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
     }
 
     [Theory]

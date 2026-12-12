@@ -72,11 +72,15 @@ longer, and the caveat stays until no such app is left.
 ## Accepted-install recovery
 
 An accepted install is saved with its de-duplication before ownership is acknowledged; a refused write is
-not acknowledged, and is retried. Its original account, relay, profile folder and machine are held while the app runs.
+not acknowledged, and is retried. That one saved record (request, time pressed, signed Update now terms, the device,
+and the original account, relay, profile folder and machine) is the press: it is cleared when the press ends.
 Transient host/status loss retries while the app runs, revalidating identity and read-only without a second press or starting an absent host.
 An accepted press does not lapse; an Update now past its 15 minutes waits for quiet as on main (#6507).
 A TPM deferral waits as on main (#6586); an unrelated link failure after one, a host refusing the link,
-or an app restart ends the press as any other; a restart records it as interrupted. A lost departure answer is terminal.
+ends the press as any other. An accepted press survives an app restart (owner ruling D2): the next start carries it
+out from its record through the same checks, skipping only "already taken"; an Update now still passes every departure
+check. A lost departure answer ends the press while the app runs; an app that stopped before its answer asks again
+for the same request, and a host that committed it answers `committed` again without departing twice.
 Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often
@@ -206,10 +210,12 @@ first start on the new release reports `updated` (or `failed`, "the update did n
 that `request`. A device following the machine sees its channel close as the host stops, and
 the outcome when it reconnects. Restart to update at the machine (its banner or Settings) answers
 an Install a device pressed and the app had not yet carried out, and one that fails there is
-reported `failed` too, its download failing included. A press the app took and had not finished when it stopped for
-anything else (quit, sign-out, the machine restarting) is not carried out by its next start,
-which reports it `refused`, "the app on this machine restarted before carrying it out; press it
-again": an install pressed hours before must not go ahead on sessions never watched for it.
+reported `failed` too, its download failing included. An Install or Update now the app accepted and had not
+finished when it stopped for anything else (quit, sign-out, the machine restarting) is carried out by its next
+start (D2), unless its update was handed over or applied, or it outlived its bound: a plain Install pressed more
+than ten minutes before ends `refused` as lapsed, and an Update now past its signed 15 minutes ends `refused`
+`expired`, never installed. A Check still ends `refused`, "the app on this machine restarted before carrying it
+out; press it again".
 
 When an installed app reports `updated` or `current` but its reported `current` differs
 from the host's own known version, the host forwards `last` as `failed`, with
@@ -245,7 +251,7 @@ An accepted Install stays pending through `TPM not ready (0x80090030)`, optional
 the startup `; PATH ` diagnostic, and its trusted retry only.
 Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
 installation, with rechecks while sessions are busy. Update now keeps its host departure checks; after an app
-restart, the interrupted press is refused, never replayed or reported successful.
+restart, the accepted press is carried out again from its record (D2), departing at most once.
 
 ## Update now (#1159)
 
@@ -508,7 +514,8 @@ waiting. A quiet machine updates on one press.
   sessions known), never over work it was not shown. It is carried by the host's record across
   the host's restart and still ends on `permissions.remoteManage` off, read-only, the sign-in
   entrypoint, a halted or unreadable release policy, a release change, the restart cap, a newer
-  press replacing it, or the app restarting; nobody has to press again.
+  press replacing it; an app restart carries it on (D2), unless the press is past its life then, when it
+  ends `expired`; nobody has to press again.
 
 `UpdateState` gains, for this, **`waitingCode`** (#1159, built in slice 2): with phase `waiting`, why,
 as a code a client words itself: `turn-running`, `question-waiting`, `unknown` or `usage-check`. The host's
@@ -685,7 +692,9 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    the host's code (`expired` only from an older host), the release
    still offered. A host that can't be asked, or doesn't answer within 3 minutes, ends it
    `refused` `unavailable` with nothing installed; one that committed unseen meanwhile is
-   restarted by `departure-stuck`. The host answers `committed` at once,
+   restarted by `departure-stuck`. An app restarted before that answer asks again for the same
+   request, and the host answers `committed` again from its record (kept 15 minutes from the
+   commit), never departing twice; any other request is still `changed`. The host answers `committed` at once,
    rather than waiting `LeaveAnyway` itself: the app's `host.stop` that follows lets admitted
    typing finish (up to 15 s) before it exits.
 4. Committed, the host refuses new deliveries until it exits (`DepartureGuard`), answers the app

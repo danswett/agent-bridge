@@ -94,14 +94,52 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    // A retained press ends with the app: recorded as interrupted, never carried out after a
-    // restart, nor is completed work (handed over, applying, answered) replayed.
+    // An accepted press survives an app restart (D2): replayed from its one saved record, through
+    // the normal path, the signed one departing once.
     [Theory]
-    [InlineData("retained")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_accepted_press_survives_an_app_restart_and_installs(bool signed)
+    {
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.EndSnapshot();
+        channel.FailAt = 1;
+        if (signed) { await Press(); } else { await auto.Ask(UpdateAskKind.Install, Request, Make.T0, by: "test device"); }
+        Retained();
+        Restart();
+        Assert.Equal(Request, auto.State.Request);
+        Assert.Null(prefs.LastUpdate);
+        channel.FailAt = null;
+        await auto.TickAsync();
+        if (!signed) { clock.Advance(TimeSpan.FromMinutes(3)); await auto.TickAsync(); }
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Equal(signed ? 1 : 0, channel.Departures);
+        Assert.Equal(Request, prefs.UpdateRequest);
+    }
+
+    [Fact]
+    public async Task A_signed_press_past_its_life_after_a_restart_ends_expired()
+    {
+        channel.FailAt = 1;
+        await Press();
+        Retained();
+        clock.Advance(UpdateProtocol.NowLife + TimeSpan.FromSeconds(1));
+        Restart();
+        Assert.Null(auto.State.Request);
+        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.Equal((UpdateOutcome.Refused, Request, AutoUpdater.Expired, ManageReason.Expired),
+            (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request, prefs.LastUpdate?.Reason, prefs.LastUpdate?.Code));
+        channel.FailAt = null;
+        await auto.TickAsync();
+        NothingCarriedOut(0);
+    }
+
+    // Completed work (handed over, applying, answered) is never replayed after a restart.
+    [Theory]
     [InlineData("handed-over")]
     [InlineData("applying")]
     [InlineData("answered")]
-    public async Task A_restart_ends_a_retained_press_and_never_replays_it(string state)
+    public async Task A_restart_never_replays_completed_work(string state)
     {
         channel.FailAt = 1;
         await Press();
@@ -110,12 +148,10 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         {
             "handed-over" => prefs with { UpdateHandedOver = true },
             "applying" => prefs with { UpdatedFrom = "0.1.0" },
-            "answered" => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
-            _ => prefs,
+            _ => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
         };
         Restart();
         Assert.Null(auto.State.Request);
-        if (state == "retained") { Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request)); }
         channel.FailAt = null;
         await auto.TickAsync();
         Assert.Null(auto.State.Request);
@@ -142,26 +178,29 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    // A departure is never replayed after a restart: one answered Waiting (whether or not the
-    // waiting result was saved before the app ended), or one whose answer was lost (terminal).
+    // A press sent back to waiting, or one whose app ended while it was asked to depart (its
+    // answer lost with the app), asks again after a restart for the same request, the host
+    // answering a committed one committed again. One whose answer was lost while the app ran has
+    // ended there, and its request is never carried out again.
     [Theory]
     [InlineData("waiting")]
-    [InlineData("waiting-interrupted")]
+    [InlineData("in-flight")]
     [InlineData("lost")]
-    public async Task A_restart_never_replays_a_departure(string mode)
+    public async Task A_restart_asks_again_for_an_unanswered_departure_but_not_one_already_ended(string mode)
     {
         AppPreferences? inFlight = null;
         channel.OnDeparture = () => inFlight = prefs;
-        channel.Departure = new(UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown);
-        channel.LoseDeparture = mode == "lost";
+        channel.Departure = new(mode == "in-flight" ? UpdateDepartOutcome.Committed : UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown);
+        channel.LoseDeparture = mode != "waiting";
         await Press();
-        if (mode == "lost") { Assert.Null(auto.State.Request); } else { Retained(); }
-        if (mode == "waiting-interrupted") { prefs = inFlight!; }
+        if (mode == "waiting") { Retained(); } else { Assert.Null(auto.State.Request); }
+        if (mode == "in-flight") { prefs = inFlight!; }
         Restart();
-        Assert.Null(auto.State.Request);
+        Assert.Equal(mode == "lost" ? null : Request, auto.State.Request);
         (channel.Departure, channel.LoseDeparture) = (new(UpdateDepartOutcome.Committed), false);
         if (mode == "lost") { await Press(); } else { await auto.TickAsync(); }
-        NothingCarriedOut(1);
+        Assert.Equal(mode != "lost", package.Applied);
+        Assert.Equal(mode == "lost" ? 1 : 2, channel.Departures);
     }
 
     [Fact]
@@ -209,7 +248,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         var before = new AppPreferences { UpdateTaken = [Request] };
         before.Save(path);
         using var original = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | (blocked ? FileShare.None : FileShare.Delete));
-        var after = before with { UpdateInstallAsked = Other, UpdateTaken = [Request, Other] };
+        var after = before with { UpdateInstallPress = new(Other), UpdateTaken = [Request, Other] };
         if (blocked) { Assert.Throws<IOException>(() => after.Save(path)); } else { after.Save(path); }
         using var reader = new StreamReader(original);
         Assert.DoesNotContain(Other, reader.ReadToEnd());

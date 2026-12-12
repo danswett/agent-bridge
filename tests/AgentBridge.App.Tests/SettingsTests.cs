@@ -3438,7 +3438,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task An_update_from_Settings_that_fails_is_reported_to_the_devices_and_leaves_their_press_to_the_app()
     {
         await Connected();
-        prefs = prefs with { UpdateInstallAsked = "a-device-press" };
+        prefs = prefs with { UpdateInstallPress = new("a-device-press") };
         updater.ApplyFails = new InvalidOperationException("no downloaded update to install; check for updates again");
         // The host the failed update stopped is started again, as its launcher would. Without
         // it, the start waited out its 5 s of wall time; its timeout is now on a clock that never moves.
@@ -3890,7 +3890,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task An_update_from_Settings_answers_the_install_a_device_pressed_and_the_app_had_not_yet_carried_out()
     {
         await Connected();
-        prefs = prefs with { UpdateInstallAsked = "a-device-press" };
+        prefs = prefs with { UpdateInstallPress = new("a-device-press") };
 
         await settings.CheckForUpdatesAsync();
         await settings.InstallUpdateAsync();

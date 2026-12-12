@@ -369,7 +369,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_a_press_already_gone_refused_changed()
+    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_again_for_the_same_press()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
@@ -379,7 +379,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Equal(UpdateDepartOutcome.Committed, left.Outcome);
         Assert.False(string.IsNullOrEmpty(left.Transition));
-        Assert.Equal(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed), await updates.DepartForAppAsync(RequestOf(press)));
+        Assert.Equal(left, await updates.DepartForAppAsync(RequestOf(press)));
         // The app's host.stop, which follows, still takes the host's stop fence: the departure's
         // own fence doesn't keep the host from stopping.
         using var stop = await gate.PrepareStopAsync(TimeSpan.FromSeconds(5));
@@ -841,7 +841,8 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Compose();
         Assert.Empty(updates.Asks);
         Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
-        Assert.Equal(UpdateDepartureOutcome.Refused, (await updates.DepartAsync(request)).Outcome);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -983,8 +984,9 @@ public sealed class UpdateNowTests : IAsyncLifetime
         updates.Report(app, new UpdateReport(Reported, null, true));
 
         Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
-        // Replayed, it does no work twice.
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+        // Replayed, it is answered the same and does no work twice.
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1033,9 +1035,31 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Null(gate.TryEnterDelivery());
         await Assert.ThrowsAsync<InvalidOperationException>(gate.WaitToTypeAsync);
-        // Nor does the same press leave twice.
+        // The same press asked again (its answer lost) is answered committed again, never leaving twice.
         var again = await updates.DepartAsync(request);
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(again));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(again));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+    }
+
+    // The app restarted with the answer to its departure lost asks again for the same press: the
+    // record answers committed, from disk, without a second departure; any other press is changed.
+    [Fact]
+    public async Task A_lost_committed_answer_is_answered_committed_again_from_the_record()
+    {
+        var (phone, ch) = await OpenAsync();
+        var request = await UpdateNowAsync(phone, ch);
+        var other = Press(phone);
+
+        Compose();
+        updates.Report(app, new UpdateReport(Reported, null, true));
+        var again = await updates.DepartAsync(request);
+
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(again));
+        Assert.NotNull(again.Transition);
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(other))));
+        time.Advance(UpdateProtocol.NowLife + ManageService.Skew + TimeSpan.FromSeconds(1));
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
     }
 
     [Fact]
