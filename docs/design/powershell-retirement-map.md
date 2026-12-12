@@ -97,7 +97,7 @@ Azure or production authority. `relay-probe` exists, but its source/caller
 retirement is separate; preserve HTTP, CORS, TLS, DNS and failure evidence.
 Do not move repo deployment policy into the generic host.
 
-### `quality`: repo automation, execution and regressions (37 at baseline; 28 retained)
+### `quality`: repo automation, execution and regressions (37 at baseline; 24 retained)
 
 `agent-bridge-quality main-red --run-id N --repository OWNER/REPO [--dry-run]`
 applies incident plans, classification and guarded quarantine using UTF-8 body files.
@@ -105,7 +105,10 @@ Dry run writes nothing. The workflow builds trusted main's native Quality tool;
 native `MainRedParityTests` pin the legacy behaviour, so the legacy `main-red.ps1`
 and its test are deleted.
 
-Automation group: `ci-speed.ps1`,
+Native `agent-bridge-quality ci-speed` and its script-captured goldens replace
+`ci-speed.ps1`, so it and `test-ci-speed.ps1` are deleted.
+
+Automation group:
 `merge-rule-sweep.ps1`, `pages-candidate.ps1`,
 `post-receipt.ps1`, `red-minutes.ps1`,
 `revert-culprit.ps1`.
@@ -113,15 +116,15 @@ Automation group: `ci-speed.ps1`,
 Execution/evidence group: `efficiency-active-session.ps1`,
 `nuget-mirror.ps1`, `plan.ps1`,
 `product-test-retry.ps1`, `product-test-shards.ps1`, `run.ps1`,
-`stage-ci-diagnostics.ps1`, `stage-test-results.ps1`, `watchdog.ps1`.
+`stage-test-results.ps1`, `watchdog.ps1`.
 
 Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for
-`ci.yml`, reusing `trx-sanitize`. The staging scripts and regression remain for
-`app-full.yml`; that caller cutover and deletion are tracked in
-[6299](https://github.com/danswett/agent-bridge/issues/6299).
+`ci.yml` and `app-full.yml`, reusing `trx-sanitize`; native
+`StageCiDiagnosticsCommandTests` replace the deleted `stage-ci-diagnostics.ps1`
+and `test-ci-diagnostics.ps1`.
 
 Regression group: `efficiency-active-session.Tests.ps1`,
-`test-ci-diagnostics.ps1`, `test-ci-speed.ps1`, `test-halts-upload.ps1`,
+`test-halts-upload.ps1`,
 `test-merge-rule-sweep.ps1`,
 `test-pages-workflow.ps1`, `test-post-receipt.ps1`,
 `test-product-crash.ps1`, `test-product-retry.ps1`,

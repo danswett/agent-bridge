@@ -38,6 +38,8 @@ the checkpoint adapter must bind the SHA-256 digest to trusted committed metadat
 Neither exists in production here. Backend persistence/compaction, membership or
 publisher migration, live confirmation, ingress and activation remain later work.
 
+**Slice 3 foundation:** dark `AgentBridge.Relay/TableSessionLogStore.cs` implements the record below; fake-SDK tests only.
+
 ## 1. Scope and existing boundaries
 
 Amend the memory-only/republication recovery assumption in

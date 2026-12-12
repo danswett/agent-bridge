@@ -231,6 +231,14 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   arriving, and an older page never joins it. A page that repeats another with different bytes,
   `at` or `pages`, or a whole record at the revision of a set still arriving, is a `conflict`; a
   retry of a committed revision is `stale`, like any record. `pages` is a memory bound, not a row ceiling.
+  **Dual view (#6394):** the one exception is the set's legacy companion. The host sends it after page 0: a whole
+  signed record of the same `epoch,seq,at`, `truncated: true`, at most the legacy 16 KiB record, holding the newest
+  fitting rows (at most 64) with `total`, health and, if it fits, launch offers. The relay keeps it beside the
+  arriving set (an identical retry is accepted; any other is a `conflict`), commits it with the set, and drops it
+  with the set; it is not stored for restart recovery, and the next publish replaces it. The relay never re-signs.
+  A page-aware read past the reader's budget (256 frames including the terminal one, 8 MiB) reads paged machines as
+  their companion instead of their set, in machine id order, until it fits, so every machine reads, truncated
+  (`registryIncomplete`), rather than the whole read failing.
   Partial sets expire 60 seconds after their first page is received, without retries extending that
   deadline. Reads, sweeps and later puts erase expired payloads but retain the revision watermark;
   that revision cannot resume, even after clock rollback. Whole records also obey the staged watermark.
@@ -244,8 +252,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   subset, at most 64 rows, with `truncated`/`total`; over-cap inventories do not refuse or stop heartbeats. The page publisher retains all usable rows and fields,
   packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
   All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
-  a newer revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
-  before any put. Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
+  a newer revision. Unrepresentable headers/rows fail explicitly. Over 32 pages the host sends no page, and no trimmed
+  set, but one signed heartbeat-only whole record: `sessions: []`, `truncated: true`, `total` (absent during a
+  discovery hold), health and launch offers as for the legacy record. It counts as a successful heartbeat, so
+  the machine stays online and readers report its registry incomplete (#6394). Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
   legacy resume guards remain. Field-group producers, unchanged-heartbeat
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /

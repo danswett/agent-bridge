@@ -580,6 +580,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         var accountReads = registryReads.GetOrAdd(account, _ => new TokenBucket(RegistryReadLimit.AccountBurst, RegistryReadLimit.AccountRefillPerSecond, time));
         if (!conn.RegistryReads.TryTake() || !accountReads.TryTake()) { await conn.SendJsonAsync(new { t = "registry", id, error = "slow-down" }); return; }
         var parts = new List<Dictionary<string, object?>>();
+        var legacy = new Dictionary<string, string>(StringComparer.Ordinal);
         object[] known = [];
         (string Generation, long Revision) watermark;
         // Disconnect and forget take devices before the registry gate. Capture metadata in
@@ -598,13 +599,16 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     var online = fresh && (stale ? conn.RegistryStaleAware : host is not null);
                     parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
                     if (stale && online) { parts[^1]["stale"] = true; }
+                    if (online && conn.RegistryPagesAware && registry.Legacy(account, machine) is { } companion) { legacy[machine] = companion; }
                 }
                 known = (roster.Known(account, _ => false) ?? [])
                     .Select(k => (object)new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) }).ToArray();
                 return (generation, revision);
             });
         }
-        var frames = RegistryFrames(parts, watermark, conn.RegistryFrameMax, conn.RegistryPagesAware);
+        var terminal = JsonSerializer.SerializeToUtf8Bytes(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+        var frames = conn.RegistryPagesAware ? FitRead(parts, legacy, watermark, conn.RegistryFrameMax, terminal.Length)
+            : RegistryFrames(parts, watermark, conn.RegistryFrameMax);
         // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
         // So do page sets for a reader that cannot assemble them (#6394): one machine, one frame.
         if (frames is null)
@@ -613,7 +617,40 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             return;
         }
         foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
-        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+        await conn.SendAsync(terminal, WebSocketMessageType.Text);
+    }
+
+    // A page-aware read is bounded at the reader (RegistryStreamProtocol.MaxReadFrames / MaxReadBytes, terminal frame included).
+    // Past it, paged machines are read as their host-signed legacy companion instead of their set, in machine id order, so
+    // every machine still reads, truncated, rather than the whole read failing (#6394). Nothing is re-signed or trimmed.
+    static List<byte[]>? FitRead(List<Dictionary<string, object?>> parts, IReadOnlyDictionary<string, string> legacy,
+        (string Generation, long Revision) watermark, int frameMax, int terminal)
+    {
+        var frames = RegistryFrames(parts, watermark, frameMax, pages: true);
+        if (frames is null) { return null; }
+        var count = frames.Count + 1;
+        var bytes = frames.Sum(f => (long)f.Length) + terminal;
+        var swaps = new Dictionary<string, Dictionary<string, object?>?>(StringComparer.Ordinal);
+        foreach (var machine in legacy.Keys.Order(StringComparer.Ordinal))
+        {
+            if (count <= RegistryStreamProtocol.MaxReadFrames && bytes <= RegistryStreamProtocol.MaxReadBytes) { break; }
+            var set = Enumerable.Range(0, parts.Count).Where(i => Equals(parts[i]["machine"], machine)).ToArray();
+            if (set.Length < 2) { continue; }
+            // The copy keeps this read's part/of widths; fewer frames only shrink them, so the estimate never undercounts.
+            var swap = new Dictionary<string, object?>(parts[set[0]]) { ["record"] = JsonDocument.Parse(legacy[machine]).RootElement };
+            count -= set.Length - 1;
+            bytes += JsonSerializer.SerializeToUtf8Bytes(swap, RegistryJson).Length - set.Sum(i => (long)frames[i].Length);
+            swaps[machine] = swap;
+        }
+        if (swaps.Count == 0) { return frames; }
+        var kept = new List<Dictionary<string, object?>>(parts.Count);
+        foreach (var part in parts)
+        {
+            var machine = (string)part["machine"]!;
+            if (!swaps.TryGetValue(machine, out var swap)) { kept.Add(part); }
+            else if (swap is not null) { kept.Add(swap); swaps[machine] = null; }
+        }
+        return RegistryFrames(kept, watermark, frameMax, pages: true);
     }
 
     static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax, bool pages = false)

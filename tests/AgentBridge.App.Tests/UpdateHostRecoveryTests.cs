@@ -20,6 +20,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     FakeTimeProvider clock = new(Make.T0);
     AppPreferences prefs = new();
     bool saveFails;
+    Exception? freshStatusFailure;
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -31,7 +32,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         File.WriteAllText(layout.HostExe, "");
         File.WriteAllText(layout.LauncherExe, "");
         processes.OnStart = () => throw new IOException("unexpected fake host start");
-        manager = new(layout, tasks, processes, _ => throw new HostNotRunningException("fake absent host"), "test", "test")
+        manager = new(layout, tasks, processes, _ => throw freshStatusFailure ?? new HostNotRunningException("fake absent host"), "test", "test")
         { Time = clock, Elevated = () => false, OtherProfiles = () => [], PackageHosts = () => [] };
         connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Add) { Subscribes = false, Time = clock };
         connection.Start();
@@ -74,15 +75,15 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     [InlineData(1, false, true)]
     public async Task Status_loss_before_or_during_preparation_keeps_the_press_and_retries_without_another_press(int failAt, bool plain, bool pastLife = false)
     {
+        // A device's plain Install goes at once (#6598), so its status loss is set before the ask.
+        channel.FailAt = failAt;
         if (plain)
         {
             connection.Sessions.BeginSnapshot();
             connection.Sessions.EndSnapshot();
             await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
-            clock.Advance(TimeSpan.FromMinutes(3));
         }
-        channel.FailAt = failAt;
-        if (plain) { await auto.TickAsync(); } else { await Press(); }
+        else { await Press(); }
         Retained();
         if (pastLife) { clock.Advance(UpdateProtocol.NowLife); }
         channel.FailAt = null;
@@ -90,6 +91,62 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.True(package.Applied, string.Join("\n", log));
         Assert.Equal(plain ? 0 : 1, channel.Departures);
+        Assert.Equal(Request, prefs.UpdateRequest);
+        Assert.Empty(processes.Started);
+    }
+
+    // Status reconciliation exhausted (its reconnects or its deadline) is status loss and keeps
+    // the press; any other HostBusyException (probe, ownership, foreign host) still refuses it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Exhausted_status_reconciliation_keeps_the_press_but_other_busy_hosts_refuse_it(bool statusUnreadable)
+    {
+        freshStatusFailure = new HostBusyException("fake host busy", new IOException("fake pipe closed")) { StatusUnreadable = statusUnreadable };
+        channel.FailAt = 1;
+        await Press();
+        if (!statusUnreadable)
+        {
+            Assert.Null(auto.State.Request);
+            Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate?.Outcome);
+            return;
+        }
+        Retained();
+        channel.FailAt = null;
+        freshStatusFailure = null;
+        await auto.TickAsync();
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Equal(1, channel.Departures);
+        Assert.Empty(processes.Started);
+    }
+
+    // The same exhaustion at the install's first read of its own host, before anything is held or
+    // stopped, keeps a plain Install's press; a departed Update now is never carried out again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Exhausted_status_at_the_installs_first_host_read_keeps_only_an_undeparted_press(bool now)
+    {
+        freshStatusFailure = new HostBusyException("fake host busy", new IOException("fake pipe closed")) { StatusUnreadable = true };
+        if (now) { await Press(); }
+        else
+        {
+            connection.Sessions.BeginSnapshot();
+            connection.Sessions.EndSnapshot();
+            await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
+        }
+        if (now)
+        {
+            Assert.Null(auto.State.Request);
+            Assert.Equal(UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
+            NothingCarriedOut(1);
+            return;
+        }
+        Retained();
+        freshStatusFailure = null;
+        clock.Advance(TimeSpan.FromMinutes(3));
+        await auto.TickAsync();
+        Assert.True(package.Applied, string.Join("\n", log));
         Assert.Equal(Request, prefs.UpdateRequest);
         Assert.Empty(processes.Started);
     }

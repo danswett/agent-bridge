@@ -9,15 +9,25 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null);
+public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null, bool? ChiefOverride = null);
 public sealed record FleetStopReceipt(Guid Request, Guid Grant, long Generation, string Outcome, string? Reason,
     string? SessionId = null, GrantUsage? Usage = null, GrantCaps? Caps = null);
 
 public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, SessionService sessions, ISessionSource source, StopService stops,
-    Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null)
+    Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null, Func<string, bool>? oneShot = null)
 {
     public const string Op = "fleet.end";
+    // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
+    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session)
+    {
+        try
+        {
+            return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
+                .MaxBy(r => r.ChangedAt)?.EndWhenIdle == true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+    }
     // What the stop audit records of the request instead of its content: a digest of its fields, no secret.
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
@@ -60,6 +70,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         AgentAuditEntry? intent = null;
         Session? recoverySession = null;
         var recovery = false;
+        // The Chief's standing override (#6860): denied to anyone else, used only when the final check needs it, audited once either way.
+        bool chiefDenied = false, chiefOverride = false, chiefAudited = false;
         FleetStopReceipt Receipt(string outcome, string? reason) =>
             new(input?.Request ?? Guid.Empty, input?.Grant ?? Guid.Empty, grant?.Generation ?? 0, outcome, reason, target?.Session);
         AgentAuditEntry Entry(string phase, string outcome, string reason) =>
@@ -74,6 +86,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         {
             var entry = input is not null ? Entry("terminal", "refused", reason)
                 : new AgentAuditEntry(caller.Path, "", principal, caller.Chain, Ops.SessionStop, "", "refused", reason);
+            if (chiefDenied && !audit.Append(new(caller.Path, input!.Request.ToString(), principal, caller.Chain, "fleet.end.chief-override",
+                target?.Session ?? input.Session, "refused", reason))) { reason = "audit-unavailable"; }
             return Receipt("refused", audit.Append(entry) ? reason : "audit-unavailable");
         }
         try
@@ -83,6 +97,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             { return Refused("bad-argument"); }
             input = data.Deserialize<FleetStopInput>(Json);
             if (input is null || input.Version != 1 || input.Request == Guid.Empty
+                || input.ChiefOverride is not null && (input.ChiefOverride != true || input.Grant != Guid.Empty)
                 || input.Grant == Guid.Empty && !FleetSessionId.IsCanonical(input.Session)
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
                     && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
@@ -180,6 +195,16 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             // One git read per request: prepare and dispatch share it.
             bool? pending = null;
+            // The Chief (#6860): agents.chiefRole, set by a person, names the role only a person's launch records on the caller's own session.
+            bool Chief()
+            {
+                try
+                {
+                    return caller.Credential is { Kind: "session", Scope: AgentProtocol.ScopeReadReplyLaunch } c && c.LaunchId != AgentCredentials.AdoptedLaunch
+                        && credentials.IsLive(c) && HostSettings.Load(folder) is ({ Agents.ChiefRole: { } chief }, null) && sessions.IsChief(c, chief);
+                }
+                catch (InvalidOperationException) { return false; }
+            }
             // No grant: the launch record must show an agent started this exact process; no record, or one that cannot be read, refuses.
             string? ByRecord()
             {
@@ -190,6 +215,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (Placed(found.Session).Denied is { } placed) { return placed; }
                 try { if (!sessions.IsFleetWorker(found.Session)) { return "scope"; } }
                 catch (InvalidOperationException) { return "scope"; }
+                // Only a person ends a standing worker (#6860), from the app, or the Chief with its explicit override.
+                if (input.ChiefOverride == true && !Chief()) { chiefDenied = true; return "person-required"; }
+                if ((chiefOverride = oneShot?.Invoke(found.Session) != true) && input.ChiefOverride != true) { return "standing"; }
                 // Uncommitted or unpushed work in its folder is never ended over; an unreadable folder counts as pending.
                 return source.GetForStop(found.Session)?.Cwd is { } cwd && !(pending ??= (unpushed ?? UnpushedWork.Pending)(cwd)) ? null : "policy";
             }
@@ -242,6 +270,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 {
                     denial = byRecord ? ByRecord() : Check(state!, rootExited);
                     if (denial is not null || target!.ProcessInstance != new ProcessInstance(pid, at)) { denial ??= "scope"; return (null, new(GrantStoreProblem.None)); }
+                    if (chiefOverride && !chiefAudited && !(chiefAudited = audit.Append(new(caller.Path, input.Request.ToString(), principal, caller.Chain,
+                        "fleet.end.chief-override", target.Session, "attempted", "chief-override"))))
+                    { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
                     if (intent is null)
                     {
                         intent = Entry("intent", "attempted", "none");

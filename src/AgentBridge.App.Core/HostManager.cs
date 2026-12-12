@@ -1113,9 +1113,15 @@ public sealed class HostManager
     internal static HashSet<int> HostsFromApp(string appFolder, IEnumerable<NativeHostProcesses.Observed> running) =>
         NativeHostProcesses.Serving(appFolder, running).Select(p => p.Pid).ToHashSet();
 
+    // Read-only, before anything is held, stopped or sent (the update's vetting and its first read
+    // of its own host): only its exhausted reconciliation is StatusUnreadable, which an accepted
+    // press may wait out. The same exhaustion in a Stop or another profile's hold is not.
     internal async Task<HostStatus> ReadStatusForUpdateAsync()
     {
-        var status = await ReadUpdateStatusAsync(await connect(CancellationToken.None), connect);
+        var channel = await connect(CancellationToken.None);
+        (LocalChannel Channel, HostStatus Status) status;
+        try { status = await ReadUpdateStatusAsync(channel, connect); }
+        catch (HostBusyException e) { throw new HostBusyException(e.Message, e.InnerException) { StatusUnreadable = true }; }
         await using var ch = status.Channel;
         return status.Status;
     }
@@ -1453,7 +1459,13 @@ public sealed class WindowsLogonTasks : ILogonTasks
 public sealed class HostRefusedException(string reason) : InvalidOperationException(reason);
 
 // The host was not stopped: a usage probe tied to it is still finishing, or it could not say (#238).
-public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner);
+public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner)
+{
+    // The update's read-only status reconciliation, before anything was held, stopped or sent,
+    // ran out of reads or time (ReadStatusForUpdateAsync): transient status loss, unlike a probe,
+    // ownership, Stop or foreign-host refusal.
+    public bool StatusUnreadable { get; init; }
+}
 
 // Another update (Settings', or the automatic one) is stopping the host or being applied.
 public sealed class UpdateUnderWayException() : InvalidOperationException("an update is already being installed");

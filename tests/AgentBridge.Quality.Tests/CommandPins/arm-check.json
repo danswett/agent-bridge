@@ -1,0 +1,7 @@
+{"Order":12,"Args":[],"Code":2,"Text":"arm-check: usage:","Usage":[
+  "  arm-check --pr-json FILE --repo DIR",
+  "      Offline decision only: may this pull request be armed for squash auto-merge? Reads a",
+  "      GraphQL PR snapshot and DIR's quality/merge-rule.yml and ruleset-main.json. Prints",
+  "      \"arm: yes head=<oid>\" (exit 0) or one \"arm: no reason=<code>\" line per refusal",
+  "      (exit 1); 2 = usage or unreadable input. Never arms, merges or calls GitHub."
+]}

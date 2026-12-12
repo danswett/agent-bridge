@@ -329,7 +329,15 @@ public partial class App : Application
         // What this machine's updater is doing, for the account's other devices to see, and their
         // presses of Check and Install (#51). A copy the updater cannot update says so.
         if (!options.Demo) { updateReporter = new UpdateReporter(connection, autoUpdater, AppLog.Write); }
-        if (autoUpdater is { } auto) { main.CheckLocal = () => _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+        if (autoUpdater is { } auto)
+        {
+            // A press is saved before it is taken: a local Check that can't be saved is not run.
+            main.CheckLocal = () =>
+            {
+                try { _ = auto.Ask(UpdateAskKind.Check, Guid.NewGuid().ToString()); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"update: the check was not run, as it could not be saved: {e.Message}"); }
+            };
+        }
     }
 
     // The app starts the host when it is not running: at first run, after an update, or after

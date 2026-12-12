@@ -153,6 +153,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool FleetRosterSnapshot { get; init; }
     public string FleetLaunchRule { get; init; } = "on";
     public bool LoadEnabled { get; init; } = true;
+    // relayMessages.enabled (#5671, X2): composes the relay message sender route, lane and socket. Off unless exactly true.
+    public bool RelayMessages { get; init; }
     public string LoadStatus => $"relay load sharing is {(LoadEnabled ? "on" : "off")} (load.enabled); machine totals and per-session numbers only";
 
     public bool ReadOnly { get; init; }
@@ -356,6 +358,11 @@ public sealed record HostSettings(bool RemoteApproval)
             {
                 // Read in the direction that does least: anything but the exact word confirm is off.
                 settings = settings with { ClearAndSend = clear.ValueKind == JsonValueKind.String && clear.GetString() == AgentBridge.Protocol.ReplyClear.Confirm ? AgentBridge.Protocol.ReplyClear.Confirm : AgentBridge.Protocol.ReplyClear.Off };
+            }
+            if (root.TryGetProperty("relayMessages", out var relayMessages) && relayMessages.ValueKind == JsonValueKind.Object
+                && relayMessages.TryGetProperty("enabled", out var relayOn))
+            {
+                settings = settings with { RelayMessages = relayOn.ValueKind == JsonValueKind.True };
             }
             if (!root.TryGetProperty("permissions", out var permissions)) { return (settings, null); }
             if (permissions.ValueKind != JsonValueKind.Object) { throw new JsonException("permissions is not an object"); }

@@ -121,7 +121,7 @@ internal sealed class RegistryReply(bool includeKnown)
     {
         if (Done.Task.IsCompleted) { return; }
         var size = System.Text.Encoding.UTF8.GetByteCount(frame.GetRawText());
-        if (Machines.Count >= 256 || size > 8 * 1024 * 1024 - bytes)
+        if (Machines.Count >= AgentBridge.Protocol.RegistryStreamProtocol.MaxReadFrames || size > AgentBridge.Protocol.RegistryStreamProtocol.MaxReadBytes - bytes)
         {
             // A per-read budget is not a malformed socket: fail this caller, not every request.
             Machines.Clear();
