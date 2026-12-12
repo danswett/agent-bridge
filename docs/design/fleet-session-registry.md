@@ -460,7 +460,8 @@ cancellation and enable checks pass. `FLEET_BOARD=off` or the adjacent
 `roster-snapshot.off` prevents reads and publication. Empty, invalid or over-budget
 views preserve the old file: at most 1024 rows and 512 KiB, never silent truncation.
 The legacy board allow-list is retained: short ID, sanitized role name, state,
-since, minutes/idle minutes, sanitized machine label, null model/compactions;
+since, minutes/idle minutes, sanitized machine label, and the model (a valid tuning
+id, else null) and compactions as `fleet.list` shows them (#6398);
 only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
 never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
 and cleanup failures use the host log, without row contents or exception text.
