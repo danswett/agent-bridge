@@ -222,17 +222,27 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.DoesNotContain("updateInstallAsked", File.ReadAllText(path));
     }
 
-    // A failed install consumes its press with its failure's first save: no state saved once the
-    // install began replays it after a restart (D2).
-    [Fact]
-    public async Task A_failed_install_is_never_replayed_from_any_state_saved_after_it_began()
+    // An install that ended (failed, or a departed Update now whose package was replaced) consumes
+    // its press in its first save: no state saved once the install began replays it (D2).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_ended_install_is_never_replayed_from_any_state_saved_after_it_began(bool replacedAfterDeparture)
     {
-        freshStatusFailure = new HostBusyException("fake host busy");
         connection.Sessions.BeginSnapshot();
         connection.Sessions.EndSnapshot();
         saves.Clear();
-        await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
-        Assert.Equal(UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
+        if (replacedAfterDeparture)
+        {
+            package.ReadyNow = () => saves.Any(p => p.UpdateRequest == Request) ? "0.3.0" : "0.2.0";
+            await Press();
+        }
+        else
+        {
+            freshStatusFailure = new HostBusyException("fake host busy");
+            await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
+        }
+        Assert.Equal(replacedAfterDeparture ? UpdateOutcome.Refused : UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
         var begun = saves.FindIndex(p => p.UpdateRequest == Request);
         Assert.True(begun >= 0);
         freshStatusFailure = null;
@@ -424,7 +434,8 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     sealed class Package : IUpdater
     {
         public string? InstalledVersion => "0.1.0";
-        public string? Ready => "0.2.0";
+        public string? Ready => ReadyNow();
+        public Func<string?> ReadyNow = () => "0.2.0";
         public string? PendingNotes => null;
         public bool Applied;
         public Task<string?> CheckAsync() => Task.FromResult<string?>("0.2.0");

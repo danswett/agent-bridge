@@ -2003,7 +2003,10 @@ public sealed class AutoUpdater
         // is ready now is offered instead, with its own notes when it is installed.
         catch (PackageReplacedException e)
         {
-            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            // A departed press ends below; its journal goes in this same save, so a restart before End cannot replay it (D2).
+            var replaced = prefs();
+            save(replaced with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false,
+                UpdateInstallPress = departed is not null && replaced.UpdateInstallPress?.Request == departed ? null : replaced.UpdateInstallPress });
             installing = false;
             Pending = null;
             checkedAt = null;
