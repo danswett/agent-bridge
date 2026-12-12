@@ -28,6 +28,13 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     public const int MaxPerAppend = 16;
     // The whole stored log: the library's own entry cap, in canonical form, bounded again by bytes.
     public const int MaxStoredBytes = 224 * 1024;
+    public const int MaxRemovalAncestors = 4;
+    public const int RemovalReserveBytes = Entry.MaxRemoveBytes + MaxRemovalAncestors * Entry.MaxBytes;
+    // The 78 KiB fixed-content budget expands to base64url plus escaped wrapper JSON in storage.
+    const int RemovalStoredReserveBytes = RemovalReserveBytes * 4 / 3 + 4 * 1024;
+    // The append envelope must carry that same removal and its ancestors together.
+    public const int MaxAppendFrameBytes = RemovalStoredReserveBytes;
+    public const int MaxOrdinaryStoredBytes = MaxStoredBytes - RemovalStoredReserveBytes;
     const int Retries = 5;
 
     // Appends waiting on one account's lock, beyond the one running, are refused rather than queued.
@@ -64,7 +71,8 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     string NameOf(string accountId) =>
         "v1/" + Convert.ToHexStringLower(HMACSHA256.HashData(nameKey, Encoding.UTF8.GetBytes(accountId))) + ".json";
 
-    sealed record Stored(int V, string Generation, List<string> Entries, string? Mode = null);
+    // Reject the superseded split format instead of silently omitting signed ancestry.
+    sealed record Stored(int V, string Generation, List<string> Entries, string? Mode = null, List<JsonElement>? Evidence = null);
 
     public sealed record Snapshot(string Mode, string? Generation, IReadOnlyList<string> Entries);
     public sealed record Result(string Hash, string Verdict, string? Reason);
@@ -77,6 +85,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
             using var cts = new CancellationTokenSource(o.Roster.StoreTimeout);
             var read = await store.ReadAsync(NameOf(accountId), cts.Token);
             var s = Decode(read);
+            if (s?.Evidence is { Count: > 0 }) { throw new InvalidOperationException("split device roster requires migration"); }
             metrics.Roster("devices-get", "ok");
             return new Snapshot(s?.Mode == Enforce ? Enforce : Observe, s?.Generation, s?.Entries ?? []);
         }
@@ -182,6 +191,7 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
     // The stored log with the new entries offered to it. next is null when nothing is to be kept.
     (IReadOnlyList<Result> Results, Stored? Next) Apply(string accountId, Stored? stored, IReadOnlyList<string> wrappers)
     {
+        if (stored?.Evidence is { Count: > 0 }) { throw new InvalidOperationException("split device roster requires migration"); }
         var results = new List<Result>(wrappers.Count);
         var parsed = new List<(int Index, Entry Entry)>();
         for (var i = 0; i < wrappers.Count; i++)
@@ -219,39 +229,88 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
             }
             generation = first.Generation;
         }
-        var verifier = new RosterVerifier(accountId, generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
         var kept = new List<string>(stored?.Entries ?? []);
         var replay = kept.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
-        // Stored entries were valid when kept; offering them again rebuilds the same state. One
-        // that no longer holds means the copy cannot be trusted, so nothing is added to it.
-        verifier.Offer(replay);
-        if (replay.Any(e => !verifier.Holds(e.Hash))) { throw new InvalidOperationException("stored device roster does not reconstruct"); }
         var changed = false;
         // Entries set aside over a budget or cap: a later removal in this append may need them as
         // evidence, and then they are kept with it, ahead of it.
-        var aside = new List<(int Index, Entry Entry)>();
+        var aside = new List<(List<int> Indices, Entry Entry)>();
+        void SetAside(int index, Entry entry)
+        {
+            var previous = aside.FindIndex(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash));
+            if (previous < 0) { aside.Add(([index], entry)); }
+            else { aside[previous].Indices.Add(index); }
+        }
         foreach (var (index, entry) in parsed)
         {
+            if (replay.Any(e => e.Hash.AsSpan().SequenceEqual(entry.Hash)))
+            { results[index] = new Result(Codec.Base64Url(entry.Hash), "duplicate", null); continue; }
+            // Replay only this entry's unstored ancestors. Other refused branches must not affect
+            // its heads, budgets or state, and a refused removal must not revoke anything in memory.
+            var missing = entry.Body.Prev.Select(h => Codec.Base64Url(h)).ToHashSet(StringComparer.Ordinal);
+            for (var a = aside.Count - 1; a >= 0; a--)
+            {
+                if (missing.Contains(Codec.Base64Url(aside[a].Entry.Hash)))
+                {
+                    missing.UnionWith(aside[a].Entry.Body.Prev.Select(h => Codec.Base64Url(h)));
+                }
+            }
+            var evidence = aside.Where(a => missing.Contains(Codec.Base64Url(a.Entry.Hash))).ToList();
+            var verifier = new RosterVerifier(accountId, generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
+            OfferStored(verifier, replay);
+            foreach (var a in evidence) { verifier.OfferCandidate(a.Entry); }
             var offered = verifier.Offer(entry)[0];
             var verdict = offered.Verdict.ToString().ToLowerInvariant();
             results[index] = new Result(Codec.Base64Url(offered.Hash), verdict, offered.Reason);
             if (offered.Verdict is Verdict.Accepted or Verdict.Quarantined)
             {
-                if (entry.Body.Op == EntryOp.Remove)
+                var removal = entry.Body.Op == EntryOp.Remove;
+                string? refusal = removal && (evidence.Count > MaxRemovalAncestors || evidence.Any(a => a.Entry.Size > Entry.MaxBytes))
+                    ? "removal-ancestry" : null;
+                var additions = evidence.Select(a => a.Entry).Append(entry).ToList();
+                var next = new Stored(1, generation, kept.Concat(additions.Select(e => e.Canonical())).ToList(), stored?.Mode);
+                if (refusal is null && ((!removal && evidence.Count > 0) ||
+                    JsonSerializer.SerializeToUtf8Bytes(next, Json).Length > (removal ? MaxStoredBytes : MaxOrdinaryStoredBytes)))
                 {
-                    foreach (var (ai, ae) in aside.Where(a => verifier.Holds(a.Entry.Hash)).ToList())
+                    refusal = Invalid.Cap;
+                }
+                if (refusal is not null)
+                {
+                    results[index] = results[index] with { Verdict = "refused", Reason = refusal };
+                    SetAside(index, entry);
+                    continue;
+                }
+                if (evidence.Count > 0)
+                {
+                    // Reserve eligibility is relay-local. Persist/replay the signed protocol log
+                    // normally, just as old relays and hosts do; byte caps cannot change its state.
+                    verifier = new RosterVerifier(accountId, generation, () => o.Roster.Time.GetUtcNow() - DateTimeOffset.UnixEpoch);
+                    OfferStored(verifier, replay);
+                    offered = verifier.Offer(additions)[^1];
+                    results[index] = new Result(Codec.Base64Url(offered.Hash), offered.Verdict.ToString().ToLowerInvariant(), offered.Reason);
+                    if (offered.Verdict is not (Verdict.Accepted or Verdict.Quarantined))
                     {
-                        kept.Add(ae.Canonical());
-                        results[ai] = new Result(Codec.Base64Url(ae.Hash), "accepted", Invalid.Evidence);
-                        aside.RemoveAll(a => a.Index == ai);
+                        SetAside(index, entry);
+                        continue;
                     }
                 }
-                kept.Add(entry.Canonical());
+                foreach (var (indices, ae) in evidence)
+                {
+                    foreach (var ai in indices) { results[ai] = new Result(Codec.Base64Url(ae.Hash), "accepted", Invalid.Evidence); }
+                    aside.RemoveAll(a => a.Entry.Hash.AsSpan().SequenceEqual(ae.Hash));
+                }
+                foreach (var (indices, _) in aside.Where(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash)))
+                {
+                    foreach (var ai in indices) { results[ai] = results[index]; }
+                }
+                aside.RemoveAll(a => a.Entry.Hash.AsSpan().SequenceEqual(entry.Hash));
+                kept = next.Entries;
+                replay.AddRange(additions);
                 changed = true;
             }
             else if (offered.Verdict == Verdict.Refused && verifier.Graph.Find(entry.Hash) is not null)
             {
-                aside.Add((index, entry));
+                SetAside(index, entry);
             }
         }
         return (results, changed ? new Stored(1, generation, kept, stored?.Mode) : null);
@@ -288,11 +347,10 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
 
     RosterVerifier Replay(string accountId, Stored s)
     {
-        if (s.V != 1 || s.Entries.Any(string.IsNullOrEmpty)) { throw new InvalidOperationException("stored device roster is malformed"); }
+        if (s.V != 1 || s.Entries.Any(string.IsNullOrEmpty) || s.Evidence is { Count: > 0 }) { throw new InvalidOperationException("stored device roster is malformed"); }
         var entries = s.Entries.Select(w => Entry.Parse(Encoding.UTF8.GetBytes(w))).ToList();
         var verifier = new RosterVerifier(accountId, s.Generation, () => o.Roster.Time.GetElapsedTime(started));
-        verifier.Offer(entries);
-        if (entries.Any(e => !verifier.Holds(e.Hash))) { throw new InvalidOperationException("stored device roster does not reconstruct"); }
+        OfferStored(verifier, entries);
         // Revalidate the store each time; only locally authenticated acceptance times survive replay.
         foreach (var e in entries)
         {
@@ -300,6 +358,15 @@ public sealed class DeviceRoster(RelayOptions o, RelayMetrics metrics, ILogger<D
             verifier.AdoptFirstAccepted(e.Hash, firstAccepted.GetOrAdd((accountId, s.Generation, Codec.Base64Url(e.Hash)), at));
         }
         return verifier;
+    }
+
+    static void OfferStored(RosterVerifier verifier, List<Entry> entries)
+    {
+        verifier.Offer(entries);
+        if (entries.Any(e => !verifier.Holds(e.Hash)))
+        {
+            throw new InvalidOperationException("stored device roster does not reconstruct");
+        }
     }
 
     async Task<bool> IRecordAdmission.AdmitAsync(string accountId, string deviceId, CancellationToken ct)

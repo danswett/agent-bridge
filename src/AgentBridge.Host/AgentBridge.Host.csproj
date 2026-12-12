@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="AgentBridge.Host.Tests" />
+    <InternalsVisibleTo Include="AgentBridge.Transport.Tests" />
   </ItemGroup>
 
   <!-- A released host says so; any other build reports itself as dev (hello's machine.dev). -->
