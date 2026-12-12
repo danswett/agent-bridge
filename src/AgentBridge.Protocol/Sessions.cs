@@ -416,6 +416,9 @@ public sealed record Session
     // what an AGENT's End asks (StopService) stays the unaged count, so a silent command that still runs is never read as idle (#1396).
     [JsonIgnore]
     public Background? BackgroundUnaged { get; init; }
+    // Host-only, never sent: when the model was last seen answering (the #800 rule), the durable-error recovery observation (#6398).
+    [JsonIgnore]
+    public DateTimeOffset? AnsweredAt { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
     [Strict(Strictness.Identity)]
