@@ -7,7 +7,7 @@ using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-public sealed class UpdateHostRecoveryTests : IAsyncLifetime
+public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
 {
     const string Request = "5bb933dc-c33f-4879-b125-189fe3733a90";
     const string Other = "57cc11ae-281c-4447-82d0-81d800902026";
@@ -436,11 +436,23 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         public string? InstalledVersion => "0.1.0";
         public string? Ready => ReadyNow();
         public Func<string?> ReadyNow = () => "0.2.0";
+        public string Found = "0.2.0";
+        public Exception? CheckFails, DownloadFails, ApplyFails;
         public string? PendingNotes => null;
         public bool Applied;
-        public Task<string?> CheckAsync() => Task.FromResult<string?>("0.2.0");
-        public Task DownloadAsync(Action<int> progress) => throw new InvalidOperationException("already downloaded");
-        public void ApplyAndRestart(string version, Action? handedOver = null) { Applied = true; handedOver?.Invoke(); }
+        public Task<string?> CheckAsync() => CheckFails is { } e ? Task.FromException<string?>(e) : Task.FromResult<string?>(Found);
+        public Task DownloadAsync(Action<int> progress)
+        {
+            if (DownloadFails is { } e) { return Task.FromException(e); }
+            var found = Found;
+            ReadyNow = () => found;
+            return Task.CompletedTask;
+        }
+        public void ApplyAndRestart(string version, Action? handedOver = null)
+        {
+            if (ApplyFails is { } e) { ApplyFails = null; throw e; }
+            Applied = true; handedOver?.Invoke();
+        }
     }
 
     sealed class MemoryHost : IClientChannel

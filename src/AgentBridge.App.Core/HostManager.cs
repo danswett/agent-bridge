@@ -798,8 +798,10 @@ public sealed partial class HostManager
             try { await restart.WaitAsync(bound.Token); }
             catch (Exception again) when (again is not (OutOfMemoryException or StackOverflowException))
             {
-                var detail = bound.IsCancellationRequested ? "recovery is still waiting and continues while the app runs" : $"the host did not start again: {again.Message}";
-                throw new InvalidOperationException($"{e.Message}; {detail}", e);
+                // Only a recovery still pending keeps an internal cancellation one; a failed restart is a failure.
+                var pending = again is OperationCanceledException && bound.IsCancellationRequested;
+                var detail = pending ? "recovery is still waiting and continues while the app runs" : $"the host did not start again: {again.Message}";
+                throw new InvalidOperationException($"{e.Message}; {detail}", pending || !ObservedUpdater.InternalCancellation(e) ? e : new AggregateException(e, again));
             }
             throw;
         }

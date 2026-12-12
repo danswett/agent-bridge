@@ -1040,7 +1040,12 @@ controls consume that same contract; this extraction does not disable or remove 
     at the machine. It asks last, after any download and every check, just before the host stops,
     so a session that became busy since the press is counted (and a host reconnecting, or refusing
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
-    and says nothing went wrong. After Restart to update is chosen, another profile running from
+    and says nothing went wrong. Only that decline (or cancelling its delivery wait) is logged `reason=cancelled`, and it
+    ends the press the restart was answering as `cancelled`; a bare `not now` hold logs `reason=interrupted`. A check,
+    download or install cancelled from within the app (not an HTTP timeout, still a failure) keeps its press, counts
+    no failure and is retried after a minute (`interrupted`). A departed Update now so interrupted before hand-over
+    departs again for the same request once quiet (never before a delivery retry): the same live host answers
+    `committed`, a restarted one `changed`, which ends it. After Restart to update is chosen, another profile running from
     the installation is looked for again, since the dialog may have stayed open a while. A turn,
     question or session that comes or goes after the person chose Restart to update does not undo
     it or ask again during that install attempt. Persisting the accepted operation and reconciling
