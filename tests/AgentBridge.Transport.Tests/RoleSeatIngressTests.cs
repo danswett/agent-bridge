@@ -19,7 +19,7 @@ public sealed class RoleSeatIngressTests
     {
         store = new(new RoleSeatFence(table, new byte[32]));
         ingress = new(store, (account, device, session) => account == Account && published.Contains((device, session)),
-            (account, device) => account == Account && !removed.Contains(device));
+            (account, device, _) => Task.FromResult(account == Account && !removed.Contains(device)));
     }
 
     static long next;
@@ -134,5 +134,40 @@ public sealed class RoleSeatIngressTests
         Assert.Equal("not-allowed", Error(reply));
         Assert.False(reply.TryGetProperty("seat", out var seat) && seat.ValueKind != JsonValueKind.Null);
         Assert.False(reply.TryGetProperty("seats", out var seats) && seats.ValueKind != JsonValueKind.Null);
+    }
+
+    // Self-review (gpt): a binding is reclaimed, renewed, released or ended only from the host it was claimed from, even when
+    // another host publishes the same session ID.
+    [Theory]
+    [InlineData("seat-renew")]
+    [InlineData("seat-release")]
+    [InlineData("seat-end")]
+    public async Task Only_the_claiming_host_renews_releases_or_ends_a_binding(string op)
+    {
+        Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        published.Add(("host-b", A));
+        Assert.Equal("held", Error(await Send("host", Claim(1), device: "host-b")));
+        var binding = Message(op, new { roleId = Seat, epoch = 1, holderSessionId = A, activationId = ActA });
+        Assert.Equal("stale", Error(await Send("host", binding, device: "host-b")));
+        Assert.Null(Error(await Send("host", binding)));
+    }
+
+    // Self-review (gpt): a read that commits an expiry rechecks admission in each fenced attempt, so a removal that commits first
+    // refuses its retry.
+    [Fact]
+    public async Task A_read_committing_an_expiry_rechecks_admission_on_its_retry()
+    {
+        Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        table.Now += TimeSpan.FromMinutes(2);
+        table.BeforeSubmit = async () =>
+        {
+            removed.Add("phone-1");
+            Assert.Null((await store.OpenAsync(Account, "22222222-2222-4222-8222-222222222222", "builder")).Error);
+        };
+        var reply = await Send("pwa", Message("seat-read", new { roleId = Seat }), device: "phone-1");
+        Assert.Equal("not-allowed", Error(reply));
+        Assert.False(reply.TryGetProperty("seat", out var seat) && seat.ValueKind != JsonValueKind.Null);
     }
 }
