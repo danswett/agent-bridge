@@ -223,6 +223,9 @@ Unknown and repeated fields are refused. One bad entry makes the whole catalog u
 partial catalog) and leaves every other setting as it is. `agent-bridge-host fleet roles
 [--json] [--profile <name>]` prints the catalog, or the problem with exit 1. Role IDs, seats
 and routing to the current holder belong to the [roster contract](design/roster-contract.md).
+`fleet launch --role <class>` and MCP `launch_agent_session` `role` take the class's model,
+effort, context and kind (as display role) from it; a conflicting stated value, an unknown
+class or an unavailable catalog refuses the launch ([details](design/fleet-launch-by-role.md#launch-settings-from-the-role-catalog-6862-n8c)).
 
 ### Session reaper
 
