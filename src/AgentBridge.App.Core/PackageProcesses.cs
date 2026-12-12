@@ -54,6 +54,24 @@ public static partial class PackageProcesses
         return null;
     }
 
+    // #7004: the profiles of this installation's other running apps, by their own command line;
+    // null for one that cannot be looked at or is a demo, which no update may ask to quit.
+    public static IReadOnlyList<string?> Apps(string appFolder, int ownApp) => Apps(appFolder, ownApp, Running());
+
+    internal static IReadOnlyList<string?> Apps(string appFolder, int ownApp, IEnumerable<Observed> running)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        var apps = new List<string?>();
+        foreach (var p in running)
+        {
+            if (p.Pid == ownApp || p.Name != "AgentBridge") { continue; }
+            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { continue; }
+            var profile = Profile(p.CommandLine, "app", out var demo);
+            apps.Add(p.Image is null || p.StartedAt is null || demo ? null : profile);
+        }
+        return apps;
+    }
+
     static string? Profile(string? commandLine, string kind, out bool demo)
     {
         demo = false;

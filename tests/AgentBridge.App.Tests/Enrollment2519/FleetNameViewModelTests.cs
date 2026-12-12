@@ -173,4 +173,18 @@ public sealed class FleetNameViewModelTests
         }
         finally { card.Detach(); }
     }
+
+    [Fact]
+    public async Task A_label_typed_and_not_saved_keeps_an_update_from_quitting_the_app()
+    {
+        using var model = new FleetNameViewModel(_ => Task.FromResult(FleetNameDuplicateStatus.Absent), () => true);
+        Assert.False(model.HasDraft);
+
+        model.Name = "reviewer";
+        Assert.True(model.HasDraft);
+        await model.SaveAsync();
+        Assert.False(model.HasDraft);
+        model.Name = "reviewer two";
+        Assert.True(model.HasDraft);
+    }
 }

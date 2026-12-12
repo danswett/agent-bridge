@@ -65,7 +65,7 @@ public sealed partial class SettingsViewModel : Observable
     string relayUrl;
     readonly string defaultRelay;
     string machineName = "";
-    bool nameEdited;
+    bool nameEdited, relayEdited;
     string? error;
     bool busy;
     int busyActions;
@@ -343,7 +343,9 @@ public sealed partial class SettingsViewModel : Observable
         }
         return text;
     }
-    public string RelayUrl { get => relayUrl; set { if (RelayEditable && Set(ref relayUrl, value)) { Raise(nameof(SignInLabel)); } } }
+    public string RelayUrl { get => relayUrl; set { if (RelayEditable && Set(ref relayUrl, value)) { relayEdited = true; Raise(nameof(SignInLabel)); } } }
+    // Whether a quit would lose an edit here not yet saved (#7004): the machine's name, the relay or the role catalog.
+    public bool HasDraft => nameEdited || relayEdited || RoleCatalog.HasDraft;
     public string SignInLabel => Uri.TryCreate(relayUrl.Trim(), UriKind.Absolute, out var u) ? $"Sign in with GitHub to {u.Authority}" : "Sign in with GitHub";
 
     public string MachineName
@@ -958,7 +960,7 @@ public sealed partial class SettingsViewModel : Observable
     public Task SignInAsync() => RunAsync(async () =>
     {
         var url = RelayUrl.Trim();
-        if (RelayEditable) { savePrefs(prefs() with { Relay = url }); }
+        if (RelayEditable) { savePrefs(prefs() with { Relay = url }); relayEdited = false; }
         await host.CallAsync<SignInStatus>(HostOps.SignIn, new SignInRequest(url.Length > 0 ? url : null), TimeSpan.FromSeconds(40));
     });
 

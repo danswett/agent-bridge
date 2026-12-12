@@ -590,6 +590,21 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_unsaved_name_or_role_catalog_edit_keeps_an_update_from_quitting_the_app()
+    {
+        await Connected();
+        host.On(HostOps.Settings, _ => new SettingsResult(FakeHost.StatusOf().Settings, false));
+        Assert.False(settings.HasDraft);
+
+        settings.MachineName = "Renamed";
+        Assert.True(settings.HasDraft);
+        await settings.SaveNameAsync();
+        Assert.False(settings.HasDraft);
+
+        Assert.True(settings.RoleCatalog.Add("lead"));
+        Assert.True(settings.HasDraft);
+    }
+    [Fact]
     public async Task A_lost_install_reply_keeps_cancellation_visible_and_recovers_host_progress_on_reconnect()
     {
         await Connected();
