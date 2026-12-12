@@ -478,6 +478,29 @@ public sealed class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    // #6809 A2: a lane payload whose durable publish fails is refused, never acked durable queued.
+    [Fact]
+    public async Task A_failed_durable_publish_is_refused_and_never_acked_durable_queued()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-publish-" + Guid.NewGuid().ToString("N"));
+        DeliveryQueueStore.PublishOverride.Value = (_, _) => false;
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                var item = new DeliveryQueueItem(Guid.NewGuid(), Target, Target, new("s"), "hi", "account", new(42, DateTimeOffset.UnixEpoch), DateTimeOffset.UnixEpoch);
+                Assert.Throws<PlatformNotSupportedException>(() => new DeliveryQueueStore(folder).Save(item));
+                return;
+            }
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            // The receiver answers a thrown delivery refused/deliveryFailed, never queued.
+            await Assert.ThrowsAsync<IOException>(() => f.Build(composition: lane).DeliverAsync(Envelope("hi"), "hi", default));
+            Assert.Equal(DeliveryOfferState.Refused, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
+            Assert.Empty(new DeliveryQueueStore(folder).ReadAll(f.Log.Add));
+        }
+        finally { DeliveryQueueStore.PublishOverride.Value = null; if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
     // OPUS-MESSAGING-RELIABILITY item 6: queued is admission, not a stall; past 30 s the code names the lane's deferral, and a host stop outranks it.
     [Fact]
     public async Task A_queued_ack_reads_accepted_then_names_its_deferral_past_30_seconds_and_a_host_stop_outranks_the_lane()

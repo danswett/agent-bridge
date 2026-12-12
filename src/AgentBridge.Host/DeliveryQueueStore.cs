@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -23,6 +24,8 @@ internal sealed class DeliveryQueueStore
     internal static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web)
         { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     readonly string folder;
+    // Test-only seam for this async flow. Production renames write-through and never replaces, so the name is durable before queued.
+    internal static readonly AsyncLocal<Func<string, string, bool>?> PublishOverride = new();
 
     internal DeliveryQueueStore(string folder)
     {
@@ -54,7 +57,9 @@ internal sealed class DeliveryQueueStore
                     stream.Write(bytes);
                     stream.Flush(true);
                 }
-                File.Move(temp, path);
+                // A publish that may not be durable throws, as a failed move did, so the offer is never answered queued.
+                if (!(PublishOverride.Value ?? ((from, to) => MoveWindows(from, to, 0x8)))(temp, path)) // WRITE_THROUGH, no replace
+                { throw new IOException("queued payload publish failed", Marshal.GetHRForLastWin32Error()); }
                 return true;
             }
             finally { if (File.Exists(temp)) { File.Delete(temp); } }
@@ -114,6 +119,7 @@ internal sealed class DeliveryQueueStore
     internal void Remove(Guid request) => File.Delete(FileOf(request));
     internal bool Exists(Guid request) => File.Exists(FileOf(request));
 
+    [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveWindows(string from, string to, int flags);
     static byte[] Protect(byte[] bytes, bool unprotect)
     {
         if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException("The delivery queue requires DPAPI."); }

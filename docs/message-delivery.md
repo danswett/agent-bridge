@@ -818,7 +818,9 @@ Authenticated terminal outcomes keep their existing idempotent first-outcome beh
    the protected payload is recoverable from this host's queue store by the same id, kept until verified `delivered`
    or a proven removal (`queued`, `pending`, timeout or unknown never permit disposal); this does not promise cross-node recovery. Else `pending`,
    promising nothing. Sender retention is not accepted; a cross-machine `queued` says `durable: true`, so the
-   sending host releases its own custody (#6809). A same-id re-offer dedupes, no keys. Tests: no store
+   sending host releases its own custody (#6809). `queued` is durable only after the payload is flushed, its
+   write-through no-replace rename succeeds, and the journal record is flushed; a failed publish is refused,
+   never `queued`. A same-id re-offer dedupes, no keys. Tests: no store
    gives `pending`; a re-offer types once.
 4. **At-least-once where provable, never duplicated.** Retry (at most twice, same id) only if the exact id is
    absent from the transcript, the session is confirmed idle, and positive proof shows nothing was submitted
