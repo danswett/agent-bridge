@@ -1342,7 +1342,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsFieldObservedAtV2: false, // Dark until reader hosts accept widened stamps (#6397).
-                relaySupportsPages: false, // Dark until old readers degrade per machine, the reader budget scales and >32 pages still heartbeats (#6394).
+                relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
                 relaySupportsSessionHealth: relay.Capabilities.Contains(RosterSessionHealth.RelayCapability),
                 relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability)));
             (endedWith, endedWhy) = ((int?)relay.CloseStatus, relay.CloseReason);

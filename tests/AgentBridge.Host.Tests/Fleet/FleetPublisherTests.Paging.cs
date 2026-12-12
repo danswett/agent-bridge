@@ -15,17 +15,17 @@ using Xunit;
 public sealed partial class FleetPublisherTests
 {
     [Fact]
-    public void Production_keeps_page_publication_dark_even_if_the_relay_advertises_page_sets()
+    public void Production_pages_only_when_the_relay_advertises_page_sets_and_dual_view()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
         publication = publication[..publication.IndexOf(")));", StringComparison.Ordinal)];
-        Assert.Contains("relaySupportsPages: false", publication);
         // #6397: widened field stamps stay dark until reader hosts accept them.
         Assert.Contains("relaySupportsFieldObservedAtV2: false", publication);
-        Assert.DoesNotContain("RegistryStreamProtocol.PagesCapability", publication);
+        // #6394: an older relay refuses the legacy companion as a conflict, so paging needs both capabilities.
+        Assert.Contains("relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),", publication);
     }
 
     [Theory]
@@ -172,6 +172,27 @@ public sealed partial class FleetPublisherTests
         Assert.Null(discovery.Held);
         await discovery.RefreshAsync();
         Assert.Equal(251, discovery.Snapshot().Select(s => s.Id).Distinct().Count());
+    }
+
+    // #6394: an inventory over the legacy record cap is a set even when it fits one negotiated record, so it has a companion.
+    [Fact]
+    public async Task Paging_sends_a_set_with_a_companion_when_one_record_would_pass_the_legacy_cap()
+    {
+        var registry = new SessionRegistry(time);
+        source.Sessions = Enumerable.Range(1, 64).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var puts = new List<JsonElement>();
+        Assert.True(await new FleetPublisher(source, "machine", _ => new string('n', 64), time).PublishAsync((record, _) =>
+        {
+            Assert.Null(registry.Put("account", "machine", record));
+            puts.Add(record);
+            return Task.CompletedTask;
+        }, relayRecordMaxBytes: RegistryStreamProtocol.MaxRecordBytes, relaySupportsEvidence: true, relaySupportsPages: true));
+        Assert.InRange(puts.Where((_, i) => i != 1).Sum(p => Encoding.UTF8.GetByteCount(p.GetRawText())), RegistryStreamProtocol.LegacyMaxRecordBytes + 1, RegistryStreamProtocol.MaxRecordBytes);
+        Assert.Equal(3, puts.Count);
+        Assert.Equal([(0, 2), (0, 1), (1, 2)], puts.Select(RosterFields.PageOf));
+        Assert.NotNull(registry.Legacy("account", "machine"));
+        Assert.Equal(64, registry.Read("account").Sum(r => JsonSerializer.Deserialize<JsonElement>(r.Json).GetProperty("sessions").GetArrayLength()));
     }
 
     // #6394 dual view: a paged revision also carries one signed legacy companion, the newest fitting rows, sent after page 0.

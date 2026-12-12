@@ -247,6 +247,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   fitting rows (at most 64) with `total`, health and, if it fits, launch offers. The relay keeps it beside the
   arriving set (an identical retry is accepted; any other is a `conflict`), commits it with the set, and drops it
   with the set; it is not stored for restart recovery, and the next publish replaces it. The relay never re-signs.
+  So that every revision over the legacy record cap has one, a paging host sends such a revision as a set even when it
+  would fit one negotiated record (split in two).
   A page-aware read past the reader's budget (256 frames including the terminal one, 8 MiB) reads paged machines as
   their companion instead of their set, in machine id order, until it fits, so every machine reads, truncated
   (`registryIncomplete`), rather than the whole read failing.
@@ -259,9 +261,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   consecutive revisions. It keeps the machine's previous row until the last page arrives, then replaces it with one
   record of every page's rows; a gap, reorder or mixed revision resyncs. Any other reader (the PWA, older hosts) reads
   a paged machine as its legacy companion (Dual view), and its stream gets the companion on each of the set's
-  consecutive revisions, so its revisions never gap. Only a multi-page set without a companion (for example one
-  recovered after a relay restart) still refuses that reader with `update-needed` rather than show one page. **Production page publication stays
-  dark** even when `registryPagesV1` is advertised (design/roster-scale.md lists the conditions, #6394); production keeps the newest fitting
+  consecutive revisions, so its revisions never gap. A multi-page set without a companion (one
+  recovered after a relay restart) reads offline to that reader until the host's next publish brings one; it is never shown one page. **A host
+  publishes page sets only when the relay advertises both `registryPagesV1` and `registryDualViewV1`** (#6394): an older
+  relay refuses the companion as a `conflict`. With either missing, the host keeps the newest fitting
   subset, at most 64 rows, with `truncated`/`total`; over-cap inventories do not refuse or stop heartbeats. The page publisher retains all usable rows and fields,
   packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
   All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
@@ -273,6 +276,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
+  The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
+  `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
+  verify each page's signature. Until then it is served companions, never pages.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record (per page for a page-set reader), `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`

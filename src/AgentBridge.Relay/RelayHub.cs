@@ -286,7 +286,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RosterSessionHealth.RelayCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
@@ -690,13 +690,14 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
     }
 
-    // A reader without registry.pages sees each paged machine as its signed legacy companion (dual view, #6394); a paged
-    // machine without one still shows as its pages, which that reader is refused.
+    // A reader without registry.pages sees each paged machine as its signed legacy companion (dual view, #6394). A set
+    // without one (recovered after a relay restart) reads offline to it until the host's next publish brings one, so a
+    // reader that cannot assemble sets keeps its stream rather than being refused for the connection's lifetime.
     List<(string Machine, string Json, DateTimeOffset LastSeen, bool Fresh)> RegistryView(Connection conn)
     {
         var held = registry.Read(conn.Account.Id);
-        return conn.RegistryPagesAware ? held : [.. held.GroupBy(r => r.Machine).SelectMany(g =>
-            g.Count() > 1 && registry.Legacy(conn.Account.Id, g.Key) is { } companion ? [g.First() with { Json = companion }] : g.AsEnumerable())];
+        return conn.RegistryPagesAware ? held : [.. held.GroupBy(r => r.Machine).SelectMany(g => g.Count() == 1 ? g.AsEnumerable()
+            : [registry.Legacy(conn.Account.Id, g.Key) is { } companion ? g.First() with { Json = companion } : g.First() with { Json = """{"truncated":true}""", Fresh = false }])];
     }
 
     // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not
