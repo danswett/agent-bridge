@@ -656,6 +656,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     public async Task Update_recovery_preserves_a_later_Stop(bool logonTask, bool oldDeparts, bool beforeRecovery, bool quitting, bool lostReply = false, bool foregroundExpired = false)
     {
         var clock = new FakeTimeProvider(Make.T0);
+        // Real-time bounds for a slow shared runner (#6947); the update's own timeouts run on the fake clock.
+        var slow = FakeHost.Patience * 3;
         TaskCompletionSource waiting = Signal(), release = Signal();
         int pipeDown = 0, departed = 0, replacements = 0;
         var old = new DrainingProcesses(pid =>
@@ -697,21 +699,21 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         }, waitForFiles: false, abandonUsageProbes: true);
         try
         {
-            await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await waiting.Task.WaitAsync(slow);
             Assert.False(update.IsCompleted);
             if (foregroundExpired)
             {
                 clock.Advance(m.RecoveryReportTimeout);
-                await Assert.ThrowsAsync<InvalidOperationException>(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+                await Assert.ThrowsAsync<InvalidOperationException>(() => update.WaitAsync(slow));
             }
-            if (!lostReply) { await other.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            if (!lostReply) { await other.StopAsync().WaitAsync(slow); }
             var laterMarker = lostReply ? Assert.IsType<string>(overlappedMarker) : File.ReadAllText(StopMarker);
             if (oldDeparts) { Volatile.Write(ref departed, 1); }
             var quitLog = new List<string>();
             if (quitting) { await Task.Run(() => m.Quit(TimeSpan.FromSeconds(5), quitLog.Add)); }
             release.TrySetResult();
 
-            var error = await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            var error = await Record.ExceptionAsync(() => update.WaitAsync(slow));
 
             Assert.True(File.Exists(StopMarker), "recovery must preserve the later Stop");
             Assert.Equal(laterMarker, File.ReadAllText(StopMarker));
@@ -726,8 +728,8 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         {
             release.TrySetResult();
             Volatile.Write(ref departed, 1);
-            if (!quitting) { await m.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
-            await Record.ExceptionAsync(() => update.WaitAsync(TimeSpan.FromSeconds(5)));
+            if (!quitting) { await m.StopAsync().WaitAsync(slow); }
+            await Record.ExceptionAsync(() => update.WaitAsync(slow));
         }
     }
 
