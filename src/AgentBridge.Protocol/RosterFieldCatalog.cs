@@ -7,10 +7,10 @@ namespace AgentBridge.Protocol;
 // One field per entry, named by its wire member: its type check, its producer group, its freshness profile
 // (docs/design/roster-contract.md: E/S/L/V/U/T) and where its value is observed. A type contract, not an access
 // list: sharing consent stays where the anchor puts it. Decision 1 of the roster enrichment decisions (#6397).
-public sealed record RosterField(string Name, RosterFieldGroup Group, char Freshness, string Source, Func<JsonElement, bool> Valid);
+public readonly record struct RosterField(string Name, RosterFieldGroup Group, char Freshness, string Source, Func<JsonElement, bool> Valid);
 
 // A producer group and the relay capability that admits it; null is the base row every relay takes.
-public sealed record RosterFieldGroup(string Name, string? Capability);
+public readonly record struct RosterFieldGroup(string Name, string? Capability);
 
 public static class RosterFieldCatalog
 {
