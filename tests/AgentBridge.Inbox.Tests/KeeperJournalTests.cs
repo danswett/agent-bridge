@@ -188,6 +188,42 @@ public sealed class KeeperJournalTests : IDisposable
         Assert.Equal((Outcome.Cancelled, S.ProviderAdmitted), ((await cancelled).Outcome, (await send).Receipt!.State));
     }
 
+    // F1 (98fd571f): migration writes only with the maintenance WAL reservation free below the admission threshold; a pinned reader that
+    // blocks the checkpoint refuses the open losslessly (still version 1, nothing written), and it migrates once the reader is gone.
+    [Fact]
+    public async Task A_migration_without_maintenance_wal_headroom_is_refused_losslessly_until_the_checkpoint_can_run()
+    {
+        var (h, _) = Start();
+        using (h) { await h.StartAsync(); h.Admit(E(1)); }
+        Sql("DROP TABLE keeper_submissions; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        var limits = StoreLimits.Default with { WalBackpressure = InboxStore.MaintenanceWal + (256L << 10) };
+        InboxStore Open() => OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now, limits) : InboxStore.Open(root, "acct", () => now, (key, _) => key, limits);
+        using (var reader = new SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            reader.Open();
+            using var snapshot = reader.BeginTransaction(deferred: true);
+            using (var c = reader.CreateCommand()) { (c.Transaction, c.CommandText) = (snapshot, "SELECT count(*) FROM operations"); c.ExecuteScalar(); }
+            Sql("CREATE TABLE pad(x BLOB); INSERT INTO pad VALUES(randomblob(600000));"); // WAL frames the pinned snapshot keeps from truncation
+            Assert.Equal("backpressure: migration", Assert.Throws<StoreBackpressureException>(Open).Message);
+            Assert.Equal((1L, 0L, 1L), ((long)Sql("PRAGMA user_version")!, (long)Sql("SELECT count(*) FROM sqlite_schema WHERE name = 'keeper_submissions'")!,
+                (long)Sql("SELECT max(meta_bytes) FROM operations")!));
+        }
+        using var store = Open();
+        Assert.Equal(((object)2L, InboxStore.MetaPerOp), (store.Pragma("user_version"), store.Usage().Metadata));
+    }
+
+    // A crash between batches leaves some rows repriced and the journal table present at version 1: the next open finishes the rest.
+    [Fact]
+    public async Task An_interrupted_migration_resumes_and_reprices_only_what_is_left()
+    {
+        var (h, _) = Start();
+        using (h) { await h.StartAsync(); h.Admit(E(1)); h.Admit(E(2)); h.Admit(E(3)); }
+        Sql("UPDATE operations SET meta_bytes = 1 WHERE rowid IN (SELECT rowid FROM operations LIMIT 2); PRAGMA user_version=1;");
+        using var host = Start().Host;
+        Assert.Equal(((object)2L, 3 * InboxStore.MetaPerOp), (host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
+    }
+
     object? Sql(string text)
     {
         using var c = new SqliteConnection($"Data Source={Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()};Pooling=False");

@@ -64,7 +64,8 @@ public sealed partial class InboxStore : IDisposable
         Exec("PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768;" +
             " PRAGMA journal_size_limit=16777216; PRAGMA wal_autocheckpoint=1000;");
         var version = Scalar<long>("PRAGMA user_version");
-        if (version == 0)
+        var fresh = version == 0;
+        if (fresh)
         {
             using var t = Begin();
             Exec("""
@@ -86,24 +87,39 @@ public sealed partial class InboxStore : IDisposable
             Commit();
             version = 1;
         }
-        if (version == 1)
-        {
-            using var t = Begin(); // 2: the f1 keeper journal (InboxStore.Keeper.cs), added in place to a new or a version 1 store, whose rows take its charge
-            // and whose claims, made with no journal, keep what they proved: uncertain stays submitting, admitted progress stays admitted. A missing
-            // row proves no call only for claims made after this.
-            Exec("CREATE TABLE keeper_submissions(op BLOB PRIMARY KEY, attempt INTEGER NOT NULL, state INTEGER NOT NULL, outcome INTEGER, native TEXT, reason TEXT);" +
-                " INSERT INTO keeper_submissions(op, attempt, state, outcome) SELECT op, 1, 1 - reconciling, CASE WHEN reconciling = 0 THEN $1 END FROM receipts" +
-                " WHERE reconciling = 1 OR state IN ($2, $3, $4); UPDATE operations SET meta_bytes = $0; PRAGMA user_version=2;",
-                MetaPerOp, (int)Contract.Outcome.Admitted, (int)ProviderAdmitted, (int)RuntimeIngested, (int)Applied);
-            // The repriced rows and their grown reservations must still fit the host caps, measured inside this transaction under the host
-            // gate; otherwise the store stays version 1 (rolled back, nothing discarded) and does not open until capacity frees.
-            var u = Measure();
-            if (u.Metadata + u.ReservedMetadata > limits.Metadata || u.Db > limits.Db) { throw new StoreBackpressureException("backpressure: migration"); }
-            Commit();
-        }
+        if (version == 1) { Migrate(fresh); }
         else if (version != 2) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
+    }
+
+    // 2: the f1 keeper journal (InboxStore.Keeper.cs), added in place to a new or a version 1 store, whose rows take its charge and whose
+    // claims, made with no journal, keep what they proved: uncertain stays submitting, admitted progress stays admitted (a missing row proves
+    // no call only for claims made after this). Under the host gate Open holds: priced first, nothing written unless the repriced rows and
+    // their grown reservations fit the host caps; then in batches of MigrationBatch operations, each its own transaction that starts only
+    // with the maintenance WAL reservation free below the admission threshold (a busy checkpoint refuses). A refusal leaves version 1 with
+    // every claim and body kept, and the open fails (backpressure: migration) until capacity frees; a crash between batches resumes, since
+    // each batch takes only unrepriced rows and seeds just their journal rows, and version 2 is published by the last one.
+    void Migrate(bool fresh)
+    {
+        var priced = Measure(MetaPerOp);
+        if (priced.Metadata + priced.ReservedMetadata > limits.Metadata || priced.Db > limits.Db) { throw new StoreBackpressureException("backpressure: migration"); }
+        const string Batch = "SELECT id FROM operations WHERE meta_bytes < $0 ORDER BY id LIMIT $5";
+        while (true)
+        {
+            // A store created in this open has no rows; its schema growth is inside the bootstrap WAL reserved before it was created.
+            if (!fresh && Measure().Wal + MaintenanceWal > limits.WalBackpressure && (!Checkpoint() || Measure().Wal + MaintenanceWal > limits.WalBackpressure))
+            { throw new StoreBackpressureException("backpressure: migration"); }
+            using var t = Begin();
+            Exec("CREATE TABLE IF NOT EXISTS keeper_submissions(op BLOB PRIMARY KEY, attempt INTEGER NOT NULL, state INTEGER NOT NULL, outcome INTEGER, native TEXT, reason TEXT);" +
+                $" INSERT OR IGNORE INTO keeper_submissions(op, attempt, state, outcome) SELECT op, 1, 1 - reconciling, CASE WHEN reconciling = 0 THEN $1 END FROM receipts" +
+                $" WHERE op IN ({Batch}) AND (reconciling = 1 OR state IN ($2, $3, $4));",
+                MetaPerOp, (int)Contract.Outcome.Admitted, (int)ProviderAdmitted, (int)RuntimeIngested, (int)Applied, MigrationBatch);
+            var repriced = Exec($"UPDATE operations SET meta_bytes = $0 WHERE id IN ({Batch})", MetaPerOp, null, null, null, null, MigrationBatch);
+            if (repriced < MigrationBatch) { Exec("PRAGMA user_version=2"); }
+            Commit();
+            if (repriced < MigrationBatch) { return; }
+        }
     }
 
     // §2 admission: dedup first, then bounds and the a1 sequence rules, then the §4 reservations (InboxStore.Budget.cs), in one transaction
