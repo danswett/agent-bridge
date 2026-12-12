@@ -28,6 +28,10 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [JsonIgnore] public MachineHealth? Health { get => HealthReader is { } read ? read() : health; init => health = value; }
 }
 
+// Where a lookup row came from when no roster record says (Decision 4): it may route a send, which re-fences, but never counts
+// in sessionsByState nor qualifies a decision.
+public sealed record FleetActivityHint(string Source, DateTimeOffset At);
+
 public sealed record FleetSession(string Node, string? Name, string State, DateTimeOffset Since, string? Id = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
     [property: JsonIgnore] SessionEvidence? Evidence = null,
@@ -39,6 +43,8 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [property: JsonIgnore] string? StartedAt = null)
 {
     [JsonIgnore] internal FleetDecisionFields? Decisions { get; init; }
+    // A routing hint, not a state (Decision 4, #6397): a row known only from authenticated activity reads unknown with this.
+    [JsonIgnore] public FleetActivityHint? Activity { get; init; }
     [JsonIgnore] public RosterSessionHealth? HealthData { get; init; }
     [JsonIgnore] public ContextWindowUse? ContextUse { get; init; }
 }
@@ -598,7 +604,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var live = hits.Where(h => h.Machine.Online).ToList();
         if (live.Any(h => !h.Machine.Verified && h.Machine.MessagingTrust != LiteFleetRoster.Trust)) { return new { result = "unverified", fleetScope, machines = live.Select(h => new FindMachine(h.Machine.Id, h.Machine.Name, Online: true)) }; }
         var cands = live.SelectMany(h => h.Sessions.Select(s => new FindSession(s.Id ?? s.Node, s.Node, h.Machine.Id, s.State, s.Since, true, h.Machine.Name, s.Model, SessionId: FleetSessionId.ForNode(s.SessionId, s.Node), Trust: h.Machine.MessagingTrust,
-            SessionRole: s.SessionRole, SessionRoleTrust: RoleTrust(h.Machine, s.SessionRole), StartedAt: s.StartedAt))).ToList();
+            SessionRole: s.SessionRole, SessionRoleTrust: RoleTrust(h.Machine, s.SessionRole), StartedAt: s.StartedAt, Activity: s.Activity))).ToList();
         if (cands.Count >= 2) { outcome = "ambiguous"; return new { result = "ambiguous", fleetScope, candidates = cands }; }
         if (cands.Count == 0)
         {
@@ -636,7 +642,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Trust = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRole = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SessionRoleTrust = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StartedAt = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StartedAt = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetActivityHint? Activity = null);
 
     // A role is its host's own word: "untrusted" until that machine's record is roster-verified, and none is until #1776.
     // Verified or not, a reader may only refuse on it, never allow (docs/design/session-role.md).
