@@ -138,6 +138,11 @@ public sealed class LaunchServiceOptions
     // it ready, or ask a startup question, before its launch answers unconfirmed.
     public TimeSpan ReadyWait { get; init; } = TimeSpan.FromSeconds(20);
 
+    // A Copilot window first seen ready only after ReadyWait was still drawing its start: a reply typed the moment it showed
+    // ready was cut partway by the next redraw and left in the box, which then held every later message (VM5 c77c98a8,
+    // Dec 12). Replies to such a launch wait this long after it is seen ready; the lane waits and retries, nothing typed.
+    public TimeSpan LateReadySettle { get; init; } = TimeSpan.FromSeconds(10);
+
     // How long a started process that exited is given for its session to show, for a launcher
     // that hands the session on to another process and exits.
     public TimeSpan ExitGrace { get; init; } = TimeSpan.FromSeconds(3);
@@ -256,6 +261,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // shows activity after its process started (Copilot), or,
     // for an agent that registers only once ready, its registration.
     readonly Dictionary<string, Unready> neverReady = new(StringComparer.OrdinalIgnoreCase);
+    // Sessions whose launch was seen ready late, and when: replies wait out options.LateReadySettle (HeldForReply).
+    readonly Dictionary<string, (DateTimeOffset At, string Label)> settling = new(StringComparer.OrdinalIgnoreCase);
 
     // Alive: the launcher's process, or, once that handed the session on and exited, the session's own
     // (AgentHeld). Transcript: only this session's Copilot events.jsonl.
@@ -2063,7 +2070,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             p = pending.FirstOrDefault(x => !x.Closed && (x.LiveId == sessionId || x.SessionId == sessionId)
                 && !(x.Decided.Task.IsCompletedSuccessfully && x.Decided.Task.Result.Outcome == LaunchOutcome.Started));
             neverReady.TryGetValue(sessionId, out held);
-            if (p is null && held is null) { return null; }
+            if (p is null && held is null) { return Settling(sessionId); }
         }
         // Outside pendingGate: the source and the transcript are read with no lock of this one's held.
         if (p is not null)
@@ -2083,6 +2090,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 neverReady.Remove(sessionId);
             }
             Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = sessionId, Launched = p.Launched });
+            // Its own transcript shows a turn since it started: past its start, so no settle.
+            lock (pendingGate) { settling.Remove(sessionId); }
             return null;
         }
         // session.resume alone is not activity, and an old resumed transcript is not this launch.
@@ -2097,6 +2106,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             neverReady.Remove(sessionId);
             return null;
         }
+    }
+
+    // Under pendingGate. A launch seen ready late holds replies for options.LateReadySettle after that, then lets them go.
+    string? Settling(string sessionId)
+    {
+        if (!settling.TryGetValue(sessionId, out var s)) { return null; }
+        if (options.Time.GetUtcNow() - s.At < options.LateReadySettle) { return FirstReplyWords.StillStarting(s.Label, false); }
+        settling.Remove(sessionId);
+        return null;
     }
 
     // Whether the session's own transcript shows it working since this launch AND a question or permission request open
@@ -2161,6 +2179,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Before the outcome is told, so the record has it by the time anyone hears of the session.
         if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
         {
+            if (p.ReadyMissed && p.Launcher.RegistersBeforeReady && options.LateReadySettle > TimeSpan.Zero)
+            {
+                var now = options.Time.GetUtcNow();
+                lock (pendingGate)
+                {
+                    foreach (var done in settling.Where(s => now - s.Value.At >= options.LateReadySettle).Select(s => s.Key).ToList()) { settling.Remove(done); }
+                    settling[id] = (now, p.Launcher.Label);
+                }
+            }
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
             WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));

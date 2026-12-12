@@ -873,6 +873,30 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    // VM5 c77c98a8 (Dec 12): a Copilot window first seen ready only after ReadyWait was still drawing its start, and a reply typed at
+    // that moment was cut partway by the next redraw and left in the box, holding every later message. Replies to such a launch wait
+    // LateReadySettle after it shows ready; nothing is typed meanwhile.
+    [Fact]
+    public async Task A_reply_waits_for_a_Copilot_window_seen_ready_late_to_settle()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50));
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, o.Outcome);
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        screens.Rows = CopilotReady;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains($"registered as session {id[..8]} after", StringComparison.Ordinal))));
+        clock.Freeze();
+
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
     // A launch answered Unconfirmed (its window at folder trust) whose window is then seen ready while it
     // is still followed says so, once, for the restore record to count and show it restored then (#780).
     [Fact]
