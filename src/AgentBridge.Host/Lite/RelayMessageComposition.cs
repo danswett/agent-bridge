@@ -115,14 +115,17 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         }
         catch (CapsuleException e) { parts.Log($"relay message {id}: capsule not opened ({e.Code}); left queued at the relay"); return null; }
         string? body, refusal;
-        try { (body, refusal) = RelayMessageEvidence.Verify(plain, d, account, self, parts.Peers); }
+        byte[]? signer;
+        try { (body, refusal) = RelayMessageEvidence.Verify(plain, d, account, self, parts.Peers, out signer); }
         finally { CryptographicOperations.ZeroMemory(plain); }
         if (body is null) { parts.Log($"relay message {id}: sender evidence not verified (O1: {refusal}); left queued at the relay"); return null; }
         var sender = new DeliverySender(d.Principal);
         var durable = parts.ProcessOf(d.Session) is { } process
             ? new DeliveryQueueItem(d.Request, d.Session, d.Session, sender, body, account, process, parts.Time.GetUtcNow()) : null;
         sessions[d.Request] = d.Session;
-        return new(d.Request, d.Session, sender, body, () => parts.Mode.On && parts.Account() == account, Durable: durable);
+        // Drain re-checks that the sender host is still pinned with the key this envelope verified against (revocation fails closed).
+        return new(d.Request, d.Session, sender, body, () => parts.Mode.On && parts.Account() == account
+            && RelayMessageEvidence.SenderPinned(parts.Peers, d.Principal, signer), Durable: durable);
     }
 
     public async ValueTask DisposeAsync()

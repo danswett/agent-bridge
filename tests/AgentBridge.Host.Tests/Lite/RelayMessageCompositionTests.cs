@@ -17,6 +17,7 @@ public sealed class RelayMessageCompositionTests : IDisposable
     readonly System.Security.Cryptography.ECDsa signer = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
     readonly Mode mode = new();
     readonly Handoff handoff = new();
+    Pinned? pins;
     string Self => Wire.DeviceId(key.Public);
 
     sealed class Mode : ILiteMode
@@ -68,13 +69,14 @@ public sealed class RelayMessageCompositionTests : IDisposable
     {
         var parts = new RelayMessageComposition.Parts(folder, key, () => Account, mode, _ => new SessionProcess(42, DateTimeOffset.UnixEpoch), _ => { })
         { Handoff = handoff, ResolveKey = _ => (target.Public, 7) };
-        return verified ? parts with { Peers = new Pinned(new LitePeer(Wire.DeviceId(sender.Public), RelayMessageEvidenceTests.Point(signer), "s")) } : parts;
+        return verified ? parts with { Peers = pins = new Pinned(new LitePeer(Wire.DeviceId(sender.Public), RelayMessageEvidenceTests.Point(signer), "s")) } : parts;
     }
 
-    sealed class Pinned(params LitePeer[] peers) : ILitePeers
+    sealed class Pinned(params LitePeer[] pinned) : ILitePeers
     {
-        public bool TryFind(string deviceId, out LitePeer peer) { peer = peers.FirstOrDefault(p => p.DeviceId == deviceId)!; return peer is not null; }
-        public IReadOnlyList<LitePeer> All() => peers;
+        public LitePeer[] Peers = pinned;
+        public bool TryFind(string deviceId, out LitePeer peer) { peer = Peers.FirstOrDefault(p => p.DeviceId == deviceId)!; return peer is not null; }
+        public IReadOnlyList<LitePeer> All() => Peers;
     }
 
     byte[] Evidence(Guid request, string text) => RelayMessageEvidenceTests.Seal(signer, Account, Wire.DeviceId(sender.Public), SenderSession, Self,
@@ -150,6 +152,13 @@ public sealed class RelayMessageCompositionTests : IDisposable
         var offer = Assert.Single(handoff.Offers);
         Assert.Equal((request, TargetSession, "in", principal), (offer.Request, offer.Target, offer.Body, offer.Sender.Id));
         Assert.NotNull(offer.Durable);
+        // Drain re-checks the pin: a cleared sender host, or one pinned again under another key, no longer types it.
+        var pinnedNow = pins!.Peers;
+        Assert.True(offer.Current());
+        pins.Peers = [];
+        Assert.False(offer.Current());
+        pins.Peers = [pinnedNow[0] with { SignPoint = RelayMessageEvidenceTests.Point(System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256)) }];
+        Assert.False(offer.Current());
         Assert.Contains("message-ack", socket.Types());
         Assert.False(socket.Disposed);
         Assert.Equal(0, composed.RoutingHeld);

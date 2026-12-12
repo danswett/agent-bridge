@@ -72,7 +72,9 @@ public static class LiteComposition
         InboxReadOps? inbox = null;
         if (gate is not null)
         {
-            Func<bool> trusted = () => modeOn() && fenceSettings().RemoteEnabled;
+            // O1 (amendment a): a relay item also needs its sender host still pinned in this account's own-peer record.
+            var pinned = new OwnLitePeers(new OwnPeers(folder, modeOn, account));
+            Func<DeliveryQueueItem, bool> trusted = item => modeOn() && fenceSettings().RemoteEnabled && RelayMessageEvidence.SenderPinned(pinned, item.Sender.Id);
             var recovery = RecoveryFence(source, targetFence, account, trusted);
             var adverts = new InboxReaderAdverts(source);
             MailboxReader? reader = null;
@@ -187,7 +189,7 @@ public static class LiteComposition
     }
 
     internal static Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> RecoveryFence(
-        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<bool>? relayTrusted = null, bool admission = false) => saved =>
+        ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
             source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
@@ -195,7 +197,7 @@ public static class LiteComposition
         // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting
         // status a question sets), which defers typing.
         var asking = admission && saved.Relay == true;
-        bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke() == true : targetFence(saved.Target)();
+        bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke(saved) == true : targetFence(saved.Target)();
         bool Current() => account() == saved.Account && Trusted() &&
             source.ProcessOf(saved.Target) == saved.Process &&
             source.GetForDelivery(saved.Target) is { } live && (asking || live.Question is null) &&

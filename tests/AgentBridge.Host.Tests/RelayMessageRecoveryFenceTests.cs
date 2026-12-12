@@ -25,14 +25,14 @@ public sealed class RelayMessageRecoveryFenceTests
         string? account = "account";
         var trusted = true;
         var item = Item(Guid.NewGuid(), new FakeTimeProvider()) with { Relay = true };
-        var fence = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => account, () => trusted);
+        var fence = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => account, _ => trusted);
         var (current, revoked) = fence(item);
 
         Assert.True(current());
         Assert.False(revoked());
         Assert.False(fence(item with { Relay = null }).Current());
         Assert.False(LiteComposition.RecoveryFence(source, LostLaunchRecords, () => account)(item).Current());
-        var admission = LiteComposition.RecoveryFence(source, _ => () => true, () => account, () => trusted, admission: true);
+        var admission = LiteComposition.RecoveryFence(source, _ => () => true, () => account, _ => trusted, admission: true);
         var legacy = LiteComposition.RecoveryFence(source, _ => () => true, () => account);
 
         trusted = false;
@@ -79,11 +79,11 @@ public sealed class RelayMessageRecoveryFenceTests
             LaneComposition Open() => new(
                 () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = true },
                 () => true, gate, replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, true)), clock),
-                root, _ => { }, clock, recovery: LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted))
+                root, _ => { }, clock, recovery: LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => trusted))
             {
-                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted, admission: true),
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => trusted, admission: true),
                 OpenMailbox = (journal, _) => Mailbox(root, journal, clock, source, replier, gate,
-                    LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => trusted), proven: false),
+                    LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => trusted), proven: false),
             };
             var message = Message(clock);
 
@@ -142,14 +142,14 @@ public sealed class RelayMessageRecoveryFenceTests
             var draft = !asking;
             var replier = new Replier();
             var gate = new DeliveryGate(clock);
-            var recovery = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => true);
+            var recovery = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true);
             MailboxDelivery? mail = null;
             DeliveryJournal? opened = null;
             LaneComposition Open() => new(() => new AgentMessagingSettings { LaneDelivery = true }, () => true,
                 gate, replier, new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, !draft)), clock),
                 root, _ => { }, clock, recovery: recovery)
             {
-                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", () => true, admission: true),
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true, admission: true),
                 OpenMailbox = (journal, _) => { opened = journal; return mail = Mailbox(root, journal, clock, source, replier, gate, recovery); },
             };
             var message = Message(clock);
