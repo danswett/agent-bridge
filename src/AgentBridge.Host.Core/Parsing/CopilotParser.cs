@@ -79,11 +79,12 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
     // The main agent's replies too, for activity.own: a session whose delegates filled the
     // parsed window had no reply of the main agent's in it. A delegate's carries an agentId,
     // and is not wanted; a main reply quoting that word is merely missed, except while the
-    // session needs sign-in, when that reply (a read_agent request names an agentId) is what
-    // clears it: Count reads the stamp itself. And a delegate's
+    // session needs sign-in or an error is still unanswered, when that reply (a read_agent request names an agentId) is
+    // what clears it: Count reads the stamp itself. And a delegate's
     // tool calls, whose permission prompts can fall in the window when the calls do not.
     protected override bool SkimWants(ReadOnlySpan<byte> line) =>
-        base.SkimWants(line) || (line.IndexOf(AssistantMessage) >= 0 && (line.IndexOf(Stamped) < 0 || S.Attention is { Kind: AttentionKind.SignInNeeded }))
+        base.SkimWants(line) || (line.IndexOf(AssistantMessage) >= 0 && (line.IndexOf(Stamped) < 0 || S.Attention is { Kind: AttentionKind.SignInNeeded }
+            || S.FailedAt is { } failed && !(S.AnsweredAt > failed)))
         || (line.IndexOf(ToolStart) >= 0 && line.IndexOf(Stamped) >= 0);
 
     public override void Reset()
@@ -264,6 +265,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
             // where agent-ha-bridge, which reads every line as it comes, showed one.
             case "session.resume" when !IsSubagent(e):
                 ForgetTarget();
+                (S.AnsweredAt, S.FailedAt) = (null, null);
                 S.Model = Json.Str(data, "selectedModel") ?? S.Model;
                 Tuning(data);
                 break;
@@ -505,7 +507,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
                 Context(Json.Obj(data, "context"));
                 // A new process: whatever the last one was doing or asking died with it (killed
                 // mid-turn, nothing says so). A question it puts up again is written again.
-                if (!sub) { ForgetTarget(); S.Abandon(at); Tuning(data); }
+                if (!sub) { ForgetTarget(); S.Abandon(at); Tuning(data); (S.AnsweredAt, S.FailedAt) = (null, null); }
                 break;
             case "session.context_changed":
                 Context(data);
@@ -706,11 +708,12 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
     // carrying no model's words (emitDetachedTurnError, cli-main.js 1.0.105).
     void Answered(JsonElement data, DateTimeOffset? at)
     {
+        var content = Text.NonBlank(Json.Str(data, "content"));
+        if (!(Asked(data) || (content is not null && !TurnErrorNotice(data))) || at is not { } t) { return; }
+        if (S.AnsweredAt is null || t > S.AnsweredAt) { S.AnsweredAt = t; }
         // Another error is the next turn's to clear (NewTurn): the CLI's turn-error notice
         // follows one as an assistant.message, and it would never have been seen.
-        if (S.Attention is not { Kind: AttentionKind.SignInNeeded } attention) { return; }
-        var content = Text.NonBlank(Json.Str(data, "content"));
-        if ((Asked(data) || (content is not null && !TurnErrorNotice(data))) && at is { } t && t > attention.Since) { S.Attention = null; }
+        if (S.Attention is { Kind: AttentionKind.SignInNeeded } attention && t > attention.Since) { S.Attention = null; }
     }
 
     // The main agent's text as shown; a model's reply is the model's. The CLI's turn-error notice
@@ -737,6 +740,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
     // reach its model, and the next prompt would clear it.
     void Failed(Attention attention)
     {
+        if (attention.Kind is AttentionKind.Error or AttentionKind.SignInNeeded && !(S.FailedAt >= attention.Since)) { S.FailedAt = attention.Since; }
         if (attention.Kind == AttentionKind.SignInNeeded || S.Attention is not { Kind: AttentionKind.SignInNeeded }) { S.Attention = attention; }
     }
 

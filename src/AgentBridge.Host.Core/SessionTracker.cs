@@ -487,6 +487,7 @@ internal sealed class SessionTracker
             Status = effective,
             StatusSince = since,
             UpdatedAt = _state.UpdatedAt ?? reg?.Updated ?? ws?.UpdatedAt ?? _firstSeen,
+            AnsweredAt = _state.AnsweredAt,
             ProcessId = d.ProcessId,
             TranscriptBytes = _transcriptSize?.Bytes,
             TranscriptBytesUnavailable = _transcriptSize?.Unavailable,

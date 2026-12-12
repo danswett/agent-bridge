@@ -15,8 +15,10 @@ public sealed partial class FleetPublisher
     // process's start belongs to the activation and records it (a repeat keeps its since); older attention is the previous
     // execution's history and is never inherited. An explicit no-error-known is committed only when the activation has no
     // record and one coherent source snapshot (CaptureStopSafety) shows this same process, its transcript read and no attention
-    // at all, as does the published row; until then the row is unknown. Recovery is never inferred: attention that merely disappears (a retry prompt, an unreadable delegate)
-    // leaves a recorded error standing until an explicit recovery observation clears it, a later slice. Not-responding is
+    // at all, as does the published row; until then the row is unknown. Recovery is the model seen answering (Session.AnsweredAt,
+    // the #800 rule) strictly after the recorded error began, in the same activation: it clears the record once, a transition
+    // write. Attention that merely disappears (a retry prompt, an unreadable delegate) or a missing AnsweredAt never clears, and
+    // attention the model has since answered past is not recorded again. Not-responding is
     // derived from inactivity, not a structured error, so it is not recorded. A row with no process has no activation to bind
     // and carries no durable members; one whose start is unknown publishes unknown, as does a store that fails. Never a guess.
     Dictionary<string, (string Activation, string Support, object? Error)> DurableErrors(IEnumerable<(Session Session, SessionProcess? Process)> sessions,
@@ -36,10 +38,14 @@ public sealed partial class FleetPublisher
             try
             {
                 var known = errors.Read(activation);
-                if (Observed(s.Attention) is { } error && s.Attention!.Since >= started)
+                var answered = s.AnsweredAt;
+                if (Observed(s.Attention) is { } error && s.Attention!.Since >= started && !(answered > s.Attention.Since))
                 {
+                    // A new episode after a recovery the model already showed starts its own since, not the recovered one's.
+                    if (known?.Error is { } prior && answered > prior.Since) { errors.Clear(activation); }
                     known = errors.Record(activation, error.Kind, error.Category, error.Code, Min(s.Attention.Since, clock.GetUtcNow()));
                 }
+                else if (known?.Error is { } standing && answered is { } at && at > standing.Since) { known = errors.Clear(activation); }
                 else if (known is null && s.Attention is null && coherent?.GetValueOrDefault(s.Id) is { TranscriptRead: true, Session.Attention: null } seen
                     && seen.Process == process) { known = errors.Clear(activation); }
                 result[s.Id] = known is null ? (activation, "unknown", null) : (activation, "durable-v1", known.Error is { } stored
