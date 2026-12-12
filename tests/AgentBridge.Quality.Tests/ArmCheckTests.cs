@@ -33,10 +33,12 @@ public sealed class ArmCheckTests : IDisposable
         Assert.Contains($"arm: no reason={reason}", result.Output, StringComparison.Ordinal);
     }
 
-    // Part 1 of 2 refuses every pull request (guards 1, 2, 4 and 7 aren't enforced yet), so passing every guard it
-    // enforces shows as that refusal alone, naming the exact head (guard 6).
-    static void Clear((int Exit, string Output) result) => Assert.Equal(
-        (1, $"arm: no reason=incomplete-guards head={Head}: guards 1, 2, 4 and 7 are not yet enforced"), (result.Exit, result.Output.Trim()));
+    // Every guard passed: the verdict arms and names the exact head (guard 6).
+    static void Clear((int Exit, string Output) result)
+    {
+        Assert.Equal(0, result.Exit);
+        Assert.EndsWith($"arm: yes head={Head}", result.Output.Trim(), StringComparison.Ordinal);
+    }
 
     [Fact]
     public void A_clear_pull_request_passes_every_guard_naming_its_exact_head() => Clear(Run(_ => { }));
@@ -77,6 +79,55 @@ public sealed class ArmCheckTests : IDisposable
             }
         }));
 
+    [Fact]
+    public void Guard1_a_closing_reference_arms_only_with_the_last_slice_label()
+    {
+        No("closes-issue", Run(pr => pr["closingIssuesReferences"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"number":5}]}""")));
+        Clear(Run(pr =>
+        {
+            pr["closingIssuesReferences"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"number":5}]}""");
+            pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"last-slice"}]}""");
+        }));
+    }
+
+    [Theory]
+    [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol FULL NOT CLEAN")]
+    [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol CLEAN FULL exact head; NOT CLEAN after all")]
+    [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol CLEAN FULL exact head (verdict file); not clean")]
+    [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol CLEAN FULL exact head (verdict file); Not Clean")]
+    [InlineData("independent-review-2", "SUCCESS", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file); nOt CleAN")]
+    [InlineData("independent-review-2", "SUCCESS", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file); OPUS also read")]
+    [InlineData("independent-review", "SUCCESS", "gpt-6.1-sol reviewed the exact head (verdict file)")]
+    [InlineData("independent-review", "SUCCESS", "")]
+    [InlineData("independent-review", "SUCCESS", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("independent-review-2", "SUCCESS", "gpt-6.1-sol CLEAN FULL exact head (verdict file)")]
+    [InlineData("independent-review-2", "SUCCESS", "sonnet-5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("independent-review-2", "SUCCESS", "claude-opus-5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("independent-review-2", "FAILURE", "claude-sonnet-5.5 CLEAN FULL exact head (verdict file)")]
+    public void Guard2_any_receipt_present_must_match_its_contexts_clean_format_positively(string context, string state, string description) =>
+        No("receipt-not-clean", Run(pr =>
+        {
+            Status(pr, context)["state"] = state;
+            Status(pr, context)["description"] = description;
+        }));
+
+    [Theory]
+    [InlineData("independent-review")]
+    [InlineData("independent-review-2")]
+    public void Guard2_an_untrusted_newest_receipt_status_that_could_mask_a_failed_one_refuses(string context) =>
+        No("incomplete", Run(pr => Status(pr, context)["creator"]!["login"] = "someone-else"));
+
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 0)]
+    public void Guard2_an_unresolved_P1_review_thread_refuses(bool resolved, int exit)
+    {
+        var result = Run(pr => pr["reviewThreads"] = JsonNode.Parse(
+            """{"totalCount":1,"nodes":[{"isResolved":RESOLVED,"comments":{"nodes":[{"body":"P1: the head moves"}]}}]}""".Replace("RESOLVED", resolved ? "true" : "false", StringComparison.Ordinal)));
+        if (exit == 1) No("p1-thread", result);
+        else Clear(result);
+    }
+
     [Theory]
     [InlineData("ADDED", 10, 0, 1)]
     [InlineData("MODIFIED", 3, 5, 1)]
@@ -91,10 +142,73 @@ public sealed class ArmCheckTests : IDisposable
     }
 
     [Theory]
+    [InlineData("src/AgentBridge.Fleet/Launch.cs", null, 460, 0, false)]
+    [InlineData("src/AgentBridge.Fleet/Launch.cs", null, 461, 1, false)]
+    [InlineData("src/AgentBridge.Fleet/Launch.cs", "agent-bridge-receipts", 600, 0, false)]
+    [InlineData("src/AgentBridge.Fleet/Launch.cs", "agent-bridge-receipts", 601, 1, false)]
+    [InlineData("src/AgentBridge.Fleet/Launch.cs", "", 600, 1, false)]
+    [InlineData("src/AgentBridge.Fleet/Launch.cs", "someone-else", 600, 1, false)]
+    [InlineData("AGENTS.md", null, 400, 0, false)]
+    [InlineData("AGENTS.md", null, 401, 0, true)]
+    [InlineData("AGENTS.md", null, 461, 1, false)]
+    [InlineData("AGENTS.md", "danswett", 600, 0, true)]
+    [InlineData("AGENTS.md", "danswett", 601, 1, false)]
+    public void Guard4_size_new_460_fix_round_after_an_earlier_heads_receipt_600_sensitive_warns_over_400(string path, string? earlier, int whole, int exit, bool warns)
+    {
+        var result = Run(pr =>
+        {
+            SetFile(pr, path, whole - 7, 7);
+            pr["commits"]!["totalCount"] = 2;
+            if (earlier is not null)
+                pr["history"] = JsonNode.Parse("""{"totalCount":2,"nodes":[{"commit":{"oid":"OLD","status":{"contexts":[RECEIPT]}}},{"commit":{"oid":"HEAD","status":null}}]}"""
+                    .Replace("OLD", new string('3', 40)).Replace("HEAD", Head).Replace("RECEIPT", earlier.Length == 0 ? ""
+                        : """{"context":"independent-review","state":"SUCCESS","creator":{"login":"WHO"}}""".Replace("WHO", earlier)));
+        });
+        Assert.Equal(warns, result.Output.Contains("warning: sensitive", StringComparison.Ordinal));
+        if (exit == 1) No("size", result);
+        else Clear(result);
+    }
+
+    [Theory]
     [InlineData("hold")]
     [InlineData("DO-NOT-MERGE")]
     public void Guard5_a_hold_label_from_merge_rule_refuses(string label) =>
         No("hold", Run(pr => pr["labels"] = JsonNode.Parse($$"""{"totalCount":1,"nodes":[{"name":"{{label}}"}]}""")));
+
+    [Fact]
+    public void Guard7_the_observed_clean_gpt_and_claude_sonnet_receipts_arm_a_sensitive_change() =>
+        Clear(Run(pr => SetFile(pr, "AGENTS.md", 10)));
+
+    [Theory]
+    [InlineData("claude-opus-5.5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("sonnet-5 CLEAN FULL exact head (verdict file)")]
+    [InlineData("gpt-6.2-sol CLEAN FULL exact head (verdict file)")]
+    [InlineData(null)]
+    [InlineData("gemini-4-neon CLEAN FULL exact head (verdict file)", "title")]
+    [InlineData("gemini-4-neon CLEAN FULL exact head (verdict file)", "label")]
+    [InlineData("gemini-4-neon CLEAN FULL exact head (verdict file)", "rename")]
+    public void Guard7_sensitive_or_security_marked_changes_need_both_contexts_clean_gpt_then_claude_sonnet(string? second, string sensitive = "path") =>
+        No("families", Run(pr =>
+        {
+            if (sensitive == "path") SetFile(pr, "AGENTS.md", 10);
+            if (sensitive == "title") pr["title"] = "security: tighten the relay";
+            if (sensitive == "label") pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"Security"}]}""");
+            if (sensitive == "rename") SetFile(pr, "docs/agents-old.md", 0, 0, "RENAMED", "AGENTS.md");
+            if (second is null) Status(pr, "independent-review-2").Parent!.AsArray().Remove(Status(pr, "independent-review-2"));
+            else Status(pr, "independent-review-2")["description"] = second;
+        }));
+
+    [Theory]
+    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: gpt-")]
+    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: claude-opus-")]
+    [InlineData("independent-review-2: claude-sonnet-", "independent-review-3: claude-sonnet-")]
+    [InlineData("independent-review: gpt-", "independent-review: ' '")]
+    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: sonnet-")]
+    [InlineData("independent-review: gpt-", "independent-review: gpt-6.1-")]
+    [InlineData("independent-review-2: claude-sonnet-", "independent-review-2: claude-sonnet-5.5-")]
+    public void Receipt_prefixes_can_only_restate_gpt_and_claude_sonnet_for_their_contexts(string from, string to) =>
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(
+            File.ReadAllText(Path.Combine(Root, "quality", "merge-rule.yml")).Replace(from, to, StringComparison.Ordinal)));
 
     [Theory]
     [InlineData("files")]
@@ -113,6 +227,9 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("checkRuns")]
     [InlineData("first-comment")]
     [InlineData("rename-previous")]
+    [InlineData("history")]
+    [InlineData("title-missing")]
+    [InlineData("title-null")]
     public void Completeness_a_collection_without_its_full_totalCount_or_a_thread_without_its_first_comment_refuses(string what) =>
         No("incomplete", Run(pr =>
         {
@@ -123,6 +240,9 @@ public sealed class ArmCheckTests : IDisposable
                 case "checkRuns": suites["nodes"]![0]!["checkRuns"]!["totalCount"] = 2; break;
                 case "first-comment": pr["reviewThreads"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"isResolved":false,"comments":{"totalCount":1,"nodes":[]}}]}"""); break;
                 case "rename-previous": SetFile(pr, "src/AgentBridge.Fleet/Moved.cs", 0, 0, "RENAMED"); break;
+                case "history": pr["history"] = JsonNode.Parse("""{"totalCount":2,"nodes":[]}"""); break;
+                case "title-missing": pr.AsObject().Remove("title"); break;
+                case "title-null": pr["title"] = null; break;
                 default: pr[what]!.AsObject().Remove("totalCount"); break;
             }
         }));

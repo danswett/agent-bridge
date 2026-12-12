@@ -59,6 +59,17 @@ copilot_reviewer: copilot-pull-request-reviewer
 # Any of these labels holds a pull request, whatever else it has.
 hold_labels: [hold, do-not-merge]
 
+# Mechanical arming's decision (agent-bridge-quality arm-check, quality/README.md): a pull request
+# with a closing reference arms only with this label. A receipt is clean only when its description
+# starts with its context's prefix, the model's version, then " CLEAN FULL exact head" (Quality's
+# format; Opus and Copilot never count); a sensitive change needs both. The prefixes may only restate
+# Quality's ruling below; any other value refuses to load.
+auto_arm:
+  last_slice_label: last-slice
+  receipt_prefixes:
+    independent-review: gpt-
+    independent-review-2: claude-sonnet-
+
 # The independent review's receipt: a commit status with this context on the exact head, whose
 # latest from one of these accounts is success (AGENTS.md says how to post it). A status binds to
 # its commit, so any new push drops it. Statuses from anyone else, the workflows' own token above
