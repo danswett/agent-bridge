@@ -148,7 +148,7 @@ public sealed partial class FleetPublisherTests
         {
             await Store(record, ct);
             var (page, pages) = RosterFields.PageOf(record);
-            Assert.Equal(page + 1 == pages ? 125 : 3, Count());
+            Assert.Equal(record.TryGetProperty("pages", out _) && page + 1 == pages ? 125 : 3, Count());
         }, relaySupportsPages: true));
         source.Sessions.RemoveAt(0);
         Assert.True(await publisher.PublishAsync(Store, relaySupportsPages: true));
@@ -170,6 +170,73 @@ public sealed partial class FleetPublisherTests
         Assert.Null(discovery.Held);
         await discovery.RefreshAsync();
         Assert.Equal(251, discovery.Snapshot().Select(s => s.Id).Distinct().Count());
+    }
+
+    // #6394 dual view: a paged revision also carries one signed legacy companion, the newest fitting rows, sent after page 0.
+    [Fact]
+    public async Task Paging_sends_a_signed_legacy_companion_that_the_relay_keeps_beside_the_set()
+    {
+        var registry = new SessionRegistry(time);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var point = key.ExportParameters(false).Q;
+        byte[] publicKey = [4, .. point.X!, .. point.Y!];
+        source.Sessions = Enumerable.Range(1, 125).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        var puts = new List<JsonElement>();
+        Assert.True(await new FleetPublisher(source, "machine", _ => new string('n', 64), time,
+            sign: r => FleetRecordSigning.Sign(r, bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256,
+                DSASignatureFormat.IeeeP1363FixedFieldConcatenation))), launchOffers: LaunchOffer).PublishAsync((record, _) =>
+        {
+            Assert.True(FleetRecordSigning.Verify(record, publicKey));
+            Assert.Null(registry.Put("account", "machine", record));
+            puts.Add(record);
+            return Task.CompletedTask;
+        }, relaySupportsEvidence: true, relaySupportsLaunchOffers: true, relaySupportsPages: true));
+        var companion = puts[1];
+        Assert.Equal((0, 1), RosterFields.PageOf(companion));
+        Assert.False(companion.TryGetProperty("pages", out _));
+        Assert.All(puts.Where((_, i) => i != 1), p => Assert.True(p.TryGetProperty("pages", out _)));
+        Assert.InRange(Encoding.UTF8.GetByteCount(companion.GetRawText()), 1, RegistryStreamProtocol.LegacyMaxRecordBytes);
+        Assert.True(companion.GetProperty("truncated").GetBoolean());
+        Assert.Equal(125, companion.GetProperty("total").GetInt32());
+        foreach (var member in new[] { "epoch", "seq", "at" }) { Assert.Equal(puts[0].GetProperty(member).GetRawText(), companion.GetProperty(member).GetRawText()); }
+        var newest = Published(companion).Select(s => s.GetProperty("id").GetString()).ToArray();
+        Assert.NotEmpty(newest);
+        Assert.Equal(puts.Where((_, i) => i != 1).SelectMany(Published).Take(newest.Length).Select(s => s.GetProperty("id").GetString()), newest);
+        Assert.Equal(companion.GetRawText(), registry.Legacy("account", "machine"));
+        Assert.Equal(125, registry.Read("account").Sum(r => JsonSerializer.Deserialize<JsonElement>(r.Json).GetProperty("sessions").GetArrayLength()));
+    }
+
+    // A companion that left out only launch offers is still a partial view, so the relay admits it as truncated.
+    [Fact]
+    public async Task Paging_marks_a_companion_truncated_even_when_only_launch_offers_were_left_out()
+    {
+        var offer = LaunchOffer();
+        for (var i = 0; ; i++)
+        {
+            var next = offer with { Workspaces = [.. offer.Workspaces, new($"workspace-{i:D3}-" + new string('w', 40))] };
+            if (!FleetLaunchOffers.Valid(JsonSerializer.SerializeToElement(next, ProtocolJson.Options))) { break; }
+            offer = next;
+        }
+        for (var n = 1; n <= 64; n++)
+        {
+            source.Sessions = Enumerable.Range(1, n).Select(i => NewSession(i) with
+            { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+            var registry = new SessionRegistry(time);
+            var puts = new List<JsonElement>();
+            Assert.True(await new FleetPublisher(source, "machine", time: time, launchOffers: () => offer).PublishAsync((record, _) =>
+            {
+                Assert.Null(registry.Put("account", "machine", record));
+                puts.Add(record);
+                return Task.CompletedTask;
+            }, relaySupportsLaunchOffers: true, relaySupportsPages: true));
+            if (puts.Count == 1) { continue; }
+            Assert.True(puts[1].GetProperty("truncated").GetBoolean());
+            Assert.False(puts[1].TryGetProperty("launch", out _));
+            Assert.Equal(n, Published(puts[1]).Length);
+            return;
+        }
+        Assert.Fail("the launch offer never paged a revision");
     }
 
     // #6394: above 32 pages the host never trims a set; it sends one signed heartbeat-only record instead.
