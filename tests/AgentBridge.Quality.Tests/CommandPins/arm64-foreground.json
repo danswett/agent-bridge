@@ -1,0 +1,5 @@
+{"Order":100,"Args":["--invalid"],"Code":null,"Text":"arm64-foreground takes no options and requires Windows.","Usage":[
+  "  arm64-foreground",
+  "      Dismiss the hosted Windows Arm64 account popup and check foreground acquisition.",
+  ""
+]}
