@@ -636,6 +636,10 @@ public sealed partial class FleetStopTests
             new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, sessions = new[] { standing }, includeStanding = true }, ProtocolJson.Options));
         Assert.Equal(("bad-argument", 0), (included.Reason, included.Results.Count));
         Assert.Equal(1, injector.Calls);
+        // Only the Chief overrides standing (#6860); this caller is not, so its override row is refused person-required.
+        var chief = await handler.HandleBatchRequestAsync(caller, JsonSerializer.SerializeToElement(
+            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, sessions = new[] { standing }, chiefOverride = true }, ProtocolJson.Options));
+        Assert.Equal(("refused", "person-required", 1), (chief.Results.Single().Outcome, chief.Results.Single().Reason, injector.Calls));
     }
 
     [Fact]
