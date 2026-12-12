@@ -81,6 +81,17 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.True(HostSettings.Parse("""{"relayMessages":{"enabled":true}}""", "c").Settings.RelayMessages);
     }
 
+    // relayMessages is its own section: neither value may read as a misspelt agentMessaging and turn existing messaging off.
+    [Theory, InlineData(false), InlineData(true)]
+    public void The_relayMessages_section_keeps_existing_messaging_and_lane_settings(bool enabled)
+    {
+        var (settings, _) = HostSettings.Parse(
+            """{"agentMessaging":{"remote":"own-account","laneDelivery":true},"relayMessages":{"enabled":""" + (enabled ? "true" : "false") + "}}", "c");
+        Assert.Equal((enabled, true, true), (settings.RelayMessages, settings.AgentMessaging.RemoteEnabled, settings.AgentMessaging.LaneDelivery));
+        Assert.Empty(settings.AgentMessagingProblems);
+        Assert.Contains(HostSettings.Parse("""{"relayMessage":{"enabled":true}}""", "c").Settings.AgentMessagingProblems, p => p.StartsWith("relayMessage ", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task Off_composes_nothing_relay_message_related()
     {
