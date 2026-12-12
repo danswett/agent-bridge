@@ -16,7 +16,7 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
     readonly List<Origin?> revisions = []; // revisions[i] is the person whose accepted input produced owner revision i + 1
     readonly Lock gate = new(); // every state check and change; never held across an await
 
-    public long OwnerRevision => revisions.Count;
+    public long OwnerRevision { get { lock (gate) { return revisions.Count; } } }
     // A runtime-UI or otherwise unattributed owner input (§2) advances the revision; no envelope can rebase over it.
     public void ObserveOwnerInput() { lock (gate) { revisions.Add(null); } }
     public async Task<(Receipt? Receipt, string? Refused)> AdmitAsync(EnvelopeFields body, Origin authenticatedOrigin)
@@ -27,6 +27,7 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
             if (Existing(env) is { } retained) { return retained; } // §2 recovery never depends on the runtime
         }
         var n = await Negotiate();
+        if (n is null) { return (null, "runtime-unreachable"); } // before custody; the sender keeps the operation and retries
         lock (gate)
         {
             if (Existing(env) is { } existing) { return existing; }
@@ -43,7 +44,8 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
         Receipt r, claim;
         lock (gate)
         {
-            (op, r) = (ops[operationId], ops[operationId].Receipt);
+            if (!ops.TryGetValue(operationId, out op!)) { throw new ArgumentException($"unknown operation {operationId}", nameof(operationId)); }
+            r = op.Receipt;
             if (r.Reconciling || r.State is not (Queued or CancelRequested)) { return r; }
             if (op.Env.Fields.ExpiresAt <= clock()) { return op.Receipt = r.Move(Expired); }
             if (op.Env.Fields.SenderSequence - 1 > WindowOf(op.Env.Fields).Mark) { return op.Receipt = r with { Reason = "held:sequence-gap" }; }
@@ -52,6 +54,8 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
         lock (gate)
         {
             if (!ReferenceEquals(op.Receipt, r)) { return op.Receipt; }
+            if (n is null) { return op.Receipt = r with { Reason = "held:runtime-unreachable" }; }
+            if (f.ExpiresAt <= clock()) { return op.Receipt = r.Move(Expired); } // recheck: negotiation took time
             if (Fence.Check(op.Env, State(n), Effective(op.Env)) is { } stale) { return op.Receipt = r.Move(RejectedStale, stale); }
             if (ended.Contains((f.Destination.LogicalSessionId, n.RuntimeEpoch))) { return op.Receipt = r with { Reason = "held:target-ended" }; }
             var unsupported = f.Verb is Verb.Append or Verb.Steer ? n.Capabilities.Missing(op.Env) : Capabilities.Unsupported((Cap)(int)f.Verb);
@@ -114,6 +118,11 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
 
     Task<AdapterResult> Call(Envelope e) => e.Fields.Verb == Verb.Steer ? adapter.SteerAsync(e, default) : adapter.SendAsync(e, default);
 
-    Task<Negotiation> Negotiate() => adapter.NegotiateAsync(default);
+    // Negotiation precedes custody and any handoff, so a failure there has no effect and is reported, not thrown.
+    async Task<Negotiation?> Negotiate()
+    {
+        try { return await adapter.NegotiateAsync(default); }
+        catch (Exception error) when (error is not OutOfMemoryException) { return null; }
+    }
     FenceState State(Negotiation n) => new(n.RuntimeEpoch, n.Snapshot.TurnId, OwnerRevision, n.Snapshot.OpenQuestions);
 }

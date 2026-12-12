@@ -46,10 +46,10 @@ public sealed record Envelope
         var (f, expiring) = (e.Fields, e.Fields.Class == MessageClass.Expiring);
         return f.Version != 1 ? "unsupported-version"
             : !(Enum.IsDefined(e.Origin.Kind) && Enum.IsDefined(f.Destination.Mode) && Enum.IsDefined(f.Verb) && Enum.IsDefined(f.Class) && Enum.IsDefined(f.Schedule)) ? "undefined-enum"
-            : f.OperationId == Guid.Empty || f.SenderSequence < 1 ? "invalid-identity"
+            : f.OperationId == Guid.Empty || f.StreamId == Guid.Empty || f.StreamEpoch < 1 || f.SenderSequence < 1 || string.IsNullOrEmpty(f.Destination.LogicalSessionId) ? "invalid-identity"
             : f.Account != receivingAccount ? "account-mismatch"
             : f.Verb == Verb.Answer && e.Origin.Kind != OriginKind.Person ? "answer-requires-person"
-            : (f.Verb == Verb.LaunchInstruction) != (f.RequestId is not null) ? "launch-request-id"
+            : (f.Verb == Verb.LaunchInstruction) != (f.RequestId is not null) || f.RequestId is not null && f.Destination.RuntimeEpoch is not null ? "launch-request-id"
             : f.Destination.RuntimeEpoch is null && (e.IsTargeted || f.Destination.Mode == AddressMode.Exact && f.Verb != Verb.LaunchInstruction)
                 ? "runtime-epoch-required"
             : e.IsTargeted && (string.IsNullOrEmpty(f.ExpectedTurnId) || f.ExpectedOwnerRevision is null or < 0) ? "fence-required"

@@ -25,6 +25,7 @@ public sealed class InboxContractTests
     [Fact]
     public void Envelope_keeps_original_bytes_fingerprints_origin_and_refuses_invalid_work_before_custody()
     {
+        var bad = new byte[] { 0xff };
         var (f, launch, noEpoch) = (F(), F(Verb.LaunchInstruction) with { Destination = new("ls", AddressMode.Exact, null) }, new Destination("ls", AddressMode.SuccessorAllowed, null));
         Assert.Equal("  [person] hi\r\n\t", Encoding.UTF8.GetString(Envelope.Create(f, Person).Fields.Payload.Span));
         Assert.Equal(Envelope.Create(f, Person).Fingerprint, (Envelope.Create(f, Person) with { AcceptedAt = now }).Fingerprint);
@@ -33,7 +34,8 @@ public sealed class InboxContractTests
         Assert.Equal<string>(["ok", "unsupported-version", "account-mismatch", "payload-mismatch", "payload-mismatch", "answer-requires-person",
             "answer-requires-person", "fence-required", "fence-required", "question-id", "expiry-notice-only", "expiry-notice-only",
             "submission-window-ended", "clock-skew", "launch-request-id", "ok", "runtime-epoch-required", "runtime-epoch-required",
-            "runtime-epoch-required", "runtime-epoch-required", "ok", "undefined-enum", "undefined-enum"], [
+            "runtime-epoch-required", "runtime-epoch-required", "ok", "undefined-enum", "undefined-enum",
+            "invalid-utf8", "payload-mismatch", "invalid-identity", "invalid-identity", "invalid-identity", "invalid-identity", "launch-request-id"], [
             Check(f), Check(f with { Version = 2 }), Check(f with { Account = "other" }), Check(f with { PayloadDigest = new('0', 64) }),
             Check(f with { OriginalUtf8Length = 3 }), Check(F(Verb.Answer, "[person] yes"), Agent), Check(F(Verb.Answer), new(OriginKind.Script, "pc", null)),
             Check(F(Verb.Steer) with { ExpectedTurnId = null }), Check(F(Verb.CancelTurn) with { ExpectedOwnerRevision = null }),
@@ -41,7 +43,11 @@ public sealed class InboxContractTests
             Check(f, hours: 22), Check(f, hours: -2), Check(launch), Check(launch with { RequestId = Guid.NewGuid() }),
             Check(f with { Destination = noEpoch with { Mode = AddressMode.Exact } }), Check(F(Verb.Steer) with { Destination = noEpoch }),
             Check(F(Verb.CancelTurn) with { Destination = noEpoch }), Check(F(Verb.Answer) with { Destination = noEpoch }), Check(f with { Destination = noEpoch }),
-            Check(f with { Destination = f.Destination with { Mode = (AddressMode)7 } }), Check(f, new((OriginKind)9, "pc", null))]);
+            Check(f with { Destination = f.Destination with { Mode = (AddressMode)7 } }), Check(f, new((OriginKind)9, "pc", null)),
+            Check(f with { Payload = bad, OriginalUtf8Length = 1, PayloadDigest = Convert.ToHexString(SHA256.HashData(bad)) }), Check(F(text: new('a', 256 * 1024 + 1))),
+            Check(f with { OperationId = Guid.Empty }), Check(F(seq: 0)), Check(f with { StreamEpoch = 0 }), Check(f with { Destination = f.Destination with { LogicalSessionId = "" } }),
+            Check(launch with { RequestId = Guid.NewGuid(), Destination = f.Destination })]);
+        Assert.Equal("unsupported:max-input-bytes", new Capabilities(fake.Declared, 4).Missing(Envelope.Create(f, Person)));
     }
 
     [Fact]
@@ -190,7 +196,7 @@ public sealed class InboxContractTests
     }
 
     [Fact]
-    public async Task Concurrent_identical_admissions_are_accepted_once_and_retries_need_no_negotiation()
+    public async Task Concurrent_identical_admissions_are_accepted_once_retries_need_no_negotiation_and_its_failure_is_reported()
     {
         var (inbox, f) = (Inbox(), F());
         fake.NegotiateGate = new();
@@ -200,6 +206,20 @@ public sealed class InboxContractTests
         fake.NegotiateGate = new();
         fake.NegotiateGate.SetException(new TimeoutException()); // retained evidence stays reachable without the runtime (§2)
         Assert.Equal((S.Queued, S.IdentityConflict), ((await inbox.AdmitAsync(f, Person)).Receipt!.State, (await inbox.AdmitAsync(F(text: "x", op: f.OperationId), Person)).Receipt!.State));
+        Assert.Equal(("runtime-unreachable", "held:runtime-unreachable"), ((await inbox.AdmitAsync(F(seq: 2), Person)).Refused, (await inbox.DispatchAsync(f.OperationId)).Reason));
+        await Assert.ThrowsAsync<ArgumentException>(() => inbox.DispatchAsync(Guid.NewGuid()));
+    }
+
+    [Fact]
+    public async Task A_notice_that_expires_during_negotiation_is_never_handed_off()
+    {
+        var (inbox, notice) = (Inbox(), F(cls: MessageClass.Expiring, expires: now.AddMinutes(1)));
+        await inbox.AdmitAsync(notice, Person);
+        fake.NegotiateGate = new();
+        var dispatch = inbox.DispatchAsync(notice.OperationId);
+        now = now.AddMinutes(2);
+        fake.NegotiateGate.SetResult();
+        Assert.Equal((S.Expired, 0), ((await dispatch).State, fake.Calls.Count));
     }
 
     sealed class FakeAdapter : IInboxAdapter
