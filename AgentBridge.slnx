@@ -11,6 +11,7 @@
     <Project Path="src/AgentBridge.Host.Delivery/AgentBridge.Host.Delivery.csproj" />
     <Project Path="src/AgentBridge.Host/AgentBridge.Host.csproj" />
     <Project Path="src/AgentBridge.HostLauncher/AgentBridge.HostLauncher.csproj" />
+    <Project Path="src/AgentBridge.Inbox/AgentBridge.Inbox.csproj" />
     <Project Path="src/AgentBridge.Injector/AgentBridge.Injector.csproj" />
     <Project Path="src/AgentBridge.Local/AgentBridge.Local.csproj" />
     <Project Path="src/AgentBridge.Protocol/AgentBridge.Protocol.csproj" />
@@ -37,6 +38,7 @@
     <Project Path="tests/AgentBridge.Host.Core.Tests/AgentBridge.Host.Core.Tests.csproj" />
     <Project Path="tests/AgentBridge.Host.Delivery.Tests/AgentBridge.Host.Delivery.Tests.csproj" />
     <Project Path="tests/AgentBridge.Host.Tests/AgentBridge.Host.Tests.csproj" />
+    <Project Path="tests/AgentBridge.Inbox.Tests/AgentBridge.Inbox.Tests.csproj" />
     <Project Path="tests/AgentBridge.Local.Tests/AgentBridge.Local.Tests.csproj" />
     <Project Path="tests/AgentBridge.PerfHook/AgentBridge.PerfHook.csproj" />
     <Project Path="tests/AgentBridge.AgentEnvelope.Tests/AgentBridge.AgentEnvelope.Tests.csproj" />

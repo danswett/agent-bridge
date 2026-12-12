@@ -180,6 +180,19 @@ suites:
     where: ci.yml product
     status: exists
 
+  - id: inbox-contract
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    security_sensitive: true  # owner-only answers and authenticated origin (docs/protocol/inbox-contract.md)
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Inbox.Tests
+    command: dotnet test tests/AgentBridge.Inbox.Tests -c Release
+    where: ci.yml product
+    status: exists
+
   - id: roster
     validation_plan: native
     kind: unit
