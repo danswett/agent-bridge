@@ -484,7 +484,8 @@ launch-time refreshes keep their existing behavior; shutdown cancels every wait.
    returned for a repeat, which starts nothing.
 2. Platform, agent-ha-bridge (G5), `launch.enabled`, and whether this process can start an
    agent on the desktop (`refused`); `LaunchProtocol.Check` (`refused`).
-3. A trust question waiting (`busy`). A resume not on the list while discovery is held
+3. A trust question waiting (`busy`; an agent's launch waits its start turn instead, up to
+   `launch.queue.waitSeconds`). A resume not on the list while discovery is held
    (`busy`).
 4. The machine's options, resolved for this launch, and the request against them: the
    launcher installed; a resume on the resume list (built only for a resume, above), or a person's

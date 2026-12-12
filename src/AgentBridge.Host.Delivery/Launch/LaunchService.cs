@@ -245,6 +245,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly OutcomeMemory<LaunchResult> requests;
     readonly OutcomeMemory<TrustAnswerResult> trustAnswers;
     readonly SemaphoreSlim starting = new(1, 1);
+    // Agent launches' start turns (TakeTurnAsync), bounded by launch.queue.
+    readonly LaunchStartQueue queue;
     readonly SemaphoreSlim processCreation = new(1, 1);
     readonly Lock pendingGate = new();
     PendingCopilotLaunch? creatingConsole;
@@ -306,6 +308,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             () => new TrustAnswerResult(TrustAnswerOutcome.Refused, "the host is preparing a departure"));
         remoteFolderTrust = options.Config.RemoteFolderTrust;
         TrustDevices = options.Config.RemoteFolderTrustDevices;
+        queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
     }
 
     LaunchConfig Config => options.Config;
@@ -1028,7 +1031,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var settings = string.Join(", ", new[] { ("agent", request.Agent), ("workspace", request.Workspace), ("resume", request.Resume), ("profile", request.Profile), ("model", request.Model), ("effort", request.Effort), ("context", request.Context), ("permissions", request.Permissions) }
                 .Where(x => x.Item2 is not null).Select(x => $"{x.Item1}={x.Item2}"));
             log($"launch {Short(key)} received ({(settings.Length > 0 ? settings : "machine defaults")}; prompt of {(request.Prompt ?? "").Length} chars{((request.Attachments?.Count ?? 0) > 0 ? $", {request.Attachments!.Count} attachment(s)" : "")})");
-            if (BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
+            // An agent's launch waits for its start turn instead (TakeTurnAsync).
+            if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
@@ -1271,13 +1275,52 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // #5551: an agent's launch takes a start turn, first in, first out, and keeps it while a trust or Bypass Permissions question or
+    // held discovery would have made it busy, so later ones stay behind it; at its queue deadline it fails queue-timeout, nothing
+    // started. A person's launch takes the slot alone and is still told busy. Returns holding `starting` unless it returns an outcome.
+    async Task<(LaunchStartQueue.Turn? Turn, LaunchResult? Outcome)> TakeTurnAsync(Plan plan, Guid key, bool agent, CancellationToken ct)
+    {
+        if (!agent) { await starting.WaitAsync(ct); return (null, null); }
+        var began = options.Time.GetTimestamp();
+        var until = options.Time.GetUtcNow() + Config.QueueWait;
+        // The sooner of the wall-clock deadline and the budget by elapsed time, so a clock set back never lengthens the wait.
+        TimeSpan Left() { var (wall, spent) = (until - options.Time.GetUtcNow(), Config.QueueWait - options.Time.GetElapsedTime(began)); return wall < spent ? wall : spent; }
+        var timedOut = new LaunchResult(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
+        var entering = queue.EnterAsync(key, until, ct);
+        if (!entering.IsCompleted) { log($"launch {Short(key)}: queued at position {queue.Position(key)?.Position}"); }
+        LaunchStartQueue.Turn turn;
+        try { turn = await entering; }
+        catch (LaunchQueueException e) { return (null, e.Code == "queue-full" ? new(LaunchOutcome.Refused, e.Code) { Code = e.Code } : timedOut); }
+        // The deadline bounds the wait for the slot too, and is checked again once it is held: nothing starts past it.
+        using var expiry = new CancellationTokenSource(TimeSpan.FromTicks(Math.Max(0, Left().Ticks)), options.Time);
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct, expiry.Token);
+        try
+        {
+            for (var told = false; ; told = true)
+            {
+                if (!told && starting.CurrentCount == 0) { log($"launch {Short(key)}: waiting to start: another launch is starting"); }
+                await starting.WaitAsync(bounded.Token);
+                var question = BusyReason() is not null;
+                var late = Left() <= TimeSpan.Zero;
+                if (!late && !question && HeldFor(plan) is null) { return (turn, null); }
+                starting.Release();
+                if (late) { turn.Dispose(); return (null, timedOut); }
+                if (!told) { log($"launch {Short(key)}: waiting to start: {(question ? "a launched agent is asking a startup question" : "session discovery is held")}"); }
+                await Task.Delay(options.PollInterval, options.Time, bounded.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { turn.Dispose(); return (null, timedOut); }
+        catch { turn.Dispose(); throw; }
+    }
+
     async Task<LaunchResult> StartAsync(Plan plan, Claim? claim, Guid key, string principal, StrongBox<bool> handed, FetchedBundle? fetched, CancellationToken ct = default, bool restoring = false, string? agentPrincipal = null,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, IReadOnlyList<string>? mcpProfiles = null, bool worker = false)
     {
         Pending follow = null!;
         Pending? preparing = null;
         LaunchedWith launched;
-        await starting.WaitAsync(ct);
+        var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, ct);
+        if (early is not null) { return early; }
         string? reservation = null, reserved = null;
         WorktreeResult? created = null;
         try
@@ -1591,6 +1634,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (created is not null && await DiscardWorktreeAsync(created, key) is { } retained)
             { log($"launch {Short(key)}: the unstarted worktree was retained: {retained}"); }
             starting.Release();
+            turn?.Dispose();
         }
 
         var following = Task.Run(() => FollowAsync(follow));
