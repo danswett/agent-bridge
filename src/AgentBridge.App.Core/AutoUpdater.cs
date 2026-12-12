@@ -312,18 +312,20 @@ public sealed class AutoUpdater
     // UpdateCheckAsked). One an update answered was reported by Announce, with its request. An
     // accepted install press (D2) is carried out now, through the same ticks, however old (#6507:
     // the host's departure checks decide), unless its update was handed over or applied. Anything
-    // else, an older app's press saved by its request alone included, is ended as Restarted (the
-    // install first, there being one last outcome).
+    // else, an older app's press saved by its request alone or a record missing what the replay is
+    // checked by (Complete) included, is ended as Restarted (the install first, there being one last outcome).
     void Resume()
     {
         var p = prefs();
         var journal = p.UpdateInProgress;
         var press = p.UpdateInstallPress;
         var install = press?.Request ?? p.LegacyInstallAsked;
-        if (journal is null && install is null && p.UpdateCheckAsked is null) { return; }
-        var resumes = press is not null && press.Request != p.LastUpdate?.Request && !p.UpdateHandedOver && p.UpdatedFrom is null;
+        if (journal is null && press is null && install is null && p.UpdateCheckAsked is null) { return; }
+        var broken = press is not null && !Complete(press);
+        var resumes = press is not null && !broken && press.Request != p.LastUpdate?.Request && !p.UpdateHandedOver && p.UpdatedFrom is null;
         var left = new[] { resumes ? null : install, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request);
-        var interrupted = left is not null || (journal is not null && !(resumes && journal.Request == press!.Request));
+        var refused = left is not null || broken;
+        var interrupted = refused || (journal is not null && !(resumes && journal.Request == press!.Request));
         // Consume the journal and record the interruption together: another process loss must not
         // erase it, nor may saved progress revive an install or claim it succeeded.
         save(p with
@@ -334,8 +336,8 @@ public sealed class AutoUpdater
             UpdateInProgress = null,
             LastUpdate = !interrupted ? p.LastUpdate : new UpdateResult
             {
-                Outcome = left is not null ? UpdateOutcome.Refused : UpdateOutcome.Failed,
-                Reason = left is not null ? Restarted : "the app on this machine restarted before the update work finished",
+                Outcome = refused ? UpdateOutcome.Refused : UpdateOutcome.Failed,
+                Reason = refused ? Restarted : "the app on this machine restarted before the update work finished",
                 From = journal?.From ?? updater.InstalledVersion,
                 To = journal?.To,
                 Request = left ?? journal?.Request,
@@ -349,6 +351,12 @@ public sealed class AutoUpdater
         checkNow = true;
         log($"update: {(press.Now is not null ? "update now" : "install")} accepted before the app restarted is carried out");
     }
+
+    // Everything a replay is checked by: the request, when it was pressed, the host it was accepted
+    // on (revalidated, VetAsync), and for an Update now its release and signed life and its device.
+    static bool Complete(UpdatePress p) => UpdateProtocol.IsRequest(p.Request) && p.At is not null
+        && p.On is { } on && on.Request == p.Request && new[] { on.Profile, on.Folder, on.Machine, on.AppProfile }.All(f => !string.IsNullOrEmpty(f))
+        && (p.Now is null || p.Now is { Release.Length: > 0 } now && now.Until != default && !string.IsNullOrEmpty(p.By));
 
     // The presses being carried out, kept in the preferences for Resume.
     void Keep()
@@ -609,7 +617,7 @@ public sealed class AutoUpdater
                 // Only a press taken on a connected link is bound: one taken while it reconnects
                 // (a TPM retry, #6586) is refused as before.
                 var incoming = host.State == LinkState.Connected ? Identity(request, host.Status) : null;
-                Take(request, checkRequest, new UpdatePress(request, at, now, now is null ? null : by, incoming));
+                Take(request, checkRequest, new UpdatePress(request, at ?? time.GetUtcNow(), now, now is null ? null : by, incoming));
                 installRequest = request;
                 accepted = incoming;
                 acceptedHostFailure = null;

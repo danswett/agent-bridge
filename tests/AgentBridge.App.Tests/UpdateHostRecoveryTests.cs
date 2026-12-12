@@ -120,6 +120,36 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Equal(Request, prefs.UpdateRequest);
     }
 
+    // A saved press missing what its replay is checked by is never replayed: it ends as an older
+    // app's press does, reported, and is cleared.
+    [Theory]
+    [InlineData("no-on")]
+    [InlineData("no-release")]
+    [InlineData("no-request")]
+    public async Task An_incomplete_saved_press_is_ended_as_restarted_not_replayed(string row)
+    {
+        channel.FailAt = 1;
+        await Press();
+        var p = prefs.UpdateInstallPress!;
+        prefs = prefs with
+        {
+            UpdateInstallPress = row switch
+            {
+                "no-on" => p with { On = null },
+                "no-release" => p with { Now = p.Now! with { Release = null! } },
+                _ => p with { Request = null! },
+            },
+        };
+        Restart();
+        Assert.Null(auto.State.Request);
+        Assert.Null(prefs.UpdateInstallPress);
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Request),
+            (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Reason, prefs.LastUpdate?.Request));
+        channel.FailAt = null;
+        await auto.TickAsync();
+        NothingCarriedOut(0);
+    }
+
     // A press an older app saved only by its request is ended as that app ended it, not dropped.
     [Fact]
     public void A_legacy_saved_install_press_is_ended_as_restarted()

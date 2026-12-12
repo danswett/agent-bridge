@@ -74,6 +74,7 @@ longer, and the caveat stays until no such app is left.
 An accepted install is saved with its de-duplication before ownership is acknowledged; a refused write is
 not acknowledged, and is retried. That one saved record (request, time pressed, signed Update now terms, the device,
 and the original account, relay, profile folder and machine) is the press: it is cleared when the press ends.
+A record missing any of that (or an Update now's release, life or device) is not replayed; it ends as Restarted.
 Transient host/status loss retries while the app runs, revalidating identity and read-only without a second press or starting an absent host.
 An accepted press does not lapse; an Update now past its 15 minutes waits for quiet as on main (#6507).
 A TPM deferral waits as on main (#6586); an unrelated link failure after one, a host refusing the link,
