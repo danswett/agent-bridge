@@ -169,13 +169,16 @@ public sealed class InboxContractTests
     }
 
     [Fact]
-    public async Task Concurrent_identical_admissions_are_accepted_once()
+    public async Task Concurrent_identical_admissions_are_accepted_once_and_retries_need_no_negotiation()
     {
         var (inbox, f) = (Inbox(), F());
         fake.NegotiateGate = new();
         var (a, b) = (inbox.AdmitAsync(f, Person), inbox.AdmitAsync(f, Person));
         fake.NegotiateGate.SetResult();
         Assert.Equal(((await a).Receipt, 1L), ((await b).Receipt, inbox.OwnerRevision));
+        fake.NegotiateGate = new();
+        fake.NegotiateGate.SetException(new TimeoutException()); // retained evidence stays reachable without the runtime (§2)
+        Assert.Equal((S.Queued, S.IdentityConflict), ((await inbox.AdmitAsync(f, Person)).Receipt!.State, (await inbox.AdmitAsync(F(text: "x", op: f.OperationId), Person)).Receipt!.State));
     }
 
     sealed class FakeAdapter : IInboxAdapter

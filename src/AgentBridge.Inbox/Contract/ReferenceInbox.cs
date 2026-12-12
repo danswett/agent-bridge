@@ -19,7 +19,12 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
     public long OwnerRevision => revisions.Count;
     public async Task<(Receipt? Receipt, string? Refused)> AdmitAsync(EnvelopeFields body, Origin authenticatedOrigin)
     {
-        var (env, n) = (Envelope.Create(body, authenticatedOrigin), await Negotiate());
+        var env = Envelope.Create(body, authenticatedOrigin);
+        lock (gate)
+        {
+            if (Existing(env) is { } retained) { return retained; } // §2 recovery never depends on the runtime
+        }
+        var n = await Negotiate();
         lock (gate)
         {
             if (Existing(env) is { } existing) { return existing; }
