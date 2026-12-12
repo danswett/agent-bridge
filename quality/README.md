@@ -1987,11 +1987,15 @@ native-clients lint red is merge-rule's checks' concern, not this command's. It 
 after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
 same-repository pull requests into main (first 50) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
-`previous_filename` for a rename or copy), runs main's arm-check on it, and on `arm: yes` calls
-`enablePullRequestAutoMerge` (SQUASH, `expectedHeadOid` the verdict's head) unless already armed; on
-anything else, an armed pull request is disarmed with `disablePullRequestAutoMerge`. It never merges:
-GitHub refuses to arm a pull request already in clean status, which is left for Quality with a
-warning. It checks out and builds main only, never the pull request, refuses a fork's event before
+`previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
+for that head, pinned to it (SQUASH, `expectedHeadOid` the verdict's head). Under the owner's
+ruling (A), provisional until the owner confirms it when he sets `AUTO_ARM_ENABLED`: a pull request
+whose `mergeStateStatus` is `CLEAN` is merged at once (`mergePullRequest`), since GitHub refuses to
+arm a clean one; any other is armed (`enablePullRequestAutoMerge`) unless already armed, and a
+"clean status" refusal falls back to the merge, once. A moved head makes GitHub refuse: a warning.
+On anything else, an armed pull request is disarmed with
+`disablePullRequestAutoMerge`. Each merge, arm or disarm is logged with the number and head.
+It checks out and builds main only, never the pull request, refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
 (`ignore_workflow_paths`), and only under pull_request_target, workflow_run or schedule, which run

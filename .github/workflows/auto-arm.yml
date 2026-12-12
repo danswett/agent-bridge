@@ -2,7 +2,8 @@ name: Auto arm
 
 # Arms a pull request into main for squash auto-merge when, and only when, main's
 # `agent-bridge-quality arm-check` passes its exact head, and disarms it once that stops being
-# so (a hold label, a new head, back to draft, a receipt that isn't clean). It never merges.
+# so (a hold label, a new head, back to draft, a receipt that isn't clean). A pull request already
+# CLEAN on that head is merged at once, pinned to it (owner ruling (A), provisional).
 # quality/README.md, "Mechanical arming", has the rule and the owner's steps to switch it on.
 #
 # Dormant: every job needs the repository variable AUTO_ARM_ENABLED set to true (unset by
@@ -68,7 +69,7 @@ jobs:
           private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-      - name: Arm or disarm on arm-check's verdict
+      - name: Merge, arm or disarm on arm-check's verdict
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           EVENT: ${{ github.event_name }}
@@ -77,28 +78,40 @@ jobs:
         run: |
           set -euo pipefail
           owner=${GITHUB_REPOSITORY%/*} name=${GITHUB_REPOSITORY#*/}
+          enable='mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }'
+          merge='mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }'
+          disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }'
+          # Acts on one verdict: merges or arms only on arm-check's yes, pinned to the head it names.
+          act() {
+            local pr=$1 id=$2 armed=$3 state=$4 rc=$5 out=$6 oid=$7 head err
+            head=$(sed -n 's/^arm: yes head=\([0-9a-f]\{40\}\)$/\1/p' <<< "$out")
+            if [ "$rc" -ne 0 ] || [ -z "$head" ]; then
+              [ "$armed" = true ] || return 0
+              gh api graphql -f id="$id" -f query="$disable" > /dev/null || return 1
+              echo "#$pr disarmed at $oid"; return 0
+            fi
+            # Owner ruling (A): all requirements met (CLEAN) merges at once, else arm; GitHub refuses to
+            # arm a clean pull request, so that refusal falls back to the merge, once.
+            if [ "$state" != CLEAN ]; then
+              [ "$armed" = true ] && return 0
+              if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$enable" 2>&1); then echo "#$pr armed at $head"; return 0; fi
+              case "$err" in *"clean status"*) ;; *) echo "::warning::#$pr could not be armed at $head: $err"; return 1 ;; esac
+            fi
+            if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head"
+            else echo "::warning::#$pr not merged at $head: $err"; fi
+          }
           arm_one() {
-            local pr=$1 out rc=0 id armed head
+            local pr=$1 out rc=0 id
             gh api graphql -F owner="$owner" -F name="$name" -F number="$pr" -F query=@quality/auto-arm-snapshot.graphql > snap.json || return 1
             if jq -e '[.data.repository.pullRequest.files.nodes[] | select(.changeType == "RENAMED" or .changeType == "COPIED")] | length > 0' snap.json > /dev/null; then
               gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/files?per_page=100" --jq '.[] | select(.previous_filename) | {(.filename): .previous_filename}' | jq -s 'add // {}' > previous.json || return 1
               jq --slurpfile p previous.json '.data.repository.pullRequest.files.nodes |= map(if $p[0][.path] then . + {previousPath: $p[0][.path]} else . end)' snap.json > renamed.json && mv renamed.json snap.json || return 1
             fi
             id=$(jq -er .data.repository.pullRequest.id snap.json) || return 1
-            armed=$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' snap.json)
             out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check --pr-json snap.json --repo .) || rc=$?
             printf '#%s %s\n' "$pr" "$out"
-            head=$(sed -n 's/^arm: yes head=\([0-9a-f]\{40\}\)$/\1/p' <<< "$out")
-            if [ "$rc" -eq 0 ] && [ -n "$head" ]; then
-              [ "$armed" = true ] && return 0
-              # GitHub refuses to arm a pull request already in clean status; it is then left for Quality, never merged here.
-              gh api graphql -f id="$id" -f head="$head" -f query='mutation($id: ID!, $head: GitObjectID!) {
-                enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' > /dev/null \
-                && echo "#$pr armed at $head" || { echo "::warning::#$pr could not be armed at $head"; return 1; }
-            elif [ "$armed" = true ]; then
-              gh api graphql -f id="$id" -f query='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }' > /dev/null \
-                && echo "#$pr disarmed" || return 1
-            fi
+            act "$pr" "$id" "$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' snap.json)" \
+              "$(jq -r '.data.repository.pullRequest.mergeStateStatus' snap.json)" "$rc" "$out" "$(jq -r .data.repository.pullRequest.headRefOid snap.json)"
           }
           prs=""
           case "$EVENT" in
