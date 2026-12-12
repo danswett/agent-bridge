@@ -521,15 +521,18 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void A_completed_Copilot_review_is_the_other_family_on_a_sensitive_change_but_the_first_receipt_is_still_required()
+    public void A_completed_Copilot_review_never_counts_as_the_other_family_on_a_sensitive_change()
     {
         string[] files = [".github/workflows/ci.yml"];
 
         var copilotOnly = MergeRule.Evaluate(Config, MainGreen, Pr(files))!;
         var withReceipt = MergeRule.Evaluate(Config, MainGreen, Pr(files, statuses: [First()]))!;
+        var twoFamilies = MergeRule.Evaluate(Config, MainGreen, Pr(files, statuses: [First(), Second()]))!;
 
         Assert.Equal("failure", copilotOnly.State);
-        Assert.Equal("success", withReceipt.State);
+        Assert.Equal("failure", withReceipt.State);
+        Assert.Equal(["It touches .github/workflows/ci.yml, so it needs a second review's receipt (independent-review-2) on abcdef0, from another model family"], withReceipt.Reasons);
+        Assert.Equal(("success", "Copilot reviewed abcdef0; every check passed; independent review on file"), (twoFamilies.State, twoFamilies.Description));
     }
 
     [Fact]
@@ -977,13 +980,15 @@ public partial class MergeRuleTests
     }
 
     [Fact]
-    public void A_completed_Copilot_review_is_the_other_family_so_the_label_then_changes_nothing()
+    public void The_copilot_waived_label_beside_a_completed_Copilot_review_changes_nothing()
     {
         var labelled = MergeRule.Evaluate(Config, MainGreen, Pr([".github/workflows/ci.yml"], labels: ["copilot-waived"], statuses: [First()]))!;
         var unlabelled = MergeRule.Evaluate(Config, MainGreen, Pr([".github/workflows/ci.yml"], statuses: [First()]))!;
+        var both = MergeRule.Evaluate(Config, MainGreen, Pr([".github/workflows/ci.yml"], labels: ["copilot-waived"], statuses: [First(), Second()]))!;
 
-        Assert.Equal(("success", "Copilot reviewed abcdef0; every check passed; independent review on file"), (labelled.State, labelled.Description));
+        Assert.Equal("failure", labelled.State);
         Assert.Equal((labelled.State, labelled.Description), (unlabelled.State, unlabelled.Description));
+        Assert.Equal(("success", "Copilot reviewed abcdef0; every check passed; independent review on file"), (both.State, both.Description));
     }
 
     [Theory]
@@ -1005,12 +1010,14 @@ public partial class MergeRuleTests
         // A workflow's token posting the receipt, as a pull request's own workflow could, counts for nothing.
         var byWorkflow = MergeRule.Evaluate(Config, MainGreen, Pr(files, statuses: [Receipt("success", "github-actions[bot]")]))!;
         var byReviewer = MergeRule.Evaluate(Config, MainGreen, Pr(files, statuses: [Receipt("success")]))!;
+        var byTwoFamilies = MergeRule.Evaluate(Config, MainGreen, Pr(files, statuses: [First(), Second()]))!;
 
         Assert.Equal("failure", none.State);
         Assert.Equal("Needs an independent review of abcdef0: it touches src/AgentBridge.Host/Pairing/Codes.cs", none.Description);
         Assert.Equal(["src/AgentBridge.Host/Pairing/Codes.cs"], none.SensitiveFiles);
         Assert.Equal("failure", byWorkflow.State);
-        Assert.Equal(("success", "Copilot reviewed abcdef0; every check passed; independent review on file"), (byReviewer.State, byReviewer.Description));
+        Assert.Equal("failure", byReviewer.State);
+        Assert.Equal(("success", "Copilot reviewed abcdef0; every check passed; independent review on file"), (byTwoFamilies.State, byTwoFamilies.Description));
     }
 
     // The receipts App posts as agent-bridge-receipts (GraphQL leaves off REST's "[bot]"); danswett stays
@@ -1024,9 +1031,11 @@ public partial class MergeRuleTests
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
 
-        var verdict = MergeRule.Evaluate(config, MainGreen, Pr(["AGENTS.md"], statuses: [Receipt("success", poster)]))!;
+        var verdict = MergeRule.Evaluate(config, MainGreen, Pr(["AGENTS.md"], statuses: [First() with { Creator = poster }, Second(creator: poster)]))!;
+        var oneFamily = MergeRule.Evaluate(config, MainGreen, Pr(["AGENTS.md"], statuses: [First() with { Creator = poster }]))!;
 
         Assert.Equal(state, verdict.State);
+        Assert.Equal("failure", oneFamily.State);
     }
 
     // #4558: a failed checkout or setup in a job split out of light is excused after one rerun, as light's is; a step that runs the checks never is.
@@ -1126,7 +1135,7 @@ public partial class MergeRuleTests
         Assert.Equal(new RunFact("COMPLETED", "SUCCESS"), facts.CodeQlRun);
         // The workflow job named CodeQL is ignored; only code scanning's app speaks for it.
         Assert.Equal(new RunFact("COMPLETED", "NEUTRAL"), facts.CodeQlCheck);
-        Assert.Equal("success", Assert.Single(facts.Statuses).State);
+        Assert.Equal(["success", "success"], facts.Statuses.Select(s => s.State));
         Assert.True(facts.FullyRead);
         Assert.Equal("A change", facts.Title);
     }
@@ -1171,7 +1180,7 @@ public partial class MergeRuleTests
     [Fact]
     public void The_billing_error_Copilot_posted_on_406_and_358s_heads_no_longer_blocks_but_the_receipts_still_do()
     {
-        var github = new FakeGitHub(GraphQLPullRequest(Head, reviewBody: BillingError));
+        var github = new FakeGitHub(GraphQLPullRequest(Head, reviewBody: BillingError, secondReceipt: false));
         var config = WriteConfig();
         try
         {
@@ -1288,7 +1297,7 @@ public partial class MergeRuleTests
         var pr = Pr(labels: label is null ? [] : [label]) with { Title = title };
 
         var none = MergeRule.Evaluate(Config, MainGreen, pr)!;
-        var receipted = MergeRule.Evaluate(Config, MainGreen, pr with { Statuses = [Receipt("success")] })!;
+        var receipted = MergeRule.Evaluate(Config, MainGreen, pr with { Statuses = [First(), Second()] })!;
 
         Assert.Equal(("failure", "Needs an independent review of abcdef0: it's marked as a security change"), (none.State, none.Description));
         Assert.Equal("success", receipted.State);
@@ -1521,13 +1530,14 @@ public partial class MergeRuleTests
     [Fact]
     public void The_second_review_receipt_is_judged_as_a_receipt_not_counted_as_a_check()
     {
-        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head,
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, secondReceipt: false,
             extraStatuses: [new { context = "independent-review-2", state = "FAILURE", description = "spoofed", createdAt = "2026-11-03T20:02:00Z", creator = new { login = "someone" } }]));
 
         var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
 
         Assert.DoesNotContain(facts.Checks, c => c.Name == "independent-review-2");
-        Assert.Contains(facts.Statuses, s => s.Context == "independent-review-2");
+        var second = Assert.Single(facts.Statuses, s => s.Context == "independent-review-2");
+        Assert.Equal(("someone", "failure", "spoofed"), (second.Creator, second.State, second.Description));
     }
 
     // apple.yml (#260) sits outside quality-gate: a red native-clients must hold the merge on its own.
@@ -3696,8 +3706,8 @@ public partial class MergeRuleTests
         string[] files = ["tests/AgentBridge.Quality.Tests/MergeRuleTests.cs"];
 
         var unreviewed = MergeRule.Evaluate(Config, red, Pr(files, labels: ["fixes-main", "security"]))!;
-        var reviewed = MergeRule.Evaluate(Config, red, Pr(files, labels: ["Fixes-Main", "security"], statuses: [Receipt("success")]))!;
-        var unlabelled = MergeRule.Evaluate(Config, red, Pr(files, labels: ["security"], statuses: [Receipt("success")]))!;
+        var reviewed = MergeRule.Evaluate(Config, red, Pr(files, labels: ["Fixes-Main", "security"], statuses: [First(), Second()]))!;
+        var unlabelled = MergeRule.Evaluate(Config, red, Pr(files, labels: ["security"], statuses: [First(), Second()]))!;
 
         Assert.Equal(("failure", "Needs an independent review of abcdef0: it's marked as a security change"), (unreviewed.State, unreviewed.Description));
         Assert.Equal(("success", "Copilot reviewed abcdef0; every check passed; independent review on file; fixes-main bypass used"), (reviewed.State, reviewed.Description));
@@ -5746,12 +5756,14 @@ public partial class MergeRuleTests
 
     static object Job(long id, string name, string status, string? conclusion = null) => new { databaseId = id, name, status, conclusion };
 
-    static string GraphQLPullRequest(string head, string? commitOid = null, (string State, string Description)? mergeRule = null, string[]? labels = null, string receiptCreator = "danswett", string mergeRuleCreator = "github-actions", int number = 42, object[]? extraSuites = null, object[]? extraStatuses = null, int? labelsTotal = null, string title = "A change", string reviewBody = GenuineReview)
+    static string GraphQLPullRequest(string head, string? commitOid = null, (string State, string Description)? mergeRule = null, string[]? labels = null, string receiptCreator = "danswett", string mergeRuleCreator = "github-actions", int number = 42, object[]? extraSuites = null, object[]? extraStatuses = null, int? labelsTotal = null, string title = "A change", string reviewBody = GenuineReview, bool secondReceipt = true)
     {
         var statuses = new List<object>
         {
-            new { context = "independent-review", state = "SUCCESS", description = "sec-42 CLEAN", createdAt = "2026-11-03T20:00:00Z", creator = new { login = receiptCreator } },
+            new { context = "independent-review", state = "SUCCESS", description = "sec-42 CLEAN, claude-opus-5.5", createdAt = "2026-11-03T20:00:00Z", creator = new { login = receiptCreator } },
         };
+        if (secondReceipt)
+            statuses.Add(new { context = "independent-review-2", state = "SUCCESS", description = "sr-42b CLEAN, gpt-6.1-sol", createdAt = "2026-11-03T20:00:00Z", creator = new { login = receiptCreator } });
         if (mergeRule is { } m)
             statuses.Add(new { context = "merge-rule", state = m.State.ToUpperInvariant(), description = m.Description, createdAt = "2026-11-03T20:01:00Z", creator = new { login = mergeRuleCreator } });
         statuses.AddRange(extraStatuses ?? []);

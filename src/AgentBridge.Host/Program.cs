@@ -1188,7 +1188,8 @@ async Task<int> ServeAsync(HostHandover handover)
         if (stops is StopService fleetStopper)
         {
             fleetStop = new FleetStopCommands(identity.Folder, identity.Key, () => identity.Account?.AccountId,
-                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper);
+                Wire.DeviceId(identity.Key.Public), grantCredentials, service, source, fleetStopper,
+                oneShot: session => FleetStopCommands.EndsWhenIdle(grantRequests, session));
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.
         fleetResume = new FleetResumeCommands(identity.Folder, grantCredentials, launcher.LaunchRole, launcher.WasFleetLaunched,

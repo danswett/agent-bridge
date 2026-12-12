@@ -1010,12 +1010,61 @@ public sealed partial class FleetStopTests : IDisposable
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     int pendingReads;
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
-        StopService? stopper = null) => new(Folder, key, () => "123", Device, credentials,
+        StopService? stopper = null, Func<string, bool>? oneShot = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null);
+        unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, oneShot: oneShot ?? (_ => true));
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id), ProtocolJson.Options));
+    // N4 (#6860): a worker is standing unless its retained launch request record says end-when-idle.
+    readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider requestClock = new(DateTimeOffset.UtcNow);
+    Func<string, bool> Launched(bool? endWhenIdle, TimeSpan age = default)
+    {
+        var requests = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(Folder, requestClock).Store!;
+        requests.Enqueue("n4", "launch", new LaunchRequest { Request = "n4", EndWhenIdle = endWhenIdle });
+        Assert.True(requests.Begin("n4") && requests.Launched("n4", id));
+        requestClock.Advance(age);
+        return session => FleetStopCommands.EndsWhenIdle(requests, session);
+    }
+    [Theory]
+    [InlineData(null, 0, "standing")]
+    [InlineData(false, 0, "standing")]
+    [InlineData(true, 0, null)]
+    [InlineData(true, 25, "standing")]
+    public async Task A_record_backed_end_refuses_a_standing_worker_unless_its_retained_launch_said_end_when_idle(bool? endWhenIdle, int hours, string? reason)
+    {
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: Launched(endWhenIdle, TimeSpan.FromHours(hours))));
+        Assert.Equal((reason is null ? "ended" : "refused", reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    // An agent has no override: only a person ends a standing worker (#6860); an includeStanding field is an unknown one.
+    [Fact]
+    public async Task An_agent_cannot_override_standing_and_an_include_standing_field_is_refused()
+    {
+        var receipt = await Provenance((_, process) => process is { Id: 700 }, oneShot: _ => false).HandleAsync(caller, JsonSerializer.SerializeToElement(
+            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, session = id, includeStanding = true }, ProtocolJson.Options));
+        Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    [Fact]
+    public async Task A_one_shot_record_expiring_between_prepare_and_dispatch_is_refused_standing_at_dispatch()
+    {
+        var oneShot = Launched(true);
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 },
+            oneShot: session => { var was = oneShot(session); requestClock.Advance(TimeSpan.FromHours(25)); return was; }));
+        Assert.Equal(("refused", "standing", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    [Fact]
+    public async Task A_person_ending_from_the_app_still_ends_a_standing_worker()
+    {
+        Assert.Equal("standing", (await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: Launched(false)))).Reason);
+        Assert.Equal(StopOutcome.Ended, (await stops.StopAsync(new() { Id = id, Request = Guid.NewGuid().ToString() })).Outcome);
+        Assert.Equal(1, injector.Calls);
+    }
+    [Fact]
+    public async Task A_session_without_agent_launch_provenance_is_refused_as_before_whatever_its_standing()
+    {
+        Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => false, oneShot: _ => false))).Reason);
+        Assert.Equal(0, injector.Calls);
+    }
     [Fact]
     public async Task An_agent_ends_a_session_the_launch_record_shows_an_agent_started()
     {

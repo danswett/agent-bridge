@@ -244,8 +244,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   subset, at most 64 rows, with `truncated`/`total`; over-cap inventories do not refuse or stop heartbeats. The page publisher retains all usable rows and fields,
   packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
   All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
-  a newer revision. Unrepresentable headers/rows fail explicitly; over 32 pages is backpressure
-  before any put. Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
+  a newer revision. Unrepresentable headers/rows fail explicitly. Over 32 pages the host sends no page, and no trimmed
+  set, but one signed heartbeat-only whole record: `sessions: []`, `truncated: true`, `total` (absent during a
+  discovery hold), health and launch offers as for the legacy record. It counts as a successful heartbeat, so
+  the machine stays online and readers report its registry incomplete (#6394). Discovery has no fixed 250-session ceiling; unreadable-discovery holds and persisted
   legacy resume guards remain. Field-group producers, unchanged-heartbeat
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /

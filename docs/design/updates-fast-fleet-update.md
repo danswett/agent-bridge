@@ -356,8 +356,10 @@ Past 15 minutes an accepted press is not refused; it waits for a quiet machine (
 - **A Check past the limit** is answered from the machine's last check, as a press within a minute is.
 - **A limit is a plain time.** `UpdateCommandResult` gains `retryAt` (UTC) with `rate-limited`: "Not
   updated yet. Try again after 9:12 PM", in the viewer's time. An old host: "Try again in a few minutes".
-- **The restart cap is never a disabled button:** at `restart-cap`, Update and Update all send Update when
-  idle; the row says "updates when its sessions are quiet". The cap is unchanged.
+- **The restart cap is never a disabled button and never a wait:** at `restart-cap`, Update and Update all
+  send an ordinary Install, which installs at once over turns and questions (owner, Dec 11; updates never
+  wait on sessions, [no-restart](no-restart-update-architecture.md)). The cap's counters stay, but they
+  never delay a restart.
 - **A failed download's Try again now** starts it once at once; the hold governs background retries.
 - **GitHub's hold** reads "checking again soon" (§2), never a limit or a time.
 
@@ -443,7 +445,7 @@ signing path, or the protocol, and need two families, both reading security-subj
 | 8 | Halt policy (§4): GitHub source in `ReleaseDiscovery`'s file, conditional; freshness; known halts kept; `policy` state; enforcement of `batch` and `unchecked`; the `halted` refusal and the automatic-install hold. | 3 | **2F** |
 | 9a | PWA Update all core: pick, preflight, confirm, waves with role and origin exclusions, signing per wave. | 7a, 8 | **2F** |
 | 9b | PWA Update all run: stop/Continue, results, supersession, offline rows, batch journal and reopen banner. | 9a | **2F** |
-| 10 | Limits never met: Check from the last check; `retryAt` as a time; cap → Update when idle; Try again now. | 3 | **2F** |
+| 10 | Limits never met: Check from the last check; `retryAt` as a time; cap → an ordinary Install at once; Try again now. | 3 | **2F** |
 | 11 | Third mode `AsSoonAsReady`: enum, Settings, ui.md, the automatic departure, its caps. | #815, 6, **8 accepted** | **2F** |
 | 12 | Signed mode change `update.mode`; PWA three-choice list and Apply to all machines. | 11 | **2F** |
 | 13 | Later, owner-gated: fleet coordinator (§10.1). | owner decision on fleet #22 | **2F** |

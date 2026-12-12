@@ -1,12 +1,15 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
+using AgentBridge.Local;
 using AgentBridge.Relay;
 using AgentBridge.Roster;
 using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed partial class FleetPublisherTests
@@ -169,15 +172,71 @@ public sealed partial class FleetPublisherTests
         Assert.Equal(251, discovery.Snapshot().Select(s => s.Id).Distinct().Count());
     }
 
+    // #6394: above 32 pages the host never trims a set; it sends one signed heartbeat-only record instead.
     [Fact]
-    public async Task Paging_backpressure_is_explicit_and_never_sends_a_trimmed_set()
+    public async Task Above_32_pages_publishes_a_signed_heartbeat_only_record_and_counts_as_a_heartbeat()
     {
-        source.Sessions = Enumerable.Range(1, 125).Select(i => NewSession(i) with
+        var registry = new SessionRegistry(time);
+        var logs = new List<string>();
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var point = key.ExportParameters(false).Q;
+        byte[] publicKey = [4, .. point.X!, .. point.Y!];
+        source.Sessions = Enumerable.Range(1, 2000).Select(i => NewSession(i) with
         { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
-        var publication = new FleetPublication(source, new string('m', 15 * 1024), true, _ => new string('n', 64), time);
-        Assert.False(await publication.PollAsync(Put, relaySupportsPages: true));
-        Assert.Empty(sent);
-        Assert.Equal("refused:backpressure", publication.Status.Failure);
-        Assert.Equal(time.GetUtcNow().AddSeconds(2), publication.Status.NextRetry);
+        var publication = new FleetPublication(source, "machine", true, _ => new string('n', 64), time, log: logs.Add,
+            health: at => new MachineHealth(new HealthObservation("1.2.3", at), null),
+            sign: r => FleetRecordSigning.Sign(r, bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256,
+                DSASignatureFormat.IeeeP1363FixedFieldConcatenation))));
+        Task Store(JsonElement record, CancellationToken ct)
+        {
+            Assert.True(FleetRecordSigning.Verify(record, publicKey));
+            Assert.Null(registry.Put("account", "machine", record));
+            return Put(record, ct);
+        }
+        for (var beat = 0; beat < 3; beat++)
+        {
+            Assert.True(await publication.PollAsync(Store, relaySupportsPages: true, relaySupportsHealth: true));
+            Assert.Null(publication.Status.Failure);
+            time.Advance(TimeSpan.FromSeconds(20));
+        }
+        Assert.Equal(3, sent.Count);
+        var record = sent[^1];
+        Assert.Empty(Published(record));
+        Assert.True(record.GetProperty("truncated").GetBoolean());
+        Assert.Equal(2000, record.GetProperty("total").GetInt32());
+        Assert.True(record.TryGetProperty("health", out _));
+        Assert.Equal((0, 1), RosterFields.PageOf(record));
+        Assert.True(Assert.Single(registry.Read("account")).Fresh);
+        Assert.Single(logs, l => l == "fleet publication: over 32 pages, heartbeat only");
+    }
+
+    [WindowsFact("FleetList agent credentials use Windows process attribution")]
+    public async Task A_heartbeat_only_record_lists_the_machine_online_but_incomplete_and_find_says_incomplete()
+    {
+        using var fixture = new Fixture();
+        var registry = new SessionRegistry(time);
+        source.Sessions = Enumerable.Range(1, 2000).Select(i => NewSession(i) with
+        { Owner = new() { State = SessionEvidenceState.Known, Principal = new string('p', 128) } }).ToList();
+        Assert.True(await new FleetPublisher(source, "machine", _ => new string('n', 64), time).PublishAsync((record, _) =>
+        {
+            Assert.Null(registry.Put("account", "machine", record));
+            return Task.CompletedTask;
+        }, relaySupportsPages: true));
+        var credentials = new AgentCredentials(fixture.Root, "machine");
+        var channel = new Chan();
+        var started = time.GetUtcNow();
+        var token = credentials.Mint("caller", "launch", 100, started, AgentProtocol.ScopeRead);
+        credentials.Accept(channel, credentials.Check(token, new ProcessAncestry([new PeerProcess(100, started, "agent.exe")], true)).Accepted!);
+        var roster = new Roster(registry);
+        var list = new FleetList(credentials, roster, time, new AgentAuditLog(fixture.Root));
+        var result = JsonSerializer.SerializeToElement(await list.HandleAsync(channel, JsonSerializer.SerializeToElement(new { })), ProtocolJson.Options);
+        var machine = Assert.Single(result.GetProperty("machines").EnumerateArray());
+        Assert.Equal("online", machine.GetProperty("state").GetString());
+        Assert.False(machine.GetProperty("complete").GetBoolean());
+        Assert.Equal(0, result.GetProperty("sessions").GetArrayLength());
+        var absent = JsonSerializer.SerializeToElement(FleetList.Find(new FleetRosterSnapshot("account", await roster.ReadAsync(default)),
+            "agent_bridge_ffffffffffffffff", null));
+        Assert.Equal("incomplete", absent.GetProperty("result").GetString());
+        Assert.Equal(["machine"], absent.GetProperty("machines").EnumerateArray().Select(m => m.GetString()));
     }
 }

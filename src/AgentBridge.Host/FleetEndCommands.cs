@@ -26,7 +26,9 @@ public static class FleetEndCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "duplicate-id", "kill-switch", "person-required", "audit-unavailable", "policy", "bad-argument", "still-running", "unavailable",
         // A remote end (G10) is refused by the sending host before anything is sent for these two (fleet-grants-cli.md, Refusal codes).
-        "target-offline", "peer-not-trusted"];
+        "target-offline", "peer-not-trusted",
+        // A record-backed agent end of a standing worker, which only a person ends (#6860).
+        "standing"];
     internal static readonly JsonSerializerOptions BatchJson = new(ProtocolJson.Options)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, PropertyNameCaseInsensitive = false };
 
