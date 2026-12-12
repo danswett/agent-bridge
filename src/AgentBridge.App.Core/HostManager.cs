@@ -419,6 +419,7 @@ public sealed partial class HostManager
     async Task StartNowAsync(CancellationToken ct, string? recoveryMarker = null, InstallOwnership? ownership = null)
     {
         // Whatever starts it now, a stop asked for earlier is over (#106).
+        string? restore = null;
         if (ownership is { Stopped: false } reserved)
         {
             WithStopMarkerLock(() =>
@@ -429,7 +430,12 @@ public sealed partial class HostManager
             });
         }
         else if (recoveryMarker is { } marker) { CheckRecoveryStop(marker, clear: true); }
-        else { ClearStopped(); }
+        else
+        {
+            restore = ReadParticipants();
+            ClearStopped();
+        }
+        await RestoreParticipantsAsync(restore, ct);
         if (await IsRunningAsync(ct)) { return; }
         if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
         if (tasks.Exists(TaskName)) { await RunTaskAsync(ct); return; }
@@ -676,7 +682,7 @@ public sealed partial class HostManager
     Task? updateStop;
     Task? updateRestart;
     sealed record RecoveryStop(string? Marker, (int Pid, DateTimeOffset? Started)? Host, CancellationToken Cancellation);
-    sealed class UpdateRecovery { public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused; }
+    sealed class UpdateRecovery { public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused; public string? Participants; }
     UpdateRecovery? updateRecovery;
     bool installing;
     bool restoreUpdateHost;
@@ -779,7 +785,7 @@ public sealed partial class HostManager
             lock (updating)
             {
                 if (quitting) { throw new OperationCanceledException("the app is quitting"); }
-                if (recovery.Ownership is { } owner) { WithStopMarkerLock(() => RequireInstallOwnership(owner, marker: true)); }
+                if (recovery.Ownership is { } owner) { WithStopMarkerLock(() => RecordParticipants(recovery, owner)); }
                 apply();
             }
         }
@@ -1236,7 +1242,7 @@ public sealed partial class HostManager
                 await ReconcileInstallHostAsync(recovery, deadline, ct, abandonUsageProbes);
                 own = recovery.Ownership.Host?.Process;
             }
-            var seen = await OthersHeldAsync(own?.Pid, deadline, ct, abandonUsageProbes);
+            var seen = await OthersHeldAsync(own?.Pid, deadline, ct, abandonUsageProbes, recovery);
             var package = PackageHosts();
             // A held host can end while another is held and its pid go to a host never held, which
             // the pid alone took for it (#3241): the start time it was held under tells them apart.
@@ -1255,8 +1261,10 @@ public sealed partial class HostManager
 
     // One look at the package: every other host of it held until none is busy. The hosts held, each
     // with its start time.
-    async Task<Dictionary<int, DateTimeOffset?>> OthersHeldAsync(int? own, DateTimeOffset deadline, CancellationToken ct, bool abandonUsageProbes)
+    async Task<Dictionary<int, DateTimeOffset?>> OthersHeldAsync(int? own, DateTimeOffset deadline, CancellationToken ct, bool abandonUsageProbes, UpdateRecovery? recovery = null)
     {
+        var ownAccount = recovery?.Ownership.Host?.Account;
+        var joined = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         var package = PackageHosts();
         var seen = new Dictionary<int, DateTimeOffset?>();
         var durableProfiles = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -1268,6 +1276,7 @@ public sealed partial class HostManager
             if (InstallationProbeOwnership.MatchesProfile(profile, layout.ProfileFolder)) { continue; }
             seen[pid] = started;
             durableProfiles.Add(profile);
+            joined.Add(Path.GetFileName(profile));
         }
         var reached = new List<(string Who, LocalChannel Channel)>();
         try
@@ -1281,11 +1290,12 @@ public sealed partial class HostManager
                 try { ch = await ConnectTo(folder, ct); }
                 catch (Exception e) when (e is IOException or TimeoutException or HostErrorException or OperationCanceledException && !ct.IsCancellationRequested) { continue; }
                 int pid;
+                string? account;
                 try
                 {
                     var status = await ReadUpdateStatusAsync(ch, token => ConnectTo(folder, token), ct);
                     ch = status.Channel;
-                    pid = status.Status.ProcessId;
+                    (pid, account) = (status.Status.ProcessId, status.Status.Account?.AccountId);
                 }
                 catch (Exception e) when (e is IOException or TimeoutException or HostErrorException)
                 {
@@ -1293,6 +1303,13 @@ public sealed partial class HostManager
                     throw new HostBusyException($"{who} could not say whether a usage probe it started is still finishing, so nothing was stopped: {e.Message}");
                 }
                 if (!package.Contains(pid)) { await ch.DisposeAsync(); continue; }
+                // One transaction for the installation never crosses the signed-in account (#6497).
+                if (account != ownAccount)
+                {
+                    await ch.DisposeAsync();
+                    throw new HostBusyException($"{who} is signed in to another account than this profile's host, so nothing was stopped");
+                }
+                joined.Add(Path.GetFileName(folder));
                 // Read between its status and its holds through this same pipe, which answer only
                 // while it runs: the start time is that host's, not a later one's under its pid.
                 seen[pid] = processes.StartedAt(pid);
@@ -1304,6 +1321,7 @@ public sealed partial class HostManager
             {
                 throw new HostBusyException($"a host running from this installation (pid {missed}) could not be reached to hold its usage probes, so nothing was stopped");
             }
+            if (recovery is not null) { recovery.Participants = joined.Count == 0 ? null : string.Join(',', joined); }
             if (abandonUsageProbes) { return seen; }
             while (true)
             {

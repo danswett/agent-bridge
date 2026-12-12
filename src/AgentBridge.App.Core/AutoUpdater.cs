@@ -1465,7 +1465,7 @@ public sealed class AutoUpdater
         // A press from another device is not carried out on a machine that has become read-only
         // for other devices since (an automatic update still is: the rule guards other devices).
         if (asked && fresh?.ReadOnly is { } readOnly) { return ($"this machine is read-only for other devices now: {readOnly}", ManageReason.ReadOnly); }
-        if (await Task.Run(() => othersInPackage(fresh?.ProcessId)) is { } others) { return (others, UpdateCode.OtherProfile); }
+        if (await OthersInPackageAsync(fresh?.ProcessId) is { } others) { return (others, UpdateCode.OtherProfile); }
         if (request is not null && DeferInstallForReconnect(request))
         {
             Refused(HostGone);
@@ -1818,10 +1818,18 @@ public sealed class AutoUpdater
                 try { pid = (await host.CallAsync<HostStatus>(HostOps.Status, timeout: TimeSpan.FromSeconds(10))).ProcessId; }
                 catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { pid = host.Status?.ProcessId; }
             }
-            if (await Task.Run(() => othersInPackage(pid)) is not { } others) { return null; }
+            if (await OthersInPackageAsync(pid) is not { } others) { return null; }
             log($"auto-update: not restarting to update: {others}");
             return others;
         }
+    }
+
+    // Only a host the package look could not place is asked over the pipes whose it is (#6497).
+    async Task<string?> OthersInPackageAsync(int? pid)
+    {
+        if (await Task.Run(() => othersInPackage(pid)) is null) { return null; }
+        await manager.ProveParticipantsAsync();
+        return await Task.Run(() => othersInPackage(pid));
     }
 
     sealed class PackageReplacedException(string when = "while the host stopped") : Exception($"the package ready changed {when}")

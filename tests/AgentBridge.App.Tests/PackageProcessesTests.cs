@@ -28,6 +28,21 @@ public sealed class PackageProcessesTests
             [agent, Process(701, "agent-bridge-host", "serve --profile work")]));
     }
 
+    [Fact]
+    public void A_host_that_cannot_be_looked_at_joins_the_update_only_once_its_own_pipe_proves_it()
+    {
+        var hidden = new PackageProcesses.Observed(35080, "agent-bridge-host", null, null) { StartedAt = DateTimeOffset.UnixEpoch };
+        var proven = new Dictionary<int, PackageProcesses.Participant> { [35080] = new(DateTimeOffset.UnixEpoch, "work") };
+
+        Assert.Contains("cannot be looked at", PackageProcesses.Others(Root, "default", 10, null, [hidden]));
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [hidden, Process(35079, "agent-bridge-hostw", "serve --profile work")], proven));
+        // Another generation under the pid, an unreadable start, the participant's app or an unproved profile still refuse.
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [hidden with { StartedAt = DateTimeOffset.UnixEpoch.AddSeconds(1) }], proven));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [hidden with { StartedAt = null }], proven));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35081, "AgentBridge", "--profile work")], proven));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35082, "agent-bridge-hostw", "serve --profile else")], proven));
+    }
+
     [Theory]
     [InlineData(true, "serve --profile work")]
     [InlineData(false, "serve --profile default")]

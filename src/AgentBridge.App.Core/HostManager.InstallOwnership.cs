@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using AgentBridge.Host.Core.Processes;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.App.Core;
 
@@ -14,7 +15,7 @@ public sealed partial class HostManager
         [JsonIgnore] public (int Pid, DateTimeOffset? Started) Process => (Pid, Started);
     }
     sealed record InstallOwnership(string Id, string User, string Installation, string ProfileFolder, InstallHost? Host,
-        bool Stopped = false, string? PriorStopMarker = null);
+        bool Stopped = false, string? PriorStopMarker = null, string? Participants = null);
     InstallOwnership? stoppingInstall;
     string InstallOwnershipPath => Path.Combine(layout.ProfileFolder, "host.update.json");
     internal Func<int, string?> InstallHostImage { get; init; } =
@@ -135,6 +136,79 @@ public sealed partial class HostManager
         var changed = owner with { Host = next };
         WithStopMarkerLock(() => { RequireInstallOwnership(owner); WriteInstallOwnership(changed); });
         return changed;
+    }
+
+    // For the update's look at the package (PackageProcesses): hosts proved over their own profile's
+    // user-checked pipe, this profile's and other profiles' signed in to the same account (#6497).
+    public IReadOnlyDictionary<int, PackageProcesses.Participant> Participants { get; private set; } = new Dictionary<int, PackageProcesses.Participant>();
+
+    public async Task ProveParticipantsAsync(CancellationToken ct = default)
+    {
+        var proven = new Dictionary<int, PackageProcesses.Participant>();
+        var package = PackageHosts();
+        if (await ProvedStatusAsync(connect, ct) is { } own)
+        {
+            Add(own, layout.Profile);
+            foreach (var folder in OtherProfiles())
+            {
+                if (await ProvedStatusAsync(token => ConnectTo(folder, token), ct) is { } other
+                    && other.Account?.AccountId == own.Account?.AccountId) { Add(other, Path.GetFileName(folder)); }
+            }
+        }
+        Participants = proven;
+        void Add(HostStatus status, string profile)
+        {
+            if (package.Contains(status.ProcessId) && processes.StartedAt(status.ProcessId) is { } at) { proven[status.ProcessId] = new(at, profile); }
+        }
+    }
+
+    async Task<HostStatus?> ProvedStatusAsync(Func<CancellationToken, Task<LocalChannel>> open, CancellationToken ct)
+    {
+        try
+        {
+            var read = await ReadUpdateStatusAsync(await open(ct), open, ct);
+            await read.Channel.DisposeAsync();
+            return read.Status;
+        }
+        catch (Exception e) when (e is IOException or TimeoutException or HostErrorException or HostBusyException
+            or OperationCanceledException && !ct.IsCancellationRequested) { return null; }
+    }
+
+    // Right before the hand-over: the same-account profiles whose hosts the update ends with this one's.
+    void RecordParticipants(UpdateRecovery recovery, InstallOwnership owner)
+    {
+        RequireInstallOwnership(owner, marker: true);
+        if (recovery.Participants == owner.Participants) { return; }
+        recovery.Ownership = owner with { Participants = recovery.Participants };
+        WriteInstallOwnership(recovery.Ownership);
+    }
+
+    string? ReadParticipants() => File.Exists(InstallOwnershipPath) ? ReadInstallOwnership().Participants : null;
+
+    // The next start after the installation's update: each participant's host comes back as at
+    // sign-in, unless that profile was stopped since or its pipe answers (or refuses) already.
+    async Task RestoreParticipantsAsync(string? names, CancellationToken ct)
+    {
+        foreach (var name in names?.Split(',') ?? [])
+        {
+            if (!ProfileFolders.IsValidProfile(name) || string.Equals(name, layout.Profile, StringComparison.OrdinalIgnoreCase)) { continue; }
+            var other = layout with { Profile = name };
+            try
+            {
+                try { await (await ConnectTo(other.ProfileFolder, ct)).DisposeAsync(); continue; }
+                catch (Exception e) when (e is IOException and not LocalRefusedException or TimeoutException) { }
+                using var held = HostLauncherContract.LockStopMarker(other.ProfileFolder, StopMarkerLockWait);
+                if (held is null || File.Exists(Path.Combine(other.ProfileFolder, HostLauncherContract.StopMarker))) { continue; }
+                var task = LogonTaskXml.TaskName(name, userSid);
+                if (tasks.Exists(task)) { tasks.Run(task); }
+                else if (!Elevated()) { processes.Start(layout.LauncherExe, other.ServeArguments); }
+                Log($"update: started profile {name}'s host again after the installation's update");
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException or OperationCanceledException))
+            {
+                Log($"update: profile {name}'s host was not started again: {e.Message}");
+            }
+        }
     }
 
     async Task<bool> ReconcileInstallHostAsync(UpdateRecovery recovery, DateTimeOffset deadline, CancellationToken ct, bool abandon)

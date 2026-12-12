@@ -1198,7 +1198,14 @@ controls consume that same contract; this extraction does not disable or remove 
     host launchers are identified by a held process handle, creation time, executable folder and
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
-    Leftover profile markers alone never block; unreadable process identity still refuses.
+    Leftover profile markers alone never block; unreadable process identity still refuses,
+    unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
+    another profile's signed in to the same account (or both signed out), whose launcher then goes
+    with it. Such a profile joins the one transaction: its host is held, any other account's host
+    refuses before anything is held or stopped, and the transaction records it so the next start
+    after the update starts its host again (its logon task, else its launcher) unless that profile
+    was stopped since or its pipe answers. Its app is not restored, so another profile's app
+    still refuses, as does a host no pipe proves.
     A demo app is a separate blocking instance, even when it names the updating profile.
     An Install pressed on
     another device also waits while the host is not running or its sessions are not yet read in

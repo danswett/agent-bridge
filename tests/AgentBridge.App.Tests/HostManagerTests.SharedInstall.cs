@@ -1,0 +1,92 @@
+using AgentBridge.App.Core;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using Xunit;
+
+// #6497: one shared installation's update is one transaction for its same-account profiles.
+public sealed partial class HostManagerTests
+{
+    HostManager SharedInstall(Func<string, CancellationToken, Task<LocalChannel>> connectTo) => new(manager.Layout, tasks, processes,
+        ct => LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+    {
+        PackageHosts = () => processes.Alive.ToArray(),
+        OtherProfiles = () => [Path.Combine(manager.Layout.DataRoot, "other")],
+        ConnectTo = connectTo,
+        Elevated = () => false,
+        LaptopReason = () => null,
+        StartTimeout = TimeSpan.FromSeconds(5),
+        Poll = TimeSpan.FromMilliseconds(20),
+    };
+
+    // Neither host's process can be looked at from here: only a pipe can say whose each is.
+    static readonly PackageProcesses.Observed[] HiddenHosts =
+        [new(4242, "agent-bridge-host", null, null) { StartedAt = Make.T0 }, new(4343, "agent-bridge-host", null, null) { StartedAt = Make.T0.AddSeconds(1) }];
+
+    void TwoProfileHosts(FakeHost other, HostAccount? account)
+    {
+        host.Status = host.Status with { Account = new HostAccount("octo", "1") };
+        other.Status = other.Status with { ProcessId = 4343, Account = account };
+        other.On(HostOps.ProbeHold, _ => new ProbeHoldResult(false, null));
+        other.Start();
+        processes.Alive.UnionWith([4242, 4343]);
+        processes.StartTimes[4242] = Make.T0;
+        processes.StartTimes[4343] = Make.T0.AddSeconds(1);
+        host.StopsWhenAsked(_ => processes.Alive.Remove(4242));
+        host.Start();
+        Directory.CreateDirectory(Path.Combine(manager.Layout.DataRoot, "other"));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Same_account_profiles_update_once_and_the_next_start_restores_both_hosts()
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+
+        await m.ProveParticipantsAsync();
+        Assert.Null(PackageProcesses.Others(app, "test", 10, null, HiddenHosts, m.Participants));
+        var applied = 0;
+        await m.StopAndApplyAsync(() => { }, () => applied++, waitForFiles: false);
+
+        Assert.Equal(1, applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.NotEmpty(other.Sent(HostOps.ProbeHold));
+        Assert.Empty(other.Sent(HostOps.Stop));
+
+        // Update.exe ends every process of the installation; the new app's start brings both back.
+        await other.StopAsync();
+        processes.Alive.Remove(4343);
+        processes.OnStart = () => (processes.Started[^1].Args[^1] == "other" ? other : host).Start();
+        await SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct)).StartAsync();
+
+        Assert.Equal(["serve --profile other", "serve --profile test"], processes.Started.Select(s => string.Join(' ', s.Args)));
+        Assert.False(File.Exists(Path.Combine(manager.Layout.ProfileFolder, "host.update.json")));
+    }
+
+    [Theory]
+    [InlineData("another-account")]
+    [InlineData("signed-out")]
+    [InlineData("unreachable")]
+    [Trait("Category", "Network")]
+    public async Task A_host_of_another_account_or_unproved_is_never_held_stopped_or_updated(string kind)
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, kind == "another-account" ? new HostAccount("someone", "2") : null);
+        var m = SharedInstall((_, ct) => kind == "unreachable"
+            ? throw new IOException("refused at another elevation")
+            : LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+
+        await m.ProveParticipantsAsync();
+        Assert.Equal([4242], m.Participants.Keys);
+        Assert.NotNull(PackageProcesses.Others(app, "test", 10, null, HiddenHosts, m.Participants));
+        var applied = false;
+        await Assert.ThrowsAsync<HostBusyException>(() => m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false));
+
+        Assert.False(applied);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.Empty(other.Sent(HostOps.ProbeHold));
+        Assert.Empty(other.Sent(HostOps.Stop));
+        Assert.Empty(processes.Killed);
+    }
+}
