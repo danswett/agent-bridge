@@ -24,6 +24,11 @@ public interface ISessionLauncher
     // dispatch is asked again just before the process starts; a launcher with no start queue can only ask it now.
     Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
         dispatch() is { } denied ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied)) : LaunchAsync(request, peer, cancellationToken);
+    // S3 row 3 (native-launcher-remote-slot.md): a proof the launch with this request id must pass once at its start slot, after
+    // every awaited preparation and just before the process starts (a remote source's signed revalidation). False: this launcher
+    // cannot run one, and the caller refuses rather than launching without it.
+    bool RequireSlotProof(Guid request, Func<CancellationToken, Task<string?>> proof) => false;
+    void ForgetSlotProof(Guid request) { }
 
     Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) =>
@@ -915,6 +920,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public Task<LaunchResult> LaunchWorkerAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         Func<string?> dispatch, CancellationToken cancellationToken = default) => LaunchOnceAsync(request, peer, prepare, dispatch: dispatch, worker: true);
 
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Func<CancellationToken, Task<string?>>> slotProofs = new();
+    public bool RequireSlotProof(Guid request, Func<CancellationToken, Task<string?>> proof) => slotProofs.TryAdd(request, proof);
+    public void ForgetSlotProof(Guid request) => slotProofs.TryRemove(request, out _);
+
     Task<LaunchResult> LaunchOnceAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?>? prepare, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
@@ -1260,10 +1269,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {
         log($"launch {Short(key)}: agent worktree refused: {reason}");
+        return RefuseAudited(key, principal, reason, "the agent worktree refusal");
+    }
+
+    // Recorded through the agent refusal audit before the start turn is let go; a refusal that cannot be recorded says so.
+    LaunchResult RefuseAudited(Guid key, string principal, string reason, string what)
+    {
         bool recorded = false;
         try { recorded = options.AgentWorktreeRefusalAudit?.Invoke(key, principal, reason) == true; }
         catch (Exception e) { log($"launch {Short(key)}: refusal audit failed: {e.GetType().Name}"); }
-        return Refused(recorded ? reason : $"{reason} auditUnwritable: the agent worktree refusal could not be recorded.");
+        return Refused(recorded ? reason : $"{reason} auditUnwritable: {what} could not be recorded.");
     }
 
     async Task<string?> DiscardWorktreeAsync(WorktreeResult made, Guid key)
@@ -1601,6 +1616,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
                 Transfer = fetched is null ? null : new LaunchedTransfer { From = fetched.From, Session = plan.Transfer!.Session, Bytes = fetched.About.Size },
             };
+            // S3 row 3: a slot proof runs here, once, after every awaited step above; only synchronous steps follow before the start,
+            // so no wait can outlive it, and the discovery hold below is checked after it. A refusal or a throw starts nothing; an agent's is audited.
+            if (slotProofs.TryRemove(key, out var proof))
+            {
+                string? unproven;
+                try { unproven = await proof(ct); }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    log($"launch {Short(key)}: the slot proof failed: {e.GetType().Name}");
+                    unproven = "unavailable";
+                }
+                if (unproven is not null) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
+            }
             // And again last thing: preparing a worktree takes seconds, in which a hold can begin.
             // The reservation and any staged attachments are released below.
             if (HeldFor(plan) is { } heldNow) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(heldNow)); }
