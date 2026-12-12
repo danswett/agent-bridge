@@ -147,6 +147,11 @@ public sealed class UpdateService
     // (about a minute in all, docs/protocol/v1-update.md, Going, step 3).
     internal TimeSpan DepartWait { get; init; } = TimeSpan.FromSeconds(10);
     internal int DepartTries { get; init; } = 6;
+    // How long a departure waits for a policy renewal already due again (#6516), within the app's
+    // three minutes for host.update.depart.
+    internal TimeSpan PolicyWait { get; init; } = TimeSpan.FromMinutes(2);
+    // The host's lifetime: the only thing that ends a policy renewal it runs (#6516).
+    internal CancellationToken Stopping { get; init; }
     // For tests: runs just before the departure's commit, the press and its restart slot already
     // recorded spent, where a host that stops (a crash) leaves both spent and nothing departed.
     internal Action? BeforeCommit { get; set; }
@@ -636,7 +641,14 @@ public sealed class UpdateService
             // sent back to waiting is given back, and if that can't be recorded it stays spent
             // (the update is offered again for a new press).
             if (!record.Consume(request)) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
-            result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), cancellationToken);
+            try { result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The caller stopped waiting, nothing committed (#6516): the accepted press is kept
+                // for the next departure, as one sent back to waiting is.
+                record.Restore(request);
+                throw;
+            }
             if (result is { Outcome: UpdateDepartureOutcome.Committed, Transition: { } transition }) { departed = (request, transition); }
             if (result.Outcome == UpdateDepartureOutcome.Waiting && !record.Restore(request))
             {
@@ -675,7 +687,7 @@ public sealed class UpdateService
         // Past its 15 minutes the press is not dropped (#6507): it no longer covers what the person
         // confirmed, so it leaves only a quiet machine.
         var ends = press.Signed.IssuedAt + UpdateProtocol.NowLife;
-        var protection = await RefreshPolicyAsync(cancellationToken);
+        var protection = await DeparturePolicyAsync(press, cancellationToken);
         if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } blocked) { return UpdateDeparture.Refused(blocked); }
         UpdateState state;
         lock (gate) { state = StateLocked(); }
@@ -753,20 +765,44 @@ public sealed class UpdateService
         }
     }
 
-    async Task<HaltPolicySnapshot> RefreshPolicyAsync(CancellationToken cancellationToken = default)
+    // The renewal is the host's, under its own lifetime (#6516): a caller that stops waiting (a
+    // request or window gone) leaves it to finish and be kept for the next one.
+    Task<HaltPolicySnapshot> RefreshPolicyAsync(CancellationToken cancellationToken = default) =>
+        RenewPolicyAsync().WaitAsync(cancellationToken);
+
+    async Task<HaltPolicySnapshot> RenewPolicyAsync()
     {
-        await policyTurn.WaitAsync(cancellationToken);
+        await policyTurn.WaitAsync(Stopping);
         try
         {
-            try { return policy = await ReadHaltPolicy(cancellationToken); }
+            try { return policy = await ReadHaltPolicy(Stopping); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException
-                or JsonException or InvalidOperationException or ReleaseDiscoveryException)
+                or JsonException or InvalidOperationException or ReleaseDiscoveryException
+                || e is OperationCanceledException && !Stopping.IsCancellationRequested)
             {
                 log($"update policy: stored protection could not be read ({e.GetType().Name}); known halts retained");
                 return policy = policy with { Fresh = false };
             }
         }
         finally { policyTurn.Release(); }
+    }
+
+    // An accepted press is not ended by a renewal that failed for now (a timeout, say) and is due
+    // again within PolicyWait (#6516): the departure waits for it, up to three times, and goes on
+    // only once the policy is fresh. A known halt, or a renewal not due in time, answers at once.
+    async Task<HaltPolicySnapshot> DeparturePolicyAsync(NowPress press, CancellationToken cancellationToken)
+    {
+        var until = time.GetUtcNow() + PolicyWait;
+        var protection = await RefreshPolicyAsync(cancellationToken);
+        for (var i = 0; i < 3 && PolicyCode(protection, press.Release, press.Batch, press.Unchecked) == UpdateCode.PolicyUnreadable
+            && protection is { Phase: HaltPolicyPhase.RetryPending or HaltPolicyPhase.Renewing, RetryAt: { } due } && due <= until; i++)
+        {
+            log($"update now: bad-release protection is being renewed; the departure waits for it until {due:O}");
+            using var both = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Stopping);
+            if (due > time.GetUtcNow()) { await Task.Delay(due - time.GetUtcNow(), time, both.Token); }
+            protection = await RefreshPolicyAsync(cancellationToken);
+        }
+        return protection;
     }
 
     bool Fresh(HaltPolicySnapshot snapshot) =>
