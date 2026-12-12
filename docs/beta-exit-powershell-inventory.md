@@ -154,7 +154,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/efficiency-active-session.Tests.ps1` | Adapter-driven rates/cancel/viewer fixtures | `EfficiencyActiveSessionTests` | QA native adapter/parity tests | [4956][i4956] | not started |
 | `quality/efficiency-active-session.ps1` | Drive active-session efficiency through adapters | Companion fixtures, efficiency recipe | QA native efficiency driver; not the retired baseline calculator | [4956][i4956] | not started |
 | `quality/fixtures/product-retry-trx.ps1` | Synthesize adapter TRX evidence | `test-product-retry.ps1` | QA `adapter-trx-fixture` writes synthetic failed/passed/skipped adapter TRX offline; script and caller retirement remain | [4956][i4956] | not started (source/caller retirement) |
-| `quality/fixtures/watchdog-logs.ps1` | Synthesize hang/crash/sequence evidence | Retry fixtures | QA native fixture builders, preserve killed-vs-crashed cases | [4956][i4956] | not started |
+| `quality/fixtures/watchdog-logs.ps1` (retired) | Synthesize hang/crash/sequence evidence | None | Native `ProductTestRetryGapTests2` and `TestReportTests` build killed-vs-crashed evidence | [4956][i4956] | retired |
 | `quality/lab/agent-sim.ps1` | Simulated agent transcript/hook driver | Beta acceptance and fixtures | QL native simulator, never fake product acceptance | [4956][i4956] | not started |
 | `quality/lab/beta-acceptance.ps1` | Published-installer acceptance harness | `beta-acceptance.yml` | QL native harness; incomplete stages must remain NOT RUN | [4956][i4956] | not started |
 | `quality/lab/nightly-verdict.ps1` | Bind both held lab roles to one cut/relay | `lab-nightly.yml` | `lab-nightly-gate --verdict`, preserve lab holds | [4956][i4956] | source deleted; native caller in this cut ([5732](https://github.com/danswett/agent-bridge/issues/5732)); no activation |
@@ -200,7 +200,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/test-red-minutes.ps1` | Offline run-list red-spell cases | CI and Quality catalog | Native red-spell tests [PR 5004][p5004]; script removal remains | [4956][i4956] | not started |
 | `quality/test-rerun-known-flakes.ps1` (retired) | Fake API refuses real failures/repeated retries | Native `RerunKnownFlakesTests` | Native fake-gh tests [PR 5172][p5172], including the typed-delivery contract hold `test-product-shards.ps1` used to check | [4956][i4956] | source deleted in [5808](https://github.com/danswett/agent-bridge/issues/5808); merged receipt pending |
 | `quality/test-revert-culprit.ps1` | Fake Git/API culprit and revert effects | CI and Quality catalog | Native revert tests [PR 5169][p5169]; fixture removal remains | [4956][i4956] | not started |
-| `quality/watchdog.ps1` | Distinguish inactivity kill from crash evidence | None in CI; manual use in `quality/README.md` | QA native classifier; public-result stager separately restates fixed wording and needs parity | [4956][i4956] | not started |
+| `quality/watchdog.ps1` (retired) | Distinguish inactivity kill from crash evidence | None; `quality/README.md` uses native `test-report` | Native `test-report` and `product-test-retry` kill classifiers | [4956][i4956] | retired |
 
 ### Spikes and tools (14)
 

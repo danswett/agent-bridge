@@ -573,7 +573,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      never raw execution-sequence XML; private crash-dump upload is deferred.
      A test host the watchdog killed says so, since VSTest words it as a crash ("the host process
      exited unexpectedly"): when the Blame collector's "specified inactivity time" message is in the
-     run, `quality/watchdog.ps1` reports "killed by the inactivity watchdog after 5 minutes: last
+     run, the native `test-report` reports "killed by the inactivity watchdog after 5 minutes: last
      test running: <name>", as a job annotation and at the top of the test report, on every
      `product` leg. The name comes from the sequence log that the killed host's own results file
      (TRX) lists, so another host's log is not named for it. A host killed with no test in progress
@@ -2385,12 +2385,13 @@ Without the log, ask the results files (`coverage-<os>`, into an empty folder), 
 
 ```powershell
 gh run download <run-id> -R danswett/agent-bridge -n coverage-windows-latest -D <empty folder>
-. ./quality/watchdog.ps1; Get-WatchdogKill <that folder>
+dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll test-report --results <that folder>
 ```
 
-It reads each TRX's run messages and prints a line for each that holds the collector's message,
-with the project when a test there finished; a failed test that quotes the words is not one. No
-output means no readable TRX there holds it. A TRX lists finished tests only, and the blame
+It reads each TRX's run messages and, when any holds the collector's message, opens the report
+with a "Killed by the inactivity watchdog" section: one line per such TRX, with the project when a
+test there finished; a failed test that quotes the words is not one. No such section means no
+readable TRX there holds it. A TRX lists finished tests only, and the blame
 sequence log that names the hung one is not uploaded today (§4, the `product` job's diagnostics),
 so the name reads `unknown`.
 
