@@ -21,6 +21,8 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [JsonIgnore] internal string? MessagingTrust { get; init; }
     [JsonIgnore] internal bool ConnectionUnavailable { get; init; }
     [JsonIgnore] internal bool Rehydrated { get; init; }
+    // A shard-carrier revision's per-page coverage (cut 6); null for a legacy record. Never aggregated across machines.
+    [JsonIgnore] public IReadOnlyList<bool>? PageComplete { get; init; }
     JsonElement? launch;
     [JsonIgnore] public JsonElement? Launch { get => Online && HasRegistryRecord ? launch : null; init => launch = value; }
     MachineHealth? health;
@@ -240,17 +242,27 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         (string, long, DateTimeOffset)? order = null;
         JsonElement? launch = null;
         JsonElement? healthRecord = null;
-        if (rec is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("sessions", out var list) && list.ValueKind == JsonValueKind.Array)
+        IReadOnlyList<bool>? pageComplete = null;
+        if (rec is { ValueKind: JsonValueKind.Object } sr && sr.TryGetProperty("view", out _))
+        {
+            // Cut 6 (#6121): a shard-carrier revision, assembled whole or not at all; incomplete is never a negative answer.
+            hasRegistryRecord = !stale;
+            order = Order(sr);
+            var assembly = AssembleShards(id, sr, healthSource is null ? healthRoster : healthSource());
+            truncated = assembly is not { Complete: true };
+            pageComplete = assembly?.PageComplete;
+            // A group that is valid JSON but not a session row refuses this machine's revision, not the whole fleet view.
+            try { foreach (var s in assembly?.Rows ?? []) { sessions.Add(ReadSession(s, order?.Item2 ?? 0)); } }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException
+                or InvalidDataException or ArgumentException or OverflowException)
+            { (assembly, truncated, pageComplete) = (null, true, null); sessions.Clear(); }
+            launch = hasRegistryRecord && assembly?.Launch is { } offer && FleetLaunchOffers.Valid(offer) ? offer : null;
+        }
+        else if (rec is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("sessions", out var list) && list.ValueKind == JsonValueKind.Array)
         {
             hasRegistryRecord = !stale;
             truncated = r.TryGetProperty("truncated", out var tr) && tr.ValueKind == JsonValueKind.True;
-            // The relay's own format (RosterFields): a 16-digit lowercase hex epoch and seq from 1.
-            if (r.TryGetProperty("epoch", out var ep) && ep.ValueKind == JsonValueKind.String && ep.GetString() is { Length: 16 } epoch && epoch.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))
-                && r.TryGetProperty("seq", out var sq) && sq.ValueKind == JsonValueKind.Number
-                && sq.TryGetInt64(out var seq) && seq >= 1 && r.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String && at.TryGetDateTimeOffset(out var stamp))
-            {
-                order = (epoch, seq, stamp);
-            }
+            order = Order(r);
             foreach (var s in list.EnumerateArray())
             {
                 sessions.Add(reuse?.Invoke(sessions.Count, s) ?? ReadSession(s, order?.Item2 ?? 0));
@@ -261,8 +273,15 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 && new[] { "epoch", "seq", "at" }.All(k => head.TryGetProperty(k, out var x) && r.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText()) ? head : r).Clone() : null;
         }
         return new FleetMachine(id, !stale && header.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(header), HasRegistryRecord: hasRegistryRecord, Order: order)
-        { Rehydrated = stale, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null };
+        { Rehydrated = stale, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null, PageComplete = pageComplete };
     }
+
+    // The relay's own format (RosterFields): a 16-digit lowercase hex epoch and seq from 1.
+    static (string, long, DateTimeOffset)? Order(JsonElement r) =>
+        r.TryGetProperty("epoch", out var ep) && ep.ValueKind == JsonValueKind.String && ep.GetString() is { Length: 16 } epoch && epoch.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))
+        && r.TryGetProperty("seq", out var sq) && sq.ValueKind == JsonValueKind.Number
+        && sq.TryGetInt64(out var seq) && seq >= 1 && r.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String && at.TryGetDateTimeOffset(out var stamp)
+            ? (epoch, seq, stamp) : null;
 
     // A pure function of the row's bytes, so the reducer may reuse it for an identical row.
     static FleetSession ReadSession(JsonElement s, long seq = 0) =>

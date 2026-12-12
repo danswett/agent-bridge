@@ -82,7 +82,9 @@ public sealed partial class RelayFleetRoster
                     if (members?.Contains(input.Id) == false) { continue; }
                     if (input.Source is not { } source) { parsed.AddRange(Parse([input.Frame()], healthSource: healthRoster)); continue; }
                     var last = reduced.GetValueOrDefault(input.Id);
-                    var memo = last is { } r && r.Name == input.Name && r.Live == input.Live && r.LastSeen == input.LastSeen
+                    // A shard revision is never reused: its revocation fence depends on the device roster, not only its bytes (cut 6).
+                    var shard = input.Record is { ValueKind: JsonValueKind.Object } sr && sr.TryGetProperty("view", out _);
+                    var memo = !shard && last is { } r && r.Name == input.Name && r.Live == input.Live && r.LastSeen == input.LastSeen
                         && SameBytes(r.Source, source) ? r : Reduce(input, source, last);
                     next[input.Id] = memo;
                     parsed.Add(memo.Machine);

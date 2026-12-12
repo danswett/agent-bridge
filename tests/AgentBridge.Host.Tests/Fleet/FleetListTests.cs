@@ -137,6 +137,19 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal(0, counts.GetProperty("idle").GetInt32());
     }
 
+    // A far-future stamp is no observation: the row counts unknown and the read never fails.
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task A_stamp_too_late_to_carry_its_lifetime_counts_unknown_without_failing_the_read()
+    {
+        const string far = "9999-12-31T23:59:59.999Z";
+        var row = $"{{\"node\":\"n1\",\"state\":\"idle\",\"since\":\"2026-11-07T12:00:00Z\",\"activationId\":\"{new string('a', 32)}\",\"errorSupport\":\"durable-v1\",\"error\":null,"
+            + $"\"fieldObservedAt\":{{\"state\":\"{far}\",\"since\":\"{far}\",\"activationId\":\"{far}\",\"errorSupport\":\"{far}\",\"error\":\"{far}\"}}}}";
+        roster.Machines = RelayFleetRoster.Parse([Body($"{{\"machine\":\"m2\",\"online\":true,\"record\":{{\"epoch\":\"aaaaaaaaaaaaaaaa\",\"seq\":3,\"at\":\"2026-11-07T12:01:30.000Z\",\"truncated\":false,\"sessions\":[{row}]}}}}")]);
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
+    }
+
     static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
         string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60, string errorSource = "host-observed")
     {
