@@ -5,7 +5,7 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 (rule 5: "anything on a timer is a candidate to be run by the host"; security section: closed refusal codes, role limits in the host) and
 [fleet-tools-migration-plan.md](https://github.com/danswett/slipgates-fleet/blob/main/docs/fleet-tools-migration-plan.md)
 (no HA fallback, one opt-in flag per tool, a cutover step, no tokens in moved tools).
-**Status: S1 (R1 only) runs in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes, with the existing dedupe and episode caps. It reads the roster only. R2-R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
+**Status: S1 runs R1 and R4 (person only) in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes and offers delivered sessions idle at least 30 minutes for ending, with the existing dedupe and episode caps. It reads the roster only and ends nothing. R2, R3, R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
 
 The later [session supervisor proposal](session-supervisor.md) places this
 notification-only work alongside role lifecycle policies, with the dry-run
@@ -82,9 +82,12 @@ source for the clean exit before it builds; until then R3 stays off.
 ### "Delivered": the signal that exists
 
 The roster's `Finished` evidence has no producer today (`SessionTracker` sets `Finished = new()`, state Unknown), so the watch does NOT use it.
-A session has **delivered** when `Status` goes from `Working` or `Waiting` to `Idle` with a non-empty `Activity.Response`: the same transition
-`PushNotifier` already treats as finished (`NotificationClasses.Of`). The watch records it in its ledger and clears it when the session is
-`Working` again. So R4 fires only for delivered sessions, and R2 only for sessions that never delivered (a launched builder that never started
+A session has **delivered** when `Status` goes from `Working` or `Waiting` to `Idle` with a non-empty MAIN agent response (never delegate text),
+without `Error` or `SignInNeeded` attention. As in `PushNotifier`, a delegate wait preserves the main-turn baseline: resolving it counts only
+if the main turn was running before the wait or its own answer changed. First seeing a delegate wait is not evidence that the main turn ran.
+Delivery belongs to that `StatusSince` idle episode. A new idle episode between samples needs a changed main answer; otherwise delivery is
+unknown. Working or failed-turn attention clears delivery; removing attention alone does not restore it.
+So R4 fires only for delivered sessions, and R2 only for sessions that never delivered (a launched builder that never started
 or stalled). After a host restart the flag is unknown until the next transition, and while it is unknown NEITHER R2 nor R4 fires (a restart
 must not alarm on 150 finished sessions). Test: a session with `Finished` Unknown and a delivered turn is R4, never R2. A later slice may add
 a real `Finished` producer; nothing here depends on it.
@@ -110,9 +113,14 @@ no agent's grant.
 existing `NoticeKind` in the `NeedsYou` notification class with watch text instead of a new wire enum (`Protocol/Push.cs`, a sensitive path);
 S2 names the exact kind and class pair, and old clients need no change. The existing question notice (2 s) and 15 min reminder stay;
 R1 adds the "waiting 5+ min" escalation and replaces neither. Person notices are on by default.
-The R1 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
-it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes. An empty digest or held discovery is
-dropped, even if subsequent watch passes were quiet. The separate "Session watch stopped" notice is not tied to a prompt.
+The R1/R4 outbox retains each session id, question id and `StatusSince`. Before each send (including reconnects, rate-limit waits and retries),
+it re-reads discovery and rebuilds the digest with only the same, still-waiting prompt episodes or still-idle delivered episodes. An empty digest or held discovery is
+dropped, even if subsequent watch passes were quiet. Error/sign-in attention or a pending question also withdraws a finished offer on every retry.
+An observed failure invalidates its idle episode even after attention clears, including offers already retrying.
+A finished or mixed digest opens its first still-current finished session through the existing session link, clearing search and Needs you
+filters that hide it, with the existing Details > End session control and confirmation unchanged. Its link replaces subscription routing,
+including Needs-you and sign-in flags. Prompt-only digests still open Needs you.
+The separate "Session watch stopped" notice is not tied to a prompt.
 
 **Owner agent:** `AgentLiteSender` needs a live session or script credential, and a receiver refuses a launcher it did not launch
 (`notReplyTarget`). So there is **no new "host principal" kind** (that would change the signed envelope, a protocol and owner

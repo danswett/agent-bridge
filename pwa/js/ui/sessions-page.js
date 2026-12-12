@@ -567,8 +567,11 @@ export class SessionsPage {
   showSession(id, hostId = null) {
     const card = this.view.card(hostId, id);
     if (!card) { return false; }
-    // A launch whose session search would hide: the search goes, and the session shows.
-    if (this.view.hidden(card)) { this.shell?.closeSearch(); }
+    // Explicit navigation (including a finished-watch link) wins over filters hiding its row.
+    if (this.view.hidden(card)) {
+      this.shell?.closeSearch();
+      if (this.view.needsOnly) { this.view.setNeedsOnly(false); }
+    }
     // Its question, or what it was opened for, is in the conversation, which a tab may hide.
     card.setTab('conversation');
     this.#choose(card);
