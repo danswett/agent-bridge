@@ -349,9 +349,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   whole record. Reader hosts normalize a legacy `awaitingAnswer` row to `waiting` plus a form
   wait, so `fleet.list`, `fleet.find` and discovery candidates report six states with an
   optional `wait`; the discovery filter `awaitingAnswer` matches a form wait, and the roster
-  snapshot keeps printing `awaitingAnswer` for it. **Publishing stays dark** until reader hosts
-  that normalize the wait axis are the fleet floor: older readers would otherwise treat a form
-  wait as plain `waiting`.
+  snapshot keeps printing `awaitingAnswer` for it. Hosts publish it whenever the relay advertises
+  `rosterWaitV1`; that flip waited until every reader host normalized the wait axis (v0.1.13138),
+  since an older reader would treat a form wait as plain `waiting`.
   `errored` remains a valid published state, but a host publishes it only to a relay advertising `registryLaneErrors`; otherwise it is published as `waiting`. A parked delivery lane never produces `errored` (#6566): the session publishes its actual state, and a relay advertising `registryLaneErrors` additionally receives the independent `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}` metadata. A relay without that capability receives the actual state and no error. Lane error metadata is delivery evidence only: it never implies the session failed or grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
