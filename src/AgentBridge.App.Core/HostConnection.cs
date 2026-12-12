@@ -499,9 +499,9 @@ public sealed class HostConnection : IAsyncDisposable
 
     // What the host tells hello.changed of: its read-only reason can change on its own (a host
     // read-only by setting that agent-ha-bridge starts beside), and was dropped when only the
-    // capabilities were compared.
+    // capabilities were compared. So can its fleet flags read (#6873), which Settings shows.
     static bool Differs(HelloResult was, HelloResult now) =>
-        was.Machine.ReadOnly != now.Machine.ReadOnly || !was.Capabilities.SequenceEqual(now.Capabilities);
+        was.Machine.ReadOnly != now.Machine.ReadOnly || was.Machine.FleetFlags != now.Machine.FleetFlags || !was.Capabilities.SequenceEqual(now.Capabilities);
 
     // Whether the host sends hello.changed on this connection (it was asked with every hello), so
     // asking every CapabilityRefresh is not needed. Not this machine's own host (host.*): a refresh

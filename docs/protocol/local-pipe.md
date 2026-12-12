@@ -332,7 +332,8 @@ setting a name here does not yet make it discoverable through `fleet.find`.
 `{ "messaging": "on"|"off", "relay": "on"|"off" }` replaces the profile's fleet flags record with the next version and answers it
 (`{ "v": 1, "version", "messaging", "relay", "setAt", "origin" }`). Person-only: the app, or the host command line confirmed as the
 person (`agent-bridge-host fleet flags set`); an agent, a script, a credentialed or a remote caller is refused `person-only`. Peers
-learn it through `agent.fleet.flags` ([fleet-flags.md](../design/fleet-flags.md)).
+learn it through `agent.fleet.flags` ([fleet-flags.md](../design/fleet-flags.md)). The app sets it from Settings > Fleet flags and
+shows each host's own read from that host's hello, `machine.fleetFlags` ([v1-sessions.md](v1-sessions.md)); no read op is added.
 
 ## Script credential management (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`)
 

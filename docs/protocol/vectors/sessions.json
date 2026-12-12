@@ -1559,6 +1559,26 @@
             "os": "macos",
             "hostVersion": "0.1.200"
           }
+        },
+        {
+          "name": "fleet-flags",
+          "json": {
+            "id": "53d1997f0a1b2c3d4e5f60718293a4b5",
+            "name": "node-a",
+            "os": "windows",
+            "hostVersion": "0.1.200",
+            "dev": true,
+            "sessions": 3,
+            "readOnly": "agent-ha-bridge is running for this user",
+            "instance": "9a8b7c6d5e4f30211203f4e5d6c7b8a9",
+            "fleetFlags": {
+              "state": "set",
+              "version": 3,
+              "messaging": "off",
+              "relay": "on",
+              "origin": "53d1997f0a1b2c3d4e5f60718293a4b5"
+            }
+          }
         }
       ],
       "refused": [
@@ -1577,6 +1597,48 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "FleetFlagsRead": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "set",
+          "json": {
+            "state": "set",
+            "version": 3,
+            "messaging": "off",
+            "relay": "on",
+            "origin": "53d1997f0a1b2c3d4e5f60718293a4b5"
+          }
+        },
+        {
+          "name": "unreadable",
+          "json": {
+            "state": "unreadable",
+            "version": 0,
+            "messaging": "off",
+            "relay": "off"
+          }
+        },
+        {
+          "name": "wrong-type-state",
+          "json": {
+            "state": 42,
+            "version": 3,
+            "messaging": "off",
+            "relay": "on",
+            "origin": "53d1997f0a1b2c3d4e5f60718293a4b5"
+          },
+          "reads": {
+            "state": "",
+            "version": 3,
+            "messaging": "off",
+            "relay": "on",
+            "origin": "53d1997f0a1b2c3d4e5f60718293a4b5"
+          }
+        }
+      ],
+      "refused": []
     },
     "HealthObservation": {
       "direction": "host-to-host",
