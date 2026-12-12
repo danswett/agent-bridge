@@ -1041,25 +1041,20 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
-    // The app restarted with the answer to its departure lost asks again for the same press: the
-    // record answers committed, from disk, without a second departure; any other press is changed.
+    // The re-answer holds only while this host's departure is in progress: a host restarted since
+    // (its departure fence gone) answers the same press changed, so a fresh press is needed.
     [Fact]
-    public async Task A_lost_committed_answer_is_answered_committed_again_from_the_record()
+    public async Task A_committed_answer_is_not_repeated_by_a_restarted_host()
     {
         var (phone, ch) = await OpenAsync();
         var request = await UpdateNowAsync(phone, ch);
-        var other = Press(phone);
 
         Compose();
         updates.Report(app, new UpdateReport(Reported, null, true));
-        var again = await updates.DepartAsync(request);
 
-        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(again));
-        Assert.NotNull(again.Transition);
-        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(other))));
-        time.Advance(UpdateProtocol.NowLife + ManageService.Skew + TimeSpan.FromSeconds(1));
         Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+        AssertServing();
     }
 
     [Fact]

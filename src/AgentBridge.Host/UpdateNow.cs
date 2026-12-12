@@ -206,7 +206,7 @@ sealed class UpdateNowRecord
     // departure can be verified again by a host that has restarted since; Done once it has left or
     // been refused at the departure, so it never leaves twice.
     public sealed record Entry(string Request, DateTimeOffset IssuedAt, string By, string? Outcome = null, string? Code = null, string? Reason = null,
-        SignedCommand? Command = null, bool Done = false, bool Taken = false, string? Transition = null, DateTimeOffset? CommittedAt = null);
+        SignedCommand? Command = null, bool Done = false, bool Taken = false);
 
     sealed class Saved
     {
@@ -245,9 +245,7 @@ sealed class UpdateNowRecord
     // or the next departure; a replay read meanwhile must not prune what Restore gives back.
     string? leaving;
 
-    // A committed press is kept a press's life from its commit, so its app, restarted with the
-    // answer lost, is answered committed again (Committed).
-    bool Gone(Entry e, DateTimeOffset now) => Until(e.CommittedAt ?? e.IssuedAt) < now && !Live(e) && e.Request != leaving;
+    bool Gone(Entry e, DateTimeOffset now) => Until(e.IssuedAt) < now && !Live(e) && e.Request != leaving;
 
     // Its own lock, held only around its list and file: the departure consumes a press under
     // ManageService's lock (Consume), so this must never be held while taking any other.
@@ -336,22 +334,6 @@ sealed class UpdateNowRecord
     // included) leaves on disk a press a restarted host would let depart again. False if it could
     // not be written: the caller then attempts nothing. Spent in memory either way.
     public bool Consume(string request) => Mark(request, done: true);
-
-    // The departure committed for a spent press: asked again for it, the host answers committed
-    // again rather than changed. Not written, it is answered changed, the safe side.
-    public bool Committed(string request, string? transition, DateTimeOffset at)
-    {
-        lock (sync)
-        {
-            var i = entries.FindIndex(e => e.Request == request);
-            if (i < 0) { return false; }
-            var was = entries[i];
-            entries[i] = was with { Transition = transition ?? "", CommittedAt = at };
-            if (Write()) { return true; }
-            entries[i] = was;
-            return false;
-        }
-    }
 
     // A press sent back to waiting is given back for the next quiet moment. False if that could
     // not be written; it then stays spent, the safe side.

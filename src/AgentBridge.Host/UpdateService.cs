@@ -600,6 +600,8 @@ public sealed class UpdateService
     // registered conditions are read again; and the commit spends Update now's own slot or a shared
     // one under ManageService's lock. A busy machine past the consent window returns waiting;
     // other failures return refused. The lease adds no idle test.
+    (string Request, string Transition)? departed;
+
     public async Task<UpdateDeparture> DepartAsync(string request, CancellationToken cancellationToken = default)
     {
         if (now is not { } parts || record is null) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
@@ -611,10 +613,15 @@ public sealed class UpdateService
         UpdateDeparture result;
         try
         {
+            // Committed by this host, whose departure is still under way, its answer lost (the app
+            // restarted): the same answer, never a second departure. A host since restarted has
+            // neither, and answers changed below.
+            if (departed is { } d && d.Request == request && parts.Lifecycle.Departure.State != DepartureState.None)
+            {
+                return UpdateDeparture.Committed(d.Transition);
+            }
             UpdateNowRecord.Entry? entry;
             lock (gate) { entry = record.Find(request, time.GetUtcNow()); }
-            // Committed before, its answer lost: the same answer, never a second departure.
-            if (entry is { Done: true, Transition: { } left }) { return UpdateDeparture.Committed(left); }
             if (entry is not { Outcome: "accepted", Command: { } command, Done: false }
                 || parts.Manage.Reverify(command, UpdateProtocol.NowAction, entry.By) is not { } signed
                 || signed.Request != request
@@ -630,10 +637,7 @@ public sealed class UpdateService
             // (the update is offered again for a new press).
             if (!record.Consume(request)) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
             result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), cancellationToken);
-            if (result.Outcome == UpdateDepartureOutcome.Committed && !record.Committed(request, result.Transition, time.GetUtcNow()))
-            {
-                log($"update now {request[..8]}: its commit could not be recorded; asked again, it is answered changed");
-            }
+            if (result is { Outcome: UpdateDepartureOutcome.Committed, Transition: { } transition }) { departed = (request, transition); }
             if (result.Outcome == UpdateDepartureOutcome.Waiting && !record.Restore(request))
             {
                 result = UpdateDeparture.Refused(ManageReason.Unavailable);

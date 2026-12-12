@@ -81,7 +81,8 @@ A TPM deferral waits as on main (#6586); an unrelated link failure after one, a 
 ends the press as any other. An accepted press survives an app restart (owner ruling D2): the next start carries it
 out from its record through the same checks, skipping only "already taken"; an Update now still passes every departure
 check. A lost departure answer ends the press while the app runs; an app that stopped before its answer asks again
-for the same request, and a host that committed it answers `committed` again without departing twice.
+for the same request, and the host that committed it answers `committed` again without departing twice, only
+while that host's departure is still in progress; a host restarted since answers `changed`, and a new press is needed.
 Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often
@@ -692,8 +693,9 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    still offered. A host that can't be asked, or doesn't answer within 3 minutes, ends it
    `refused` `unavailable` with nothing installed; one that committed unseen meanwhile is
    restarted by `departure-stuck`. An app restarted before that answer asks again for the same
-   request, and the host answers `committed` again from its record (kept 15 minutes from the
-   commit), never departing twice; any other request is still `changed`. The host answers `committed` at once,
+   request, and the host answers `committed` again, never departing twice, only while that host's
+   departure is still in progress (the same process, its fence held); a restarted host answers
+   `changed`, as does any other request. The host answers `committed` at once,
    rather than waiting `LeaveAnyway` itself: the app's `host.stop` that follows lets admitted
    typing finish (up to 15 s) before it exits.
 4. Committed, the host refuses new deliveries until it exits (`DepartureGuard`), answers the app
