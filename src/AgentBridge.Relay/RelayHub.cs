@@ -92,7 +92,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Container Apps) while new devices land on the new one, and neither half sees the other.
     public Task CloseAllAsync() => Task.WhenAll(accounts.Values.SelectMany(a => a.Values).Select(c => c.CloseAsync(CloseCodes.Restarting, "restarting")));
 
-    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame, bool registryStaleAware = false, bool registryPagesAware = false)
+    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame, bool registryStaleAware = false, bool registryPagesAware = false, bool registryShardsAware = false)
     {
         public string? Start => start;
         public bool ReleaseHint => releaseHint;
@@ -100,6 +100,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         public int RegistryFrameMax => registryFrameMax;
         public bool RegistryStaleAware => registryStaleAware;
         public bool RegistryPagesAware => registryPagesAware;
+        public bool RegistryShardsAware => registryShardsAware;
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
@@ -358,7 +359,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello));
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
@@ -561,8 +562,15 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     error = registry.Put(account, conn.DeviceId, rec, out var committed);
                     // A whole page set goes out as one registry-changed frame per page, in page order, to readers that assemble
                     // sets (#6394); any other subscriber gets the set's legacy companion on each of those revisions (dual view),
-                    // or is refused without one, never shown one page. Shard views stay refused (cut 4).
-                    if (committed > 1 && !rec.TryGetProperty("view", out _))
+                    // or is refused without one, never shown one page. A shard set goes only to shard-aware readers, one frame per
+                    // page on consecutive stream revisions, so its coverage is contiguous; any other subscriber is refused (cut 4).
+                    // Only a committed record is known to be an object; a refused one may be any JSON value.
+                    if (committed > 0 && rec.TryGetProperty("view", out _))
+                    {
+                        foreach (var page in registry.Read(account).Where(r => r.Machine == conn.DeviceId))
+                        { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = JsonDocument.Parse(page.Json).RootElement }, shard: true); }
+                    }
+                    else if (committed > 1)
                     {
                         var companion = registry.Legacy(account, conn.DeviceId) is { } json ? JsonDocument.Parse(json).RootElement : (JsonElement?)null;
                         foreach (var page in registry.Read(account).Where(r => r.Machine == conn.DeviceId))
@@ -571,7 +579,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                                 legacy: companion is { } whole ? new { t = "registry-changed", machine = conn.DeviceId, online = true, record = whole } : null);
                         }
                     }
-                    else if (committed > 0) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }, shard: rec.TryGetProperty("view", out _)); }
+                    else if (committed > 0) { NotifyRegistry(account, new { t = "registry-changed", machine = conn.DeviceId, online = true, record = rec }); }
                 }
             }
             // Only the outcome is logged, never the record.
@@ -612,7 +620,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             });
         }
         var terminal = JsonSerializer.SerializeToUtf8Bytes(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
-        var frames = conn.RegistryPagesAware ? FitRead(parts, legacy, watermark, conn.RegistryFrameMax, terminal.Length)
+        var frames = conn.RegistryPagesAware ? FitRead(parts, legacy, watermark, conn.RegistryFrameMax, terminal.Length, conn.RegistryShardsAware)
             : RegistryFrames(parts, watermark, conn.RegistryFrameMax);
         // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
         // So do page sets for a reader that cannot assemble them (#6394): one machine, one frame.
@@ -629,9 +637,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Past it, paged machines are read as their host-signed legacy companion instead of their set, in machine id order, so
     // every machine still reads, truncated, rather than the whole read failing (#6394). Nothing is re-signed or trimmed.
     static List<byte[]>? FitRead(List<Dictionary<string, object?>> parts, IReadOnlyDictionary<string, string> legacy,
-        (string Generation, long Revision) watermark, int frameMax, int terminal)
+        (string Generation, long Revision) watermark, int frameMax, int terminal, bool shards = false)
     {
-        var frames = RegistryFrames(parts, watermark, frameMax, pages: true);
+        var frames = RegistryFrames(parts, watermark, frameMax, pages: true, shards: shards);
         if (frames is null) { return null; }
         var count = frames.Count + 1;
         var bytes = frames.Sum(f => (long)f.Length) + terminal;
@@ -655,13 +663,13 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             if (!swaps.TryGetValue(machine, out var swap)) { kept.Add(part); }
             else if (swap is not null) { kept.Add(swap); swaps[machine] = null; }
         }
-        return RegistryFrames(kept, watermark, frameMax, pages: true);
+        return RegistryFrames(kept, watermark, frameMax, pages: true, shards: shards);
     }
 
-    static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax, bool pages = false)
+    static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax, bool pages = false, bool shards = false)
     {
         if (!pages && parts.DistinctBy(p => p["machine"]).Count() != parts.Count) { return null; }
-        if (parts.Any(p => p.TryGetValue("record", out var record) && record is JsonElement r
+        if (!shards && parts.Any(p => p.TryGetValue("record", out var record) && record is JsonElement r
             && r.ValueKind == JsonValueKind.Object && r.TryGetProperty("view", out _))) { return null; }
         var frames = new List<byte[]>(parts.Count);
         for (var p = 0; p < parts.Count; p++)
@@ -684,7 +692,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         foreach (var c in devices.Values)
         {
             if (!c.RegistrySubscribed || c.RegistryRefused) { continue; }
-            if (!shard && (!paged || c.RegistryPagesAware) && bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
+            if (shard ? c.RegistryShardsAware && bytes.Length <= c.RegistryFrameMax
+                : (!paged || c.RegistryPagesAware) && bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
             else if (!shard && paged && !c.RegistryPagesAware && legacyBytes is not null && legacyBytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(legacyBytes); }
             else { c.RefuseRegistry(); }
         }
@@ -705,7 +714,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // visible machine holds a multi-page set it cannot assemble. Withheld recovery rows are small offline/null projections.
     bool RegistryFitsReader(Connection conn) => RegistryView(conn)
         .Where(r => conn.RegistryStaleAware || !registry.IsStale(conn.Account.Id, r.Machine)).ToList() is var held && (conn.RegistryPagesAware || held.DistinctBy(r => r.Machine).Count() == held.Count)
-        && held.All(r => !JsonSerializer.Deserialize<JsonElement>(r.Json).TryGetProperty("view", out _))
+        && (conn.RegistryShardsAware || held.All(r => !JsonSerializer.Deserialize<JsonElement>(r.Json).TryGetProperty("view", out _)))
         && (conn.RegistryFrameMax >= RosterFields.MaxFrameBytes
             || held.All(r => JsonSerializer.SerializeToUtf8Bytes(JsonSerializer.Deserialize<JsonElement>(r.Json), RegistryJson).Length <= conn.RegistryFrameMax - RosterFields.FrameReserve));
 

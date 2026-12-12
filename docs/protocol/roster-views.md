@@ -38,11 +38,23 @@ alongside at most one committed set that passed the same cap. A page that would 
 refused with `backpressure`: arrived pages stay, nothing is trimmed or dropped to fit,
 the committed set stays visible and the host must publish a smaller revision. One
 account's machine never spends another's budget, even with the same machine ID.
-It does NOT establish assembled group validity, full part/group coverage or minted
-projection cursors; a retained envelope is not an admitted cut-1 roster row.
-Until cut 4 supplies shard-aware readers, reads and streams refuse with `update-needed`
-even for a single shard page. No shard capability is advertised and sharing defaults
-are unchanged. The unrestricted logical contract and vectors below remain the target.
+A retained envelope is not an admitted cut-1 roster row.
+
+**Cut 4 ([issue 6128](https://github.com/danswett/agent-bridge/issues/6128)).** A shard set
+commits only whole: when its last page arrives the relay checks
+[assembled group validity and full part/group coverage](#lossless-field-groups) (every
+part once under one `parts`, the joined bytes strict UTF-8 JSON, and exactly `groups`
+distinct groups when `view.complete`). Anything less refuses that put `bad-record`, commits
+nothing and drops the arriving set, so the host can resend the revision whole. A reader
+whose `hello.registry` says both `pages` and `shards` is a shard-aware reader: reads include
+shard pages, and a committed set streams as one `registry-changed` frame per page, in page
+order, on consecutive stream revisions under the account gate, so a set's coverage is contiguous
+and of one view revision. A gap in stream revisions makes the reader resync from a baseline
+read, and after a disconnect the baseline read returns the whole committed set. Every other
+reader and subscriber still refuses with `update-needed`, even for a single shard page.
+Minted projection cursors remain later work, as does any shard capability advertisement (the
+host shard publisher, cut 5); sharing defaults are unchanged. The unrestricted logical
+contract and vectors below remain the target.
 
 ## View fence
 
@@ -68,7 +80,7 @@ integers retain their declared representable range; implementations process page
 incrementally, never allocate by an untrusted advertised count.
 The vectors use readable `page-N` cursor stand-ins, not a production cursor codec.
 Account/projection/credential change or revocation invalidates every cached page
-and continuation immediately. Subscribe-before-baseline and gap resync are cut 4.
+and continuation immediately. Subscribe-before-baseline and gap resync (cut 4) reuse the registry stream's watermark: changes that arrive before the baseline are buffered and replayed, and any skipped revision forces a fresh baseline.
 
 ## Lossless field groups
 
