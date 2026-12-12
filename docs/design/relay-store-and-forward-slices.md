@@ -277,7 +277,8 @@ off unless exactly `true` and read at start, makes `RelayMessageComposition` set
 and bind a fresh `RelayMessageConnection` to each relay socket, which subscribes after
 the lane is attached. The connection borrows the socket and never closes it. A delivery
 opens only against this host's exact routing, with the principal tied to its sender
-host, and is acknowledged only after the lane holds it durably. Off, none of it is
+host, and is acknowledged only after the lane holds it durably. Until O1 lands no host verifies
+the sender's claim, so every delivery is refused unopened and stays queued at the relay. Off, none of it is
 built and the sender is `AgentLiteSender.ForHost` unchanged. Still open: the host key
 client (sends refuse `keyUnavailable`), O1, outcomes and the capability advertisement.
 

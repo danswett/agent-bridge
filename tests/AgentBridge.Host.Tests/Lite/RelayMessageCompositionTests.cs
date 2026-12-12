@@ -62,8 +62,13 @@ public sealed class RelayMessageCompositionTests : IDisposable
         public ValueTask DisposeAsync() { Disposed = true; return default; }
     }
 
-    RelayMessageComposition.Parts Parts() => new(folder, key, () => Account, mode, _ => new SessionProcess(42, DateTimeOffset.UnixEpoch), _ => { })
-    { Handoff = handoff, ResolveKey = _ => (target.Public, 7) };
+    // Lane tests stand in an O1 verifier; verified: false keeps the production default, which has none.
+    RelayMessageComposition.Parts Parts(bool verified = true)
+    {
+        var parts = new RelayMessageComposition.Parts(folder, key, () => Account, mode, _ => new SessionProcess(42, DateTimeOffset.UnixEpoch), _ => { })
+        { Handoff = handoff, ResolveKey = _ => (target.Public, 7) };
+        return verified ? parts with { SenderVerified = _ => true } : parts;
+    }
 
     public void Dispose()
     {
@@ -158,6 +163,30 @@ public sealed class RelayMessageCompositionTests : IDisposable
         socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule) });
         for (var i = 0; i < 200 && (handoff.Offers.Count == 0 || composed.RoutingHeld != 0); i++) { await Task.Delay(25); }
         Assert.Single(handoff.Offers);
+        Assert.Equal(0, composed.RoutingHeld);
+        Assert.DoesNotContain("message-ack", socket.Types());
+    }
+
+    // O1 open: a capsule sealed with only this host's public key, claiming any principal, is never offered or acknowledged.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task Without_sender_evidence_an_unsigned_capsule_is_neither_offered_nor_acknowledged()
+    {
+        Directory.CreateDirectory(folder);
+        var logged = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts(verified: false) with { Log = logged.Enqueue });
+        Assert.NotNull(composed);
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+
+        var request = Guid.NewGuid();
+        var senderHost = Wire.DeviceId(sender.Public);
+        var principal = $"agent:{senderHost}/{SenderSession}";
+        var capsule = DurableMessageCapsule.Seal(Encoding.UTF8.GetBytes("in"),
+            new(Account, senderHost, principal, Self, TargetSession, RelayMessageSender.AnyInstance, request), key.Public);
+        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule) });
+        for (var i = 0; i < 200 && !logged.ToArray().Any(l => l.Contains("(O1)", StringComparison.Ordinal)); i++) { await Task.Delay(25); }
+        Assert.Contains(logged.ToArray(), l => l.Contains(request.ToString("D"), StringComparison.Ordinal) && l.Contains("(O1)", StringComparison.Ordinal));
+        Assert.Empty(handoff.Offers);
         Assert.Equal(0, composed.RoutingHeld);
         Assert.DoesNotContain("message-ack", socket.Types());
     }
