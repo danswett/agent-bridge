@@ -511,7 +511,8 @@ public partial class App : Application
         if (ProfileApps.TakeRequest(folder) is not { } request) { return; }
         var why = main is null ? "it is still starting"
             : UpdateQuit.Refusal(main.AllCards, main.AllMachines.Select(m => m.Deliveries), window?.EditorOpen == true || launch?.HasDraft == true || main.Settings?.HasDraft == true ? ["something is being edited in it (Launch, Settings, a dialog or a text box)"] : null);
-        ProfileApps.Answer(folder, request, why);
+        // What was sent: an acceptance its asker can no longer see is a refusal, and nothing quits.
+        why = ProfileApps.Answer(folder, request, why);
         AppLog.Write(why is null ? "update: closing for another profile's update of this installation" : $"update: not closing for another profile's update: {why}");
         if (why is null) { Quit(); }
     }
