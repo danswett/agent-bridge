@@ -30,7 +30,7 @@ public sealed partial class HostManager
         {
             LocalChannel opened;
             try { opened = await connect(quit.Token); } catch (IOException e) when (e is not LocalRefusedException) { return; }
-            var observed = await ReadUpdateStatusAsync(opened, connect, quit.Token);
+            var observed = await ReadStatusOrUnreadableAsync(opened);
             await using var ch = observed.Channel;
             if (observed.Hello.Machine.Id != observed.Status.Machine.Id) { throw new HostBusyException("the installation host identity changed before the update"); }
             recovery.Ownership = ObserveInstallHost(recovery.Ownership, observed.Hello, observed.Status);
@@ -41,8 +41,15 @@ public sealed partial class HostManager
         catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or HostBusyException)
         {
             recovery.Refused = true;
-            throw new HostBusyException("the installation host identity could not be read; nothing was stopped", e);
+            // Only the read running out, before anything is held or stopped, may be waited out by an accepted press (#6608).
+            throw new HostBusyException("the installation host identity could not be read; nothing was stopped", e) { StatusUnreadable = e is HostBusyException { StatusUnreadable: true } };
         }
+    }
+
+    async Task<(LocalChannel Channel, HelloResult Hello, HostStatus Status)> ReadStatusOrUnreadableAsync(LocalChannel opened)
+    {
+        try { return await ReadUpdateStatusAsync(opened, connect, quit.Token); }
+        catch (HostBusyException e) { throw new HostBusyException(e.Message, e.InnerException) { StatusUnreadable = true }; }
     }
 
     InstallOwnership ReadInstallOwnership()

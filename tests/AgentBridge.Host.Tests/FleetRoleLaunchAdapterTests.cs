@@ -157,6 +157,23 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         Assert.NotEmpty(messages);
     }
 
+    // #5551: a role launch whose start turn never came started nothing: its slot is refunded, durably, and a replay starts nothing.
+    [Fact]
+    public async Task A_queue_timeout_starts_nothing_and_refunds_its_slot()
+    {
+        using var adapter = Adapter();
+        launcher.QueueTimeout = true;
+        var timedOut = Request();
+        var result = await adapter.LaunchAsync(timedOut);
+        Assert.Equal((LaunchOutcome.Failed, "queue-timeout"), (result.Outcome, result.Code));
+        Assert.Equal(LaunchOutcome.Refused, (await adapter.LaunchAsync(timedOut)).Outcome);
+        launcher.QueueTimeout = false;
+        using var reopened = Adapter();
+        Assert.Equal(LaunchOutcome.Refused, (await reopened.LaunchAsync(timedOut)).Outcome);
+        Assert.Equal(LaunchOutcome.Started, (await reopened.LaunchAsync(Request())).Outcome);
+        Assert.Equal(1, launcher.Starts);
+    }
+
     sealed class Launcher : ISessionLauncher
     {
         internal static readonly StopTarget Target = new("22222222-2222-4222-8222-222222222222", new(43, DateTimeOffset.UnixEpoch));
@@ -164,7 +181,7 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         int registrations;
         internal StopTarget CurrentTarget = Target;
         internal Action<StopTarget>? RegisterSession;
-        internal bool Pending, Fail;
+        internal bool Pending, Fail, QueueTimeout;
         internal Action? BeforeStart, BeforeDispatch, BeforeTerminal, RegisterLate;
         public bool Available => true;
         public LaunchConfig FleetConfig => LaunchConfig.Default with { Workspaces = [new("API", "unused", true)] };
@@ -177,6 +194,8 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             Func<string?> dispatch, CancellationToken cancellationToken = default)
         {
+            // As LaunchService answers a launch whose start turn never came: before dispatch, nothing prepared or started.
+            if (QueueTimeout) { return Task.FromResult(new LaunchResult(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" }); }
             BeforeDispatch?.Invoke();
             if (dispatch() is { } problem) { return Task.FromResult(new LaunchResult(LaunchOutcome.Refused, problem)); }
             if (prepare(Guid.Parse(request.Request)) is not { } registered)

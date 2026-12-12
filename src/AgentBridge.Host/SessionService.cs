@@ -157,6 +157,9 @@ public sealed class SessionService
     // Whether the host's own launch record shows an agent started this session's current process through the fleet route (#2741).
     // Throws, so the caller refuses, when the record is unfinished or unreadable.
     internal bool IsFleetWorker(string session) => launcher?.IsFleetWorker(session, source.ProcessOf(session)) == true;
+    // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
+    internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
+        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;

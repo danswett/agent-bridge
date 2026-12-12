@@ -157,7 +157,7 @@ public sealed class RelayRegistryCache
             if (set is null || page != set.Count || set.Count > 0 && !Same(set[0].GetProperty("record"), record)) { return false; }
             set.Add(frame);
             arriving.Bytes += Encoding.UTF8.GetByteCount(frame.GetRawText());
-            if (++arriving.Frames > 256 || arriving.Bytes > 8 * 1024 * 1024) { return false; }
+            if (++arriving.Frames > RegistryStreamProtocol.MaxReadFrames || arriving.Bytes > RegistryStreamProtocol.MaxReadBytes) { return false; }
             if (set.Count < pages) { return true; }
             arriving.Remove(id);
             arriving.Frames -= set.Count;

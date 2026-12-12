@@ -237,6 +237,13 @@ Commit error and derived state coherently before publication. Preserve the recor
 across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
+The host-local mint/persist store exists, dark (nothing publishes it yet):
+`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
+The host-local durable error store exists, dark too: `DurableSessionErrors.cs` beside
+it keys `{kind,category,code,since}` and revision by `activationId`; only Clear clears.
+Its revisions never fall below Unix ms x 1000, but once its file is lost the fence is only
+as good as the clock (a reopen within the same millisecond, or a clock moved backwards, can
+regress it); a later slice binds the fence to a store generation before anything publishes it.
 
 Clear an existing error only on an explicit structured recovery observation for
 that same activation, durably committing a later recovery revision before
@@ -552,6 +559,7 @@ Each row is a separately reviewable planned cut, **at most 360 WHOLE changed lin
 measured diffs or implementation admission. Split an oversized cut before coding.
 Coordinate existing [anchor implementation owners][anchor]; do not create a
 parallel engine or claim the rest of the epic is delivered by this document.
+Rows 1, 3-6, 10 and 14a follow the [enrichment decisions](roster-enrichment-decisions.md), ruled by the owner on Dec 11 2026.
 
 | Order | Bounded cut (dependencies) | Required proof / deleted gap |
 |---|---|---|

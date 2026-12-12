@@ -694,13 +694,14 @@ public sealed partial class ReplyService : ISessionReplier
                         if (source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle or SessionStatus.Working } fresh)
                         { sent = provisional; return null; }
                         var ready = SubmitGuard.Ready(fresh, box, allowWorkingWait: false);
-                        var key = QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
+                        var ownerSteer = request is { Urgent: true, Sender.Owner: true };
+                        var key = ownerSteer ? SubmitKey.Enter : QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
                             ready, true, urgent: request.Urgent) ?? provisional;
                         var queued = QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
-                        steered = request.Urgent && !ready && key == SubmitKey.Enter && queued;
+                        steered = !ownerSteer && request.Urgent && !ready && key == SubmitKey.Enter && queued;
                         sent = key;
-                        // With the busy queue on, any ready Enter keeps the idle checks, so a turn starting now never takes an unbudgeted steer.
-                        return (key, ready && key == SubmitKey.Enter && (queued || !request.Urgent));
+                        // Owner urgent means Enter now; other sends retain their idle checks and steer budget.
+                        return (key, !ownerSteer && ready && key == SubmitKey.Enter && (queued || !request.Urgent));
                     };
                 }
                 sent = provisional;

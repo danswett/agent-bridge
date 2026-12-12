@@ -331,6 +331,25 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.NotNull(failed.KeptUntil);
     }
 
+    // #5551: a launch that never reached its start turn keeps its queue code on the record, and holds no slot.
+    [Theory]
+    [InlineData(LaunchOutcome.Failed, "queue-timeout", "failed")]
+    [InlineData(LaunchOutcome.Refused, "queue-full", "refused")]
+    public async Task A_launch_that_never_reached_its_turn_is_recorded_with_its_queue_code(LaunchOutcome outcome, string code, string state)
+    {
+        launcher.Answer = new(outcome, code) { Code = code };
+        var pipe = Open();
+        Assert.Equal(outcome, (await Launch(pipe, Body())).Outcome);
+        var status = await Status(pipe, StatusBody());
+        Assert.Equal((state, code), (status.State, status.Code));
+        AssertNoLiveSlot(pipe);
+        // Replayed from the record, the same terminal outcome: never unconfirmed, which would say something may have started.
+        launcher.Answer = null;
+        var again = await Launch(pipe, Body());
+        Assert.Equal((outcome, code, code), (again.Outcome, again.Code, again.Reason));
+        Assert.Equal(0, launcher.Launches);
+    }
+
     [Fact]
     public async Task An_unconfirmed_launch_no_longer_followed_finishes_its_record_and_releases_its_slot()
     {
@@ -1645,10 +1664,11 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var data = r.Data();
         Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel, data)).Result.Outcome);
         Assert.Equal(1, launcher.Launches);
-        // The restart loses the in-memory replay cache. The same live envelope must still not start a second launch.
+        // The restart loses the in-memory replay cache. The same live envelope must still not start a second launch: the warm-up
+        // refuses it (it cannot tell a replay from a fresh envelope, so it says only that it is warming up), and it expires before the end.
         var restarted = r.Restart();
         var again = await restarted.ReceiveAsync(r.Channel, data);
-        Assert.Equal((LaunchOutcome.Refused, "policy"), (again.Result.Outcome, again.Reason));
+        Assert.Equal((LaunchOutcome.Refused, "warming-up"), (again.Result.Outcome, again.Reason));
         Assert.Equal(1, launcher.Launches);
     }
 
@@ -1699,12 +1719,196 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task A_freshly_started_receiver_refuses_every_envelope_until_the_replay_warm_up_has_passed()
+    public async Task A_freshly_started_receiver_refuses_every_envelope_as_warming_up_until_the_replay_warm_up_has_passed()
     {
         using var key = P256KeyPair.Generate();
         var r = OpenRemote(key, warm: false);
-        Assert.Equal("policy", (await r.Receiver.ReceiveAsync(r.Channel, r.Data())).Reason);
+        Assert.Equal((LaunchOutcome.Refused, "warming-up"), ((await r.Receiver.ReceiveAsync(r.Channel, r.Data())) is var x ? (x.Result.Outcome, x.Reason) : default));
+        // The truthful reason never vouches for a bad envelope: a payload that does not match its signature is still policy.
+        Assert.Equal("policy", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(prompt: "signed for another prompt"))).Reason);
         Assert.Equal(0, launcher.Launches);
+    }
+
+    // #6839 (owner ruling a): the sender resends a `warming-up` refusal with a fresh envelope and the same request id until the warm-up has passed.
+    [Fact]
+    public async Task A_peer_warming_up_after_a_restart_is_resent_with_a_fresh_envelope_and_the_same_request_until_it_starts()
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var s = OpenSender(key, audited: true, clock: clock);
+        var input = SenderInput(s.Grant);
+        var bodies = new List<(string Nonce, string Request, string Hash, string Launch)>();
+        s.Link.ServeCt = (data, _) =>
+        {
+            Assert.True(AgentBridge.Roster.Codec.TryBase64Url(data.GetProperty("envelope").GetProperty("body").GetString()!, out var raw));
+            using var body = JsonDocument.Parse(raw);
+            bodies.Add((body.RootElement.GetProperty("nonce").GetString()!, body.RootElement.GetProperty("requestId").GetString()!,
+                body.RootElement.GetProperty("payloadSha256").GetString()!, data.GetProperty("launch").GetRawText()));
+            return Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null, bodies.Count < 3 ? new(LaunchOutcome.Refused)
+                : new(LaunchOutcome.Started) { Session = Guid.NewGuid().ToString("D") }, input, bodies.Count < 3 ? "warming-up" : null), ProtocolJson.Options));
+        };
+        var receipt = await Retrying(s.Sender.SendAsync(s.Caller, input, CancellationToken.None), clock);
+        Assert.Equal((LaunchOutcome.Started, 3), (receipt.Result.Outcome, s.Link.Calls));
+        Assert.Equal(3, bodies.Select(b => b.Nonce).Distinct().Count());
+        Assert.Single(bodies.Select(b => (b.Request, b.Hash, b.Launch)).Distinct());
+        Assert.Equal(request, bodies[0].Request);
+        Assert.DoesNotContain(AuditRows(), row => row.Contains(request)); // no refusal row for a warming-up answer that was retried
+    }
+
+    [Fact]
+    public async Task A_freshly_restarted_receiver_starts_the_retried_launch_once_after_its_warm_up()
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var s = OpenSender(key, clock: clock, startedAt: clock.GetUtcNow());
+        var receipt = await Retrying(s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None), clock);
+        Assert.Equal(LaunchOutcome.Unconfirmed, receipt.Result.Outcome); // as A_sender_host_seals_a_launch_the_receiving_host_verifies_and_starts_once
+        Assert.Equal(1, launcher.Launches);
+        // Refused at 0, 60 and 120 s (the warm-up ends at 150 s); the send at 180 s is accepted.
+        Assert.Equal(4, s.Link.Calls);
+    }
+
+    // Retries are scheduled from the first send (+60, +120, +180 s), so slow attempts never push the last one past the budget.
+    [Theory]
+    [InlineData(2)]
+    [InlineData(5)]
+    [InlineData(30)]
+    public async Task Slow_attempts_to_a_freshly_restarted_receiver_still_reach_it_after_its_warm_up_and_start_once(int seconds)
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var s = OpenSender(key, clock: clock, startedAt: clock.GetUtcNow());
+        s.Link.Sending = () => clock.Advance(TimeSpan.FromSeconds(seconds));
+        var receipt = await Retrying(s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None), clock);
+        Assert.Equal((LaunchOutcome.Unconfirmed, 1), (receipt.Result.Outcome, launcher.Launches));
+        Assert.Equal(seconds < 30 ? 4 : 3, s.Link.Calls); // the 30 s attempt at +120 s arrives at 150 s, the end of the warm-up
+    }
+
+    // The cooldown runs from each received refusal, so slow pre-send work (a 20 s first signing here) never puts two refusals in one RateCap window.
+    [Fact]
+    public async Task Six_concurrent_launches_with_slow_first_pre_send_work_all_start_once_after_the_warm_up()
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var signs = 0;
+        var s = OpenSender(key, clock: clock, startedAt: clock.GetUtcNow(), duringSign: (_, _) => { if (++signs <= 6) { clock.Advance(TimeSpan.FromSeconds(20)); } });
+        var sending = Enumerable.Range(0, 6).Select(_ => s.Sender.SendAsync(s.Caller, SenderInput(s.Grant) with { Grant = Guid.Empty, Request = Guid.NewGuid() },
+            CancellationToken.None)).ToArray();
+        await Retrying(clock, sending);
+        Assert.All(sending, x => Assert.Equal(LaunchOutcome.Unconfirmed, x.Result.Result.Outcome));
+        Assert.Equal(6, launcher.Launches);
+    }
+
+    // The Chief launches several readers right after an update: the retries of four launches stay under the receiver's per-peer refusal cap.
+    [Fact]
+    public async Task Four_concurrent_launches_to_a_freshly_restarted_receiver_all_start_once_after_its_warm_up()
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var s = OpenSender(key, clock: clock, startedAt: clock.GetUtcNow());
+        var sending = Enumerable.Range(0, 4).Select(_ => s.Sender.SendAsync(s.Caller, SenderInput(s.Grant) with { Grant = Guid.Empty, Request = Guid.NewGuid() },
+            CancellationToken.None)).ToArray();
+        await Retrying(clock, sending);
+        Assert.All(sending, x => Assert.Equal(LaunchOutcome.Unconfirmed, x.Result.Result.Outcome)); // the fixture's started launch, never a refusal
+        Assert.Equal((4, 16), (launcher.Launches, s.Link.Calls));
+    }
+    [Fact]
+    public async Task A_peer_still_warming_up_when_the_retry_budget_runs_out_reaches_the_caller_as_warming_up_not_policy()
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var s = OpenSender(key, clock: clock);
+        var input = SenderInput(s.Grant);
+        s.Link.ServeCt = (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null,
+            new(LaunchOutcome.Refused), input, "warming-up"), ProtocolJson.Options));
+        var receipt = await Retrying(s.Sender.SendAsync(s.Caller, input, CancellationToken.None), clock);
+        Assert.Equal((LaunchOutcome.Refused, "warming-up"), (receipt.Result.Outcome, receipt.Reason));
+        Assert.Equal(1 + (int)(FleetRemoteLaunchSender.WarmUpRetryBudget / FleetRemoteLaunchSender.WarmUpRetryEvery), s.Link.Calls);
+        Assert.Equal(0, launcher.Launches);
+    }
+
+    [Theory]
+    [InlineData("kill")]
+    [InlineData("credential")]
+    [InlineData("account")]
+    public async Task A_kill_a_revoked_credential_or_a_new_account_between_warm_up_retries_sends_nothing_more(string change)
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var mode = new Mode(true);
+        var s = OpenSender(key, mode: mode, audited: true, clock: clock);
+        var input = SenderInput(s.Grant);
+        s.Link.ServeCt = (_, _) =>
+        {
+            if (change == "kill") { mode.On = false; }
+            else if (change == "credential") { s.Pipe.Credentials.Revoke(s.Caller.Session, "test"); }
+            else { s.Link.Account = "456"; }
+            return Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "warming-up"),
+                ProtocolJson.Options));
+        };
+        var receipt = await Retrying(s.Sender.SendAsync(s.Caller, input, CancellationToken.None), clock);
+        Assert.Equal((LaunchOutcome.Refused, change == "kill" ? "kill-switch" : "policy", 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        Assert.Single(AuditRows(), row => row.Contains(request));
+    }
+
+    [Fact]
+    public async Task A_cancel_while_waiting_to_retry_a_warming_up_peer_sends_nothing_more()
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        using var cancel = new CancellationTokenSource();
+        var s = OpenSender(key, clock: clock);
+        var input = SenderInput(s.Grant);
+        s.Link.ServeCt = (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null,
+            new(LaunchOutcome.Refused), input, "warming-up"), ProtocolJson.Options));
+        var sending = s.Sender.SendAsync(s.Caller, input, cancel.Token);
+        while (Volatile.Read(ref clock.Waits) == 0 && !sending.IsCompleted) { await Task.Delay(5); }
+        cancel.Cancel();
+        var receipt = await sending.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal((LaunchOutcome.Refused, "warming-up", 1), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+    }
+
+    [Theory]
+    [InlineData(LaunchOutcome.Refused, "policy")]
+    [InlineData(LaunchOutcome.Unconfirmed, null)]
+    public async Task Only_warming_up_is_retried_never_another_refusal_or_an_unconfirmed_answer(LaunchOutcome outcome, string? reason)
+    {
+        using var key = P256KeyPair.Generate();
+        var clock = new RetryClock();
+        var s = OpenSender(key, clock: clock);
+        var input = SenderInput(s.Grant);
+        s.Link.ServeCt = (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null, new(outcome), input, reason),
+            ProtocolJson.Options));
+        var receipt = await Retrying(s.Sender.SendAsync(s.Caller, input, CancellationToken.None), clock);
+        Assert.Equal((outcome, reason, 1, 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls, clock.Waits));
+    }
+
+    sealed class RetryClock() : Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow)
+    {
+        public int Waits;
+        readonly List<DateTimeOffset> dues = [];
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime > TimeSpan.Zero && dueTime <= FleetRemoteLaunchSender.WarmUpRetryEvery && period == Timeout.InfiniteTimeSpan)
+            { lock (dues) { dues.Add(GetUtcNow() + dueTime); } Interlocked.Increment(ref Waits); }
+            return timer;
+        }
+        public DateTimeOffset[] Pending() { lock (dues) { return [.. dues.Where(d => d > GetUtcNow())]; } }
+    }
+
+    // Once every unfinished send is waiting to retry, advances the fake clock to the earliest retry, so no real time passes.
+    static async Task<T> Retrying<T>(Task<T> sending, RetryClock clock) { await Retrying(clock, sending); return await sending; }
+    static async Task Retrying(RetryClock clock, params Task[] sending)
+    {
+        var bound = System.Diagnostics.Stopwatch.StartNew();
+        while (sending.Any(s => !s.IsCompleted) && bound.Elapsed < TimeSpan.FromSeconds(60))
+        {
+            var pending = clock.Pending();
+            if (pending.Length > 0 && pending.Length >= sending.Count(s => !s.IsCompleted)) { clock.Advance(pending.Min() - clock.GetUtcNow()); }
+            else { await Task.WhenAny(Task.WhenAll(sending), Task.Delay(5)); }
+        }
+        await Task.WhenAll(sending).WaitAsync(TimeSpan.FromSeconds(1));
     }
 
     [Fact]
@@ -1741,14 +1945,15 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public string Account { get; set; } = "123";
         public IReadOnlyList<PresenceEntry> Presence => presence;
         public Func<JsonElement, CancellationToken, Task<JsonElement>>? ServeCt;
+        public Action? Sending;
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
-        { Calls++; Assert.Equal(FleetRemoteLaunch.Op, op); return ServeCt is { } s ? s(request, ct) : serve(request); }
+        { Calls++; Sending?.Invoke(); Assert.Equal(FleetRemoteLaunch.Op, op); return ServeCt is { } s ? s(request, ct) : serve(request); }
     }
 
     (FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller) OpenSender(P256KeyPair key,
         Func<JsonElement, Task<JsonElement>>? serve = null, bool present = true, ILiteMode? mode = null, bool audited = false,
         Action<AgentCredentials, AgentCredential>? duringSign = null, Func<JsonElement, CancellationToken, Task<JsonElement>>? serveCt = null,
-        FleetPublisherTests.Source? source = null)
+        FleetPublisherTests.Source? source = null, TimeProvider? clock = null, DateTimeOffset? startedAt = null)
     {
         var statik = RandomNumberGenerator.GetBytes(32);
         var self = Wire.DeviceId(statik);
@@ -1761,7 +1966,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             ["launch"], scope, new(3, 3, 2), now, 1, now.AddHours(8));
         Assert.True(new GrantStore(folder, key, new(folder), scope).Issue(grant).Usable);
         var receiverStore = new GrantStore(folder, key, new(folder), new([], [], [], [], [], [], [], []));
-        var receiver = new FleetRemoteLaunch(pipe.Launch, receiverStore, new Mode(true), startedAt: DateTimeOffset.UtcNow.AddMinutes(-10));
+        var receiver = new FleetRemoteLaunch(pipe.Launch, receiverStore, new Mode(true), clock, startedAt ?? DateTimeOffset.UtcNow.AddMinutes(-10));
         var channel = new LiteChannel(self, "host", statik, new('a', 32), "123", true);
         var sign = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var q = sign.ExportParameters(false).Q;
@@ -1769,7 +1974,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             JsonSerializer.SerializeToElement(await receiver.ReceiveAsync(channel, data), ProtocolJson.Options)));
         link.ServeCt = serveCt;
         var sender = new FleetRemoteLaunchSender(link, pipe.Credentials, mode ?? new Mode(true), () => { duringSign?.Invoke(pipe.Credentials, caller); return (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]); },
-            audit: audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20));
+            clock, audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20));
         return (sender, link, pipe, grant, caller);
     }
     FleetLaunchInput SenderInput(GrantDocument grant, string? target = null) => new(1, Guid.Parse(request), grant.Id, "SG Builder 266", "App",
@@ -2177,6 +2382,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     sealed class FakeLauncher : ISessionLauncher
     {
         public int Launches;
+        // What every launch answers, when set: an outcome the launch service decided before starting anything.
+        public LaunchResult? Answer;
         public List<string> Peers { get; } = [];
         public LaunchConfig? FleetConfig { get; set; }
         public bool Available => true;
@@ -2220,6 +2427,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             CancellationToken cancellationToken = default)
         {
             BeforePrepare?.Invoke();
+            if (Answer is { } answer) { return Task.FromResult(answer); }
             if (prepare(Guid.Parse(request.Request)) is not { } registered) { return Task.FromResult(new LaunchResult(LaunchOutcome.Refused, "audit")); }
             var count = Interlocked.Increment(ref Launches);
             var session = RegisteredSession ?? (BeforeTerminal is null ? $"session-{count}" : Guid.NewGuid().ToString("D"));

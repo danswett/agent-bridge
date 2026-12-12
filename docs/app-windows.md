@@ -887,7 +887,7 @@ controls consume that same contract; this extraction does not disable or remove 
     its sessions not read in full, or one read past a field); after six hours the log and update
     state's `waiting` say "Needs you: …", at most daily in the log.
     An Install pressed on another
-    device keeps its own rule in either mode (the host idle for two minutes). Changing the setting takes
+    device goes at once in either mode, over turns and questions (#6504, #6496). Changing the setting takes
     effect at once (the app looks again). Setting it from the phone is #801's.
     **Only inside the update window** (#4468; owner, Nov 24 ~08:15 PT, "Window 02:00-05:00 PT"): automatic updates
     install only between 02:00 and 05:00 Pacific Time by default (`AppPreferences.InstallWindowStart`/`End`/`Zone`, read
@@ -1313,10 +1313,8 @@ controls consume that same contract; this extraction does not disable or remove 
   host serves to the account's devices as `update.*`, and takes the presses the host carries in
   its status (`updateAsks`), each once. A check is made at once. A plain Install is refused at once
   if another profile's app or host runs from this installation, or the host is gone; otherwise
-  the latest release is found, downloaded and installed once this machine's host has been idle
-  (no session with a turn running or a question waiting) for two minutes without a break, seen at
-  every minute's tick and every session change, and since its sessions were last read in full (a
-  reconnect starts the wait again), however long that takes, with "Download updates
+  the latest release is found, downloaded and installed at once, over turns running and questions
+  waiting (#6504, #6496), once its sessions are read in full, with "Download updates
   automatically" off too: being asked stands in
   for the switch, for that release. The Windows app sends signed Update now instead (above);
   confirmed turns and questions never hold it. How it ended is kept in the profile's settings
@@ -1614,6 +1612,8 @@ takes it there at once; turning off "Include
 pre-releases" in Settings stops it finding them until there are full releases.
 
 ### The release train (#2225)
+
+A newer proposal places this train after the R1 ring, with a meaningful-change gate and set cadences: [validation rings and release train](design/validation-rings-and-release-train.md).
 
 **Design, not yet built here:** `.github/workflows/release-train.yml` has never existed on `main`; what exists is the commit selector,
 `build/select-release-commit.ps1`, and its fixtures. The train is to be a second way to publish, apart from merging: it is to run hourly
@@ -2155,7 +2155,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
   exact archive file lists, installed file hashes and source identity, but is no longer published.
   The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
-  reconstructed by `quality/stage-ci-diagnostics.ps1` with typed `failed`, `exitCode`,
+  reconstructed by native `stage-ci-diagnostics` with typed `failed`, `exitCode`,
   `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
   The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its

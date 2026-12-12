@@ -22,7 +22,6 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     bool invalidOffersReported;
     bool invalidModelContextReported;
     bool invalidSessionHealthReported;
-    bool invalidScreenProofReported;
     bool invalidHealthReported;
     public int SkippedInvalidIds { get; private set; }
     // Whether the last sent record omitted held agents; status must not reread a hold that cleared mid-publish.
@@ -34,7 +33,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -82,13 +81,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
-            // The relay refuses the whole record for one bad member, so a proof its own reader refuses is omitted from that row alone.
-            var invalidProofs = proofs.Where(p => p.Value is not null && !ProofValid(p.Value)).Select(p => p.Key).ToArray();
-            foreach (var id in invalidProofs) { proofs[id] = null; }
-            if (invalidProofs.Length > 0 && !invalidScreenProofReported) { log?.Invoke("fleet screen proof: invalid proof omitted"); }
-            invalidScreenProofReported = invalidProofs.Length > 0;
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
-            (string Id, object Item) Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt)
+            JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
                     var (s, node, _, state, since) = entry;
                     var id = node["agent_bridge_".Length..];
@@ -96,7 +90,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
                     var proof = proofs[s.Id];
                     var counters = relaySupportsSessionHealth ? sessionHealth[s.Id].Known() : null;
-                    return (id, new
+                    var row = Admissible(JsonSerializer.SerializeToElement(new
                     {
                         id, node, name = fields.Name,
                         sessionId = relaySupportsSessionId ? FleetSessionId.ForNode(s.Id, node) : null,
@@ -106,7 +100,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         compactions = counters?.Compactions, transcriptBytes = counters?.TranscriptBytes,
                         transcriptBytesUnavailable = counters?.TranscriptBytesUnavailable, effort = counters?.Effort, contextTier = counters?.ContextTier,
                         contextUse = relaySupportsModelContext && s.ContextUse is { Valid: true } usage ? usage : null,
-                        fieldObservedAt = relaySupportsFieldObservedAt ? fields.ObservedAt : null,
+                        fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
                         error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
@@ -116,9 +110,12 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
                         screenIdle = proof?.ScreenIdle, mainInputReady = proof?.MainInputReady, screenObservedAt = proof?.Stamp,
-                    });
+                    }, ProtocolJson.Options), omitted);
+                    return relaySupportsFieldObservedAtV2 && stamp is not null ? Stamped(row, stamp) : row;
                 }
-            var sessions = ordered.Select(e => Project(e, null).Item).ToList();
+            var omittedGroups = new HashSet<string>(StringComparer.Ordinal);
+            var sessions = ordered.Select(e => Project(e, null, omittedGroups)).ToList();
+            ReportOmittedGroups(omittedGroups);
             var observedHealth = share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
             // An older relay refuses the unknown laneDelivery member, so it goes only to one that offers rosterLaneDeliveryV1.
             if (observedHealth is not null && !relaySupportsLaneDelivery) { observedHealth = observedHealth with { LaneDelivery = null }; }
@@ -136,7 +133,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var seq = ++sequence;
             var at = clock.GetUtcNow();
             var observed = at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
-            var records = PublicationPages(ordered.Select(e => Project(e, observed).Item).ToArray(),
+            var records = PublicationPages(ordered.Select(e => (object)Project(e, observed, new HashSet<string>(), at.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture))).ToArray(),
                 launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages);
             var started = clock.GetTimestamp();
             foreach (var record in records)
@@ -161,17 +158,6 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             : s.WaitingOn is not null ? "question" : s.Attention is not null ? "unknown" : "none";
         var asks = s.Question is { } pending ? Math.Max(1, pending.Waiting ?? 1) : s.WaitingOn is not null ? 1 : 0;
         return (new { kind }, asks);
-    }
-
-    // Checked with the relay's reader over exactly the members the row sends.
-    static bool ProofValid(RosterScreenProof proof)
-    {
-        try
-        {
-            return RosterScreenProof.Read(JsonSerializer.SerializeToElement(new { screenIdle = proof.ScreenIdle, mainInputReady = proof.MainInputReady,
-                screenObservedAt = proof.Stamp }, ProtocolJson.Options)) is not null;
-        }
-        catch (InvalidDataException) { return false; }
     }
 
     // Unknown is sent as absent, which readers already treat as unknown, so a relay older than

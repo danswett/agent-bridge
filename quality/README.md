@@ -34,8 +34,7 @@ The offline upload suite needs a Release Quality build and exercises that native
 
 `agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
 `.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
-`quality/powershell-ceiling.txt` is one integer line, currently 85 at integrated main
-`61662db92466d3e5f8187d5d161c31c84963b7cb`. Stage script deletions and the lowered
+`quality/powershell-ceiling.txt` is one integer line, currently 68. Stage script deletions and the lowered
 ceiling together: both the script count and ceiling come from the Git index, so
 unstaged ceiling edits or deletion do not affect the result. Counts above or below
 the ceiling fail; raising both count and ceiling also fails against the merge base with `--base`
@@ -221,6 +220,8 @@ Each ring runs everything in the rings below it, plus its own suites. The rule i
 | **2 Main** | A merge to `main` that changes what decides selection, or whose base can't be proven, before publish; any other merge to `main` runs ring 1 for everything since that base (§4.7) | < 30 min | **Everything** hosted, on every platform: upgrade by delta, WinUI and Apple UI tests, a11y scans, benchmarks recorded, SBOM and attestation, container scan, relay staging smoke | Hosted runners and staging | Publishing to the `dev` channel |
 | **3 Nightly / candidate** | Nightly on `main`'s head, and on demand for a candidate | < 3 h | Lab VMs: install the dev build on clean Windows x64 and Arm64, Linux and macOS. End to end with simulated agents, then real agents. Agent drift. Perf on quiet machines against baselines. Relay load and DAST on staging. Fuzzing | Lab (§6), staging | Promotion to `beta` |
 | **4 Release** | Before promotion to `stable` | Hours to days | Migrate and roll back from the S0 snapshot. Shadow soak gate. iPhone PWA and screen-reader checklists. A release-readiness report | Lab, real devices, the owner | Promotion to `stable` |
+
+Proposed CI rings R0 to R4 and a release train apart from merge CI: [validation rings and release train](../docs/design/validation-rings-and-release-train.md).
 
 **Drafts run the fast ring** (#459). Runners are what every session waits for, and a work in
 progress pushes often. So a push to a draft PR runs, in CI:
@@ -614,15 +615,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
-     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
-     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners consume the same
+     run's publish folder, each on its own desktop, on win-x64 only.
      `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
      `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
      and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
      Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
      either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
      do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
-     Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Quality must record three main-run comparisons for both architectures before a separate promotion. Arm64 has met
+     it: the win-arm64 compare step passed on six consecutive main commits (8d0749f2f, a320792cc, 16337cb96, d6b4a5462,
+     c8ff97b9b, c8227e7bc; read Dec 11, 2026), so its three shard legs and its comparison were removed to free Arm64
+     runners for `app-installer (win-arm64)`, which they starved. The gating `app (win-arm64)` job still runs the whole Arm64
+     self-test whenever the plan selects the app (and in every whole-ring run); the x64 shadow and comparison continue unchanged.
      Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
      Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
      this first-stage join validates both complete stage sets independently, not check-count equality.
@@ -814,8 +819,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    head; GitHub merges when required checks pass. Builders never arm or merge.
    The [single Fleet pipeline register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md)
    owns standing decisions/exceptions; this section describes Bridge operations only.
-   **Reader enforcement is STALE:** the current evaluator/config can accept one
-   independent receipt plus completed Copilot instead of the required second family.
+   **Reader enforcement is partial:** the evaluator requires both distinct-family
+   receipts on a sensitive head and never counts Copilot as a family (#2677), but it
+   checks only the poster, state and named model family.
    Before arming or permitting merge, Quality MUST manually verify authorized
    posters and that each reader posted its own receipt and status (owner decision
    2026-11-21, option A; Quality spot-checks); actual approved model/effort (or approved
@@ -1364,7 +1370,7 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 `agent-bridge-quality shard-filter --plan FILE --project P --shard I` prints `none`, `all` or the filter, and `--check` reads the plan alone. **An empty shard prints
 `none` and is skipped, never run:** `dotnet test` reads an empty `--filter` as no filter at all, so it would run every test. **What the plan must keep true, refused
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
-filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
+filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. Current plan, regenerated Dec 11 from main run 48884344756: 10,277 s of serial Windows test time becomes 2,489, 2,481, 2,489 and 2,819 s per shard; that run did not test HomeAssistant, Host.Core, Roster or Hooks, so their entries are kept from the first plan (run 45303208572). **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. **The remainder guard (audit B2, #6331).** The plan rots: by Dec 11, 497 new unlisted classes had piled into the remainder (46.6% of methods), and shard 4's p90 neared the job timeout. CI passes `--max-remainder-share 0.4 --fail-remainder-share 0.6`: shard-verify counts the methods only the remainder runs, and above 40% prints a `::warning::` naming the share, the counts and the fix (regenerate the plan with `shard-plan` from a recent main run's `coverage-windows-latest-N` TRX) but passes, so drift never turns main red on an unrelated merge; only above 60%, where the remainder would outrun its timeout anyway, does it fail. Without the options nothing is checked. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
 
 **Product shards (hosted activation).** `agent-bridge-quality product-test-shards --target FILE --shard I --of N` uses the existing
 `shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
@@ -1938,6 +1944,28 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
+### Mechanical arming: decision only; arming workflow pending App permissions
+
+`agent-bridge-quality arm-check --pr-json FILE --repo DIR` decides, offline, whether a pull
+request may be armed for squash auto-merge (owner, Dec 11: only a clean mechanical gate arms).
+FILE is a GraphQL pull request snapshot (merge-rule's fragment with its checks and each suite's
+`app { databaseId }`, plus `isCrossRepository`, `closingIssuesReferences`, `reviewThreads` with
+each first comment, and `files` with additions, deletions, changeType and a rename's or copy's
+`previousPath`); DIR supplies
+`quality/merge-rule.yml` and `quality/ruleset-main.json`. It prints `arm: yes head=<oid>` (exit 0),
+the head the arming step must pass as `expectedHeadOid`, or one `arm: no reason=<code>` line per
+refusal (exit 1); 2 is usage or unreadable input. A missing field, or a collection whose
+`totalCount` isn't what it returned, refuses (`incomplete`).
+It refuses unless the pull request is open, ready, same-repository and into main with every
+ruleset check green on the exact head from its integration (`merge-rule` as the `status_poster`'s
+status, any other as a check run of the `integration_id`'s suite); for a new, copied or
+renamed-in `.ps1`, or a `.ps1` edit that adds lines; and on a hold label. The
+native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing:
+the arming workflow follows once its App has contents and pull requests write.
+**Part 1 of 2, not sufficient to arm:** guards 1, 2, 4 and 7 (closing references, failed or NOT
+CLEAN receipts and P1 threads, size, the sensitive model pair) are not enforced yet, so every
+verdict ends `arm: no reason=incomplete-guards head=<oid>`; part 2 enforces them and drops it.
+
 ### Native wake watcher
 
 `agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
@@ -1975,7 +2003,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
-  - **Public diagnostic artifacts are rebuilt, never copied** (`quality/stage-ci-diagnostics.ps1`).
+  - **Public diagnostic artifacts are rebuilt, never copied** (native `stage-ci-diagnostics`).
     Both known `product` runner pools may publish numeric coverage totals and sanitized TRX;
     unknown environments publish nothing. App/installed-self-test artifacts remain hosted-only,
     containing failure/exit status, failed-check count and result-presence booleans per attempt.
@@ -2085,6 +2113,15 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
+- **Native Merge rule sweep, not yet wired** (#4956, slice 1 of 3): `agent-bridge-quality merge-rule-sweep --dry-run
+  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]` ports the read-only half of
+  `quality/merge-rule-sweep.ps1`: the same listing, rate-limit stop, paging, run ages, newest-run rule and dry-run
+  lines, tested offline by `MergeRuleSweepTests`. Without `--dry-run` it refuses (exit 2) and calls nothing.
+  `merge-rule-sweep.yml` still runs the script. Planned: slice 2 adds cancel and force-cancel, 409 handling, the
+  budget and the ghost file, and skips a run whose jobs response cannot be parsed (the script ages it as waiting);
+  slice 3 adds the merged, closed or superseded pull-request rule. Switching the workflow and retiring the script and
+  its test is a later pull request. An argument or listing error exits 2 (the script exits 1); an unreadable
+  rate-limit header exits 1; a failed jobs read is skipped and the sweep continues.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
@@ -2097,8 +2134,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   attempt, so every delivery order converges. The completed event preserves its attempt and verdict
   if a retry has already started; job evidence comes from that exact attempt. Duplicate evidence,
   including a recovered incident, is not reposted; a recovery whose close failed is closed on redelivery.
-  An intervening successful attempt resets consecutive failures and quarantine-request state even when its
-  event is delayed; retained evidence from a recovered attempt cannot generate a quarantine request.
+  An intervening successful attempt resets consecutive failures even when its event is delayed.
   Historical entries remain, and a newer red verdict keeps the incident open.
   Older-run red evidence is not backfilled across a newer decisive run; output explains this explicitly.
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
@@ -2118,25 +2154,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   a pull request's merge verdict. The issue stays open until main's CI is green. Missing or unreadable tier data
   means blocking (an unreadable catalog warns; it never loses the alert). If a later entry has a blocking
   failure, a post-merge-only issue title is promoted to the ordinary main-red title before that entry is posted.
-  B3b: when two entries in a row (no green between) name the same single test, and every failed job in
-  each, excluding only explained gate echoes, is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
-  line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
-  command. The native detector then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
-  only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078
-  lands, the request is only recorded). The generator keeps its own fences: the repository variable rechecked
-  before each write, and only attempt 2 of one failed run; a refusal is a warning, never a failed detection.
-  The first request reserves the one opportunity for that test across the unrecovered streak, not one
-  per distinct test. The intent line is written to the alert before the generator runs, so a failed write
-  runs nothing. A successful generator invocation then adds `quarantine-completed: test=<name> run=<id>
-  attempt=<n>` in its own comment, naming the attempt that requested it; a refusal, nonzero exit, missing
-  script, disabled switch or failed completion write leaves the intent pending. Later eligible entries for
-  the requested test may try again until completion; duplicate events still do nothing. A completion is
-  bound to its streak: it suppresses that unrecovered streak only (a change of the latest failing test alone
-  is not a new streak), never a fresh streak after a recovery. A legacy completion without `run=` applies
-  only to the streak open when GitHub recorded the comment (`createdAt`), which ends at the next recovery. If
-  a completion comment is malformed, lacks a timestamp, or shares its second with entries on both sides of a
-  recovery, that entry's evaluation fails before its own write or any generator call rather than guess (a
-  retained earlier entry published by the same detection is independent evidence and may already be recorded).
+  Main-red never quarantines or skips a test, however often it repeats (owner ruling A,
+  [issue 3073](https://github.com/danswett/agent-bridge/issues/3073)): its entries are evidence for the flake rule
+  above, under which Quality proposes and the owner approves.
   Nothing here posts a status, check or label, so no merge verdict reads it.
   Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests`, `MainRedWorkflowTests` and
   `MainRedParityTests`, which pins the retired legacy script's behaviour on
@@ -2186,22 +2206,20 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   pre-window spell while its listed duration remains 90 minutes.
   The production `quality/red-minutes.ps1` remains for online acquisition/text reports
   and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
-- **CI speed on main** (#4104): `pwsh quality/ci-speed.ps1 [-Runs 100] [-Csv runs.csv] [-DaysCsv days.csv]` measures, for the last N
+- **CI speed on main** (#4104): `agent-bridge-quality ci-speed --repo OWNER/REPO [--runs 100] [--format summary] [--csv runs.csv]
+  [--days-csv days.csv]` (or `--runs-file FILE --jobs-file FILE` offline; see [ci-speed.md](ci-speed.md)) measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
-  day (labelled with the year). The gate is the jobs matching `-GatePattern` (default `product` and `quality-gate`, which joins
+  day (labelled with the year). The gate is the jobs matching `--gate-pattern` (default `product` and `quality-gate`, which joins
   plan/runner-pool/product/product-complete/HA/light, not app/installer), and the summary line names the gate jobs it matched. Cancelled
   and skipped runs and runs still going are left out of every median and counted apart, other conclusions are counted as "other",
   and red is the red-minutes rule. A median is the nearest-rank (lower) one, and an empty window says "no data". **Re-runs:** a
   re-run keeps its first created_at but restarts run_started_at, so its gate-from-created figure includes the earlier attempt and
   the first failed attempt is invisible to the red rate (it undercounts, like red-minutes); re-runs are counted on the line and in
-  the CSV (attempt). It prints one summary line (median and p90) and writes the CSVs. Read-only (GET only), and **it fails closed
-  on the rate limit**: it reads the budget from `gh api rate_limit` (free) before its first call and from every response's
-  `x-ratelimit-*` headers before each run page and each batch of at most six job reads, and makes only the calls that keep the
-  remaining budget above 10 % of the limit; a header that is missing, not a number, or zero stops it, and the line then says
-  "STOPPED EARLY" and the figures cover only the runs read. Reads use an ETag cache (a 304 is free). Offline test:
-  `quality/test-ci-speed.ps1` (catalog suite `ci-speed-script`, `planned` until `ci.yml` runs it: the step is
-  `patches/ci-speed-step-4104.patch`, for Quality to apply).
+  the CSV (attempt). `--format summary` prints one summary line (median and p90); JSON is the default. Read-only (GET only), and
+  **it fails closed on the rate limit**: it reads `gh api rate_limit` (free) first and checks every response's `x-ratelimit-*`
+  headers; a missing or invalid header or a budget at the 10 % floor stops it with an error and no partial report. Offline tests:
+  `CiSpeedCommandTests` (goldens captured from the retired `quality/ci-speed.ps1`) and `CiSpeedCollectionTests`.
 
 - **The win-arm64 waiver** (#2564, owner decision 2026-11-13; **made permanent by the owner on Nov 22**,
   [#2454](https://github.com/danswett/agent-bridge/issues/2454#issuecomment-7091772336), applying his

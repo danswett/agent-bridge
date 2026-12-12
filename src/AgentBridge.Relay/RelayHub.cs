@@ -10,7 +10,7 @@ namespace AgentBridge.Relay;
 
 // Routes opaque frames between the devices of one account. It sees routing ids, sizes and
 // timing, and nothing a session says: payloads are Noise ciphertext end to end.
-public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageIngress messages, LaunchClaimService claims)
+public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway push, BlobService blobs, FeedbackService feedback, MachineRoster roster, DeviceRoster deviceRoster, ReleaseHintWatcher releaseHints, RelayMetrics metrics, ILogger<RelayHub> log, AccountRecordService records, RelayMessageSockets messages, LaunchClaimService claims)
 {
     static readonly HashSet<string> Kinds = ["host", "app", "pwa", "phone", "test"];
     // WebSocket 1013, try again later: a registry subscriber that stopped reading.
@@ -208,6 +208,23 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         }
     }
 
+    // A connection as message custody sees it: the proven account and device. Approval is read fresh from
+    // the shared roster for every subscribe, offer and ACK, as put admission does, so a removal made through
+    // another replica stops this socket too. A roster that cannot answer is unavailable, never approved.
+    sealed class MessagePeer(Connection conn, DeviceRoster roster, CancellationToken disconnected) : IRelayMessagePeer
+    {
+        public string Account => conn.Account.Id;
+        public string Device => conn.DeviceId;
+        public string Kind => conn.Kind;
+        public CancellationToken Disconnected => disconnected;
+        public async Task<bool> ApprovedAsync(CancellationToken ct)
+        {
+            try { return await roster.HostsApprovedAsync(conn.Account.Id, conn.DeviceId, conn.DeviceId, ct); }
+            catch (Exception e) when (!ct.IsCancellationRequested) { throw new IOException("device roster unavailable", e); }
+        }
+        public Task SendAsync(object control, CancellationToken ct) => conn.SendJsonAsync(control);
+    }
+
     // early: the device asked for the challenge with the WebSocket's opening (?admit=1).
     public async Task RunAsync(WebSocket ws, CancellationToken aborted, bool early = false, string? host = null)
     {
@@ -269,20 +286,26 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RosterSessionHealth.RelayCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RosterSessionHealth.RelayCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
 
         string end = "closed";
         Exception? endedBy = null;
+        // This socket's message custody: its worker offers only this device's own queued messages, and
+        // the socket's end cancels and awaits it.
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+        var messageSocket = messages.Attach(new MessagePeer(conn, deviceRoster, gone.Token));
         try
         {
             using var hints = conn.ReleaseHint ? await releaseHints.SubscribeAsync(data => conn.SendAsync(data, WebSocketMessageType.Text)) : null;
-            end = await ForwardAsync(conn, devices, aborted);
+            end = await ForwardAsync(conn, devices, messageSocket, aborted);
         }
         catch (Exception e) when (e is WebSocketException or OperationCanceledException) { end = "dropped"; endedBy = e; }
         finally
         {
+            gone.Cancel();
+            await messageSocket.DisposeAsync();
             // Update roster bookkeeping before removing the slot, under the broadcast lock.
             // Only remove this connection: a replacement may already hold the slot.
             lock (devices)
@@ -338,7 +361,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello));
     }
 
-    async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, CancellationToken aborted)
+    async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
     {
         var ws = conn.Socket;
         while (ws.State == WebSocketState.Open)
@@ -389,7 +412,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
                     && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack")
                 {
-                    await conn.SendJsonAsync(await messages.HandleAsync(conn.Account.Id, conn.DeviceId, conn.Kind == "host" && !conn.Pending, m, aborted));
+                    await messageSocket.HandleAsync(data, aborted);
                     continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var claimType)
@@ -557,6 +580,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         var accountReads = registryReads.GetOrAdd(account, _ => new TokenBucket(RegistryReadLimit.AccountBurst, RegistryReadLimit.AccountRefillPerSecond, time));
         if (!conn.RegistryReads.TryTake() || !accountReads.TryTake()) { await conn.SendJsonAsync(new { t = "registry", id, error = "slow-down" }); return; }
         var parts = new List<Dictionary<string, object?>>();
+        var legacy = new Dictionary<string, string>(StringComparer.Ordinal);
         object[] known = [];
         (string Generation, long Revision) watermark;
         // Disconnect and forget take devices before the registry gate. Capture metadata in
@@ -575,13 +599,16 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     var online = fresh && (stale ? conn.RegistryStaleAware : host is not null);
                     parts.Add(new() { ["t"] = "registry", ["id"] = id, ["machine"] = machine, ["name"] = host?.Name, ["online"] = online, ["lastSeen"] = lastSeen, ["record"] = online ? JsonDocument.Parse(json).RootElement : null });
                     if (stale && online) { parts[^1]["stale"] = true; }
+                    if (online && conn.RegistryPagesAware && registry.Legacy(account, machine) is { } companion) { legacy[machine] = companion; }
                 }
                 known = (roster.Known(account, _ => false) ?? [])
                     .Select(k => (object)new { machine = k.Id, name = k.Name, lastSeen = k.LastSeen, online = devices.ContainsKey(k.Id) }).ToArray();
                 return (generation, revision);
             });
         }
-        var frames = RegistryFrames(parts, watermark, conn.RegistryFrameMax, conn.RegistryPagesAware);
+        var terminal = JsonSerializer.SerializeToUtf8Bytes(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+        var frames = conn.RegistryPagesAware ? FitRead(parts, legacy, watermark, conn.RegistryFrameMax, terminal.Length)
+            : RegistryFrames(parts, watermark, conn.RegistryFrameMax);
         // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
         // So do page sets for a reader that cannot assemble them (#6394): one machine, one frame.
         if (frames is null)
@@ -590,7 +617,40 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             return;
         }
         foreach (var f in frames) { await conn.SendAsync(f, WebSocketMessageType.Text); }
-        await conn.SendJsonAsync(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
+        await conn.SendAsync(terminal, WebSocketMessageType.Text);
+    }
+
+    // A page-aware read is bounded at the reader (RegistryStreamProtocol.MaxReadFrames / MaxReadBytes, terminal frame included).
+    // Past it, paged machines are read as their host-signed legacy companion instead of their set, in machine id order, so
+    // every machine still reads, truncated, rather than the whole read failing (#6394). Nothing is re-signed or trimmed.
+    static List<byte[]>? FitRead(List<Dictionary<string, object?>> parts, IReadOnlyDictionary<string, string> legacy,
+        (string Generation, long Revision) watermark, int frameMax, int terminal)
+    {
+        var frames = RegistryFrames(parts, watermark, frameMax, pages: true);
+        if (frames is null) { return null; }
+        var count = frames.Count + 1;
+        var bytes = frames.Sum(f => (long)f.Length) + terminal;
+        var swaps = new Dictionary<string, Dictionary<string, object?>?>(StringComparer.Ordinal);
+        foreach (var machine in legacy.Keys.Order(StringComparer.Ordinal))
+        {
+            if (count <= RegistryStreamProtocol.MaxReadFrames && bytes <= RegistryStreamProtocol.MaxReadBytes) { break; }
+            var set = Enumerable.Range(0, parts.Count).Where(i => Equals(parts[i]["machine"], machine)).ToArray();
+            if (set.Length < 2) { continue; }
+            // The copy keeps this read's part/of widths; fewer frames only shrink them, so the estimate never undercounts.
+            var swap = new Dictionary<string, object?>(parts[set[0]]) { ["record"] = JsonDocument.Parse(legacy[machine]).RootElement };
+            count -= set.Length - 1;
+            bytes += JsonSerializer.SerializeToUtf8Bytes(swap, RegistryJson).Length - set.Sum(i => (long)frames[i].Length);
+            swaps[machine] = swap;
+        }
+        if (swaps.Count == 0) { return frames; }
+        var kept = new List<Dictionary<string, object?>>(parts.Count);
+        foreach (var part in parts)
+        {
+            var machine = (string)part["machine"]!;
+            if (!swaps.TryGetValue(machine, out var swap)) { kept.Add(part); }
+            else if (swap is not null) { kept.Add(swap); swaps[machine] = null; }
+        }
+        return RegistryFrames(kept, watermark, frameMax, pages: true);
     }
 
     static List<byte[]>? RegistryFrames(List<Dictionary<string, object?>> parts, (string Generation, long Revision) watermark, int frameMax, bool pages = false)

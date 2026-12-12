@@ -1,0 +1,78 @@
+using AgentBridge.Protocol;
+using AgentBridge.Relay;
+using System.Text.Json;
+using Xunit;
+
+namespace AgentBridge.Transport.Tests;
+
+// #6397 Decision 1: the relay admits exactly the catalog's session members, and the catalog changed no verdict.
+public sealed class RosterFieldCatalogTests
+{
+    [Fact]
+    public void Relay_session_members_equal_the_catalog()
+    {
+        var names = RosterFieldCatalog.Fields.Select(f => f.Name).ToList();
+        Assert.Equal(names.Count, names.Distinct().Count());
+        Assert.True(RosterFields.SessionMembers.SetEquals(names));
+        // The members the relay admitted before the catalog, member for member.
+        Assert.True(RosterFields.SessionMembers.SetEquals(["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "claim",
+            "metadata", "fieldObservedAt", "model", "contextUse", "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt",
+            "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished", "startedAt", "error", "screenIdle", "mainInputReady",
+            "screenObservedAt", "compactions", "transcriptBytes", "transcriptBytesUnavailable", "effort", "contextTier"]));
+        Assert.All(RosterFieldCatalog.Fields, f => Assert.Contains(f.Freshness, "ESLVUT"));
+        Assert.Equal(1, RosterFieldCatalog.Version);
+    }
+
+    [Fact]
+    public void Each_group_carries_its_existing_relay_capability()
+    {
+        var expected = new Dictionary<string, string?>
+        {
+            ["session"] = null, ["sessionId"] = "rosterSessionId", ["sessionRole"] = "rosterSessionRole", ["displayRole"] = "rosterDisplayRole",
+            ["claim"] = "rosterClaimV1", ["metadata"] = "rosterMetadataV1", ["fieldObservedAt"] = "rosterFieldObservedAt",
+            ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
+            ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1",
+        };
+        var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
+        Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));
+    }
+
+    // Verdicts recorded on main before the catalog; a lone surrogate in a base member still throws, as it did.
+    [Theory]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", "", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"awaitingAnswer\"", ",\"name\":\"build\",\"sessionRole\":\"lead\",\"displayRole\":\"builder\",\"claim\":\"a#1|b\"", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"prompt\":\"x\"", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"name\":\"a\\u0007\"", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"name\":\"\\ud800\"", "throws")]
+    [InlineData("\"x\"", "\"working\"", ",\"name\":\"\\ud800\"", "bad-record")]
+    [InlineData("\"\\ud800\"", "\"working\"", "", "throws")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"\\ud800\"", "", "throws")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"sessionId\":\"\\ud800\"", "throws")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"sessionRole\":\"boss\"", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"claim\":\"\\ud800\"", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"claim\":\"a b\"", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"model\":\"gpt-5\",\"contextUse\":{\"windowTokens\":1}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"compactions\":-1", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"compactions\":2,\"effort\":\"high\"", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"error\":{\"kind\":\"not-responding\",\"code\":\"lane-parked\",\"reason\":\"foreign-draft\"}", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"error\":{\"kind\":\"other\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"openAsks\":-1", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true,\"mainInputReady\":false,\"screenObservedAt\":\"2026-12-11T00:00:00.000Z\"", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"model\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    // #6397 widened stamps: any catalog member the row carries, never an absent, unknown or identity member.
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"compactions\":2,\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"since\":\"2026-12-11T00:00:00.000Z\",\"compactions\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"compactions\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"id\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"metadata\":7", "bad-record")]
+    public void Every_vector_keeps_its_verdict(string id, string state, string extra, string verdict)
+    {
+        var json = $$"""{"v":1,"machine":"m1","epoch":"0123456789abcdef","seq":1,"at":"2026-12-11T00:00:00Z","truncated":false,"sessions":[{"id":{{id}},"node":"agent_bridge_aaaaaaaaaaaaaaaa","state":{{state}},"since":"2026-12-11T00:00:00Z"{{extra}}}]}""";
+        using var doc = JsonDocument.Parse(json);
+        string got;
+        try { got = RosterFields.Check(doc.RootElement, "m1", out _, out _, out _) ?? "ok"; }
+        catch (InvalidOperationException) { got = "throws"; }
+        Assert.Equal(verdict, got);
+    }
+}

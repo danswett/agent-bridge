@@ -77,11 +77,13 @@ public sealed class FleetResumeCommands(string folder, AgentCredentials credenti
                 if (settings.Launch.Workspaces.All(w => w.Label != launch.Workspace) || settings.Agents.ExcludedWorkspaces.Contains(launch.Workspace!)) { return Refused("scope", session); }
                 var result = await resume(new ResumeAsk(session, Enum.TryParse<AgentKind>(launch.Launcher, true, out var kind) ? kind : AgentKind.Copilot, launch, principal),
                     CancellationToken.None);
-                return result.Outcome switch
+                return result switch
                 {
-                    LaunchOutcome.Started => Done("resumed", null, session),
-                    LaunchOutcome.Busy => Refused("busy", session),
-                    LaunchOutcome.Refused => Refused("policy", session),
+                    { Outcome: LaunchOutcome.Started } => Done("resumed", null, session),
+                    { Outcome: LaunchOutcome.Busy } => Refused("busy", session),
+                    { Outcome: LaunchOutcome.Refused } => Refused("policy", session),
+                    // Its start turn never came (#5551): nothing started, so a definite failure.
+                    { Outcome: LaunchOutcome.Failed, Code: "queue-timeout" } => Done("failed", "queue-timeout", session),
                     _ => Done("unconfirmed", "failed", session),
                 };
             }
