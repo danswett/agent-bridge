@@ -181,14 +181,36 @@ public sealed class SessionRegistry(TimeProvider time)
         {
             var now = time.GetUtcNow();
             EraseExpiredStaging(key, now);
-            if (held.TryGetValue(key, out var old) && !old.Stale && !Newer(epoch, seq, at, old.Epoch, old.Seq, old.At)) { return "stale"; }
-            if (old is not null && Replays(fence, old.Fence, equal: !old.Stale)) { return "stale"; }
-            string[] set = [json];
-            string? legacy = null;
-            // A whole record cannot share a revision with a set still arriving, except as its one legacy companion.
-            if (staged.TryGetValue(key, out var arriving))
+            held.TryGetValue(key, out var old);
+            staged.TryGetValue(key, out var arriving);
+            // Shard companion (registryShardsV1): the host puts a shard revision's signed legacy companion first. Where no shard
+            // view is held it committed as an ordinary record, and its shard set at the same revision replaces it and keeps it.
+            var pairsHeld = fence is not null && old is { Fence: null, Stale: false, Erased: false, Pages: [var whole] } && old.Epoch == epoch && old.Seq == seq
+                && old.At == at && old.Truncated && now - old.ReceivedAt <= RosterFields.HeartbeatWindow && Companion(whole);
+            var legacy = pairsHeld ? old!.Pages[0] : null;
+            if (old is not null && !old.Stale && !Newer(epoch, seq, at, old.Epoch, old.Seq, old.At) && !pairsHeld) { return "stale"; }
+            // Where a shard view is held or arriving, a companion is staged for its set and never shown alone, so a legacy
+            // record still cannot replace a shard view. It keeps the watermark of any set it displaces, so a lower view
+            // revision cannot commit through it.
+            if ((old?.Fence ?? arriving?.Fence) is not null && fence is null && pages == 1 && truncated && Companion(json))
             {
-                if (pages == 1 && arriving.Epoch == epoch && arriving.Seq == seq)
+                if (arriving is not null && !Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)) { return "stale"; }
+                staged[key] = new Staged(epoch, seq, at, now, 0, new(), true, Fence: arriving?.Fence, Legacy: json);
+                return null;
+            }
+            if (old is not null && Replays(fence, old.Fence, equal: !old.Stale)) { return "stale"; }
+            // A staged companion of this revision pairs with its shard set.
+            var companionOnly = arriving is { Count: 0, Erased: false } && arriving.Epoch == epoch && arriving.Seq == seq && arriving.At == at;
+            if (fence is not null && companionOnly)
+            {
+                if (Replays(fence, arriving!.Fence)) { return "stale"; }
+                (legacy, arriving) = (arriving.Legacy, null);
+            }
+            string[] set = [json];
+            // A whole record cannot share a revision with a set still arriving, except as its one legacy companion.
+            if (arriving is not null)
+            {
+                if (pages == 1 && fence is null && arriving.Epoch == epoch && arriving.Seq == seq)
                 {
                     // Dual view (#6394): the host-signed legacy record of the arriving set's revision, kept beside the set and
                     // committed with it. It must be truncated and fit the legacy record cap; shard views never pair.
@@ -206,7 +228,7 @@ public sealed class SessionRegistry(TimeProvider time)
             if (pages > 1)
             {
                 var s = arriving is null || Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
-                    ? new Staged(epoch, seq, at, now, pages, new(), false, Fence: fence) : arriving;
+                    ? new Staged(epoch, seq, at, now, pages, new(), false, Fence: fence, Legacy: legacy) : arriving;
                 if (s.At != at || s.Count != pages || s.Fence != fence || s.Pages.TryGetValue(page, out var prior) && prior != json) { return "conflict"; }
                 var size = Encoding.UTF8.GetByteCount(json);
                 // Backpressure, not drop-to-fit: the pages already arrived stay, nothing is trimmed, and the host
@@ -290,6 +312,21 @@ public sealed class SessionRegistry(TimeProvider time)
         }
         return false;
     }
+
+    // Whether the machine's held record is a shard view, which only a shard-aware reader can take.
+    public bool IsShardView(string account, string machine) => held.TryGetValue((account, machine), out var h) && h.Fence is not null;
+
+    // A legacy companion: a whole, signed, truncated record within the legacy record cap, never itself a view or a page.
+    static bool Companion(string json)
+    {
+        if (Encoding.UTF8.GetByteCount(json) > RegistryStreamProtocol.LegacyMaxRecordBytes) { return false; }
+        using var doc = JsonDocument.Parse(json);
+        var r = doc.RootElement;
+        // An expiry placeholder ({"truncated":...}) is never a companion: a companion is a signed record with its rows.
+        return !r.TryGetProperty("view", out _) && !r.TryGetProperty("pages", out _) && r.TryGetProperty("truncated", out var t) && t.ValueKind == JsonValueKind.True
+            && r.TryGetProperty("sig", out _) && r.TryGetProperty("sessions", out _);
+    }
+
     // The host-signed legacy companion of a machine's committed page set, while that set is fresh (#6394).
     public string? Legacy(string account, string machine) => held.TryGetValue((account, machine), out var h) && !h.Erased && !h.Stale
         && time.GetUtcNow() - h.ReceivedAt <= RosterFields.HeartbeatWindow ? h.Legacy : null;

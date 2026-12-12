@@ -176,7 +176,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/pages-gate.ps1` | Decide deploy/skip against live commit | `pages.yml`, offline fixtures | Native `pages-gate` and `PagesGateCommandTests`; workflow calls native evaluator | [4956][i4956] | source deleted in [PR 5998](https://github.com/danswett/agent-bridge/pull/5998); merged receipt pending |
 | `quality/plan.ps1` (retired) | Project selector output into CI job outputs | Native CI planning/tests | `plan` [PR 5209][p5209]; native source pin [PR 5294][p5294]; changed-file cases and frozen legacy output/summary fingerprints replace the script oracle | [4956][i4956] | source retired |
 | `quality/post-receipt.ps1` | Exact-head receipt batch publication | Approved repo-side publisher; offline CI tests | `post-receipt` [PR 4965][p4965]; approved publisher cutover is separate | [4952][i4952] | not started |
-| `quality/product-test-retry.ps1` | Classify TRX and select one bounded retry | CI/product shard executor | TRX primitive [PR 5112][p5112]; orchestration/fixture cutover remains | [4956][i4956] | not started |
+| `quality/product-test-retry.ps1` (retired) | Classify TRX and select one bounded retry | None; product shards run native `product-test-retry` | TRX primitive [PR 5112][p5112]; native `ProductTestRetryTests` | [4956][i4956] | retired |
 | `quality/product-test-shards.ps1` (retired) | Execute selected shard and record outcome | None; product jobs in `ci.yml` run native `product-test-shards` | QA native shard executor and `ProductTestShardsTests` | [4956][i4956] | retired |
 | `quality/red-minutes.ps1` | Fetch runs and calculate red spells | Revert helper, catalog, fixtures | `red-minutes` [PR 5004][p5004]; caller/removal remain | [4956][i4956] | not started |
 | `quality/rerun-known-flakes.ps1` (retired) | Rerun once only known-flake failures | Native caller in `rerun-known-flakes.yml` | `rerun-known-flakes` [PR 5172][p5172]; workflow caller [PR 5359](https://github.com/danswett/agent-bridge/pull/5359) | [4956][i4956] | source deleted in [5808](https://github.com/danswett/agent-bridge/issues/5808); merged receipt pending |
@@ -200,7 +200,7 @@ export/archive/RETIRE boundary. None of the current script rows is closed.
 | `quality/test-red-minutes.ps1` | Offline run-list red-spell cases | CI and Quality catalog | Native red-spell tests [PR 5004][p5004]; script removal remains | [4956][i4956] | not started |
 | `quality/test-rerun-known-flakes.ps1` (retired) | Fake API refuses real failures/repeated retries | Native `RerunKnownFlakesTests` | Native fake-gh tests [PR 5172][p5172], including the typed-delivery contract hold `test-product-shards.ps1` used to check | [4956][i4956] | source deleted in [5808](https://github.com/danswett/agent-bridge/issues/5808); merged receipt pending |
 | `quality/test-revert-culprit.ps1` | Fake Git/API culprit and revert effects | CI and Quality catalog | Native revert tests [PR 5169][p5169]; fixture removal remains | [4956][i4956] | not started |
-| `quality/watchdog.ps1` | Distinguish inactivity kill from crash evidence | `product-test-retry.ps1` and retry fixtures | QA native classifier; public-result stager separately restates fixed wording and needs parity | [4956][i4956] | not started |
+| `quality/watchdog.ps1` | Distinguish inactivity kill from crash evidence | None in CI; manual use in `quality/README.md` | QA native classifier; public-result stager separately restates fixed wording and needs parity | [4956][i4956] | not started |
 
 ### Spikes and tools (14)
 
