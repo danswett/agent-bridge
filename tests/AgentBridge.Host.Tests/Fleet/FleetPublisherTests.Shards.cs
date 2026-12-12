@@ -104,4 +104,24 @@ public sealed partial class FleetPublisherTests
         Assert.True(await new FleetPublisher(source, "machine", time: time, sign: ShardSign).PublishAsync(Put, relaySupportsPages: true));
         Assert.All(sent, r => Assert.Equal(3, r.GetProperty("sessions").GetArrayLength()));
     }
+    // Cut 5 to cut 6: what the host publishes, the relay admits, and another host reads back row for row.
+    [Fact]
+    public async Task A_published_shard_set_reads_back_whole_on_another_host()
+    {
+        source.Sessions = [.. Enumerable.Range(1, 120).Select(NewSession)];
+        var pages = await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign));
+        var registry = new SessionRegistry(time);
+        foreach (var page in pages) { Assert.Null(registry.Put("account", "machine", page)); }
+        var record = new JsonObject
+        {
+            ["machine"] = "machine", ["epoch"] = JsonNode.Parse(pages[0].GetProperty("epoch").GetRawText()), ["seq"] = JsonNode.Parse(pages[0].GetProperty("seq").GetRawText()),
+            ["at"] = JsonNode.Parse(pages[0].GetProperty("at").GetRawText()), ["view"] = JsonNode.Parse(pages[0].GetProperty("view").GetRawText()),
+            ["shardPages"] = new JsonArray([.. registry.Read("account").Select(r => JsonNode.Parse(r.Json))]),
+        };
+        var frame = JsonSerializer.SerializeToElement(new JsonObject { ["machine"] = "machine", ["online"] = true, ["record"] = record });
+        var machine = Assert.Single(RelayFleetRoster.Parse([frame]));
+        Assert.Equal(120, machine.Sessions.Count);
+        Assert.False(machine.Truncated);
+        Assert.All(machine.PageComplete!, Assert.True);
+    }
 }

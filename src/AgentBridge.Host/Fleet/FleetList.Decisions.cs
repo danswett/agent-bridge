@@ -55,6 +55,8 @@ internal sealed class FleetDecisionFields
                 'S' => TimeSpan.FromSeconds(3), 'L' => TimeSpan.FromSeconds(30), 'U' => TimeSpan.FromMinutes(5), 'T' => TimeSpan.FromMinutes(15),
                 _ => TimeSpan.FromSeconds(60),
             };
+            // A stamp too late to carry its lifetime is no observation, never an overflow that fails the whole read.
+            if (at > DateTimeOffset.MaxValue - lifetime) { continue; }
             built[member] = new { quality = "known", revision = Math.Max(0, revision), source = field.Source,
                 observedAt = Stamp(at), expiresAt = Stamp(at + lifetime) };
         }

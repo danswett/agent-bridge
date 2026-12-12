@@ -12,7 +12,7 @@ public sealed partial class FleetPublisher
     // signed pages of at most 16 KiB. There is no row or page cap, so nothing is dropped to fit and no idle row is evicted;
     // a session that ended is simply absent from the next revision. The relay's arriving-set budget is the one bound: past
     // it the host publishes one empty, incomplete page rather than any trimmed view.
-    const string ShardScope = "fleet-roster";
+    const string ShardScope = RelayFleetRoster.ShardScope;
     const int ShardPartBytes = 8192;
     const int MaxShardsPerPage = 4;
     const long MaxShardSetBytes = 32L * RegistryStreamProtocol.MaxRecordBytes;
