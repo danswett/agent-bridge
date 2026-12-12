@@ -158,7 +158,7 @@ public sealed class SlotPointer(string root)
         catch { snapshot.Dispose(); throw; }
     }
 
-    static void NoLinks(string path)
+    internal static void NoLinks(string path)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
         {
