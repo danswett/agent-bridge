@@ -613,7 +613,7 @@ jobs:
         run: |
           args=()
           for dll in tests/*/bin/Release/net10.0/*.Tests.dll; do args+=(--dll "$dll"); done
-          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 "${args[@]}"
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 --max-remainder-share 0.4 --fail-remainder-share 0.6 "${args[@]}"
         timeout-minutes: 5
       - name: Save NuGet packages to main's cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && matrix.shard == 1

@@ -47,6 +47,10 @@ public sealed record LaunchConfig
     // name, as in the person's own mcp-config.json) that worker keeps (#1525). A role not here
     // keeps none. Matched exactly, never by pattern.
     public IReadOnlyDictionary<string, IReadOnlyList<string>> WorkerMcp { get; init; } = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+    // launch.queue (Q5, #5551): agent launches kept waiting for their start turn, and how long one waits before it fails
+    // queue-timeout; within LaunchStartQueue's caps of 32 and 10 minutes.
+    public int QueueMax { get; init; } = LaunchStartQueue.MaximumQueued;
+    public TimeSpan QueueWait { get; init; } = LaunchStartQueue.MaximumWait;
 
     public AgentConfig Agent(string id) => Agents.TryGetValue(id, out var a) ? a : AgentConfig.Default;
 
@@ -108,6 +112,12 @@ public sealed record LaunchConfig
                 config = config with { WorkerMcp = roles };
             }
             if (Get(l, "remoteFolderTrust") is { } rft) { config = config with { RemoteFolderTrust = Bool(rft, "launch.remoteFolderTrust") }; }
+            if (Get(l, "queue") is { } q)
+            {
+                if (q.ValueKind != JsonValueKind.Object) { throw new FormatException("launch.queue is not an object"); }
+                if (Get(q, "maxQueued") is { } mq) { config = config with { QueueMax = (int)Number(mq, "launch.queue.maxQueued", 1, LaunchStartQueue.MaximumQueued, whole: true) }; }
+                if (Get(q, "waitSeconds") is { } ws) { config = config with { QueueWait = TimeSpan.FromSeconds(Number(ws, "launch.queue.waitSeconds", 1, LaunchStartQueue.MaximumWait.TotalSeconds, whole: true)) }; }
+            }
             if (Get(l, "remoteFolderTrustDevices") is { } rfd)
             {
                 var ids = Strings(rfd, "launch.remoteFolderTrustDevices");

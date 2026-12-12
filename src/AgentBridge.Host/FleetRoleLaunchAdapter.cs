@@ -101,7 +101,8 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
             }
         }
         var result = await sessions.LaunchAgentAsync(request, principal, audit, Check, Marker, Confirm, admitted.Caller.Chain);
-        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy)
+        // A start turn that never came (#5551) is a proven no-start too; any other failure is not.
+        if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy || result is { Outcome: LaunchOutcome.Failed, Code: "queue-timeout" })
         {
             lock (admission)
             {

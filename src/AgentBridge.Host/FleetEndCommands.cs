@@ -26,7 +26,9 @@ public static class FleetEndCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "duplicate-id", "kill-switch", "person-required", "audit-unavailable", "policy", "bad-argument", "still-running", "unavailable",
         // A remote end (G10) is refused by the sending host before anything is sent for these two (fleet-grants-cli.md, Refusal codes).
-        "target-offline", "peer-not-trusted"];
+        "target-offline", "peer-not-trusted",
+        // A record-backed agent end of a standing worker, which only a person ends (#6860).
+        "standing"];
     internal static readonly JsonSerializerOptions BatchJson = new(ProtocolJson.Options)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, PropertyNameCaseInsensitive = false };
 
@@ -63,7 +65,7 @@ public static class FleetEndCommands
                 sent = true;
                 (view, exit) = sessions is null ? Received(input, await exchange(stage, input))
                     : ReceivedBatch(new(input.Request, input.Grant, sessions, input.Target),
-                        await exchange(stage, new FleetEndBatchRequest(input.Request, input.Grant, sessions, input.Target)));
+                        await exchange(stage, new FleetEndBatchRequest(input.Request, input.Grant, sessions, input.Target, input.ChiefOverride)));
                 stage = "complete";
             }
         }
@@ -124,7 +126,7 @@ public static class FleetEndCommands
         {
             var flag = args[i];
             if (!seen.Add(flag) && flag != "--session-id") { Invalid(); }
-            if (flag == "--json") { continue; }
+            if (flag is "--json" or "--chief-override") { continue; }
             if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
@@ -152,6 +154,8 @@ public static class FleetEndCommands
         IReadOnlyList<string>? targets = batch ? AgentBridge.Protocol.FleetEndBatchRequest.Create(sessions).Sessions : null;
         if (!Identity.IsValidProfile(profile) || !Guid.TryParseExact(request, "D", out var requestId) || requestId == Guid.Empty
             || !Guid.TryParseExact(grant, "D", out var grantId)
+            // The Chief's standing override (#6860) is only for the end by the host's launch record; the host decides who is the Chief.
+            || seen.Contains("--chief-override") && grantId != Guid.Empty
             // The all-zero grant ends by the host's launch record, which names exact canonical ids only (host-launch.md, Stopping).
             || grantId == Guid.Empty && !(batch ? targets!.All(FleetSessionId.IsCanonical) : FleetSessionId.IsCanonical(session))
             || !batch && !(FleetSessionId.IsCanonical(session) || session is { Length: 16 } && session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
@@ -159,7 +163,7 @@ public static class FleetEndCommands
                 || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                     && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
         { throw new FleetLaunchDenied("bad-argument"); }
-        return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target), profile, targets);
+        return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target, seen.Contains("--chief-override") ? true : null), profile, targets);
     }
 
     internal static void BatchObject(JsonElement data, params string[] fields)

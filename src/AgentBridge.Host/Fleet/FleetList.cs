@@ -534,7 +534,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     var snapshot = await read;
                     if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
                     var pending = "found";
-                    var found = discovery is null ? Find(snapshot, sessionId!, machine, out pending) : Discover(snapshot, discovery);
+                    var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending) : Discover(snapshot, discovery);
                     var result = snapshot.CompleteRead(() => Complete(caller, found));
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
                     outcome = pending;
@@ -586,9 +586,10 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             || !e.Message.StartsWith("refused: local fleet registry unavailable: unsupported", StringComparison.Ordinal)
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
 
-    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine) => Find(snapshot, sessionId, machine, out _);
+    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset? now = null) =>
+        Find(snapshot, sessionId, machine, now ?? DateTimeOffset.UtcNow, out _);
 
-    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, out string outcome)
+    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome)
     {
         outcome = "unavailable";
         var fleetScope = snapshot.FleetScope;
@@ -608,10 +609,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             var rows = scope.SelectMany(x => x.Sessions.Where(s => FleetSessionMatch.MatchesId(s.Node, s.SessionId, sessionId)).Select(s => (Machine: x, Session: s))).ToList();
             if (rows.Any(r => !r.Machine.Online || FleetSessionMatch.IsStale(r.Session) || r.Session.State is not ("dead" or "ended")))
             { return new FindRefusal("refused: " + FleetLookupOutcome.TargetUnreachable); }
-            var basis = rows.Any(r => FleetLookupOutcome.Covers(r.Machine)) ? "terminal" : scope.Count > 0 && scope.All(FleetLookupOutcome.Covers) ? "coverage" : null;
-            if (basis is null) { return new FindRefusal("refused: " + FleetLookupOutcome.CoverageUnknown); }
+            if (rows.Any(r => FleetLookupOutcome.Covers(r.Machine))) { outcome = "notFound"; return new { result = "notFound", fleetScope, basis = "terminal" }; }
+            // Machines offline past the lapse window stop blocking coverage, but only beside one that covers.
+            var lapsed = scope.Where(x => FleetLookupOutcome.Lapsed(x, now)).ToList();
+            var counted = scope.Except(lapsed).ToList();
+            if (counted.Count == 0 || !counted.All(FleetLookupOutcome.Covers)) { return new FindRefusal("refused: " + FleetLookupOutcome.CoverageUnknown); }
             outcome = "notFound";
-            return new { result = "notFound", fleetScope, basis };
+            return lapsed.Count == 0 ? new { result = "notFound", fleetScope, basis = "coverage" }
+                : new { result = "notFound", fleetScope, basis = "coverage", lapsed = lapsed.Select(x => x.Id).ToList() };
         }
         // One live routing match; messaging trust never authorizes another operation.
         outcome = "found";

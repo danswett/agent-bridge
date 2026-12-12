@@ -371,8 +371,11 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(1, Run("config", "set", "launch.permissions", "always"));
         Assert.Contains("Not written", Said);
         Assert.Equal(1, Run("config", "set", "launch.worktrees.limit", "-1"));
+        Assert.Equal(1, Run("config", "set", "launch.queue.maxQueued", "33"));
         Assert.Equal("{ \"permissions\": { \"remoteApproval\": false } }", File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
 
+        Assert.Equal(0, Run("config", "set", "launch.queue.waitSeconds", "120"));
+        Assert.Equal(TimeSpan.FromMinutes(2), HostSettings.Load(folder).Settings.Launch.QueueWait);
         Assert.Equal(0, Run("config", "set", "launch.permissions", "allowAll"));
         Assert.Equal(0, Run("config", "set", "launch.agents.copilot.models", "[\"gpt-6.1-sol\",\"claude-opus-5.5\"]"));
         Assert.Equal(0, Run("config", "set", "launch.worktrees.limit", "3"));

@@ -21,10 +21,13 @@ internal static class ShardVerify
 
     const string Usage = """
           shard-verify --plan FILE --dll TESTS.dll [--dll ...] [--max-seconds N]
+                       [--max-remainder-share FRACTION] [--fail-remainder-share FRACTION]
               The verify-only CI gate for the shards: reads each built test assembly's methods from
               metadata alone (no test code runs) and fails unless every one runs in exactly one shard
               under VSTest's containment rule; also fails on an unreadable plan or assembly, an assembly
-              with no tests, or none given. Names the offending methods.
+              with no tests, or none given. Names the offending methods. The remainder guard: a share of
+              methods in the remainder shard (unlisted by the plan) above --max-remainder-share prints a
+              ::warning:: and still passes; above --fail-remainder-share it fails.
 
         """;
 
@@ -34,10 +37,34 @@ internal static class ShardVerify
         var options = Program.ParseOptions(args);
         return Run(options.GetValueOrDefault("plan") ?? throw new ArgumentException("shard-verify needs --plan."),
             (options.GetValueOrDefault("dll") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), output,
-            TimeSpan.FromSeconds(int.Parse(options.GetValueOrDefault("max-seconds") ?? "120", System.Globalization.CultureInfo.InvariantCulture)));
+            TimeSpan.FromSeconds(int.Parse(options.GetValueOrDefault("max-seconds") ?? "120", System.Globalization.CultureInfo.InvariantCulture)),
+            Share(options, "max-remainder-share"), Share(options, "fail-remainder-share"));
     }
 
-    public static int Run(string planFile, IReadOnlyList<string> dlls, TextWriter output, TimeSpan timeout)
+    static double? Share(Dictionary<string, string> options, string name) =>
+        !options.TryGetValue(name, out var text) ? null
+        : double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var share) && share is >= 0 and <= 1 ? share
+        : throw new ArgumentException($"--{name} needs a fraction from 0 to 1, not '{text}'.");
+
+    /// <summary>
+    /// The remainder guard (audit B2, #6331): the plan rots as new classes land unlisted in the remainder shard, which grows until it nears the job's timeout.
+    /// Above <paramref name="warnShare"/> this is a <c>::warning::</c> annotation and a pass, so plan drift never turns main red on an unrelated merge;
+    /// only above <paramref name="failShare"/>, a hard ceiling, does it fail. Null when the share is within both.
+    /// </summary>
+    public static (string Message, bool Fails)? RemainderGuard(int remainder, int total, int remainderShard, double? warnShare, double? failShare)
+    {
+        var share = total == 0 ? 0 : (double)remainder / total;
+        var fails = share > failShare;
+        if (!fails && !(share > warnShare)) { return null; }
+        var threshold = fails ? failShare!.Value : warnShare!.Value;
+        return ($"the remainder shard (shard {remainderShard}) runs {remainder} of {total} test methods ({Percent(share)}) "
+            + $"because the plan does not list them, above the {Percent(threshold)} {(fails ? "failure ceiling" : "threshold")}; "
+            + "regenerate quality/test-shards.json with shard-plan from a recent main run's coverage-windows-latest-N TRX; see quality/README.md S4", fails);
+    }
+
+    static string Percent(double share) => (share * 100).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + "%";
+
+    public static int Run(string planFile, IReadOnlyList<string> dlls, TextWriter output, TimeSpan timeout, double? warnShare = null, double? failShare = null)
     {
         var clock = Stopwatch.StartNew();
         ShardPlanFile plan;
@@ -55,6 +82,7 @@ internal static class ShardVerify
         var problems = new List<string>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var total = 0;
+        var remainder = 0;
         foreach (var dll in dlls)
         {
             var project = Path.GetFileNameWithoutExtension(dll);
@@ -69,11 +97,16 @@ internal static class ShardVerify
             }
             if (methods.Count == 0) { problems.Add($"{project}: no test methods found in {dll}"); continue; }
             total += methods.Count;
-            problems.AddRange(Check(plan, project, methods));
+            var runs = methods.Select(m => (Method: m, Shards: plan.RunningShards(project, m).ToArray())).ToList();
+            problems.AddRange(runs.Select(r => Violation(project, r.Method, r.Shards)).OfType<string>());
+            remainder += runs.Count(r => r.Shards is [var only] && only == plan.Shards);
         }
         problems.AddRange(plan.Projects.Where(p => !seen.Contains(p)).Select(p => $"{p}: named in the plan but its assembly was not given"));
         foreach (var problem in problems) { output.WriteLine($"FAIL: {problem}"); }
-        if (problems.Count == 0) { output.WriteLine($"ok: {total} test methods in {dlls.Count} assemblies each run in exactly one of {plan.Shards} shards"); }
-        return problems.Count == 0 ? 0 : 1;
+        if (problems.Count > 0) { return 1; }
+        output.WriteLine($"ok: {total} test methods in {dlls.Count} assemblies each run in exactly one of {plan.Shards} shards; {remainder} run in the remainder");
+        if (RemainderGuard(remainder, total, plan.Shards, warnShare, failShare) is not { } guard) { return 0; }
+        output.WriteLine(guard.Fails ? $"FAIL: {guard.Message}" : $"::warning title=Shard plan drift::{guard.Message}");
+        return guard.Fails ? 1 : 0;
     }
 }

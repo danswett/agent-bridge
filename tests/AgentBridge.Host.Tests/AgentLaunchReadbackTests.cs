@@ -141,19 +141,23 @@ public sealed class AgentLaunchReadbackTests : LaunchFlowFixture
     }
 
     [Fact]
-    public async Task A_replayed_busy_launch_hides_the_startup_question_and_never_answers_it()
+    public async Task A_replayed_launch_that_waited_behind_a_startup_question_hides_it_and_never_answers_it()
     {
         screens.Rows = ["Confirm folder trust", app, "Do you trust the files in this folder?",
             "\u276f 1. Yes", "  2. Yes, and remember this folder for future sessions", "  3. No (Esc)"];
-        var launcher = Launcher(Config());
+        var launcher = Launcher(Config(c => c with { QueueWait = TimeSpan.FromSeconds(1) }));
         await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Workspace = "App" }, "person-device");
         var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Workspace = "App" };
-        Assert.Equal(LaunchOutcome.Busy, (await launcher.LaunchAsync(request, Principal)).Outcome);
+        // #5551: an agent's launch waits behind the question rather than being told busy, and at its deadline fails queue-timeout.
+        var waiting = launcher.LaunchAsync(request, Principal);
+        await WaitForLogAsync($"launch {request.Request![..8]}: waiting to start");
+        clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(LaunchOutcome.Failed, (await waiting.WaitAsync(Patience)).Outcome);
         var (handle, _, channel) = Pipe(launcher);
 
         var repeat = await Replay(handle, channel, request);
 
-        Assert.Equal(LaunchOutcome.Busy, repeat.Outcome);
+        Assert.Equal(LaunchOutcome.Failed, repeat.Outcome);
         Assert.Null(repeat.Trust);
         Assert.DoesNotContain(app, repeat.Reason);
         Assert.DoesNotContain("Copilot", repeat.Reason);

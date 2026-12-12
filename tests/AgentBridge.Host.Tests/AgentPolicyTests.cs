@@ -68,6 +68,22 @@ public sealed class AgentPolicyTests
         Assert.Equal("none", a.Label);
     }
 
+    // #6860: agents.chiefRole is one person-set coordinator role name; absent or invalid, nobody is the Chief.
+    [Fact]
+    public void The_chief_role_is_one_valid_role_name_or_nobody()
+    {
+        Assert.Null(Parse("""{ "agents": { "enabled": true } }""").Agents.ChiefRole);
+        var set = Parse("""{ "agents": { "enabled": true, "chiefRole": "chief" } }""");
+        Assert.Empty(set.AgentsProblems);
+        Assert.Equal("chief", set.Agents.ChiefRole);
+        foreach (var bad in new[] { "\"a b\"", "\"\"", "[\"chief\"]", "1", "null", "\"" + new string('a', 65) + "\"" })
+        {
+            var s = Parse("{ \"agents\": { \"enabled\": true, \"chiefRole\": " + bad + " } }");
+            Assert.NotEmpty(s.AgentsProblems);
+            Assert.Null(s.Agents.ChiefRole);
+        }
+    }
+
     [Fact]
     public void Resume_roles_are_off_unless_the_person_lists_valid_role_names()
     {

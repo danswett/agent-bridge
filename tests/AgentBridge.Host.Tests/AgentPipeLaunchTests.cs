@@ -331,6 +331,25 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.NotNull(failed.KeptUntil);
     }
 
+    // #5551: a launch that never reached its start turn keeps its queue code on the record, and holds no slot.
+    [Theory]
+    [InlineData(LaunchOutcome.Failed, "queue-timeout", "failed")]
+    [InlineData(LaunchOutcome.Refused, "queue-full", "refused")]
+    public async Task A_launch_that_never_reached_its_turn_is_recorded_with_its_queue_code(LaunchOutcome outcome, string code, string state)
+    {
+        launcher.Answer = new(outcome, code) { Code = code };
+        var pipe = Open();
+        Assert.Equal(outcome, (await Launch(pipe, Body())).Outcome);
+        var status = await Status(pipe, StatusBody());
+        Assert.Equal((state, code), (status.State, status.Code));
+        AssertNoLiveSlot(pipe);
+        // Replayed from the record, the same terminal outcome: never unconfirmed, which would say something may have started.
+        launcher.Answer = null;
+        var again = await Launch(pipe, Body());
+        Assert.Equal((outcome, code, code), (again.Outcome, again.Code, again.Reason));
+        Assert.Equal(0, launcher.Launches);
+    }
+
     [Fact]
     public async Task An_unconfirmed_launch_no_longer_followed_finishes_its_record_and_releases_its_slot()
     {
@@ -2363,6 +2382,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     sealed class FakeLauncher : ISessionLauncher
     {
         public int Launches;
+        // What every launch answers, when set: an outcome the launch service decided before starting anything.
+        public LaunchResult? Answer;
         public List<string> Peers { get; } = [];
         public LaunchConfig? FleetConfig { get; set; }
         public bool Available => true;
@@ -2406,6 +2427,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             CancellationToken cancellationToken = default)
         {
             BeforePrepare?.Invoke();
+            if (Answer is { } answer) { return Task.FromResult(answer); }
             if (prepare(Guid.Parse(request.Request)) is not { } registered) { return Task.FromResult(new LaunchResult(LaunchOutcome.Refused, "audit")); }
             var count = Interlocked.Increment(ref Launches);
             var session = RegisteredSession ?? (BeforeTerminal is null ? $"session-{count}" : Guid.NewGuid().ToString("D"));

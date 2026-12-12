@@ -7,7 +7,7 @@ namespace AgentBridge.App.Core;
 // Another of the account's machines' updates (#51, docs/protocol/v1-update.md): what it runs, a
 // newer release once a check has found one, what its app is doing about it, how the last update
 // ended, and Check and Install. Install asks that machine's app to install the latest release as
-// soon as no session there has been busy for two minutes, however long that takes (#516): its host
+// soon as it is downloaded, over turns and questions (#6504, #6496): its host
 // and app restart then, and the outcome comes back here. That machine's host lets only a
 // person's device ask (this app is one) and none at all when it is read-only; it is then not
 // listed, as it offers no updates.
@@ -99,7 +99,7 @@ public sealed class MachineUpdateViewModel : Observable
     bool Settled => State is { Installer: true, Phase: UpdatePhase.Idle };
     public bool CanCheck => !busy && Settled;
     public bool CanInstall => !busy && Settled && State?.Available is not null;
-    public string InstallName => $"Install {State?.Available ?? "the update"} on {Name} when no session there is busy";
+    public string InstallName => $"Install {State?.Available ?? "the update"} on {Name}";
     public string CheckName => $"Check {Name} for updates";
     public string UpdateNowName => $"Update {State?.Available ?? "the update"} now on {Name}";
     public Func<MachineUpdateNowChoice, string, SignedCommand?>? SignNow { get; init; }

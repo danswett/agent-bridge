@@ -12,8 +12,8 @@ public sealed partial class FleetListTests
 {
     readonly List<TimeSpan> lookupDelays = [];
     readonly List<string> lookupLines = [];
-    FleetList Lookup(IScopedFleetRoster source, Action? delayed = null) =>
-        new(store, source, audit: new AgentAuditLog(root))
+    FleetList Lookup(IScopedFleetRoster source, Action? delayed = null, TimeProvider? time = null) =>
+        new(store, source, time, audit: new AgentAuditLog(root))
         {
             LookupRetryDelay = (delay, ct) => { ct.ThrowIfCancellationRequested(); lookupDelays.Add(delay); delayed?.Invoke(); return Task.CompletedTask; },
             LogLookup = lookupLines.Add,
@@ -100,11 +100,18 @@ public sealed partial class FleetListTests
     [InlineData("offline-row", "targetUnreachable", null)]
     [InlineData("offline-ended-beside-terminal", "targetUnreachable", null)]
     [InlineData("gap", "lookupUnavailable", null)]
+    // Eng ruling Dec 11 20:08 PT: a machine offline for over 24 hours stops blocking coverage and is named as lapsed.
+    [InlineData("lapsed-bystander", "notFound", "coverage")]
+    [InlineData("recent-bystander", "coverageUnknown", null)]
+    [InlineData("lapsed-row", "targetUnreachable", null)]
+    [InlineData("lapsed-alone", "coverageUnknown", null)]
     public async Task Each_exact_id_lookup_outcome_names_its_evidence_and_send_keeps_it_without_sending(string evidence, string code, string? basis)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         FleetMachine Host(bool online, params FleetSession[] sessions) => new(Device, online, sessions, Verified: true, HasRegistryRecord: true);
         var knownOnly = new FleetMachine(OtherDevice, false, []);
+        FleetMachine Away(double hours, params FleetSession[] sessions) =>
+            new(OtherDevice, false, sessions, Verified: true, HasRegistryRecord: true, LastSeen: DateTimeOffset.UtcNow.AddHours(-hours));
         var stale = new FleetSession(Node, "s", "idle", Started) { Evidence = SessionEvidence.Read(Body("""{"stale":true}""")) };
         roster.Machines = evidence switch
         {
@@ -114,6 +121,10 @@ public sealed partial class FleetListTests
             "stale-row" => [Host(true, stale)],
             "offline-ended-beside-terminal" => [Host(true, new FleetSession(Node, "s", "ended", Started)),
                 new FleetMachine(OtherDevice, false, [new FleetSession(Node, "s", "ended", Started)], Verified: true, HasRegistryRecord: true)],
+            "lapsed-bystander" => [Host(true), Away(25)],
+            "recent-bystander" => [Host(true), Away(23)],
+            "lapsed-row" => [Host(true), Away(25, new FleetSession(Node, "s", "idle", Started))],
+            "lapsed-alone" => [Away(25)],
             _ => [Host(false, new FleetSession(Node, "s", "idle", Started))],
         };
         IScopedFleetRoster source = evidence == "gap" ? new LookupRoster(() => throw new IOException("private transport gap")) : roster;
@@ -132,6 +143,9 @@ public sealed partial class FleetListTests
                     var reply = JsonSerializer.SerializeToElement(await op.FindAsync(caller, body), Web);
                     Assert.Equal(code, reply.GetProperty("result").GetString());
                     Assert.Equal(basis, reply.GetProperty("basis").GetString());
+                    if (evidence == "lapsed-bystander")
+                    { Assert.Equal([OtherDevice], reply.GetProperty("lapsed").EnumerateArray().Select(m => m.GetString())); }
+                    else { Assert.False(reply.TryGetProperty("lapsed", out _)); }
                 }
                 Assert.Equal(["fleet.find outcome=" + (code == "lookupUnavailable" ? "unavailable" : code)], lookupLines);
                 continue;
@@ -171,12 +185,13 @@ public sealed partial class FleetListTests
             var snapshot = await reader.ReadForIdAsync(Node, null, default);
             return snapshot with { Machines = snapshot.Machines.Select(m => m with { MessagingTrust = LiteFleetRoster.Trust }).ToList() };
         });
-        var op = Lookup(source);
+        var op = Lookup(source, time: clock);
         var caller = Hello(AgentProtocol.ScopeRead);
         var request = Body($$"""{"sessionId":"{{Node}}"}""");
         var absent = JsonSerializer.SerializeToElement(await op.FindAsync(caller, request), Web);
         Assert.Equal("notFound", absent.GetProperty("result").GetString());
-        connection.Presence(new(connection.Snapshot.Presence, [new(OtherDevice, "offline-bystander", "host", Started)]));
+        // Seen moments ago on this clock: briefly offline, so it is not lapsed.
+        connection.Presence(new(connection.Snapshot.Presence, [new(OtherDevice, "offline-bystander", "host", clock.GetUtcNow())]));
         reads = 0;
         lookupLines.Clear();
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(caller, request));
