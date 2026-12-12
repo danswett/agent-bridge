@@ -15,7 +15,7 @@ public static class StableEntryMode
                 args, run).ConfigureAwait(false);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
-            or InvalidDataException or System.Text.Json.JsonException)
+            or InvalidDataException or System.Text.Json.JsonException or System.ComponentModel.Win32Exception)
         {
             log($"stable-entry failed: {e.GetType().Name}: {e.Message}");
             return 1;

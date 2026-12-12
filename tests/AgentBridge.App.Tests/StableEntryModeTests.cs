@@ -92,4 +92,16 @@ public sealed partial class SlotPreparationTests
         Assert.StartsWith("stable-entry failed: ", Assert.Single(logs));
         Assert.Contains(damage == "syntax" ? "Json" : nameof(InvalidDataException), logs[0]);
     }
+
+    [Fact]
+    public async Task A_selected_copy_windows_refuses_to_start_fails_closed()
+    {
+        LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        var logs = new List<string>();
+        var code = await StableEntryMode.RunGuardedAsync(Path.Combine(Root, "AgentBridge.exe"), [], logs.Add,
+            _ => throw new System.ComponentModel.Win32Exception(5));
+        Assert.Equal(1, code);
+        Assert.StartsWith("stable-entry failed: Win32Exception", Assert.Single(logs));
+    }
 }
