@@ -9,6 +9,9 @@ using AgentBridge.HostLauncher;
 // A profile root override that is not an absolute path (#4520): no host is started, and nothing is
 // logged, since there is no profile folder to log in and the real one must not be used instead.
 if (AgentBridge.Transport.ProfileFolders.RootProblem is { } profileRootRefusal) { Console.Error.WriteLine(profileRootRefusal); return 2; }
+// A root copy beside Update.exe only forwards to the active slot's own copy (SlotEntry, #6636).
+if (await StableEntryMode.RunGuardedAsync(Environment.ProcessPath, args,
+    LauncherLog.For(LauncherLog.ProfileFolder(args))) is { } stableEntryCode) { return stableEntryCode; }
 var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host");
 var profileFolder = LauncherLog.ProfileFolder(args);
 var log = LauncherLog.For(profileFolder);
