@@ -14,20 +14,21 @@ public sealed class MergeRuleSweepTests
     readonly Dictionary<long, JsonArray> jobs = [];
     readonly Dictionary<long, JsonObject> fresh = [];
     readonly Dictionary<long, string> cancelErrors = [], jobsBody = [];
-    readonly Dictionary<string, string> listBody = [];
+    readonly Dictionary<string, string> listBody = [], commits = [];
+    readonly HashSet<string> truncated = [];
     readonly List<string> calls = [], posts = [];
     List<long> jobsFail = [], refuse = [], runGetFail = [];
     Action? onPost;
     bool listFails;
     int remaining = 900;
-    string? rateHeader = "X-Ratelimit-Remaining: {0}";
+    string? rateHeader = "X-Ratelimit-Remaining: {0}", graphqlBody;
 
     static string At(double minutes) => Now.AddMinutes(-minutes).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
 
     // The judge is queued while its run waits and in progress (since runningMinutes ago, default its age) once it runs,
     // unless judgeQueued pins it.
     JsonObject Run(long id, double age, string path = MergeRuleSweepCommand.Workflow, int pr = 1, string head = "", double runningMinutes = -1,
-        bool? judgeQueued = null, int attempt = 1, double attemptMinutes = -1, double updatedMinutes = -1)
+        bool? judgeQueued = null, int attempt = 1, double attemptMinutes = -1, double updatedMinutes = -1, string branch = "")
     {
         var created = At(age);
         jobs[id] = [new JsonObject { ["name"] = "backstop", ["status"] = "completed", ["started_at"] = created },
@@ -38,7 +39,7 @@ public sealed class MergeRuleSweepTests
         {
             ["id"] = id, ["path"] = path, ["created_at"] = created, ["run_started_at"] = attemptStart, ["run_attempt"] = attempt,
             ["updated_at"] = updatedMinutes >= 0 ? At(updatedMinutes) : attemptStart, ["head_sha"] = head.Length > 0 ? head : $"head{id}",
-            ["head_branch"] = $"br{id}", ["pull_requests"] = pr == 0 ? new JsonArray() : new JsonArray(new JsonObject { ["number"] = pr }),
+            ["head_branch"] = branch.Length > 0 ? branch : $"br{id}", ["pull_requests"] = pr == 0 ? new JsonArray() : new JsonArray(new JsonObject { ["number"] = pr }),
         };
     }
     JsonObject Keeper() => Run(99, 1);
@@ -92,18 +93,35 @@ public sealed class MergeRuleSweepTests
             foreach (var job in list.Where(j => (string?)j!["status"] == "auto")) job!["status"] = Current(id).Status == "in_progress" ? "in_progress" : "queued";
             return (0, new JsonObject { ["total_count"] = list.Count, ["jobs"] = list }.ToJsonString(), "");
         }
+        // One query for every waiting run's head and its pull requests, as GitHub answers it. commits: sha -> nodes,
+        // "null" (answered null) or "omit" (left out); a missing sha is answered null; a truncated sha has a next page.
+        if ((m = Regex.Match(a, @"^api graphql -f query=query \{ repository\(owner: ""o"", name: ""r""\) \{ (.*) \} \}$")).Success)
+        {
+            if (graphqlBody is not null) return graphqlBody == "fail" ? (1, "", "gh: HTTP 502") : (0, graphqlBody, "");
+            var repo = new JsonObject();
+            foreach (Match c in Regex.Matches(m.Groups[1].Value, @"(c\d+): object\(oid: ""(\w+)""\) \{ \.\.\. on Commit \{ associatedPullRequests\(first: 5\) \{ totalCount pageInfo \{ hasNextPage \} nodes \{ number state headRefOid headRefName isCrossRepository \} \} \} \}"))
+                if (commits.GetValueOrDefault(c.Groups[2].Value) is var v && v != "omit")
+                {
+                    var (nodes, more) = (v is null or "null" ? null : JsonNode.Parse($"[{v}]")!.AsArray(), truncated.Contains(c.Groups[2].Value));
+                    repo[c.Groups[1].Value] = nodes is null ? null : new JsonObject { ["associatedPullRequests"] = new JsonObject {
+                        ["totalCount"] = nodes.Count + (more ? 5 : 0), ["pageInfo"] = new JsonObject { ["hasNextPage"] = more }, ["nodes"] = nodes } };
+                }
+            return (0, new JsonObject { ["data"] = new JsonObject { ["repository"] = repo } }.ToJsonString(), "");
+        }
         throw new InvalidOperationException("Unexpected fake gh request: " + a);
     }
 
     MergeRuleSweepCommand.Result Plan(bool dryRun = true, int maxPages = 5, string ghostFile = "") => MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, dryRun, Gh, ghostFile, maxPages);
     MergeRuleSweepCommand.Result Sweep(string ghostFile = "") => Plan(dryRun: false, ghostFile: ghostFile);
     void Set(string status, params JsonObject[] list) => runs[status] = [.. list];
-    void Reset() { runs.Clear(); calls.Clear(); posts.Clear(); cancelErrors.Clear(); }
+    void Reset() { runs.Clear(); calls.Clear(); posts.Clear(); cancelErrors.Clear(); commits.Clear(); truncated.Clear(); }
     // Every POST the fake saw, in order: "c:ID" a plain cancel, "f:ID" a force-cancel, "!" when GitHub refused it.
     string Writes() => string.Join(',', posts);
     int Calls(string pattern) => calls.Count(c => Regex.IsMatch(c, pattern));
     static int Lines(MergeRuleSweepCommand.Result r, string pattern) => r.Lines.Count(l => Regex.IsMatch(l, pattern));
     static string JobsJson(int total, string judge) => $$"""{"total_count":{{total}},"jobs":[{"name":"backstop","status":"completed"}{{judge}}]}""";
+    static string Pr(int number, string state, string oid, string branch, bool cross = false) =>
+        $$"""{"number":{{number}},"state":"{{state}}","headRefOid":"{{oid}}","headRefName":"{{branch}}","isCrossRepository":{{(cross ? "true" : "false")}}}""";
 
     [Fact]
     public void Plain_cancel_past_its_limit_force_cancel_past_twice_by_age_only_never_as_a_fallback()
@@ -288,16 +306,17 @@ public sealed class MergeRuleSweepTests
     }
 
     [Theory]
-    [InlineData(400, false)] [InlineData(400, true)] [InlineData(401, false)] [InlineData(401, true)]
-    [InlineData(403, false)] [InlineData(403, true)] [InlineData(500, false)] [InlineData(500, true)]
-    public void Other_cancel_errors_fail_with_a_bounded_single_line_diagnostic(int code, bool force)
+    [InlineData(400, "plain")] [InlineData(400, "force")] [InlineData(400, "dead")] [InlineData(401, "plain")] [InlineData(401, "force")] [InlineData(401, "dead")]
+    [InlineData(403, "plain")] [InlineData(403, "force")] [InlineData(403, "dead")] [InlineData(500, "plain")] [InlineData(500, "force")] [InlineData(500, "dead")]
+    public void Other_cancel_errors_fail_with_a_bounded_single_line_diagnostic(int code, string kind)
     {
-        Set("queued", Run(830, force ? 90 : 45), Keeper());
+        Set("queued", Run(830, kind == "force" ? 90 : 45, head: "a830"), Keeper());
+        if (kind == "dead") commits["a830"] = Pr(1, "CLOSED", "a830", "br830");
         cancelErrors[830] = $"gh: run is completed or has not been queued yet (HTTP {code})\r\n\t\0{new string('x', 400)}diagnostic-tail";
         var r = Sweep();
-        Assert.Equal((1, 0, force ? "f:830!" : "c:830!"), (r.Failed, r.Acted, Writes()));
+        Assert.Equal((1, 0, kind == "force" ? "f:830!" : "c:830!"), (r.Failed, r.Acted, Writes()));
         var line = Assert.Single(r.Lines, l => l.StartsWith("FAILED to stop run 830 ", StringComparison.Ordinal));
-        Assert.Matches($@"\(HTTP {code}\) x+ \[truncated\]$", line);
+        Assert.Matches($@"{(kind == "dead" ? "dead weight: pull request closed \\(#1\\)" : "newest: no")}.*\(HTTP {code}\) x+ \[truncated\]$", line);
         Assert.DoesNotMatch(@"\p{C}|diagnostic-tail", line);
         Assert.True(line.Length < 450);
     }
@@ -368,6 +387,99 @@ public sealed class MergeRuleSweepTests
         Reset(); Set("in_progress", [.. Enumerable.Range(1, 21).Select(i => Run(300 + i, 1 + i / 10.0, pr: 100 + i)), Run(399, 200, pr: 99, runningMinutes: 50)]);
         r = Sweep();
         Assert.Equal(("f:399", 1, 0), (Writes(), Calls(@"/jobs\?"), Lines(r, "^budget")));
+    }
+
+    [Fact]
+    public void Dead_weight_merged_closed_or_superseded_runs_are_plainly_cancelled_at_any_age_from_one_query()
+    {
+        commits["a050"] = Pr(21, "MERGED", "a050", "b50"); commits["a051"] = Pr(22, "OPEN", "a0ff", "b51");
+        commits["a052"] = Pr(23, "OPEN", "a052", "b52"); commits["a053"] = Pr(21, "MERGED", "a053", "b53");
+        Set("pending", Run(50, 2, pr: 0, head: "a050", branch: "b50"), Run(51, 3, pr: 22, head: "a051", branch: "b51"), Run(52, 1, pr: 23, head: "a052", branch: "b52"));
+        Set("in_progress", Run(53, 5, pr: 0, head: "a053", branch: "b53"));
+        var r = Sweep();
+        Assert.Equal(("c:51,c:50", 1, 0, 0), (Writes(), Calls("^api graphql"), Calls("a053"), Calls(@"/jobs\?")));
+        Assert.Equal(["cancelled run 51 (pending, 3 min, dead weight: head superseded (#22))", "cancelled run 50 (pending, 2 min, dead weight: pull request merged (#21))"], r.Lines);
+        // A refused plain cancel is logged, never forced (even past twice the limit), never a failure.
+        Reset(); refuse = [54, 55]; commits["a054"] = Pr(24, "CLOSED", "a054", "b54"); commits["a055"] = Pr(25, "CLOSED", "a055", "b55");
+        Set("queued", Run(54, 2, pr: 0, head: "a054", branch: "b54"), Run(55, 90, pr: 0, head: "a055", branch: "b55"));
+        r = Sweep();
+        Assert.Equal(("c:55!,c:54!", 0, 0, 2), (Writes(), r.Acted, r.Failed, Lines(r, @"^warning: run 5[45] .*dead weight: pull request closed .*gh: Conflict \(HTTP 409\)$")));
+        // A run on main is never asked; a commit whose pull request is another branch's is never dead weight.
+        Reset(); commits["a057"] = Pr(26, "MERGED", "a0aa", "feature"); commits["a058"] = Pr(27, "MERGED", "a058", "feature");
+        Set("queued", Run(57, 2, pr: 0, head: "a057", branch: "main"), Run(58, 2, pr: 0, head: "a058", branch: "other"));
+        Sweep();
+        Assert.Equal(("", 0, 0), (Writes(), Calls("a057"), Calls("/runs/58")));
+        // Omitted, null, stateless, numberless or unknown-state data is unknown: never dead weight, and the sweep goes on.
+        Reset(); commits["a090"] = Pr(30, "MERGED", "a090", "br90"); commits["a091"] = "omit"; commits["a092"] = "null";
+        commits["a093"] = """{"headRefOid":"a093","headRefName":"br93"}"""; commits["a096"] = Pr(0, "MERGED", "a096", "br96"); commits["a097"] = Pr(37, "DRAFT", "a097", "br97");
+        Set("pending", [.. new[] { 90, 91, 92, 93, 96, 97 }.Select(i => Run(i, 2, pr: i == 90 ? 0 : i - 60, head: $"a0{i}"))]); Set("queued", Run(94, 45, pr: 31), Run(95, 1, pr: 31));
+        r = Sweep();
+        Assert.Equal(("c:94,c:90", 0), (Writes(), r.Failed));
+        // Two pull requests on one branch at one head: an OPEN one keeps the run live, in either order.
+        foreach (var openFirst in new[] { false, true })
+        {
+            Reset(); string closed = Pr(1, "CLOSED", "a0e0", "shared"), open = Pr(2, "OPEN", "a0e0", "shared");
+            commits["a0e0"] = openFirst ? $"{open},{closed}" : $"{closed},{open}"; commits["a0e1"] = $"{Pr(3, "CLOSED", "a0e1", "two")},{Pr(4, "OPEN", "a0ff", "two")}";
+            Set("pending", Run(800, 2, pr: 2, head: "a0e0", branch: "shared"), Run(801, 2, pr: 4, head: "a0e1", branch: "two"));
+            r = Sweep();
+            Assert.Equal(("c:801", 1), (Writes(), Lines(r, @"^cancelled run 801 .*head superseded \(#4\)")));
+        }
+    }
+
+    [Fact]
+    public void Dead_weight_fails_closed_on_an_unreadable_query_and_verifies_each_run_before_its_cancel()
+    {
+        foreach (var body in new[] { "fail", "not json", """{"data":null}""", """{"data":{"repository":null}}""", """{"data":{"repository":[]}}""" })
+        {
+            Reset(); graphqlBody = body; commits["a056"] = Pr(25, "MERGED", "a056", "b56");
+            Set("queued", Run(56, 2, pr: 0, head: "a056", branch: "b56"));
+            var q = Sweep();
+            Assert.Equal(("", 0, 1, 1), (Writes(), q.Failed, Calls("^api graphql"), Lines(q, "^warning: pull requests could not be read; the dead-weight rule is skipped")));
+        }
+        Reset(); graphqlBody = null; runGetFail = [972];
+        foreach (var i in new[] { 970, 971, 972, 973, 974 }) commits[$"a{i}"] = Pr(i, "CLOSED", $"a{i}", $"b{i}");
+        Set("queued", [.. new[] { 970, 971, 972, 973, 974 }.Select(i => Run(i, 2, pr: 0, head: $"a{i}", branch: $"b{i}"))]);
+        (fresh[970] = Run(970, 2, pr: 0, head: "a970", branch: "b970"))["status"] = "completed";
+        (fresh[971] = Run(971, 2, pr: 0, head: "a971", branch: "b971", attempt: 2))["status"] = "queued";
+        (fresh[973] = Run(973, 2, pr: 0, head: "a973", branch: "other"))["status"] = "queued";
+        var r = Sweep();
+        Assert.Equal(("c:974", 0, 1), (Writes(), Calls("/runs/974/attempts"), Calls("/runs/973/attempts")));
+        Assert.Equal((2, 1), (Lines(r, "^skipped run 97[02]: it could not be re-read, or has finished"), Lines(r, "^skipped run 971: attempt 2 began")));
+        // Dead-weight runs spend the read budget, oldest first; the rest wait.
+        Reset(); runGetFail = [];
+        foreach (var i in Enumerable.Range(601, 20)) commits[$"a{i}"] = Pr(40, "CLOSED", $"a{i}", $"b{i}");
+        Set("pending", [.. Enumerable.Range(601, 20).Reverse().Select(i => Run(i, 1, pr: 0, head: $"a{i}", branch: $"b{i}"))]);
+        r = Sweep();
+        Assert.Equal((string.Join(',', Enumerable.Range(601, 10).Select(i => $"c:{i}")), 1), (Writes(), Lines(r, "^budget: 10 more")));
+        // A second page is asked about, a run listed twice once, and a dry run writes nothing.
+        Reset(); commits["a975"] = Pr(5, "MERGED", "a975", "b975");
+        var twice = Run(975, 2, pr: 0, head: "a975", branch: "b975");
+        Set("queued", [.. Enumerable.Range(1, 150).Select(i => Run(1000 + i, 2)), twice]); Set("pending", twice);
+        Assert.Equal(["would cancel run 975 (queued, 2 min, dead weight: pull request merged (#5))"], Plan().Lines);
+        Assert.Equal(("", 1, 1, 1), (Writes(), Calls("status=queued&per_page=100&page=2"), Regex.Matches(Assert.Single(calls, c => c.StartsWith("api graphql", StringComparison.Ordinal)), "a975").Count, Calls("/runs/975$")));
+        Sweep();
+        Assert.Equal("c:975", Writes());
+    }
+
+    [Fact]
+    public void Dead_weight_never_writes_on_a_started_run_incomplete_or_unknown_associations_or_a_head_open_anywhere()
+    {
+        foreach (var i in new[] { 980, 981 }) commits[$"a{i}"] = Pr(i, "CLOSED", $"a{i}", $"b{i}");
+        (fresh[980] = Run(980, 2, pr: 0, head: "a980", branch: "b980", judgeQueued: false))["status"] = "in_progress";
+        truncated.Add("a981");
+        commits["a982"] = $$"""{{Pr(1, "CLOSED", "a982", "b982")}},{"number":2,"state":"OPEN","headRefName":"b982","isCrossRepository":false}""";
+        commits["a983"] = $"{Pr(3, "WEIRD", "a983", "b983")},{Pr(4, "CLOSED", "a983", "b983")}";
+        commits["a984"] = $"{Pr(5, "CLOSED", "a984", "feature")},{Pr(6, "OPEN", "a984", "fork-feature", cross: true)}";
+        commits["a985"] = Pr(7, "CLOSED", "a985", "b985", cross: true);
+        Set("queued", [.. new[] { 980, 981, 982, 983, 985 }.Select(i => Run(i, 2, pr: 0, head: $"a{i}", branch: $"b{i}")), Run(984, 2, pr: 0, head: "a984", branch: "feature")]);
+        var r = Sweep();
+        Assert.Equal(("", 0, 0, 0), (Writes(), Calls("POST"), r.Failed, Lines(r, "dead weight")));
+        // A dead-weight cancel is the query, then the fresh run, then one plain POST: never force, even past twice the limit.
+        Reset(); commits["a986"] = Pr(8, "CLOSED", "a986", "b986");
+        Set("queued", Run(986, 90, pr: 0, head: "a986", branch: "b986"));
+        Sweep();
+        Assert.Equal(["api graphql", "api repos/o/r/actions/runs/986", "api -X POST repos/o/r/actions/runs/986/cancel"],
+            calls.Where(c => !c.Contains("/workflows/", StringComparison.Ordinal)).Select(c => c.StartsWith("api graphql ", StringComparison.Ordinal) ? "api graphql" : c));
     }
 
     [Fact]

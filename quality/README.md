@@ -2162,12 +2162,16 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
-- **Native Merge rule sweep, not yet wired** (#4956, slice 2 of 3): `agent-bridge-quality merge-rule-sweep
+- **Native Merge rule sweep, not yet wired** (#4956, slices 1 to 3 of 3): `agent-bridge-quality merge-rule-sweep
   [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE] [--dry-run]`
   ports `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
   force-cancel (force only past twice a run's limit, by age, never after a refused cancel), HTTP 409 logged and skipped,
   the ghost file (a run GitHub says was never queued is remembered, never called again, and forgotten once
-  unlisted) and output lines, tested offline by `MergeRuleSweepTests`; `--dry-run` makes the same reads and no write.
+  unlisted), dead weight (a waiting run whose head's pull request is merged, closed or moved to a newer head, resolved
+  from its head_sha and head_branch in one GraphQL read, is plainly cancelled at any age, the newest too, never
+  forced; runs on main or a branch with no pull request never are, nor is a run live for an open pull request sharing
+  its branch; a failed query or unknown pull-request data skips only this rule) and output lines, tested offline by
+  `MergeRuleSweepTests`; `--dry-run` makes the same reads and no write.
   Deliberately narrower, never cancelling on missing data or a run that may be progressing: the listing only nominates
   runs; just before its write each is re-read (the run, then its attempt's jobs) and judged on that fresh data alone,
   so a run that started, began a new attempt or finished since it was listed, or cannot be re-read, is skipped. Jobs
@@ -2176,10 +2180,14 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
   wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
   or total_count, or short of its total_count, refuses before any write; an unwritable ghost file refuses before any
-  read, and a failed ghost save still prints every action and exits 1. Pending: slice 3 adds the merged, closed or
-  superseded pull-request rule; switching `merge-rule-sweep.yml` and retiring the script is a later pull request. An
-  argument or listing error exits 2 (the script exits 1); an unreadable rate-limit header or a run that could not be
-  stopped exits 1.
+  read, and a failed ghost save still prints every action and exits 1. Pull-request state comes from the sweep's single
+  GraphQL snapshot, so a pull request that changes after it is a bounded race: the only write it can lead to is a plain
+  cancel of a run the fresh re-read confirms still queued, waiting or pending (2 reads, as above), with that run's
+  head and branch dead weight in the snapshot. Its associations must be complete (no next page, totalCount matching)
+  and every one known (state OPEN, MERGED or CLOSED, an open one's head, branch, cross-repository flag); an open pull
+  request at the run's head on any branch or fork keeps it, and a fork on the run's branch is never judged. Next: switching
+  `merge-rule-sweep.yml` and retiring the script. An argument or listing error exits 2 (the script exits 1); an
+  unreadable rate-limit header or a run that could not be stopped exits 1.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
