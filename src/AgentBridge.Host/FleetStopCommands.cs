@@ -9,15 +9,25 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null);
+public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null, bool? IncludeStanding = null);
 public sealed record FleetStopReceipt(Guid Request, Guid Grant, long Generation, string Outcome, string? Reason,
     string? SessionId = null, GrantUsage? Usage = null, GrantCaps? Caps = null);
 
 public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Func<string?> account, string device,
     AgentCredentials credentials, SessionService sessions, ISessionSource source, StopService stops,
-    Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null)
+    Func<int, GrantProcessObservation>? inspect = null, Func<string, bool>? unpushed = null, AgentAuditLog? stopAudit = null, Func<string, bool>? oneShot = null)
 {
     public const string Op = "fleet.end";
+    // N4 (#6860): a worker is standing unless its launch request record, while retained, says end-when-idle; a missing or unreadable record is standing.
+    internal static bool EndsWhenIdle(Core.Launch.LaunchRequestStore? requests, string session)
+    {
+        try
+        {
+            return requests?.All().Where(r => r.State == Core.Launch.LaunchRequestState.Launched && string.Equals(r.Session, session, StringComparison.OrdinalIgnoreCase))
+                .MaxBy(r => r.ChangedAt)?.EndWhenIdle == true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
+    }
     // What the stop audit records of the request instead of its content: a digest of its fields, no secret.
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
@@ -180,6 +190,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             // One git read per request: prepare and dispatch share it.
             bool? pending = null;
+            var overridesStanding = false;
             // No grant: the launch record must show an agent started this exact process; no record, or one that cannot be read, refuses.
             string? ByRecord()
             {
@@ -190,6 +201,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (Placed(found.Session).Denied is { } placed) { return placed; }
                 try { if (!sessions.IsFleetWorker(found.Session)) { return "scope"; } }
                 catch (InvalidOperationException) { return "scope"; }
+                if ((overridesStanding = oneShot?.Invoke(found.Session) != true) && input.IncludeStanding != true) { return "standing"; }
                 // Uncommitted or unpushed work in its folder is never ended over; an unreadable folder counts as pending.
                 return source.GetForStop(found.Session)?.Cwd is { } cwd && !(pending ??= (unpushed ?? UnpushedWork.Pending)(cwd)) ? null : "policy";
             }
@@ -236,12 +248,17 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             recovery = recoverySession is { } observed && StopService.Recoverable(observed);
             if (recovery && byRecord) { return Refused("grant-missing"); }
             var heldBefore = false;
+            var overrideAudited = false;
             bool Dispatch(int pid, DateTimeOffset at, bool rootExited)
             {
                 (GrantStore.State? Next, GrantStoreResult Result) Bind(GrantStore.State? state)
                 {
                     denial = byRecord ? ByRecord() : Check(state!, rootExited);
                     if (denial is not null || target!.ProcessInstance != new ProcessInstance(pid, at)) { denial ??= "scope"; return (null, new(GrantStoreProblem.None)); }
+                    // The final check decides: an override it needed is audited once, with the caller and target, before anything is sent.
+                    if (byRecord && overridesStanding && !overrideAudited && !(overrideAudited = audit.Append(new(caller.Path, input.Request.ToString(),
+                        principal, caller.Chain, "fleet.end.include-standing", target.Session, "attempted", "include-standing"))))
+                    { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
                     if (intent is null)
                     {
                         intent = Entry("intent", "attempted", "none");

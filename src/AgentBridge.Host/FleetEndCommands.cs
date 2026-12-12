@@ -26,7 +26,9 @@ public static class FleetEndCommands
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "duplicate-id", "kill-switch", "person-required", "audit-unavailable", "policy", "bad-argument", "still-running", "unavailable",
         // A remote end (G10) is refused by the sending host before anything is sent for these two (fleet-grants-cli.md, Refusal codes).
-        "target-offline", "peer-not-trusted"];
+        "target-offline", "peer-not-trusted",
+        // A record-backed agent end of a standing worker without --include-standing (#6860).
+        "standing"];
     internal static readonly JsonSerializerOptions BatchJson = new(ProtocolJson.Options)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, PropertyNameCaseInsensitive = false };
 
@@ -63,7 +65,7 @@ public static class FleetEndCommands
                 sent = true;
                 (view, exit) = sessions is null ? Received(input, await exchange(stage, input))
                     : ReceivedBatch(new(input.Request, input.Grant, sessions, input.Target),
-                        await exchange(stage, new FleetEndBatchRequest(input.Request, input.Grant, sessions, input.Target)));
+                        await exchange(stage, new FleetEndBatchRequest(input.Request, input.Grant, sessions, input.Target, input.IncludeStanding)));
                 stage = "complete";
             }
         }
@@ -124,7 +126,7 @@ public static class FleetEndCommands
         {
             var flag = args[i];
             if (!seen.Add(flag) && flag != "--session-id") { Invalid(); }
-            if (flag == "--json") { continue; }
+            if (flag is "--json" or "--include-standing") { continue; }
             if (i + 1 >= args.Count) { Invalid(); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
@@ -159,7 +161,7 @@ public static class FleetEndCommands
                 || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                     && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
         { throw new FleetLaunchDenied("bad-argument"); }
-        return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target), profile, targets);
+        return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target, seen.Contains("--include-standing") ? true : null), profile, targets);
     }
 
     internal static void BatchObject(JsonElement data, params string[] fields)

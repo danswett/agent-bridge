@@ -304,7 +304,7 @@ public static class LocalApi
             try
             {
                 if (ProtocolJson.ByteCount(data) > 16384) { throw new JsonException("batch too large"); }
-                FleetEndCommands.BatchObject(data, "request", "grant", "sessions", "target");
+                FleetEndCommands.BatchObject(data, "request", "grant", "sessions", "target", "includeStanding");
                 var batch = data.Deserialize<FleetEndBatchRequest>(FleetEndCommands.BatchJson) ?? throw new JsonException("missing batch");
                 var targets = AgentBridge.Protocol.FleetEndBatchRequest.Create(batch.Sessions);
                 return await fleetStop.HandleBatchAsync(ender, batch with { Sessions = targets.Sessions }, ReadTarget);

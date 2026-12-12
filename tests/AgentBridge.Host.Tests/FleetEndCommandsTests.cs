@@ -117,6 +117,30 @@ public sealed class FleetEndCommandsTests
         Assert.Equal(batch ? "completed" : "ended", JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("outcome").GetString());
     }
 
+    // N4 (#6860): --include-standing is sent once as an explicit field, single and batch; twice refuses, and "standing" is a known refusal.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Include_standing_is_sent_once_and_a_standing_refusal_is_a_known_refusal(bool batch)
+    {
+        string[] selector = batch ? ["--session-id", Ids[0]] : ["--session", Ids[0]];
+        Assert.Equal(2, (await Run([.. selector, "--include-standing", "--include-standing", "--json"])).Exit);
+        Assert.Empty(calls);
+        using var output = new StringWriter();
+        var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", Guid.Empty.ToString(),
+            .. selector, "--include-standing", "--json"], "unused", output, new StringWriter(), "fixture-token", (op, data) =>
+        {
+            calls.Add((op, data));
+            if (op is Ops.Hello or AgentProtocol.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            object receipt = batch ? new BatchReceipt(request, [new(Ids[0], "refused", "standing")])
+                : new FleetStopReceipt(request, Guid.Empty, 0, "refused", "standing");
+            return Task.FromResult(JsonSerializer.SerializeToElement(receipt, ProtocolJson.Options));
+        });
+        Assert.True(batch ? Assert.IsType<BatchRequest>(calls[^1].Data).IncludeStanding : Assert.IsType<FleetStopInput>(calls[^1].Data).IncludeStanding);
+        Assert.Equal(batch ? 0 : 5, exit);
+        Assert.Contains("standing", output.ToString());
+    }
+
     // The host ends by record only by exact canonical id, so a 16-hex alias with the all-zero grant refuses before authentication.
     [Theory]
     [InlineData("--session", "0000000112344567")]
