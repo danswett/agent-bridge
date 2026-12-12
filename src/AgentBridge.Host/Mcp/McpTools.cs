@@ -158,16 +158,18 @@ public static class McpTools
             : new JsonObject { ["status"] = "unknown", ["reason"] = "No launch with that request id was made through this server." };
     }
 
-    public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default)
+    public static async Task<JsonObject> LaunchAsync(IMcpCalls host, LaunchLedger ledger, JsonObject options, CancellationToken ct = default,
+        FleetRoleLaunch? role = null)
     {
         var request = options["request"] is JsonValue rq && rq.TryGetValue<string>(out var key) && key.Length > 0 ? key : Guid.NewGuid().ToString();
         // Keep legacy MCP request keys stable across reconnects; the native route requires a UUID.
         var id = Guid.TryParseExact(request, "D", out var uuid) && uuid != Guid.Empty ? uuid : AgentPipeLaunch.LaunchId("mcp", request);
         var permissions = (string?)options["permissions"] switch { null or "Ask permission" => "ask", "Allow all" => "allowAll", var p => p };
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
-            (string)options["workspace"]!, (string)options["agent"]!, Model: (string?)options["model"],
-            LaunchProfile: (string?)options["profile"], Effort: (string?)options["effort"], Context: (string?)options["context"],
-            Permissions: permissions, Prompt: (string?)options["prompt"]);
+            (string)options["workspace"]!, (string)options["agent"]!, Model: role is null ? (string?)options["model"] : role.Model,
+            LaunchProfile: (string?)options["profile"], Effort: role is null ? (string?)options["effort"] : role.Effort,
+            Context: role is null ? (string?)options["context"] : role.Context, Permissions: permissions, Prompt: (string?)options["prompt"],
+            DisplayRole: role?.Kind);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         try
         {

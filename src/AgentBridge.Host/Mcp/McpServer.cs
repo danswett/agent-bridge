@@ -16,7 +16,8 @@ public interface IMcpConnection : IMcpCalls
 // The MCP server over stdio (docs/design/beta-messaging.md section 5): JSON-RPC 2.0, one message per line, as mcp/src/server.mjs
 // speaks it. It lists only the tools the connection's effective capabilities name, and the acting ones only for an accepted agent principal; it sends the
 // host only the agent ops of those tools, and the host decides everything else (it classes this process by ancestry as the agent).
-// ingest: the profile folder of read_inbox's ingest log (#6400); empty when there is none, so read_inbox is unavailable; null only in tests.
+// ingest: the profile folder of read_inbox's ingest log (#6400) and of launch's role catalog; empty when there is none, so read_inbox and
+// launch role are unavailable; null only in tests.
 public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest = null)
 {
     const int MaxText = 16 * 1024;
@@ -34,8 +35,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send.",
             """{"type":"object","required":["session_id","text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false}}}"""),
-        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine through the grantless native Phase 1 launch path. Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. Unconfirmed may have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. Resume and worker-role overrides are not supported by this path.",
-            """{"type":"object","required":["agent","workspace"],"properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
+        ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine through the grantless native Phase 1 launch path. Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. Unconfirmed may have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. Resume is not supported by this path, and role is a role-catalog class, not a worker role.",
+            """{"type":"object","required":["agent","workspace"],"properties":{"machine":{"type":"string","description":"Ignored: this server reaches this machine only."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
         ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to.",
             """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Ignored."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
         ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
@@ -165,9 +166,11 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var args = parameters?.ContainsKey("arguments") == true ? parameters["arguments"] : new JsonObject();
             var tool = Tools.FirstOrDefault(t => t.Name == name);
             if (tool.Name is null) { throw new McpToolException($"Unknown tool {name}."); }
+            var a = Validate(name, args);
+            // Resolved before connecting: opening the connection already sends hello and registers the inbox reader (#6862 N8c).
+            var role = name == "launch_agent_session" ? Role(a) : null;
             if (await ensure() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
-            var a = Validate(name, args);
             if (name == "read_inbox")
             {
                 var session = McpInbox.SessionOf(conn.Principal)!;
@@ -194,7 +197,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 "read_agent_session" => await McpTools.ReadSessionAsync(conn, (string)a["session_id"]!, (string?)a["since"], Math.Min(600, a["wait_seconds"] is JsonValue w && w.TryGetValue<double>(out var d) ? d : 0), ct: ct),
                 "send_to_agent_session" => await McpTools.SendAsync(conn, (string?)a["machine"], (string)a["session_id"]!, (string)a["text"]!, ct,
                     (string?)a["priority"] ?? "normal", (string?)a["reason"], (bool?)a["expects_reply"] ?? false),
-                "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct),
+                "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct, role),
                 "read_launch_result" => ledger.Read((string)a["request"]!),
                 "read_agent_usage" => await McpTools.UsageAsync(conn, ct),
                 "end_agent_session" => await McpTools.EndAsync(conn, (string)a["session_id"]!, (string?)a["request"], ct),
@@ -207,6 +210,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
         }
         catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message); }
+    }
+
+    // #6862 N8c: the role class's launch settings from this host's catalog, or a refusal before anything is sent.
+    FleetRoleLaunch? Role(JsonObject a)
+    {
+        if ((string?)a["role"] is not { } role) { return null; }
+        var (launch, problem) = FleetRoleCatalog.ForLaunch(ingest ?? "", role, (string?)a["agent"], (string?)a["model"],
+            (string?)a["effort"], (string?)a["context"], null);
+        return launch ?? throw new McpToolException(problem!, McpFailure.Refused);
     }
 
     // The same rules mcp/src/server.mjs applies, before anything is sent to the host.
@@ -257,8 +269,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             case "launch_agent_session":
                 Str("prompt", MaxText, true); RequestKey(true);
                 Str("agent"); Str("workspace");
-                foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions" }) { Str(key, optional: true); }
-                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "profile" or "model" or "effort" or "context" or "permissions")) is { } unsupported)
+                foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions", "role" }) { Str(key, optional: true); }
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "profile" or "model" or "effort" or "context" or "permissions" or "role")) is { } unsupported)
                 { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); break;

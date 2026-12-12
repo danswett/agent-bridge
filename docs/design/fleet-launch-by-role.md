@@ -160,6 +160,19 @@ with its code. Valid disabled
 policy and non-fleet HA requests retain their existing launch behavior.
 This restriction grants no native authority and enables no native ingress.
 
+## Launch settings from the role catalog (#6862 N8c)
+
+`agent-bridge-host fleet launch --role <class>` and the native MCP `launch_agent_session`
+`role` argument look the class up in the caller's host [role catalog](../host-config.md#role-catalog-fleetroles),
+read afresh, before anything is sent. It fills model (the first option, or the stated model when it
+is one of the options, whose effort and context then apply), effort, context and display role
+(the class's `kind`). A stated value that differs from the class's, an agent other than the
+class's, an unknown class or an unavailable catalog refuses `bad-argument` (CLI exit 2, the
+problem on stderr; an MCP tool error) with no host call. A stated effort or context fills a field
+the class leaves unset. The class is not sent: it is not the worker `role` (`launch.workerMcp`),
+not `coordinatorRole`, records no launch role and grants nothing; admission above is unchanged.
+`--role` cannot be combined with `--json`. Handover limits and the brief are not applied here.
+
 ## Fleet-wide state and succession
 
 One switch in the app or phone revokes launch, end and successor authority.

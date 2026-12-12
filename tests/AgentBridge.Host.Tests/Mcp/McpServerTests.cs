@@ -31,11 +31,12 @@ public sealed class McpServerTests
         }
     }
 
-    static async Task<List<JsonNode>> RunAsync(Func<Task<IMcpConnection?>> ensure, params string[] lines)
+    static async Task<List<JsonNode>> RunAsync(Func<Task<IMcpConnection?>> ensure, params string[] lines) => await RunInAsync(ensure, null, lines);
+    static async Task<List<JsonNode>> RunInAsync(Func<Task<IMcpConnection?>> ensure, string? folder, params string[] lines)
     {
         var input = new MemoryStream(Encoding.UTF8.GetBytes(string.Join("\n", lines) + "\n"));
         var output = new MemoryStream();
-        await new McpServer(ensure).RunAsync(input, output);
+        await new McpServer(ensure, folder).RunAsync(input, output);
         return Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonNode.Parse(l)!).ToList();
     }
 
@@ -134,6 +135,33 @@ public sealed class McpServerTests
         Assert.True(replies[0]["result"]?["structuredContent"]?["sessions"] is not null, replies[0].ToJsonString());
         Assert.Contains("sessions", (string?)replies[0]["result"]!["content"]![0]!["text"]);
         Assert.Equal("s9", (string?)replies[2]["result"]!["structuredContent"]!["session"]);
+    }
+
+    // #6862 N8c: role names a catalog class whose launch settings fill the request; a conflict or unknown class reaches nothing.
+    [Fact]
+    public async Task A_role_takes_the_catalogs_launch_settings_and_a_conflict_is_refused_before_anything_is_sent()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "reviewer": { "kind": "reviewer", "agent": "claude", "models": [ { "model": "gpt-6.1-sol", "effort": "high" } ] } } } }""");
+            var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+            var connects = 0;
+            var replies = await RunInAsync(() => { connects++; return With(conn)(); }, folder,
+                Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","effort":"low"}"""),
+                Call(2, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"tester"}"""),
+                Call(3, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"reviewer","context":"long_context"}"""));
+            Assert.Contains("role reviewer launches with effort high, not low", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+            Assert.Contains("not in the role catalog", (string?)replies[1]["result"]!["content"]![0]!["text"]);
+            var sent = conn.Data.Single()!;
+            Assert.Equal(("gpt-6.1-sol", "high", "long_context", "reviewer"),
+                ((string?)sent["model"], (string?)sent["effort"], (string?)sent["context"], (string?)sent["displayRole"]));
+            Assert.Null(sent["role"]);
+            // A refused role never connects: opening the connection itself sends hello and registers the inbox reader.
+            Assert.Equal(1, connects);
+        }
+        finally { Directory.Delete(folder, true); }
     }
 
     [Theory]
