@@ -110,17 +110,37 @@ public sealed class RosterSnapshotJobTests : IDisposable
     }
 
     [Fact]
-    public async Task Empty_and_oversized_rosters_never_replace_the_last_snapshot()
+    public async Task Unevidenced_empty_and_oversized_rosters_never_replace_the_last_snapshot()
     {
         await using var job = Job();
         File.WriteAllText(Target, "previous");
         roster.Machines = [];
         await job.CycleAsync();
-        roster.Machines = Enumerable.Repeat(Roster.Machine, 1025).ToArray();
+        roster.Machines = [Roster.Machine with { Sessions = [], HasRegistryRecord = true, Online = false }, Roster.Machine with { Sessions = [] }];
+        await job.CycleAsync();
+        // Bytes, not rows, bound the export (#6407): over 4 MiB the old file stays rather than a truncated one.
+        var session = Roster.Machine.Sessions[0];
+        roster.Machines = [Roster.Machine with { Sessions = [.. Enumerable.Range(0, 30_000).Select(i => session with { Node = $"agent_bridge_{i:x16}" })] }];
         await job.CycleAsync();
         Assert.Equal("previous", File.ReadAllText(Target));
-        Assert.Equal(2, log.Count(s => s.Contains("refused")));
+        Assert.Equal(3, log.Count(s => s.Contains("refused")));
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
+    // #6407: a lossless paged roster of more than 1024 sessions still exports, and a live machine's complete record with no
+    // sessions publishes an empty roster instead of keeping a stale one.
+    [Fact]
+    public async Task More_than_1024_rows_and_a_complete_empty_roster_are_published()
+    {
+        await using var job = Job();
+        var session = Roster.Machine.Sessions[0];
+        roster.Machines = [Roster.Machine with { Sessions = [.. Enumerable.Range(0, 1025).Select(i => session with { Node = $"agent_bridge_{i:x16}" })] }];
+        await job.CycleAsync();
+        using (var json = JsonDocument.Parse(File.ReadAllText(Target))) { Assert.Equal(1025, json.RootElement.GetProperty("rows").GetArrayLength()); }
+        roster.Machines = [Roster.Machine with { Sessions = [], HasRegistryRecord = true }];
+        await job.CycleAsync();
+        using (var json = JsonDocument.Parse(File.ReadAllText(Target))) { Assert.Equal(0, json.RootElement.GetProperty("rows").GetArrayLength()); }
+        Assert.Equal(2, log.Count(s => s == "roster snapshot: published"));
     }
 
     [Theory]
