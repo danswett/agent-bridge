@@ -16,6 +16,8 @@ namespace AgentBridge.App.Core;
 
 public static class SlotPreparation
 {
+    const int MoveAttempts = 20;
+    static readonly TimeSpan MoveRetry = TimeSpan.FromMilliseconds(100);
     public sealed record Prepared(string RelativePath, string Version, PackageDigest Digest, string ManifestIdentity);
     static readonly string[] Required = ["AgentBridge.exe", "AgentBridge.pri", "agent-bridge-host.exe",
         "agent-bridge-hostw.exe", "agent-bridge-injector.exe", "agent-bridge-host-hook.exe",
@@ -77,8 +79,14 @@ public static class SlotPreparation
             }
             Validate(staging, files, runtime, bundledHostw, requiredPaths);
             NoLinks(destination, custody: true);
-            try { Directory.Move(staging, destination); }
-            catch (IOException) when (Directory.Exists(destination)) { return Winner(); }
+            // A scanner briefly holding a just-written image refuses the rename (access denied); it lets go
+            // in moments, so the rename is tried again for a bounded time before preparation fails.
+            for (var attempt = 1; ; attempt++)
+            {
+                try { Directory.Move(staging, destination); break; }
+                catch (IOException) when (Directory.Exists(destination)) { return Winner(); }
+                catch (IOException) when (attempt < MoveAttempts) { Thread.Sleep(MoveRetry); }
+            }
             return new(relative, version, digest, manifestIdentity);
         }
         finally
