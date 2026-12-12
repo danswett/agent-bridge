@@ -6,11 +6,10 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
 
-internal sealed record FleetEndBatchRequest(Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? IncludeStanding = null);
+internal sealed record FleetEndBatchRequest(Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null);
 internal sealed record FleetEndBatchResult(string Session, string Outcome, string? Reason = null);
 internal sealed record FleetEndBatchReceipt(Guid Request, IReadOnlyList<FleetEndBatchResult> Results, string? Reason = null);
-internal sealed record FleetEndBatchInput(int Version, Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null, bool? IncludeStanding = null);
+internal sealed record FleetEndBatchInput(int Version, Guid Request, Guid Grant, IReadOnlyList<string> Sessions, string? Target = null);
 internal sealed record FleetEndBatchReply(Guid Request, IReadOnlyList<AgentBridge.Protocol.FleetEndBatchResult> Results, string? Reason = null);
 
 internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
@@ -83,7 +82,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
                 using var slot = await dispatch;
                 if (recording.IsCancellationRequested) { return Missing(session); }
                 FleetStopReceipt receipt;
-                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target, input.IncludeStanding)); }
+                try { receipt = await (execute ?? stop)(caller, new(1, child, input.Grant, session, input.Target)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
                 {
                     audit.Say("fleet end batch session outcome unproved: single-end failure");
@@ -131,7 +130,7 @@ public sealed partial class FleetStopCommands
         {
             if (data.ValueKind != JsonValueKind.Object || ProtocolJson.ByteCount(data) > 16384
                 || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() != 1)
-                || data.EnumerateObject().Any(p => p.Name is not ("version" or "request" or "grant" or "sessions" or "target" or "includeStanding"))
+                || data.EnumerateObject().Any(p => p.Name is not ("version" or "request" or "grant" or "sessions" or "target"))
                 || !data.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.Number)
             { throw new JsonException("invalid batch envelope"); }
             input = data.Deserialize<FleetEndBatchInput>(Json);
@@ -144,7 +143,7 @@ public sealed partial class FleetStopCommands
             audit.Say("fleet end batch refused: bad-argument");
             return new(input?.Request ?? Guid.Empty, [], "bad-argument");
         }
-        var result = await HandleBatchAsync(caller, new(input.Request, input.Grant, targets.Sessions, input.Target, input.IncludeStanding));
+        var result = await HandleBatchAsync(caller, new(input.Request, input.Grant, targets.Sessions, input.Target));
         return new(result.Request, result.Results.Select(row =>
         {
             if (row.Outcome == "refused" && !FleetEndCommands.Reasons.Contains(row.Reason, StringComparer.Ordinal))

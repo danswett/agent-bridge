@@ -117,18 +117,18 @@ public sealed class FleetEndCommandsTests
         Assert.Equal(batch ? "completed" : "ended", JsonSerializer.Deserialize<JsonElement>(output.ToString()).GetProperty("outcome").GetString());
     }
 
-    // N4 (#6860): --include-standing is sent once as an explicit field, single and batch; twice refuses, and "standing" is a known refusal.
+    // N4 (#6860): an agent has no --include-standing (an unknown argument, exit 2); "standing" is a known refusal, single and batch.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Include_standing_is_sent_once_and_a_standing_refusal_is_a_known_refusal(bool batch)
+    public async Task There_is_no_include_standing_and_a_standing_refusal_is_a_known_refusal(bool batch)
     {
         string[] selector = batch ? ["--session-id", Ids[0]] : ["--session", Ids[0]];
-        Assert.Equal(2, (await Run([.. selector, "--include-standing", "--include-standing", "--json"])).Exit);
+        Assert.Equal(2, (await Run([.. selector, "--include-standing", "--json"])).Exit);
         Assert.Empty(calls);
         using var output = new StringWriter();
         var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--grant", Guid.Empty.ToString(),
-            .. selector, "--include-standing", "--json"], "unused", output, new StringWriter(), "fixture-token", (op, data) =>
+            .. selector, "--json"], "unused", output, new StringWriter(), "fixture-token", (op, data) =>
         {
             calls.Add((op, data));
             if (op is Ops.Hello or AgentProtocol.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
@@ -136,7 +136,6 @@ public sealed class FleetEndCommandsTests
                 : new FleetStopReceipt(request, Guid.Empty, 0, "refused", "standing");
             return Task.FromResult(JsonSerializer.SerializeToElement(receipt, ProtocolJson.Options));
         });
-        Assert.True(batch ? Assert.IsType<BatchRequest>(calls[^1].Data).IncludeStanding : Assert.IsType<FleetStopInput>(calls[^1].Data).IncludeStanding);
         Assert.Equal(batch ? 0 : 5, exit);
         Assert.Contains("standing", output.ToString());
     }

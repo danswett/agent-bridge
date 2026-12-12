@@ -9,7 +9,7 @@ using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
-public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null, bool? IncludeStanding = null);
+public sealed record FleetStopInput(int Version, Guid Request, Guid Grant, string Session, string? Target = null);
 public sealed record FleetStopReceipt(Guid Request, Guid Grant, long Generation, string Outcome, string? Reason,
     string? SessionId = null, GrantUsage? Usage = null, GrantCaps? Caps = null);
 
@@ -190,7 +190,6 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             // One git read per request: prepare and dispatch share it.
             bool? pending = null;
-            var overridesStanding = false;
             // No grant: the launch record must show an agent started this exact process; no record, or one that cannot be read, refuses.
             string? ByRecord()
             {
@@ -201,7 +200,8 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (Placed(found.Session).Denied is { } placed) { return placed; }
                 try { if (!sessions.IsFleetWorker(found.Session)) { return "scope"; } }
                 catch (InvalidOperationException) { return "scope"; }
-                if ((overridesStanding = oneShot?.Invoke(found.Session) != true) && input.IncludeStanding != true) { return "standing"; }
+                // Only a person ends a standing worker (#6860), from the app; an agent has no override.
+                if (oneShot?.Invoke(found.Session) != true) { return "standing"; }
                 // Uncommitted or unpushed work in its folder is never ended over; an unreadable folder counts as pending.
                 return source.GetForStop(found.Session)?.Cwd is { } cwd && !(pending ??= (unpushed ?? UnpushedWork.Pending)(cwd)) ? null : "policy";
             }
@@ -248,17 +248,12 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             recovery = recoverySession is { } observed && StopService.Recoverable(observed);
             if (recovery && byRecord) { return Refused("grant-missing"); }
             var heldBefore = false;
-            var overrideAudited = false;
             bool Dispatch(int pid, DateTimeOffset at, bool rootExited)
             {
                 (GrantStore.State? Next, GrantStoreResult Result) Bind(GrantStore.State? state)
                 {
                     denial = byRecord ? ByRecord() : Check(state!, rootExited);
                     if (denial is not null || target!.ProcessInstance != new ProcessInstance(pid, at)) { denial ??= "scope"; return (null, new(GrantStoreProblem.None)); }
-                    // The final check decides: an override it needed is audited once, with the caller and target, before anything is sent.
-                    if (byRecord && overridesStanding && !overrideAudited && !(overrideAudited = audit.Append(new(caller.Path, input.Request.ToString(),
-                        principal, caller.Chain, "fleet.end.include-standing", target.Session, "attempted", "include-standing"))))
-                    { denial = "audit-unavailable"; return (null, new(GrantStoreProblem.None)); }
                     if (intent is null)
                     {
                         intent = Entry("intent", "attempted", "none");

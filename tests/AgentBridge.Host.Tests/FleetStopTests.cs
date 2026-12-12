@@ -1014,8 +1014,8 @@ public sealed partial class FleetStopTests : IDisposable
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
         unpushed: _ => { pendingReads++; return pending; }, stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, oneShot: oneShot ?? (_ => true));
-    Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null, bool? includeStanding = null) => handler.HandleAsync(caller,
-        JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id, IncludeStanding: includeStanding), ProtocolJson.Options));
+    Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null) => handler.HandleAsync(caller,
+        JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id), ProtocolJson.Options));
     // N4 (#6860): a worker is standing unless its retained launch request record says end-when-idle.
     readonly Microsoft.Extensions.Time.Testing.FakeTimeProvider requestClock = new(DateTimeOffset.UtcNow);
     Func<string, bool> Launched(bool? endWhenIdle, TimeSpan age = default)
@@ -1035,33 +1035,35 @@ public sealed partial class FleetStopTests : IDisposable
     {
         var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: Launched(endWhenIdle, TimeSpan.FromHours(hours))));
         Assert.Equal((reason is null ? "ended" : "refused", reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
-        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.include-standing");
     }
+    // An agent has no override: only a person ends a standing worker (#6860); an includeStanding field is an unknown one.
     [Fact]
-    public async Task Include_standing_ends_a_standing_worker_and_audits_the_caller_and_target()
+    public async Task An_agent_cannot_override_standing_and_an_include_standing_field_is_refused()
     {
-        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: _ => false), includeStanding: true);
-        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, injector.Calls));
-        var row = Assert.Single(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.include-standing");
-        Assert.Equal((credentials.PrincipalOf(caller), id, "include-standing"), (row.Principal, row.Target, row.Reason));
+        var receipt = await Provenance((_, process) => process is { Id: 700 }, oneShot: _ => false).HandleAsync(caller, JsonSerializer.SerializeToElement(
+            new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, session = id, includeStanding = true }, ProtocolJson.Options));
+        Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
     [Fact]
-    public async Task A_one_shot_record_expiring_between_prepare_and_dispatch_is_ended_only_with_the_override_audited()
+    public async Task A_one_shot_record_expiring_between_prepare_and_dispatch_is_refused_standing_at_dispatch()
     {
         var oneShot = Launched(true);
         var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 },
-            oneShot: session => { var was = oneShot(session); requestClock.Advance(TimeSpan.FromHours(25)); return was; }), includeStanding: true);
-        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, injector.Calls));
-        var row = Assert.Single(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.include-standing");
-        Assert.Equal((credentials.PrincipalOf(caller), id), (row.Principal, row.Target));
+            oneShot: session => { var was = oneShot(session); requestClock.Advance(TimeSpan.FromHours(25)); return was; }));
+        Assert.Equal(("refused", "standing", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    [Fact]
+    public async Task A_person_ending_from_the_app_still_ends_a_standing_worker()
+    {
+        Assert.Equal("standing", (await EndByRecord(Provenance((_, process) => process is { Id: 700 }, oneShot: Launched(false)))).Reason);
+        Assert.Equal(StopOutcome.Ended, (await stops.StopAsync(new() { Id = id, Request = Guid.NewGuid().ToString() })).Outcome);
+        Assert.Equal(1, injector.Calls);
     }
     [Fact]
     public async Task A_session_without_agent_launch_provenance_is_refused_as_before_whatever_its_standing()
     {
-        foreach (var include in new bool?[] { null, true })
-        { Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => false, oneShot: _ => false), includeStanding: include)).Reason); }
+        Assert.Equal("scope", (await EndByRecord(Provenance((_, _) => false, oneShot: _ => false))).Reason);
         Assert.Equal(0, injector.Calls);
-        Assert.DoesNotContain(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.include-standing");
     }
     [Fact]
     public async Task An_agent_ends_a_session_the_launch_record_shows_an_agent_started()

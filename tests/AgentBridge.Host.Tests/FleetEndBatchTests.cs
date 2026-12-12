@@ -623,9 +623,9 @@ public sealed partial class FleetStopTests
         Assert.Equal(1, injector.Calls);
     }
 
-    // N4 (#6860): a standing row is refused in its own result and the rest proceed; the batch's explicit override reaches every row.
+    // N4 (#6860): a standing row is refused in its own result and the rest proceed; a batch has no override field.
     [Fact]
-    public async Task A_batch_refuses_only_its_standing_rows_unless_it_includes_standing()
+    public async Task A_batch_refuses_only_its_standing_rows_and_has_no_override()
     {
         var standing = AddIndependentTarget();
         var handler = Provenance((_, _) => true, oneShot: session => session == id);
@@ -634,8 +634,8 @@ public sealed partial class FleetStopTests
         Assert.Equal(1, injector.Calls);
         var included = await handler.HandleBatchRequestAsync(caller, JsonSerializer.SerializeToElement(
             new { version = 1, request = Guid.NewGuid(), grant = Guid.Empty, sessions = new[] { standing }, includeStanding = true }, ProtocolJson.Options));
-        Assert.Equal("ended", included.Results.Single().Outcome);
-        Assert.Equal(2, injector.Calls);
+        Assert.Equal(("bad-argument", 0), (included.Reason, included.Results.Count));
+        Assert.Equal(1, injector.Calls);
     }
 
     [Fact]
