@@ -118,12 +118,17 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
     Task Unlocked(string directory) => WaitAsync(() => Task.FromResult(
         !File.Exists(Path.Combine(Worktrees.AdminFolder(directory)!, "locked"))));
 
-    // S3 row 3: a slot proof runs once, after the launch's tree is made (every awaited step) and before the process starts. A refusal
-    // or a throw starts nothing and removes the new tree; a passing proof starts the launch.
+    // S3 row 3: a slot proof runs once, after the launch's tree is made (every awaited step) and before the process starts. A refusal,
+    // a throw or evidence that lapsed by the start starts nothing and removes the new tree; a passing proof starts the launch. The
+    // queue deadline wins: one that passes during the proof is queue-timeout.
     [Theory]
     [InlineData("pass", null)]
     [InlineData("caller-ended", "caller-ended")]
     [InlineData("throw", "unavailable")]
+    [InlineData("lapsed", "unavailable")]
+    [InlineData("late-kill", "kill-switch")]
+    [InlineData("deadline", "queue-timeout")]
+    [InlineData("late-deadline", "queue-timeout")]
     public async Task A_slot_proof_runs_once_after_the_tree_is_made_and_a_refusal_starts_nothing(string answer, string? refused)
     {
         Repository();
@@ -135,9 +140,12 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         {
             calls++;
             treesAtProof = Directory.GetDirectories(Path.Combine(f.Root, "wt")).Length;
-            return answer == "throw" ? throw new InvalidOperationException("fixture") : Task.FromResult(answer == "pass" ? null : answer);
+            if (answer == "deadline") { clock.Advance(TimeSpan.FromMinutes(11)); }
+            return answer == "throw" ? throw new InvalidOperationException("fixture")
+                : Task.FromResult(new SlotProof(answer is "pass" or "lapsed" or "late-kill" or "late-deadline" or "deadline" ? null : answer, answer == "lapsed" ? () => "unavailable" : answer == "late-kill" ? () => "kill-switch"
+                    : answer == "late-deadline" ? () => { clock.Advance(TimeSpan.FromMinutes(11)); return "unavailable"; } : null));
         }));
-        Assert.False(service.RequireSlotProof(Guid.Parse(request.Request!), _ => Task.FromResult<string?>(null)));
+        Assert.False(service.RequireSlotProof(Guid.Parse(request.Request!), _ => Task.FromResult(new SlotProof(null))));
 
         var result = await service.LaunchAsync(request, Principal);
 
@@ -148,8 +156,12 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
             await Unlocked(Assert.Single(starter.Specs).WorkingDirectory);
             return;
         }
-        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, refused), result);
-        Assert.Equal(refused, Audit().GetProperty("reason").GetString());
+        if (refused == "queue-timeout") { Assert.Equal((LaunchOutcome.Failed, "queue-timeout"), (result.Outcome, result.Code)); }
+        else
+        {
+            Assert.Equal(new LaunchResult(LaunchOutcome.Refused, refused), result);
+            Assert.Equal(refused, Audit().GetProperty("reason").GetString());
+        }
         Assert.Empty(starter.Specs);
         await WaitAsync(() => Task.FromResult(Directory.GetDirectories(Path.Combine(f.Root, "wt")).Length == 0));
     }
