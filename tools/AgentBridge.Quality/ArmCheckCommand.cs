@@ -3,6 +3,40 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
 
+/// <summary>auto_arm in quality/merge-rule.yml: what mechanical arming reads beyond the merge rule.</summary>
+sealed class AutoArmConfig
+{
+    /// <summary>The label that lets a pull request with a closing reference (an issue's last slice) arm.</summary>
+    public string LastSliceLabel { get; set; } = "last-slice";
+
+    /// <summary>
+    /// Each receipt context's model prefix: a receipt is clean only when its description starts with
+    /// it, then the model's version, then " CLEAN FULL exact head". Opus and Copilot never count.
+    /// </summary>
+    public Dictionary<string, string> ReceiptPrefixes { get; set; } = new(StringComparer.Ordinal)
+    {
+        ["independent-review"] = "gpt-",
+        ["independent-review-2"] = "claude-sonnet-",
+    };
+
+    // Quality's ruling: the context carries the family. The config may restate these, never change them.
+    static readonly string[] Families = ["gpt-", "claude-sonnet-"];
+
+    public void Validate(MergeRuleConfig config)
+    {
+        var contexts = new[] { config.IndependentReview.Context, config.CopilotWaiver.SecondReview };
+        if (string.IsNullOrWhiteSpace(LastSliceLabel) || ReceiptPrefixes is null || ReceiptPrefixes.Count != 2
+            || contexts.Where((c, i) => ReceiptPrefixes.GetValueOrDefault(c) != Families[i]).Any())
+            throw new FormatException("auto_arm needs a last_slice_label, and receipt_prefixes may only restate "
+                + $"{contexts[0]}: {Families[0]} and {contexts[1]}: {Families[1]}.");
+    }
+
+    public bool Clean(StatusFact? receipt) => receipt is { State: "success", Description: { } text }
+        && ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
+        && Regex.IsMatch(text, @"\A" + Regex.Escape(prefix) + @"\S+ CLEAN FULL exact head", RegexOptions.CultureInvariant)
+        && !text.Contains("NOT CLEAN", StringComparison.OrdinalIgnoreCase) && !text.Contains("opus", StringComparison.OrdinalIgnoreCase);
+}
+
 static class ArmCheckCommand
 {
     internal const string Usage = """
@@ -12,6 +46,10 @@ static class ArmCheckCommand
               "arm: yes head=<oid>" (exit 0) or one "arm: no reason=<code>" line per refusal
               (exit 1); 2 = usage or unreadable input. Never arms, merges or calls GitHub.
         """;
+
+    // A new pull request's WHOLE cap; a fix round (a receipt on an earlier head) may reach the hard
+    // cap, which nothing passes. A sensitive pull request over the soft cap still arms, with a warning.
+    const long NewCap = 460, HardCap = 600, SensitiveSoft = 400;
 
     [QualityCommand("arm-check", Usage, 12)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output);
@@ -52,15 +90,14 @@ static class ArmCheckCommand
             if (root.TryGetProperty("data", out var data))
                 root = data.GetProperty("repository").GetProperty("pullRequest");
             List<string> no;
-            var head = "";
-            try { no = Judge(config, required, root, out head); }
+            string head = "", warning = "";
+            try { no = Judge(config, required, root, out head, out warning); }
             catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
             {
                 no = [$"incomplete the snapshot lacks a field the decision needs ({e.GetType().Name})"];
             }
-            // Part 1 of 2: guards 1, 2, 4 and 7 (closing references, receipts, size, the model pair)
-            // are not enforced yet, so no verdict can authorize arming until part 2 removes this.
-            no.Add($"incomplete-guards head={head}: guards 1, 2, 4 and 7 are not yet enforced");
+            if (warning.Length > 0)
+                output.WriteLine($"warning: {warning}");
             if (no.Count == 0)
             {
                 output.WriteLine($"arm: yes head={head}");
@@ -72,10 +109,11 @@ static class ArmCheckCommand
         }
     }
 
-    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, out string head)
+    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, out string head, out string warning)
     {
         var pr = MergeRuleCommand.ParseFacts(json, config);
         head = pr.HeadSha;
+        warning = "";
         var no = new List<string>();
         var commit = json.GetProperty("commits").GetProperty("nodes")[0].GetProperty("commit");
         var suites = commit.GetProperty("checkSuites");
@@ -86,6 +124,7 @@ static class ArmCheckCommand
         // Completeness: every collection the decision reads says it is whole (totalCount equals what
         // was returned), every thread carries its first comment, and merge-rule's parser read it all.
         if (!Regex.IsMatch(head, @"\A[0-9a-f]{40}\z") || commit.GetProperty("oid").GetString() != head
+            || json.GetProperty("title").ValueKind != JsonValueKind.String
             || commit.GetProperty("status").GetProperty("contexts").ValueKind != JsonValueKind.Array
             || !pr.FullyRead || !pr.LabelsComplete || pr.Checks.Any(c => c.Detail?.Contains("than the rule reads", StringComparison.Ordinal) == true)
             || new[] { json.GetProperty("labels"), threads, files, closing, suites }
@@ -120,6 +159,26 @@ static class ArmCheckCommand
         foreach (var label in pr.Labels.Where(l => config.HoldLabels.Contains(l, StringComparer.OrdinalIgnoreCase)))
             no.Add($"hold label '{label}'");
 
+        // Guard 1: a closing reference is an issue's last slice only when the label says so.
+        if (closing.GetProperty("nodes").GetArrayLength() > 0
+            && !pr.Labels.Contains(config.AutoArm.LastSliceLabel, StringComparer.OrdinalIgnoreCase))
+            no.Add($"closes-issue without the '{config.AutoArm.LastSliceLabel}' label");
+
+        // Guard 2: any receipt present on the head must be clean (Quality's positive format, see
+        // AutoArmConfig.Clean), and no open thread is P1 (its first comment contains "P1").
+        var receiptContexts = new[] { config.IndependentReview.Context, config.CopilotWaiver.SecondReview };
+        var receipts = receiptContexts.Select(c => MergeRule.LatestReceipt(config, pr, c)).ToArray();
+        // GraphQL shows only each context's newest status: one not from an allowed poster may hide
+        // a failed receipt beneath it (merge-rule reads the REST history then), so it refuses here.
+        if (MergeRuleCommand.ReceiptsHidden(config, pr))
+            no.Add("incomplete a receipt context's newest status isn't an allowed poster's, so it may hide a failed receipt");
+        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r)))
+            no.Add($"receipt-not-clean {receipt.Context} is {receipt.State} on {head}: {receipt.Description}");
+        if (threads.GetProperty("nodes").EnumerateArray().Any(t => !t.GetProperty("isResolved").GetBoolean()
+            && t.GetProperty("comments").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } first
+            && (first.GetProperty("body").GetString() ?? "").Contains("P1", StringComparison.Ordinal)))
+            no.Add("p1-thread an unresolved review thread is marked P1");
+
         // Guard 3: no new PowerShell: an added or copied script, a rename into .ps1, or added .ps1
         // lines. A rename or copy that doesn't name its previous path refuses.
         var changed = files.GetProperty("nodes").EnumerateArray().Select(f => (Path: f.GetProperty("path").GetString() ?? "",
@@ -132,6 +191,35 @@ static class ArmCheckCommand
         foreach (var f in changed.Where(f => Ps1(f.Path) && (f.Added > 0 || f.Change is "ADDED" or "COPIED"
             || (f.Change == "RENAMED" && !Ps1(f.Previous)))))
             no.Add($"ps1 {MergeRule.Printable(f.Path)} {f.Change.ToLowerInvariant()} +{f.Added}");
+
+        // Guard 4: size. A fix round is a pull request whose complete commit history (the optional
+        // `history`, oldest first, ending at the head) has a receipt from an allowed poster on an
+        // earlier commit; anything else is a new pull request.
+        var whole = changed.Sum(f => f.Added + f.Deleted);
+        var sensitive = MergeRule.MarkedSecurity(config, pr)
+            || MergeRule.SensitiveFiles(config, changed.SelectMany(f => new[] { f.Path, f.Previous ?? f.Path })).Count > 0;
+        var fixRound = false;
+        if (json.TryGetProperty("history", out var history))
+        {
+            var commits = history.GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")).ToList();
+            if (!Complete(history) || commits.Count == 0 || commits[^1].GetProperty("oid").GetString() != head)
+                no.Add("incomplete the commit history is cut short or doesn't end at the head");
+            else
+                fixRound = commits.SkipLast(1).Any(c => c.GetProperty("status") is { ValueKind: JsonValueKind.Object } s
+                    && s.GetProperty("contexts").EnumerateArray().Any(x => receiptContexts.Contains(x.GetProperty("context").GetString())
+                        && x.GetProperty("creator") is { ValueKind: JsonValueKind.Object } who
+                        && config.IndependentReview.Posters.Contains(who.GetProperty("login").GetString() ?? "", StringComparer.OrdinalIgnoreCase)));
+        }
+        var cap = fixRound ? HardCap : NewCap;
+        if (whole > cap)
+            no.Add($"size WHOLE={whole} over {cap}{(sensitive ? " (sensitive)" : "")}");
+        else if (sensitive && whole > SensitiveSoft)
+            warning = $"sensitive WHOLE={whole} is over the soft {SensitiveSoft}";
+
+        // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
+        if (sensitive && !receipts.All(config.AutoArm.Clean))
+            no.Add($"families a sensitive change needs both receipts clean on {head}: "
+                + string.Join(", ", config.AutoArm.ReceiptPrefixes.Select(p => $"{p.Key} {p.Value}*")));
         return no;
     }
 

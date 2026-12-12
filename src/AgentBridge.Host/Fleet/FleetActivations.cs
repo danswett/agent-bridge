@@ -9,7 +9,7 @@ namespace AgentBridge.Host.Fleet;
 // Host-local activation ids (roster-contract.md, "Closed state, error recovery"). An activation is
 // one process of one session: the same live process (pid and exact start) keeps its id across a
 // host restart; a new process, or one whose start is unknown, gets a new id that inherits nothing.
-// Dark: nothing publishes or reads these yet. At most MaxEntries records, the oldest minted dropped.
+// The publisher fills these under rosterDurableErrorV1, dark in production. At most MaxEntries records, the oldest minted dropped.
 public sealed class FleetActivations
 {
     public const string FileName = "fleet-activations.json";

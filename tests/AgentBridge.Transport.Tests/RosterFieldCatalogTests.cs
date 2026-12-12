@@ -18,7 +18,9 @@ public sealed class RosterFieldCatalogTests
         Assert.True(RosterFields.SessionMembers.SetEquals(["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "claim",
             "metadata", "fieldObservedAt", "model", "contextUse", "stale", "attention", "openAsks", "unsentLength", "unsentHash", "observedAt",
             "lastReplyAt", "provenance", "senderVerified", "owner", "pr", "finished", "startedAt", "error", "screenIdle", "mainInputReady",
-            "screenObservedAt", "compactions", "transcriptBytes", "transcriptBytesUnavailable", "effort", "contextTier"]));
+            "screenObservedAt", "compactions", "transcriptBytes", "transcriptBytesUnavailable", "effort", "contextTier",
+            // #6398 Decision 3, behind rosterDurableErrorV1.
+            "activationId", "errorSupport"]));
         Assert.All(RosterFieldCatalog.Fields, f => Assert.Contains(f.Freshness, "ESLVUT"));
         Assert.Equal(1, RosterFieldCatalog.Version);
     }
@@ -31,7 +33,7 @@ public sealed class RosterFieldCatalogTests
             ["session"] = null, ["sessionId"] = "rosterSessionId", ["sessionRole"] = "rosterSessionRole", ["displayRole"] = "rosterDisplayRole",
             ["claim"] = "rosterClaimV1", ["metadata"] = "rosterMetadataV1", ["fieldObservedAt"] = "rosterFieldObservedAt",
             ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
-            ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1",
+            ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1", ["durableError"] = "rosterDurableErrorV1",
         };
         var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
         Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));
@@ -61,6 +63,17 @@ public sealed class RosterFieldCatalogTests
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true,\"mainInputReady\":false,\"screenObservedAt\":\"2026-12-11T00:00:00.000Z\"", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"model\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    // #6397 widened stamps: any catalog member the row carries, never an absent, unknown or identity member.
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"compactions\":2,\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"since\":\"2026-12-11T00:00:00.000Z\",\"compactions\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"compactions\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"id\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    // #6398 Decision 3: durable errors need durable-v1 support with an activation; error is null or the closed shape.
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"activationId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"errorSupport\":\"durable-v1\",\"error\":null", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"activationId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"errorSupport\":\"durable-v1\",\"error\":{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"rate\",\"since\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"activationId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"errorSupport\":\"durable-v1\",\"error\":{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"auth\",\"since\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"activationId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"errorSupport\":\"unknown\",\"error\":null", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"errorSupport\":\"durable-v1\",\"error\":null", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"error\":{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"rate\",\"since\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"metadata\":7", "bad-record")]
     public void Every_vector_keeps_its_verdict(string id, string state, string extra, string verdict)
     {

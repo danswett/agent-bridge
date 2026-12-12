@@ -196,6 +196,35 @@ alone never override omission, stale/offline status, scope, or a clock discontin
 Deploy reader hosts before enabling publishers; strict older readers may refuse
 the added field. No rollout or new action authority is claimed.
 
+**Widened stamps (#6397, Decision 1 in design/roster-enrichment-decisions.md).** Relays also advertise
+`rosterFieldObservedAtV2` and admit `fieldObservedAt` keyed by any session catalog member the row carries
+(`RosterFieldCatalog`), except `id`, `node` and `fieldObservedAt`; `state` stays required and the four
+original names keep their rules. Unknown, absent-member, malformed and duplicate stamps still reject the
+whole record. A publisher negotiating V2 stamps every member it re-read for that publish with the publish
+time, on each publish, while `since` stays the time the value last changed; stamps go only on what is sent,
+not on the content compared for the 20 s republish. A member the host could not re-read is absent, and so
+is its stamp. Readers accept widened stamps (`RosterFieldObservedAt.Others`); synthesizing `observations`
+from them is a later slice. **Production publishing of V2 stays dark** until reader hosts that accept
+widened stamps are deployed: an older reader rejects them.
+
+### Durable errors
+
+Relays advertise `rosterDurableErrorV1` (#6398, Decision 3; design/roster-contract.md "Closed state, error recovery")
+and admit session `activationId` (32 lowercase hex) with `errorSupport` (`durable-v1` or `unknown`), together or not
+at all. With `errorSupport`, `error` is no longer the lane shape: under `durable-v1` it is an explicit `null` (no error
+known) or `{kind, category, code, since, provider?, retryAt?}` from the contract's closed enums, `code` being the kind,
+or for kind `error` its category; under `unknown` it is absent. Anything else rejects the whole record. A publisher on
+such a relay mints the session's activation (`FleetActivations`) and commits its durable record
+(`DurableSessionErrors`) before publishing. Only a structured error or sign-in attention that began at or after the
+process's start records it (a repeat keeps `since`); older attention is the previous execution's and is never
+inherited. An explicit no-error-known is committed only when the activation has no record and one coherent source
+snapshot shows the same process, its transcript read and no attention at all; until then the row publishes `unknown`. Recovery is never
+inferred: attention that merely disappears leaves the error standing until an explicit recovery observation clears it
+(a later slice). Not-responding comes from inactivity and is not recorded. A row with no process carries no durable
+members; one with an unknown start, or whose store fails, publishes `unknown`.
+The record survives a host restart for the same live process; a new process inherits nothing. **Production stays
+dark** (`Program.cs`) until recovery observations exist, the stores are wired and their fence binds to a store generation.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
@@ -236,6 +265,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   fitting rows (at most 64) with `total`, health and, if it fits, launch offers. The relay keeps it beside the
   arriving set (an identical retry is accepted; any other is a `conflict`), commits it with the set, and drops it
   with the set; it is not stored for restart recovery, and the next publish replaces it. The relay never re-signs.
+  So that every revision over the legacy record cap has one, a paging host sends such a revision as a set even when it
+  would fit one negotiated record (split in two).
   A page-aware read past the reader's budget (256 frames including the terminal one, 8 MiB) reads paged machines as
   their companion instead of their set, in machine id order, until it fits, so every machine reads, truncated
   (`registryIncomplete`), rather than the whole read failing.
@@ -246,9 +277,12 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   that assembles sets says `registry: { pages: true }` in `hello` (#6394): its `registry` read gets one frame per
   page, in page order, and a committed set reaches its stream as one `registry-changed` frame per page, on
   consecutive revisions. It keeps the machine's previous row until the last page arrives, then replaces it with one
-  record of every page's rows; a gap, reorder or mixed revision resyncs. Any other reader's read or stream that would
-  show a multi-page set refuses with `update-needed` rather than show one page. **Production page publication stays
-  dark** even when `registryPagesV1` is advertised (design/roster-scale.md lists the conditions, #6394); production keeps the newest fitting
+  record of every page's rows; a gap, reorder or mixed revision resyncs. Any other reader (the PWA, older hosts) reads
+  a paged machine as its legacy companion (Dual view), and its stream gets the companion on each of the set's
+  consecutive revisions, so its revisions never gap. A multi-page set without a companion (one
+  recovered after a relay restart) reads offline to that reader until the host's next publish brings one; it is never shown one page. **A host
+  publishes page sets only when the relay advertises both `registryPagesV1` and `registryDualViewV1`** (#6394): an older
+  relay refuses the companion as a `conflict`. With either missing, the host keeps the newest fitting
   subset, at most 64 rows, with `truncated`/`total`; over-cap inventories do not refuse or stop heartbeats. The page publisher retains all usable rows and fields,
   packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.
   All pages share `epoch,seq,at`; success is cached only after every put succeeds, and retries use
@@ -260,6 +294,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   optimization and load measurement remain follow-ups; this does not activate the cut-3 shard carrier.
   The signed PWA reader likewise has no fixed row ceiling within its existing 16 KiB record /
   24 KiB frame budgets; it accepts signed `page:0,pages:1`, but not multi-page sets or larger frames.
+  The PWA does not read the registry today (`FleetRegistryReader` is not wired to any read), so #6394 dropped its
+  `registry.pages` slice. A future PWA registry reader must be page-aware first: send `registry.pages`, assemble sets and
+  verify each page's signature. Until then it is served companions, never pages.
 * **`registry-get`** (any device): `{ t, id }`, a token bucket per socket (burst 20, refill
   10 a second) and one per account (burst 50, refill 50 a second); past either the reply is `slow-down` (#1396). The reply is one `registry` frame per machine holding a record (per page for a page-set reader), `{ machine,
   name, online, lastSeen, record, part, of }`, then one `{ known: [{ machine, name, lastSeen, online }] }`

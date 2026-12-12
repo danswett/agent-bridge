@@ -144,6 +144,25 @@ public sealed class RegistryRecoveryCompatibilityTests
         }
     }
 
+    // #6394: a recovered page set has no legacy companion. A stale-aware reader without page sets reads it offline and keeps
+    // its stream, rather than losing the stream for the connection's lifetime.
+    [Fact]
+    public async Task A_recovered_page_set_reads_offline_to_a_stale_aware_reader_without_page_sets()
+    {
+        await using var app = RelayApp.Build([], o => o.TokenKey = Convert.ToBase64String(new byte[32]), b => b.Logging.ClearProviders());
+        await using var socket = new Socket();
+        using var absent = P256KeyPair.Generate();
+        var machine = Wire.DeviceId(absent.Public);
+        Assert.Equal(1, app.Services.GetRequiredService<RelayHub>().Registry.Rehydrate(Enumerable.Range(0, 2).Select(page => ("7", machine, Record(machine, 50, page, 2).GetRawText()))));
+        var ready = await socket.OpenAsync(app, staleAware: true);
+        Assert.Contains(ready.GetProperty("capabilities").EnumerateArray(), c => c.GetString() == RegistryStreamProtocol.RelayCapability);
+        socket.Send(new { t = "registry-get", id = 1 });
+        var row = await socket.Next("registry");
+        Assert.Equal(machine, row.GetProperty("machine").GetString());
+        Assert.False(row.GetProperty("online").GetBoolean());
+        Assert.Equal(JsonValueKind.Null, row.GetProperty("record").ValueKind);
+    }
+
     sealed class Socket : WebSocket, IAsyncDisposable
     {
         readonly P256KeyPair key = P256KeyPair.Generate();

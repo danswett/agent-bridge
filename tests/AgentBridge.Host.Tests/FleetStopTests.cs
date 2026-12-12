@@ -237,6 +237,10 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal("kill-switch", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), JsonSerializer.SerializeToElement(new { }))).Reason);
         Assert.Equal("kill-switch", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Reason);
         Assert.Equal((0, before), (injector.Calls, RefusedRows().Length));
+        var flags = new FleetFlags(Folder, new string('a', 32));
+        flags.Set(false, true, DateTimeOffset.UtcNow, new string('a', 32));
+        Assert.Equal("kill-switch", (await new FleetRemoteEnd(Open(), new GrantStore(Folder, key, new(Folder), new([], [], [], [], [], [], [], [])), new FleetMode(new LiteGate(true), flags))
+            .ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Reason);
         gate.On = true;
         Assert.Equal("ended", (await Receiver(gate: gate).ReceiveAsync(PeerChannel(), Sealed(subject, EndData()))).Outcome);
     }

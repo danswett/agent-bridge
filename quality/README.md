@@ -492,7 +492,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    the entire range since the CI/released common ancestor when that base is known, so earlier
    untested or unpaid app changes still build. If no proven ancestor is found or the evidence is
    unreadable, main runs the whole ring without narrowing: the HEAD^1 fallback cannot prove
-   that earlier app changes were packaged. Main keeps the `windows-11-arm` product leg;
+   that earlier app changes were packaged. Main leaves the `windows-11-arm` product leg to the daily schedule (#6331 R2);
    manual whole-ring runs remain un-narrowed. A proven docs-only range skips packaging
    even when main needs the whole ring.
 
@@ -530,8 +530,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    only names hold together: every job whose `if:` reads the plan has exactly the one gate shape
    (its own output, and it runs in the whole ring whatever the plan says, except `app-pack`, `app` and
    `app-installer`, which always require their own output to be true: the whole ring alone
-   brings none of these jobs to a pull request or main push, and a pull request's whole ring leaves the
-   `windows-11-arm` product leg to `main`, #1249; a job whose every leg is post-merge puts
+   brings none of these jobs to a pull request or main push, and a pull request's or main push's whole ring leaves the
+   `windows-11-arm` product leg to the daily schedule, #1249 and #6331 R2; a job whose every leg is post-merge puts
    `github.event_name != 'pull_request' &&` before it, #3209); the plan
    step's `JOBS`, the jobs gated on the plan and the plan's outputs, bound to the steps that
    compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app-pack`, `app` and
@@ -722,7 +722,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      that one on an Azure fetch too, and dropped it). A run by hand runs every
      job (the whole ring), but is never a release (the one exception: `critical-release` on main, with a reason,
      docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
-     (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included, to catch runner image and SDK
+     (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included (the only run of `product (windows-11-arm)`, #6331 R2), to catch runner image and SDK
      drift; it never releases, signs or saves a cache, never counts toward `main_green` (push runs only), and a
      red one is a single comment on the standing ring-drift issue #6020 (`ring-drift` job, native `ring-drift`).
    - `spikes-linux` is S2's and S4's checks, on one runner since both install the same browsers;
@@ -1392,8 +1392,8 @@ or if a workflow or `quality/` negated test-name filter, literal or same-file va
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
 contention alongside main and app jobs. This is a per-run cap, not reserved capacity or a repository-wide limit:
-all selected shards still run, potentially in two waves. Main and critical-release dispatches retain all nine
-possible product legs in parallel (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
+all selected shards still run, potentially in two waves. Main pushes run all eight x64 legs in parallel (Arm64 is the daily schedule's, #6331 R2);
+critical-release dispatches and the schedule retain all nine (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
 `product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
 Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
 Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.
@@ -1950,21 +1950,29 @@ the existing Fleet dispatcher/feedback caller. Part of [the native form cut](htt
 request may be armed for squash auto-merge (owner, Dec 11: only a clean mechanical gate arms).
 FILE is a GraphQL pull request snapshot (merge-rule's fragment with its checks and each suite's
 `app { databaseId }`, plus `isCrossRepository`, `closingIssuesReferences`, `reviewThreads` with
-each first comment, and `files` with additions, deletions, changeType and a rename's or copy's
-`previousPath`); DIR supplies
+each first comment, `files` with additions, deletions, changeType and a rename's or copy's
+`previousPath`, and optionally `history`, the whole commit list oldest first with each commit's
+statuses); DIR supplies
 `quality/merge-rule.yml` and `quality/ruleset-main.json`. It prints `arm: yes head=<oid>` (exit 0),
 the head the arming step must pass as `expectedHeadOid`, or one `arm: no reason=<code>` line per
-refusal (exit 1); 2 is usage or unreadable input. A missing field, or a collection whose
-`totalCount` isn't what it returned, refuses (`incomplete`).
+refusal (exit 1); 2 is usage or unreadable input. A missing field or non-string title, a
+collection whose `totalCount` isn't what it returned, or a receipt context whose newest status
+isn't an allowed poster's (it may hide a failed receipt) refuses (`incomplete`).
 It refuses unless the pull request is open, ready, same-repository and into main with every
 ruleset check green on the exact head from its integration (`merge-rule` as the `status_poster`'s
-status, any other as a check run of the `integration_id`'s suite); for a new, copied or
-renamed-in `.ps1`, or a `.ps1` edit that adds lines; and on a hold label. The
+status, any other as a check run of the `integration_id`'s suite); with a closing reference
+but no `auto_arm.last_slice_label` (`last-slice`); when either receipt present (`independent-review`,
+`independent-review-2`) isn't clean, or an unresolved review thread's first comment
+contains `P1`; for a new, copied or renamed-in `.ps1`, or a `.ps1` edit that adds lines; over 460
+WHOLE (additions plus deletions), or 600 for a fix round (an allowed poster's receipt on an earlier
+commit of `history`), never more; on a hold label; and, for a sensitive change (a
+`sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
+both receipts are clean. Clean is matched positively (fail closed): state success, a description
+starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
+any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any case; Copilot never counts.
+A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing:
 the arming workflow follows once its App has contents and pull requests write.
-**Part 1 of 2, not sufficient to arm:** guards 1, 2, 4 and 7 (closing references, failed or NOT
-CLEAN receipts and P1 threads, size, the sensitive model pair) are not enforced yet, so every
-verdict ends `arm: no reason=incomplete-guards head=<oid>`; part 2 enforces them and drops it.
 
 ### Native wake watcher
 

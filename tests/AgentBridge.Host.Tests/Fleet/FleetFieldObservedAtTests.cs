@@ -65,6 +65,35 @@ public sealed class FleetFieldObservedAtTests
         Assert.Equal(time.GetUtcNow(), Row.GetProperty("fieldObservedAt").GetProperty("state").GetDateTimeOffset());
     }
 
+    // #6397 Decision 1: rosterFieldObservedAtV2 stamps every member this publish re-read with the publish time, on what is sent only.
+    [Fact]
+    public async Task Widened_observations_restamp_every_sent_member_each_publish_without_an_extra_republish()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var publisher = new FleetPublisher(source, "machine", _ => "Builder", time);
+        Task<bool> Publish() => publisher.PublishAsync(Put, relaySupportsEvidence: true, relaySupportsFieldObservedAt: true, relaySupportsFieldObservedAtV2: true);
+        void AllStamped()
+        {
+            var stamps = Row.GetProperty("fieldObservedAt");
+            Assert.Equal(Row.EnumerateObject().Select(p => p.Name).Where(n => n is not ("id" or "node" or "fieldObservedAt")).Order(),
+                stamps.EnumerateObject().Select(p => p.Name).Order());
+            Assert.All(stamps.EnumerateObject(), p => Assert.Equal(time.GetUtcNow(), p.Value.GetDateTimeOffset()));
+        }
+        Assert.True(await Publish());
+        AllStamped();
+        Assert.True(Row.GetProperty("fieldObservedAt").TryGetProperty("attention", out _));
+        var since = Row.GetProperty("since").GetString();
+        time.Advance(TimeSpan.FromSeconds(5));
+        Assert.False(await Publish());
+        time.Advance(TimeSpan.FromSeconds(15));
+        Assert.True(await Publish());
+        AllStamped();
+        Assert.Equal(since, Row.GetProperty("since").GetString());
+        var parsed = Assert.Single(RelayFleetRoster.Parse([JsonSerializer.SerializeToElement(new { machine = "machine", online = true, record = sent[^1] })])).Sessions[0];
+        Assert.Equal(time.GetUtcNow(), parsed.FieldObservedAt!.State);
+        Assert.Equal(time.GetUtcNow(), parsed.FieldObservedAt.Others!["since"]);
+    }
+
     [Theory]
     [InlineData("null")]
     [InlineData("{}")]

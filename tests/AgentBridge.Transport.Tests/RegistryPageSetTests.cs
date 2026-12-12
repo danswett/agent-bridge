@@ -293,6 +293,7 @@ public sealed class RegistryPageSetTests
         var token = relay.TokenFor(1, "octo");
         await using var host = await relay.ConnectAsync(token, "publisher", "host");
         Assert.Contains(RegistryStreamProtocol.PagesCapability, host.Relay.Capabilities);
+        Assert.Contains(RegistryStreamProtocol.DualViewCapability, host.Relay.Capabilities);
         await using var watcher = await relay.ConnectAsync(token, "watcher", "app");
         watcher.Relay.StartRegistryStream();
         await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot is not null, "baseline before the set");

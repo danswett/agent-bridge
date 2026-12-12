@@ -237,13 +237,14 @@ Commit error and derived state coherently before publication. Preserve the recor
 across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
-The host-local mint/persist store exists, dark (nothing publishes it yet):
+The host-local mint/persist store exists:
 `src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
-The host-local durable error store exists, dark too: `DurableSessionErrors.cs` beside
+The host-local durable error store exists too: `DurableSessionErrors.cs` beside
 it keys `{kind,category,code,since}` and revision by `activationId`; only Clear clears.
+The publisher fills both and publishes them under `rosterDurableErrorV1` (roster.md "Durable errors"), dark in production.
 Its revisions never fall below Unix ms x 1000, but once its file is lost the fence is only
 as good as the clock (a reopen within the same millisecond, or a clock moved backwards, can
-regress it); a later slice binds the fence to a store generation before anything publishes it.
+regress it); a later slice binds the fence to a store generation before production publishes it.
 
 Clear an existing error only on an explicit structured recovery observation for
 that same activation, durably committing a later recovery revision before
