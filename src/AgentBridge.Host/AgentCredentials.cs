@@ -658,6 +658,16 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
         return credential.Kind == "script" || rootAlive(credential.RootPid, credential.RootStartUtc);
     }
 
+    // #5551 S3 slot revalidation (LaunchSlotResponder): the record with exactly this id while held and unexpired; never a successor.
+    internal AgentCredential? Held(string id)
+    {
+        var now = time.GetUtcNow();
+        lock (gate) { return problem is null ? records.Select(r => r.Credential).FirstOrDefault(c => c.Id == id && c.ExpiresAt > now) : null; }
+    }
+
+    internal bool RootAlive(int pid, DateTimeOffset startedUtc) => rootAlive(pid, startedUtc);
+    internal bool RootGone(int pid, DateTimeOffset startedUtc) => Gone(pid, startedUtc);
+
     public bool RevokeSession(string session, string why)
     {
         lock (gate) { return Remove(r => r.Credential.Kind == "session" && r.Credential.Session == session, why); }
