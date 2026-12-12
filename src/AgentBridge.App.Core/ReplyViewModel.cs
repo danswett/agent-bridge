@@ -173,6 +173,7 @@ public sealed class ReplyViewModel : Observable
         try { Text = old.text; }
         finally { settingText = false; }
         sent = old.sent;
+        replaced = old.Busy ? [old] : [];
         // The room the old box kept stays kept (a reply's capability coming back rebuilds the box).
         keepRoom = old.keepRoom;
         if (attach) { foreach (var f in old.Attachments) { Attachments.Add(f); } }
@@ -221,6 +222,27 @@ public sealed class ReplyViewModel : Observable
     public void RefreshSend() { Raise(nameof(CanSend)); Raise(nameof(SendEnabled)); }
     public bool CanSend => current() && !(Moving?.Invoke() ?? false) && !Held && !Pending && !pausedAfterBusy && preparing == 0 && (!string.IsNullOrWhiteSpace(text) || Attachments.Count > 0);
     public bool ShowResend => current() && deliveries.Get(Key)?.State == DeliveryState.Failed;
+
+    // Whether a quit would lose anything of this reply (#7004): words or files in the box, a file
+    // still being read or made smaller (here, or in a box this one replaced), or a reply that
+    // failed and keeps what it sent to send again.
+    public bool HasDraft => text.Length > 0 || Attachments.Count > 0 || Busy
+        || sent is not null && deliveries.Get(Key)?.State == DeliveryState.Failed;
+    bool Busy => preparing > 0 || ingesting > 0 || replaced.Any(r => r.Busy);
+    int ingesting;
+    // Boxes this one replaced (TakeDraft) while a file was still on its way into them.
+    List<ReplyViewModel> replaced = [];
+    // Around reading a file or a pasted picture before AddAsync has it (the UI thread's).
+    public IDisposable Ingesting()
+    {
+        ingesting++;
+        return new Ingest(this);
+    }
+    sealed class Ingest(ReplyViewModel reply) : IDisposable
+    {
+        bool done;
+        public void Dispose() { if (!done) { done = true; reply.ingesting--; } }
+    }
     public string? Error { get => error; private set { if (Set(ref error, value)) { Raise(nameof(HasError)); } } }
     public bool HasError => error is not null;
     public string StatusText { get => statusText; private set => Set(ref statusText, value); }
