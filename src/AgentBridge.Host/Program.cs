@@ -1356,7 +1356,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 // Eng flip (#6397): every online roster reader runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12), so widened stamps break none.
                 relaySupportsFieldObservedAtV2: relay.Capabilities.Contains(RosterFieldObservedAt.WidenedCapability),
-                relaySupportsWait: false, // Dark until reader hosts normalize the wait axis (#6397 slice 7) across the fleet floor.
+                // Owner flip (#6397 slice 7): every host reads the wait axis (v0.1.13138 or later; all hosts at or above 0.1.13155, Dec 12).
+                relaySupportsWait: relay.Capabilities.Contains(RosterWait.RelayCapability),
                 relaySupportsShards: false, // Dark until hosts read shard pages (roster cut 6, #6121); every other reader refuses them.
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),

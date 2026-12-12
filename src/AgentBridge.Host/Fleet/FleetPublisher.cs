@@ -144,8 +144,12 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var observed = at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
             var rows = ordered.Select(e => (object)Project(e, observed, new HashSet<string>(), at.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture))).ToArray();
             // Cut 5 (#6129): the lossless shard carrier where the relay offers it; otherwise the legacy record or page set.
-            var records = (relaySupportsShards ? ShardPages([.. ordered.Select((e, i) => (e.Session.Id, rows[i]))], launch, observedHealth?.Fresh(at), seq, at, truncated) : null)
-                ?? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages);
+            var shards = relaySupportsShards ? ShardPages([.. ordered.Select((e, i) => (e.Session.Id, rows[i]))], launch, observedHealth?.Fresh(at), seq, at, truncated) : null;
+            // A relay holding this connection's shard revision refuses legacy records as stale until the host reconnects
+            // (roster-views.md), so losing the carrier after a shard page was put ends the connection rather than fall back.
+            if (shards is null && shardsPut) { throw new ShardFallbackReconnectException(); }
+            var records = shards ?? PublicationPages(rows, launch, observedHealth?.Fresh(at), seq, at, truncated, recordBudget, relaySupportsPages);
+            shardsPut |= shards is not null;
             var started = clock.GetTimestamp();
             foreach (var record in records)
             {

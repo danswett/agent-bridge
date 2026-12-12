@@ -160,4 +160,4 @@ arriving-set budget the host publishes one empty incomplete page, never a trimme
 A host whose signer has no enrolled custody keeps the legacy publication: every signed page must pass the relay's envelope check first. Publishing stays dark (`relaySupportsShards: false`) until hosts read shard pages (cut 6,
 [issue 6121](https://github.com/danswett/agent-bridge/issues/6121)); every other reader refuses them.
 A relay that has held a shard revision refuses later legacy records from the same host epoch as
-stale until the host reconnects (which drops its held revision), so turning the flag off again, or a host losing signing custody after it has published shards, refuses its legacy heartbeat until then. Turning publishing on needs that fallback to reconnect first.
+stale until the host reconnects (which drops its held revision), so turning the flag off again, or a host losing signing custody after it has published shards, refuses its legacy heartbeat until then. So a host that loses the carrier after putting a shard page on a connection ends that connection rather than fall back (`ShardFallbackReconnectException`), and the next connection publishes legacy records.

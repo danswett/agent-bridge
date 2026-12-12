@@ -114,6 +114,29 @@ public sealed partial class FleetPublisherTests
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         Assert.Contains("\"host\", current.Token, streamRegistry: true, registryShards: true);", program);
     }
+
+    // A relay that holds a connection's shard revision refuses its legacy records as stale until it reconnects, so a host that
+    // loses signing custody after putting shards ends the connection (the exception escapes the poll) and puts nothing; the
+    // next connection starts clear and publishes the legacy record.
+    [Fact]
+    public async Task Losing_the_carrier_after_shards_were_put_reconnects_instead_of_falling_back()
+    {
+        var custody = true;
+        var publication = new FleetPublication(source, "machine", share: true, time: time, sign: r => custody ? ShardSign(r) : r);
+        async Task Connection()
+        {
+            var ended = new TaskCompletionSource();
+            await publication.RunAsync(async (r, ct) => { await Put(r, ct); ended.TrySetResult(); }, ended.Task, relaySupportsPages: true, relaySupportsShards: true);
+        }
+        await Connection();
+        Assert.True(sent[^1].TryGetProperty("shards", out _));
+        custody = false;
+        var before = sent.Count;
+        await Assert.ThrowsAsync<ShardFallbackReconnectException>(() => publication.PollAsync(Put, force: true, relaySupportsPages: true, relaySupportsShards: true));
+        Assert.Equal(before, sent.Count);
+        await Connection();
+        Assert.Equal(3, sent[^1].GetProperty("sessions").GetArrayLength());
+    }
     // Cut 5 to cut 6: what the host publishes, the relay admits, and another host reads back row for row.
     [Fact]
     public async Task A_published_shard_set_reads_back_whole_on_another_host()

@@ -272,6 +272,38 @@ public sealed partial class ReplyFlowTests : IAsyncLifetime
         Assert.False(other.Events.TryRead(out _));
     }
 
+    // #6873 slice 2: hello says the host's own fleet flags read, through the relay, and a client that asked hears when it changes;
+    // an unreadable record is said as off.
+    [Fact]
+    public async Task Hello_says_the_hosts_own_fleet_flags_read_and_tells_a_change()
+    {
+        const string Origin = "0123456789abcdef0123456789abcdef";
+        var time = new FakeTimeProvider();
+        var folder = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "fleet-hello-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var flags = new AgentBridge.Host.Lite.FleetFlags(folder, Origin);
+            served = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: Answerer(), replies: Replier())
+            { Drivers = drivers, Time = time, FleetFlags = flags };
+            host.Hub.Handler = served.HandleAsync;
+            var ch = await OpenAsync();
+            async Task<FleetFlagsRead?> Said() => System.Text.Json.JsonSerializer.Deserialize<FleetFlagsRead>(
+                (await ch.RequestAsync(Ops.Hello, new { changes = true })).GetProperty("result").GetProperty("machine").GetProperty("fleetFlags"), ProtocolJson.Options);
+            Assert.Equal(new FleetFlagsRead("unset", 0, "on", "on"), await Said());
+
+            flags.Set(false, true, DateTimeOffset.UtcNow, Origin);
+            time.Advance(served.HelloCheck);
+            Assert.Equal(Events.HelloChanged, (await ch.Events.ReadAsync().AsTask().WaitAsync(Patience)).Name);
+            Assert.Equal(new FleetFlagsRead("set", 1, "off", "on", Origin), await Said());
+
+            File.WriteAllText(Path.Combine(folder, AgentBridge.Host.Lite.FleetFlags.FileName), "{");
+            time.Advance(served.HelloCheck);
+            Assert.Equal(Events.HelloChanged, (await ch.Events.ReadAsync().AsTask().WaitAsync(Patience)).Name);
+            Assert.Equal(new FleetFlagsRead("unreadable", 0, "off", "off"), await Said());
+        }
+        finally { try { Directory.Delete(folder, true); } catch (IOException) { } }
+    }
+
     // #780: what a reboot or a crash took is said in hello, and a client that asked hears when it
     // changes, as a session whose agent's discovery was held is judged later.
     [Fact]
