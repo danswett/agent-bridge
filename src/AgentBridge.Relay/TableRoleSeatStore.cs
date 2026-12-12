@@ -161,6 +161,25 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
             .Where(seat => roleClass is null || seat.RoleClass == roleClass).OrderBy(seat => seat.RoleId, StringComparer.Ordinal)]), ct);
     }
 
+    // S1 send admission (roster-seats-phase1.md "Sends", Eng ruling S1): a role-addressed send is admitted by a transaction that
+    // rewrites F, so it is strictly ordered with every end, kill and revocation: no send is admitted to a holder after its
+    // removal commits, and a send is already started once its admission commits. Anything short of a committed admission
+    // (killed, closed, no active holder, busy, unknown store time, unavailable store) refuses; there is no unadmitted fallback.
+    public async Task<(string? Error, Binding? Holder)> AdmitAsync(string account, string roleId, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id) { return ("bad-request", null); }
+        var result = await RunAsync(account, (s, rows, writes, setFence) =>
+        {
+            if (s.Fence.Killed) { return new("killed"); }
+            if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
+            if (row.Seat.State != SeatState.Open) { return new("closed", row.Seat); }
+            if (Routing(row.Seat, s.Now, s.Fence).Holder is null) { return new("no-holder", row.Seat); }
+            setFence(s.Fence);
+            return new(null, row.Seat);
+        }, ct);
+        return (result.Error, result.Error is null ? result.Seat?.Holder : null);
+    }
+
     // The binding that routes now, by store time, or null.
     public async Task<(string? Error, Binding? Holder)> ActiveHolderAsync(string account, string roleId, CancellationToken ct = default)
     {
