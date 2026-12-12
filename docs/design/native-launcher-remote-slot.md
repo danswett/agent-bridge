@@ -3,7 +3,9 @@
 **Status: proposed contract. Row 1 (codec only, not wired) is implemented in
 [LaunchSlotRevalidation](../../src/AgentBridge.AgentEnvelope/LaunchSlotRevalidation.cs);
 row 2's source responder is implemented in [LaunchSlotResponder](../../src/AgentBridge.Host/Lite/LaunchSlotResponder.cs),
-which answers `fleet.launch.revalidate` but no target asks it yet. Rows 3-4 and rollout remain unimplemented.**
+which answers `fleet.launch.revalidate` but no target asks it yet. Row 3a, the target's start-slot hook
+(`ISessionLauncher.RequireSlotProof`, run once just before the process starts), is implemented but nothing registers a proof.
+Rows 3b-4 and rollout remain unimplemented.**
 Completes the design note in [issue 5669](https://github.com/danswett/agent-bridge/issues/5669),
 part of [native launcher 5292](https://github.com/danswett/agent-bridge/issues/5292).
 Refines [native-launcher.md sections 4.1 and 7](native-launcher.md#7-slice-plan), S3.
@@ -211,7 +213,7 @@ S7's continuation scope; S3 does not depend on downstream S4/S7 recovery wiring.
 |---|---|---|
 | 1 | AgentEnvelope/Protocol codec and peer-operation contract | Shared signed byte vectors; tampering, wrong domain/key/account/audience/subject, bounds and noncanonical data refuse |
 | 2 | Source Host forwarding metadata retention, credential/process revalidator and signed responder | Retain the exact non-secret forwarding binding (in memory) before the original send; absent metadata, including after a source restart, refuses; ended/revoked/expired/successor/PID-reused/unknown caller; kill/revocation during signer wait; replay/cache-full refusal |
-| 3 | Target Host/Host.Delivery start-slot adapter, after parent S2, protected intent and row 2 | Valid proof starts once; duplicate/late/wrong-attempt answers start zero; grant/policy/cap/kill change and deadline after answer start zero; no recharge |
+| 3 | Target Host/Host.Delivery start-slot adapter, after parent S2, protected intent and row 2. Split: **3a** a generic slot-proof hook in `LaunchService`, awaited once after every awaited preparation (worktree, account) and immediately before the starter, so no later wait can outlive the proof; a launcher that cannot run one refuses. **3b** the remote route registers the signed challenge as that proof, after protected intent (parent C1) | Valid proof starts once; duplicate/late/wrong-attempt answers start zero; grant/policy/cap/kill change and deadline after answer start zero; no recharge |
 | 4 | Restart/transport composition, after parent S4 and S7 | Fresh challenge after restart; missing source metadata refuses; stale answer/reconnect/cancellation cannot relaunch; post-dispatch lost result stays uncertain |
 
 Use fake clocks, signing peers, credential/process readers, stores and starters.
