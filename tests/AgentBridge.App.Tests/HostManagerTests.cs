@@ -425,21 +425,33 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.Equal(endLauncher ? 0 : 1, host.Received.Count(r => r.Op == HostOps.Stop));
     }
 
-    [Fact]
+    [Theory]
+    [InlineData("running")]
+    [InlineData("probe-failure")]
+    [InlineData("launcher")]
+    [InlineData("crashed")]
+    [InlineData("stopped-meanwhile")]
     [Trait("Category", "Network")]
-    public async Task An_update_that_fails_to_apply_starts_the_host_again_once_its_task_run_has_ended()
+    public async Task An_update_that_fails_to_apply_restores_the_host_it_saw_unless_stopped_meanwhile(string state)
     {
+        var connects = 0;
+        manager = new(manager.Layout, tasks, processes, async ct =>
+        {
+            if (++connects == 1 && state == "probe-failure") { throw new IOException("fake initial probe failure"); }
+            if (connects == 2 && state == "crashed") { await host.StopAsync(); throw new IOException("fake crash after the host was seen"); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        }, "test", "test") { OtherProfiles = () => { if (connects == 1 && state == "stopped-meanwhile") { manager.StopAsync().GetAwaiter().GetResult(); } return []; }, PackageHosts = () => [], Elevated = () => false };
         manager.SetStartAtSignIn(true);
         host.StopsWhenAsked();
-        host.Start();
+        if (state != "launcher") { host.Start(); }
         tasks.OnRun = () => host.Start();
-        tasks.StillRunningLooks = 3;
+        tasks.StillRunningLooks = state is "probe-failure" or "crashed" or "stopped-meanwhile" ? 0 : 3;
 
         var failed = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
 
         Assert.Equal("the package is damaged", failed.Message);
         Assert.Empty(tasks.Ignored);
-        Assert.True(await manager.IsRunningAsync());
+        Assert.Equal(state != "stopped-meanwhile", await manager.IsRunningAsync());
     }
 
     sealed class PendingUsage(Task release) : IUsageCollector
@@ -548,6 +560,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     [InlineData(false, false)]
     [InlineData(true, false, true)]
     [InlineData(true, false, true, true)]
+    [InlineData(false, false, true, true)]
     public async Task Update_recovery_tracks_the_original_process_and_yields_to_a_later_Stop(bool startKnown, bool reusePid, bool stuck = false, bool retryQuit = false)
     {
         var clock = new FakeTimeProvider(Make.T0);

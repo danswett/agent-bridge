@@ -69,6 +69,16 @@ Such an app usually installs a newer release by itself within about six hours of
 not if its "Install updates automatically" is off or it isn't running, so a mixed fleet can last
 longer, and the caveat stays until no such app is left.
 
+## Accepted-install recovery
+
+An accepted install is saved with its de-duplication before ownership is acknowledged; a refused write is
+not acknowledged, and is retried. Its original account, relay, profile folder and machine are held while the app runs.
+Transient host/status loss retries while the app runs, revalidating identity and read-only without a second press or starting an absent host.
+An accepted press does not lapse; an Update now past its 15 minutes waits for quiet as on main (#6507).
+A TPM deferral waits as on main (#6586); an unrelated link failure after one, a host refusing the link,
+or an app restart ends the press as any other; a restart records it as interrupted. A lost departure answer is terminal.
+Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
+
 ## How often
 
 | Limit | |

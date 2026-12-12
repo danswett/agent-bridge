@@ -227,6 +227,11 @@ public sealed class AutoUpdater
     readonly object asks = new();
     string? checkRequest;
     string? installRequest;
+    // An accepted press's original identity, revalidated on each retry while this app runs (Resume ends it).
+    sealed record AcceptedUpdate(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
+    AcceptedUpdate? accepted;
+    AcceptedUpdate? Identity(string request, HostStatus? s) => s is null ? null : new(request, s.Account?.AccountId, s.Relay.Url, s.Profile, s.Folder, s.Machine.Id, manager.Layout.ProfileFolder);
+    string? acceptedHostFailure;
     string? installVetted;
     string? installTpmDeferred;
     bool installNeedsRevet;
@@ -275,7 +280,7 @@ public sealed class AutoUpdater
         this.manager = manager;
         this.prefs = prefs;
         knownCurrent = prefs().LastUpdate?.Outcome == UpdateOutcome.Current;
-        this.save = save;
+        this.save = SaveTaken = save;
         this.log = log;
         this.othersInPackage = othersInPackage;
         this.time = time ?? TimeProvider.System;
@@ -339,6 +344,12 @@ public sealed class AutoUpdater
         var p = prefs();
         if (p.UpdateInstallAsked != install || p.UpdateCheckAsked != check) { save(p with { UpdateInstallAsked = install, UpdateCheckAsked = check }); }
     }
+
+    // A press taken on is saved, with the presses, before ownership is reported. The app's SaveTaken
+    // throws when the disk refuses it, and the press is not taken (UpdateReporter retries).
+    public Action<AppPreferences> SaveTaken { private get; init; }
+    void Take(string request, string? install, string? check) => SaveTaken(prefs() with
+        { UpdateInstallAsked = install, UpdateCheckAsked = check, UpdateTaken = [.. (prefs().UpdateTaken ?? []).Append(request).TakeLast(TakenKept)] });
 
     // The release found and downloaded, waiting for a person to install it.
     public string? Pending { get; private set; }
@@ -560,9 +571,9 @@ public sealed class AutoUpdater
         // Taken before, by this app or the one before a restart: carried out once.
         var taken = prefs().UpdateTaken ?? [];
         if (taken.Contains(request)) { return Task.CompletedTask; }
-        save(prefs() with { UpdateTaken = [.. taken.Append(request).TakeLast(TakenKept)] });
         if (now is null && at is { } pressed && time.GetUtcNow() - pressed > UpdateProtocol.Lapses)
         {
+            Take(request, installRequest, checkRequest);
             log("update: a press that had lapsed was not carried out");
             Remember(UpdateOutcome.Refused, Lapsed, null, request, now is null ? null : ManageReason.Expired);
             return Task.CompletedTask;
@@ -576,13 +587,19 @@ public sealed class AutoUpdater
                 // many presses replace it; anything else starts afresh, and a press replacing one
                 // that waits for a quiet moment is tried at once (its own confirmation is fresh).
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
+                // Only a press taken on a connected link is bound: one taken while it reconnects
+                // (a TPM retry, #6586) is refused as before.
+                var incoming = host.State == LinkState.Connected ? Identity(request, host.Status) : null;
+                Take(request, request, checkRequest);
                 installRequest = request;
+                accepted = incoming;
+                acceptedHostFailure = null;
                 installVetted = null;
                 (installTpmDeferred, installStatusRecovered, installNeedsRevet) = (null, null, false);
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
-            else { checkRequest = request; }
+            else { Take(request, installRequest, request); checkRequest = request; }
         }
         Keep();
         log($"update: {(now is not null ? "update now" : kind == UpdateAskKind.Install ? "install" : "check")} asked for");
@@ -590,6 +607,8 @@ public sealed class AutoUpdater
         Changed();
         return TickAsync();
     }
+
+    internal bool HasTaken(string request) => prefs().UpdateTaken?.Contains(request) == true;
 
     // How an Update now ends that an older host refused past its life (15 minutes from its
     // signature), its download kept and offered as before; and one a Codex usage check held past
@@ -615,6 +634,12 @@ public sealed class AutoUpdater
     void Finish(ref string? field, string? request, UpdateOutcome outcome, string? reason, string? to = null, string? code = null, string? step = null)
     {
         if (request is null) { return; }
+        if (outcome == UpdateOutcome.Refused && reason == HostGone && RetainsAccepted(request))
+        {
+            if (reason != acceptedHostFailure) { log("update: accepted press retained for host recovery: host unavailable"); }
+            acceptedHostFailure = reason;
+            return;
+        }
         var now = false;
         lock (asks)
         {
@@ -622,6 +647,7 @@ public sealed class AutoUpdater
             if (request == installRequest)
             {
                 now = installNow is not null;
+                accepted = null;
                 (installTpmDeferred, installStatusRecovered, installNeedsRevet) = (null, null, false);
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
@@ -939,7 +965,7 @@ public sealed class AutoUpdater
             string? install;
             lock (asks)
             {
-                install = installRequest is { } request && (installVetted != request || installNeedsRevet) ? request : null;
+                install = installRequest is { } request && (installVetted != request || installNeedsRevet || acceptedHostFailure is not null) ? request : null;
                 installVetted = installRequest;
             }
             if (install is not null)
@@ -1375,6 +1401,7 @@ public sealed class AutoUpdater
                 Refused(why);
                 throw new StatusReadDeferredException();
             }
+            if (asked && why == HostGone && RetainsAccepted(Asked(UpdateAskKind.Install))) { await ReattachAsync(); DeferAccepted(why); }
             if (retry && statusReadRetryAt is not null) { return StatusReadFailed(why); }
             return (why, ManageReason.Unavailable);
         }
@@ -1391,9 +1418,14 @@ public sealed class AutoUpdater
                     throw new StatusReadDeferredException();
                 }
                 if (retry) { return StatusReadFailed(e.Message); }
+                if (asked && RetainsAccepted(request) && e is IOException or TimeoutException or HostNotRunningException or HostRestartedException or HostBusyException { StatusUnreadable: true })
+                { DeferAccepted("the host's status could not be read"); }
                 if (!local) { return ($"the host's status could not be read: {e.Message}", ManageReason.Unavailable); }
                 log($"local update recovery: the host's status could not be refreshed: {e.Message}");
             }
+            if (asked && accepted is { } a && Identity(a.Request, fresh) != a)
+            { return ("the original account, relay, profile or machine changed after the update was accepted", ManageReason.Changed); }
+            acceptedHostFailure = null;
             if (retry) { ResetStatusReadRetry(); }
         }
         // A press from another device is not carried out on a machine that has become read-only
@@ -1406,6 +1438,24 @@ public sealed class AutoUpdater
             throw new StatusReadDeferredException();
         }
         return (null, null);
+    }
+
+    // Only transient host or status loss retains an accepted press. A TPM deferral seen for it
+    // (#6586) or a host refusing the link outright ends it, as any other press.
+    bool RetainsAccepted(string? request)
+    {
+        lock (asks)
+        {
+            return request is not null && accepted?.Request == request
+                && !installNeedsRevet && installTpmDeferred is null && host.State != LinkState.Refused;
+        }
+    }
+
+    void DeferAccepted(string why)
+    {
+        if (why != acceptedHostFailure) { log($"update: accepted press retained for host recovery: {why}"); }
+        acceptedHostFailure = why;
+        throw new StatusReadDeferredException();
     }
 
     // The source changed since this last looked (Include pre-releases, or feed.txt): what was
@@ -1766,6 +1816,11 @@ public sealed class AutoUpdater
             Finish(ref installRequest, request, UpdateOutcome.Refused, e.Message, code: ManageReason.Unavailable);
             return;
         }
+        if (await VetAsync(asked: true) is ({ } why, var refusal))
+        {
+            Finish(ref installRequest, request, UpdateOutcome.Refused, why, code: refusal);
+            return;
+        }
         if (Pending != terms.Release)
         {
             Finish(ref installRequest, request, UpdateOutcome.Refused, "the release ready changed while waiting for installation files", code: UpdateCode.ReleaseChanged);
@@ -1991,6 +2046,19 @@ public sealed class AutoUpdater
                 deliveryHoldLoggedFor = to;
             }
             HoldOver(); Changed(); return local ? DeliveryHold : NotNow;
+        }
+        // HostManager's first read of its own host ran out before anything was held, stopped or
+        // sent: an accepted press not yet departed waits for the host, as in VetAsync, and is
+        // vetted afresh. Any later failure, or a departed Update now, ends it below.
+        catch (HostBusyException e) when (e.StatusUnreadable && departed is null && asked && RetainsAccepted(request))
+        {
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            installing = false;
+            var why = $"the host's status could not be read before the install: {e.Message}";
+            if (why != acceptedHostFailure) { log($"update: accepted press retained for host recovery: {why}"); }
+            acceptedHostFailure = why;
+            Changed();
+            return NotNow;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
