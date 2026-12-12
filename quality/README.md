@@ -1944,6 +1944,28 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
+### Mechanical arming: decision only; arming workflow pending App permissions
+
+`agent-bridge-quality arm-check --pr-json FILE --repo DIR` decides, offline, whether a pull
+request may be armed for squash auto-merge (owner, Dec 11: only a clean mechanical gate arms).
+FILE is a GraphQL pull request snapshot (merge-rule's fragment with its checks and each suite's
+`app { databaseId }`, plus `isCrossRepository`, `closingIssuesReferences`, `reviewThreads` with
+each first comment, and `files` with additions, deletions, changeType and a rename's or copy's
+`previousPath`); DIR supplies
+`quality/merge-rule.yml` and `quality/ruleset-main.json`. It prints `arm: yes head=<oid>` (exit 0),
+the head the arming step must pass as `expectedHeadOid`, or one `arm: no reason=<code>` line per
+refusal (exit 1); 2 is usage or unreadable input. A missing field, or a collection whose
+`totalCount` isn't what it returned, refuses (`incomplete`).
+It refuses unless the pull request is open, ready, same-repository and into main with every
+ruleset check green on the exact head from its integration (`merge-rule` as the `status_poster`'s
+status, any other as a check run of the `integration_id`'s suite); for a new, copied or
+renamed-in `.ps1`, or a `.ps1` edit that adds lines; and on a hold label. The
+native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing:
+the arming workflow follows once its App has contents and pull requests write.
+**Part 1 of 2, not sufficient to arm:** guards 1, 2, 4 and 7 (closing references, failed or NOT
+CLEAN receipts and P1 threads, size, the sensitive model pair) are not enforced yet, so every
+verdict ends `arm: no reason=incomplete-guards head=<oid>`; part 2 enforces them and drops it.
+
 ### Native wake watcher
 
 `agent-bridge-quality wake-watch --team TEAM [--prs 1,2] [--since ISO-TIMESTAMP]
