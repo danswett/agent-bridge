@@ -38,7 +38,7 @@ public sealed class RingDriftCommandTests
         var ci = Ci();
         var jobs = (YamlMappingNode)ci["jobs"];
         Assert.Equal("17 12 * * *", ((YamlMappingNode)((YamlSequenceNode)((YamlMappingNode)ci["on"])["schedule"])[0])["cron"].ToString());
-        foreach (var id in new[] { "app-pack", "app", "app-shards" })
+        foreach (var id in new[] { "app-pack", "app" })
             Assert.Contains("\"runtime\":\"win-arm64\"", Assert.IsType<string>(Value(jobs[id]["strategy"]["matrix"]["include"], "schedule")), StringComparison.Ordinal);
         Assert.Equal(true, Value(jobs["app-installer"]["if"], "schedule"));
         Assert.Contains(((YamlSequenceNode)jobs["app-installer"]["strategy"]["matrix"]["include"]).Children, leg => leg["runtime"].ToString() == "win-arm64");

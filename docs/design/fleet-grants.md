@@ -573,7 +573,9 @@ Restart replay (owner-approved warm-up). The envelope replay cache is in memory.
 after a host start the receiver refuses all `fleet.launch` envelopes until 120 s plus the 30 s clock skew has passed
 (about 2.5 minutes); any envelope sealed before the restart has expired by then, so it cannot replay. Expect remote
 launches to be refused with `warming-up` (before #6839, `policy`) for about 2.5 minutes after a host restart; a
-malformed, mismatched or replayed envelope is still `policy`; senders get a refusal, not a queue, and
+malformed, mismatched or replayed envelope is still `policy`. The sending host retries `warming-up` automatically (every 60 s for up to 180 s, at most one refusal per launch per minute so concurrent launches stay under the receiver's rate cap,
+each time with every pre-send check made again and a fresh envelope with a new nonce and the SAME request id), so the caller normally sees the launch
+about 2.5 minutes later; a plain `fleet launch --target` waits up to 8 minutes for it. Only if the budget runs out does the caller get `warming-up`, and
 after a REFUSAL the caller may retry with a fresh envelope and the SAME request id (never a new request id: that would be a new operation and could double-launch); an UNCONFIRMED result is never retried or resent, it is resolved with `launches status`. No store or new file is added. Noted alternative, not chosen: a durable (sourceDevice, nonce)
 file that survives restart and removes the pause, at the cost of a private atomic store and its recovery rules.
 The sender's envelope `generation` is diagnostic only: the receiver fences on its own grant generation (as local launches do).
