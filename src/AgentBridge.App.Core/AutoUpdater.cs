@@ -235,8 +235,7 @@ public sealed class AutoUpdater
     readonly object asks = new();
     string? checkRequest;
     string? installRequest;
-    // The original identity of an accepted press, revalidated on each retry; held only while this
-    // app runs, as a restart ends the press (Resume).
+    // An accepted press's original identity, revalidated on each retry while this app runs (Resume ends it).
     sealed record AcceptedUpdate(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
     AcceptedUpdate? accepted;
     AcceptedUpdate? Identity(string request, HostStatus? s) => s is null ? null : new(request, s.Account?.AccountId, s.Relay.Url, s.Profile, s.Folder, s.Machine.Id, manager.Layout.ProfileFolder);

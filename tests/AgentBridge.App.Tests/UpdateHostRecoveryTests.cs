@@ -357,12 +357,8 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         public Action? OnDeparture;
         public readonly List<UpdateReport> Reports = [];
         public UpdateDepartResult Departure = new(UpdateDepartOutcome.Committed);
-        public string PeerId => "host-id";
-        public string PeerName => "test";
-        public string PeerKind => "host";
-        public bool IsOpen => !closed.Task.IsCompleted;
-        public Task Closed => closed.Task;
-        public Exception? CloseReason => null;
+        public string PeerId => "host-id"; public string PeerName => "test"; public string PeerKind => "host";
+        public bool IsOpen => !closed.Task.IsCompleted; public Task Closed => closed.Task; public Exception? CloseReason => null;
         public ChannelReader<ChannelEvent> Events => events.Reader;
         public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
         {
