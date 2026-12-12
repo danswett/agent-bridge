@@ -260,6 +260,8 @@ public sealed class SessionService
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
+    // #5551 S3: answers a target host's slot revalidation for a launch this host sent; set where the credential store exists.
+    public LaunchRevalidation? LaunchRevalidation { get; set; }
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
@@ -383,6 +385,8 @@ public sealed class SessionService
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
                 return LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data);
+            case LaunchRevalidation.Op when LaunchRevalidation is not null && channel is SecureChannel secure:
+                return LaunchRevalidation.Answer(Lite.LiteChannel.Of(secure), data);
             // A person's device through the relay, with a command it signed. Never this machine's
             // pipe, which agents and the MCP server reach, nor the Home Assistant connector.
             case TrustProtocol.Answer when TrustAnswers is not null && channel is SecureChannel secure:

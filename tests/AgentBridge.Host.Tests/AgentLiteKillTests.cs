@@ -638,6 +638,9 @@ public sealed class AgentLiteKillTests : IDisposable
         var authorization = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "RemoteAuthorization.cs"));
         Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"FleetRemoteLaunch\.Op"));
         Assert.Contains("FleetRemoteLaunch.Op];", authorization);
+        // #5551 S3: the revalidation answer is a host role's op only, served from a SecureChannel by the same channel rule.
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(authorization, @"LaunchRevalidation\.Op"));
+        Assert.Contains("LaunchRevalidation.Answer(Lite.LiteChannel.Of(secure), data)", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs")));
         Assert.Contains("FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed)", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs")));
     }
 
