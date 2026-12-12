@@ -224,6 +224,14 @@ partial catalog) and leaves every other setting as it is. `agent-bridge-host fle
 [--json] [--profile <name>]` prints the catalog, or the problem with exit 1. Role IDs, seats
 and routing to the current holder belong to the [roster contract](design/roster-contract.md).
 
+The person edits the catalog in the Windows app: **Settings > Role catalog** lists the role classes,
+shows the selected class's definition as JSON, adds and removes classes, and saves the whole catalog
+through the person-only local pipe op [`host.fleet.roles`](protocol/local-pipe.md#who-may-manage-the-host).
+The host checks it by the same rules as above and writes it under the `config.json.lock` lease only
+when it would load as sent; a refusal names the problem and writes nothing. Agents, scripts and the
+host CLI cannot read or change it there. Save is refused until the page has read the catalog, and the whole catalog travels
+in one local pipe message (about 64 KB), so a larger one is edited in the file. The Apple apps have no editor yet (follow-up).
+
 ### Session reaper
 
 The host's compiled reaper uses Fleet's lifecycle policy, with one idle reviewer

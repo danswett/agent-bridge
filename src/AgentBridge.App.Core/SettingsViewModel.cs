@@ -147,6 +147,7 @@ public sealed partial class SettingsViewModel : Observable
     public ScriptCredentialsModel ScriptCredentials { get; private set; } = null!;
     // Settings > Agent send history (see SendHistoryModel); read from the host beside the app, so it works with the host stopped too.
     public SendHistoryModel SendHistory { get; }
+    public RoleCatalogModel RoleCatalog => field ??= new(host);
 
     public string HostState => host.State switch
     {

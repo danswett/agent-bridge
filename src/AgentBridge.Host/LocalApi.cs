@@ -88,6 +88,18 @@ public static class LocalApi
             { throw Refuse(op, caller, "the credential is no longer live", log); }
             return result;
         }
+        if (op == HostOps.FleetRoles)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (channel is not LocalChannel || caller.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+            { throw Refuse(op, caller, "person-only: only the person in the local app may read or change the role catalog", log); }
+            return control.FleetRoles(data, () =>
+            {
+                var now = callers.Classify(channel, fresh: true);
+                if (now.Kind != CallerKind.App || credentials?.IsCredentialed(channel) == true)
+                { throw Refuse(op, now, "person-only: the local app must still authorize the catalog change", log); }
+            });
+        }
         if (op == FleetWorkerSettings.Op)
         {
             var caller = callers.Classify(channel, fresh: true);

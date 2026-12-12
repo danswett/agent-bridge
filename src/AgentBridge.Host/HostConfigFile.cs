@@ -47,7 +47,7 @@ public static class HostConfigFile
     // text about to be written and throws to refuse it, leaving the file as it was.
     public static void Patch(string folder, bool? remoteApproval, string? name, bool? remoteFolderTrust = null, IReadOnlyList<string>? remoteFolderTrustDevices = null,
         bool? devBoxKeepAwake = null, Action<string, string>? check = null, bool? phoneSignIn = null, string? fleetLaunchRule = null, string? agentMessagingScope = null,
-        FleetRoleLaunchPolicy? fleetRoleLaunch = null)
+        FleetRoleLaunchPolicy? fleetRoleLaunch = null, JsonNode? fleetRoles = null)
     {
         if (fleetLaunchRule is not (null or "on" or "off")) { throw new ArgumentException("fleetNames.launchRule must be on or off"); }
         if (agentMessagingScope is not (null or "same-person" or "off")) { throw new ArgumentException("agentMessaging.scope must be same-person or off"); }
@@ -135,6 +135,15 @@ public static class HostConfigFile
                 root["agents"] = agents = [];
             }
             agents["fleetRoleLaunch"] = JsonSerializer.SerializeToNode(fleetRoleLaunch, ProtocolJson.Options);
+        }
+        if (fleetRoles is not null)
+        {
+            if (root["fleet"] is not JsonObject fleet)
+            {
+                if (root.ContainsKey("fleet")) { throw new InvalidOperationException($"fleet in {path} is not an object; fix it by hand first"); }
+                root["fleet"] = fleet = [];
+            }
+            fleet["roles"] = fleetRoles;
         }
         // Written beside and moved over, so a crash mid-write never leaves half a file.
         var text = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });

@@ -106,6 +106,11 @@ public sealed class HostControl
         lock (settingsGate) { return FleetWorkerSettings.Handle(options.Folder, data, log); }
     }
 
+    internal object FleetRoles(JsonElement data, Action authorizeChange)
+    {
+        lock (settingsGate) { return FleetRoleCatalogSettings.Handle(options.Folder, data, log, authorizeChange); }
+    }
+
     internal object WorkspaceAdd(JsonElement data)
     {
         lock (settingsGate) { return WorkspaceAddOp.Handle(options.Folder, data, log); }

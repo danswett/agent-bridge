@@ -38,6 +38,8 @@ public static class HostOps
     public const string WorkspaceAdd = "host.workspace.add";
     public const string WorkspaceList = "host.workspace.list";
     public const string WorkspaceRemove = "host.workspace.remove";
+    // The person reads or replaces the role catalog, fleet.roles (#6862 N8b). Person-only, like the workspace ops.
+    public const string FleetRoles = "host.fleet.roles";
 
     public const string Status = "host.status";
     // Answers with the status, then sends a host.status event whenever it changes.

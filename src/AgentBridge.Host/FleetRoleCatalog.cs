@@ -33,6 +33,12 @@ public static class FleetRoleCatalog
         try { text = File.ReadAllText(Path.Combine(folder, HostSettings.FileName)); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return ([], null); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ([], $"{HostSettings.FileName} could not be read ({e.GetType().Name})"); }
+        return Parse(text);
+    }
+
+    // The catalog a config.json text holds, as Current reads it from the file.
+    public static (IReadOnlyList<FleetRole> Roles, string? Problem) Parse(string text)
+    {
         try
         {
             using var doc = JsonDocument.Parse(text, HostSettings.Options);
@@ -48,6 +54,14 @@ public static class FleetRoleCatalog
         catch (JsonException) { return ([], $"{HostSettings.FileName} is not valid JSON"); }
         catch (InvalidOperationException) { return ([], "fleet.roles: holds text that is not valid Unicode"); }
         catch (Bad e) { return ([], "fleet.roles: " + e.Message); }
+    }
+
+    // Why a fleet.roles value would not load, by the same rules, or null when it would.
+    public static string? Problem(JsonElement roles)
+    {
+        try { Read(roles); return null; }
+        catch (InvalidOperationException) { return "fleet.roles: holds text that is not valid Unicode"; }
+        catch (Bad e) { return "fleet.roles: " + e.Message; }
     }
 
     // The one member of that name; a repeated one could hide the entry a reader validates.
