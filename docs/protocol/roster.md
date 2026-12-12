@@ -257,8 +257,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   that assembles sets says `registry: { pages: true }` in `hello` (#6394): its `registry` read gets one frame per
   page, in page order, and a committed set reaches its stream as one `registry-changed` frame per page, on
   consecutive revisions. It keeps the machine's previous row until the last page arrives, then replaces it with one
-  record of every page's rows; a gap, reorder or mixed revision resyncs. Any other reader's read or stream that would
-  show a multi-page set refuses with `update-needed` rather than show one page. **Production page publication stays
+  record of every page's rows; a gap, reorder or mixed revision resyncs. Any other reader (the PWA, older hosts) reads
+  a paged machine as its legacy companion (Dual view), and its stream gets the companion on each of the set's
+  consecutive revisions, so its revisions never gap. Only a multi-page set without a companion (for example one
+  recovered after a relay restart) still refuses that reader with `update-needed` rather than show one page. **Production page publication stays
   dark** even when `registryPagesV1` is advertised (design/roster-scale.md lists the conditions, #6394); production keeps the newest fitting
   subset, at most 64 rows, with `truncated`/`total`; over-cap inventories do not refuse or stop heartbeats. The page publisher retains all usable rows and fields,
   packs by actual UTF-8 bytes, reserves signature/counter space, and signs finalized pages once.

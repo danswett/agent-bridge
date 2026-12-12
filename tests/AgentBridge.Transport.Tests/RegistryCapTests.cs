@@ -173,6 +173,46 @@ public sealed class RegistryCapTests
         Assert.NotNull(reader.Client.RegistryStreamError);
     }
 
+    // #6394 dual view: a reader without registry.pages reads and streams a paged machine as its signed legacy companion,
+    // bounded by the legacy record, rather than being refused update-needed for the whole account.
+    [Fact]
+    public async Task A_reader_without_page_sets_reads_and_streams_a_paged_machine_as_its_legacy_companion()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        await using var other = await relay.ConnectAsync(token, "other", "host");
+        await other.Relay.RegistryPutAsync(SmallRecord(other.Id));
+        JsonElement Record(int seq, int? page, int rows) => JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["v"] = 1, ["machine"] = host.Id, ["epoch"] = "0123456789abcdef", ["seq"] = seq, ["at"] = $"2026-12-02T20:00:0{seq}Z",
+            ["truncated"] = page is null, ["total"] = page is null ? 3 : null, ["page"] = page, ["pages"] = page is null ? null : 2,
+            ["sessions"] = Enumerable.Range((page ?? 0) * 2, rows).Select(i => new { id = i.ToString("x16"), node = "agent_bridge_" + i.ToString("x16"), state = "idle", since = "2026-12-02T20:00:00Z" }),
+        }.Where(p => p.Value is not null).ToDictionary());
+        async Task Publish(int seq)
+        {
+            await host.Relay.RegistryPutAsync(Record(seq, 0, 2));
+            await host.Relay.RegistryPutAsync(Record(seq, null, 1));
+            await host.Relay.RegistryPutAsync(Record(seq, 1, 1));
+        }
+        await Publish(1);
+        await using var reader = await LegacyReader.ConnectAsync(relay, token);
+        Assert.Contains(RegistryStreamProtocol.RelayCapability, reader.Capabilities);
+        var frames = await reader.Client.RegistryGetAsync();
+        Assert.Equal(2, frames.Count);
+        var companion = Assert.Single(frames, f => f.GetProperty("machine").GetString() == host.Id).GetProperty("record");
+        Assert.Equal(Record(1, null, 1).GetRawText(), companion.GetRawText());
+        reader.Client.StartRegistryStream();
+        await Wait.UntilAsync(() => reader.Client.RegistrySnapshot is not null, "legacy baseline with a paged machine");
+        await Publish(2);
+        await Wait.UntilAsync(() => reader.Client.RegistrySnapshot?.Frames.SingleOrDefault(f => f.GetProperty("machine").GetString() == host.Id)
+            is { ValueKind: JsonValueKind.Object } f && f.GetProperty("record").GetProperty("seq").GetInt32() == 2, "companion streamed");
+        var streamed = reader.Client.RegistrySnapshot!.Frames.Single(f => f.GetProperty("machine").GetString() == host.Id).GetProperty("record");
+        Assert.Equal(Record(2, null, 1).GetRawText(), streamed.GetRawText());
+        Assert.Null(reader.Client.RegistryStreamError);
+        Assert.False(reader.Client.Completion.IsCompleted);
+    }
+
     static JsonElement SmallRecord(string machine, int seq = 1) => JsonSerializer.SerializeToElement(
         new { v = 1, machine, epoch = "0123456789abcdef", seq, at = "2026-12-02T20:00:00Z", truncated = false, sessions = Array.Empty<object>() });
 
