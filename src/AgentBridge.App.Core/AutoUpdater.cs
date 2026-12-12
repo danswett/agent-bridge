@@ -2047,6 +2047,19 @@ public sealed class AutoUpdater
             }
             HoldOver(); Changed(); return local ? DeliveryHold : NotNow;
         }
+        // HostManager's first read of its own host ran out before anything was held, stopped or
+        // sent: an accepted press not yet departed waits for the host, as in VetAsync, and is
+        // vetted afresh. Any later failure, or a departed Update now, ends it below.
+        catch (HostBusyException e) when (e.StatusUnreadable && departed is null && asked && RetainsAccepted(request))
+        {
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            installing = false;
+            var why = $"the host's status could not be read before the install: {e.Message}";
+            if (why != acceptedHostFailure) { log($"update: accepted press retained for host recovery: {why}"); }
+            acceptedHostFailure = why;
+            Changed();
+            return NotNow;
+        }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             // Still this version: nothing to announce. Still offered while the updater has it
