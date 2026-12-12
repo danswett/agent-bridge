@@ -14,7 +14,8 @@ internal sealed class RelayMessageClosedException(RelayMessageClose reason)
 }
 
 internal sealed record RelayMessageResult(Guid Request, string? Host, string? State, string? Error, string? Reason);
-internal sealed record RelayMessageDelivery(Guid Request, string Session, string SenderHost, string Principal, byte[] Capsule);
+// AcceptedAt (unix seconds) is when the relay first accepted the put; O1 bounds the sender's envelope by it.
+internal sealed record RelayMessageDelivery(Guid Request, string Session, string SenderHost, string Principal, byte[] Capsule, long AcceptedAt);
 
 // One signed-in relay socket's message controls: RelayClient, or a fake in tests. Only message-*
 // controls go through it; nothing here reaches the test-only raw send or Unhandled.
@@ -173,9 +174,10 @@ internal sealed class RelayMessageConnection(string account, string device,
             || !string.Equals(Text(frame, "host"), device, StringComparison.OrdinalIgnoreCase)
             || Text(frame, "session") is not { } session || !Named(session) || Text(frame, "principal") is not { } principal || !Named(principal)
             || Text(frame, "senderHost") is not { } sender || !Wire.IsDeviceId(sender)
-            || capsule is null || capsule.Length > MaxEncodedCapsule || !Convert.TryFromBase64String(capsule, buffer, out var length))
+            || capsule is null || capsule.Length > MaxEncodedCapsule || !Convert.TryFromBase64String(capsule, buffer, out var length)
+            || !frame.TryGetProperty("acceptedAt", out var a) || a.ValueKind != JsonValueKind.Number || !a.TryGetInt64(out var acceptedAt) || acceptedAt <= 0)
         { return null; }
-        return new(request, session, sender.ToLowerInvariant(), principal, buffer[..length]);
+        return new(request, session, sender.ToLowerInvariant(), principal, buffer[..length], acceptedAt);
     }
 
     // Unbinds the socket (only `only`, when given), fails every waiting request and closes it.

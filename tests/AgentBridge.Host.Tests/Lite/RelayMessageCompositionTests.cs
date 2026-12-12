@@ -14,6 +14,7 @@ public sealed class RelayMessageCompositionTests : IDisposable
     const string Account = "123", TargetSession = "agent_bridge_00000000000000c1", SenderSession = "agent_bridge_00000000000000c2";
     readonly string folder = Path.Combine(Path.GetTempPath(), "ab-relay-compose-" + Guid.NewGuid().ToString("N"));
     readonly P256KeyPair key = P256KeyPair.Generate(), sender = P256KeyPair.Generate(), target = P256KeyPair.Generate();
+    readonly System.Security.Cryptography.ECDsa signer = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
     readonly Mode mode = new();
     readonly Handoff handoff = new();
     string Self => Wire.DeviceId(key.Public);
@@ -62,17 +63,26 @@ public sealed class RelayMessageCompositionTests : IDisposable
         public ValueTask DisposeAsync() { Disposed = true; return default; }
     }
 
-    // Lane tests stand in an O1 verifier; verified: false keeps the production default, which has none.
+    // Lane tests pin the sender host's signing key (O1); verified: false keeps the production default when nothing is pinned.
     RelayMessageComposition.Parts Parts(bool verified = true)
     {
         var parts = new RelayMessageComposition.Parts(folder, key, () => Account, mode, _ => new SessionProcess(42, DateTimeOffset.UnixEpoch), _ => { })
         { Handoff = handoff, ResolveKey = _ => (target.Public, 7) };
-        return verified ? parts with { SenderVerified = _ => true } : parts;
+        return verified ? parts with { Peers = new Pinned(new LitePeer(Wire.DeviceId(sender.Public), RelayMessageEvidenceTests.Point(signer), "s")) } : parts;
     }
+
+    sealed class Pinned(params LitePeer[] peers) : ILitePeers
+    {
+        public bool TryFind(string deviceId, out LitePeer peer) { peer = peers.FirstOrDefault(p => p.DeviceId == deviceId)!; return peer is not null; }
+        public IReadOnlyList<LitePeer> All() => peers;
+    }
+
+    byte[] Evidence(Guid request, string text) => RelayMessageEvidenceTests.Seal(signer, Account, Wire.DeviceId(sender.Public), SenderSession, Self,
+        TargetSession, request.ToString("D"), text, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
     public void Dispose()
     {
-        key.Dispose(); sender.Dispose(); target.Dispose();
+        key.Dispose(); sender.Dispose(); target.Dispose(); signer.Dispose();
         if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
     }
 
@@ -125,7 +135,7 @@ public sealed class RelayMessageCompositionTests : IDisposable
         // The sender route puts over the attached socket.
         var put = Guid.NewGuid().ToString("D");
         var sent = await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: put),
-            put, () => true, () => true, CancellationToken.None);
+            put, (_, _) => [1], () => true, () => true, CancellationToken.None);
         Assert.Equal(LiteKind.Queued, sent.Kind);
         Assert.Contains("message-put", socket.Types());
 
@@ -133,9 +143,9 @@ public sealed class RelayMessageCompositionTests : IDisposable
         var request = Guid.NewGuid();
         var senderHost = Wire.DeviceId(sender.Public);
         var principal = $"agent:{senderHost}/{SenderSession}";
-        var capsule = DurableMessageCapsule.Seal(Encoding.UTF8.GetBytes("in"),
+        var capsule = DurableMessageCapsule.Seal(Evidence(request, "in"),
             new(Account, senderHost, principal, Self, TargetSession, RelayMessageSender.AnyInstance, request), key.Public);
-        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule) });
+        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule), acceptedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
         for (var i = 0; i < 200 && !socket.Types().Contains("message-ack"); i++) { await Task.Delay(25); }
         var offer = Assert.Single(handoff.Offers);
         Assert.Equal((request, TargetSession, "in", principal), (offer.Request, offer.Target, offer.Body, offer.Sender.Id));
@@ -158,18 +168,18 @@ public sealed class RelayMessageCompositionTests : IDisposable
         var request = Guid.NewGuid();
         var senderHost = Wire.DeviceId(sender.Public);
         var principal = $"agent:{senderHost}/{SenderSession}";
-        var capsule = DurableMessageCapsule.Seal(Encoding.UTF8.GetBytes("in"),
+        var capsule = DurableMessageCapsule.Seal(Evidence(request, "in"),
             new(Account, senderHost, principal, Self, TargetSession, RelayMessageSender.AnyInstance, request), key.Public);
-        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule) });
+        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule), acceptedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
         for (var i = 0; i < 200 && (handoff.Offers.Count == 0 || composed.RoutingHeld != 0); i++) { await Task.Delay(25); }
         Assert.Single(handoff.Offers);
         Assert.Equal(0, composed.RoutingHeld);
         Assert.DoesNotContain("message-ack", socket.Types());
     }
 
-    // O1 open: a capsule sealed with only this host's public key, claiming any principal, is never offered or acknowledged.
+    // O1: a capsule whose sender host has no pinned own-peer key (none pinned, or cleared) is never offered or acknowledged, however well signed.
     [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
-    public async Task Without_sender_evidence_an_unsigned_capsule_is_neither_offered_nor_acknowledged()
+    public async Task Without_a_pinned_sender_key_a_signed_capsule_is_neither_offered_nor_acknowledged()
     {
         Directory.CreateDirectory(folder);
         var logged = new System.Collections.Concurrent.ConcurrentQueue<string>();
@@ -181,13 +191,48 @@ public sealed class RelayMessageCompositionTests : IDisposable
         var request = Guid.NewGuid();
         var senderHost = Wire.DeviceId(sender.Public);
         var principal = $"agent:{senderHost}/{SenderSession}";
-        var capsule = DurableMessageCapsule.Seal(Encoding.UTF8.GetBytes("in"),
+        var capsule = DurableMessageCapsule.Seal(Evidence(request, "in"),
             new(Account, senderHost, principal, Self, TargetSession, RelayMessageSender.AnyInstance, request), key.Public);
-        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule) });
-        for (var i = 0; i < 200 && !logged.ToArray().Any(l => l.Contains("(O1)", StringComparison.Ordinal)); i++) { await Task.Delay(25); }
-        Assert.Contains(logged.ToArray(), l => l.Contains(request.ToString("D"), StringComparison.Ordinal) && l.Contains("(O1)", StringComparison.Ordinal));
+        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule), acceptedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
+        for (var i = 0; i < 200 && !logged.ToArray().Any(l => l.Contains("(O1: " + RelayMessageEvidence.NotPinned + ")", StringComparison.Ordinal)); i++) { await Task.Delay(25); }
+        Assert.Contains(logged.ToArray(), l => l.Contains(request.ToString("D"), StringComparison.Ordinal) && l.Contains("(O1: " + RelayMessageEvidence.NotPinned + ")", StringComparison.Ordinal));
         Assert.Empty(handoff.Offers);
         Assert.Equal(0, composed.RoutingHeld);
         Assert.DoesNotContain("message-ack", socket.Types());
+    }
+
+    object Frame(Guid request) => new
+    {
+        t = "message-deliver", request, host = Self, session = TargetSession, senderHost = Wire.DeviceId(sender.Public),
+        principal = $"agent:{Wire.DeviceId(sender.Public)}/{SenderSession}",
+        capsule = Convert.ToBase64String(DurableMessageCapsule.Seal(Evidence(request, "in"), new(Account, Wire.DeviceId(sender.Public),
+            $"agent:{Wire.DeviceId(sender.Public)}/{SenderSession}", Self, TargetSession, RelayMessageSender.AnyInstance, request), key.Public)),
+        acceptedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+    };
+
+    static async Task Until(Func<bool> done) { for (var i = 0; i < 200 && !done(); i++) { await Task.Delay(25); } }
+
+    // O1: the sender host is offline and nothing here reads presence. Across a receiver restart a capsule whose sender key is not in the
+    // pinned record stays queued at the relay (never offered or acknowledged); once pinned, the same capsule opens from the record alone.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task An_offline_senders_capsule_stays_queued_across_a_restart_until_its_key_is_pinned()
+    {
+        Directory.CreateDirectory(folder);
+        var request = Guid.NewGuid();
+        await using (var before = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts(verified: false)))
+        {
+            var socket = new Socket(Self);
+            await before!.AttachAsync(socket, CancellationToken.None);
+            socket.Raise(Frame(request));
+            await Task.Delay(250);
+            Assert.Empty(handoff.Offers);
+            Assert.DoesNotContain("message-ack", socket.Types());
+        }
+        await using var after = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts());
+        var again = new Socket(Self);
+        await after!.AttachAsync(again, CancellationToken.None);
+        again.Raise(Frame(request));
+        await Until(() => again.Types().Contains("message-ack"));
+        Assert.Equal(request, Assert.Single(handoff.Offers).Request);
     }
 }
