@@ -479,6 +479,47 @@ public class RelayMessageIngressTests
         Assert.Empty(store.Inner.Names);
     }
 
+    // #6866 role send: a put naming roleId and epoch is queued only through the seat store's S1 admission of that exact
+    // binding (epoch, holder session, host); anything else is refused and nothing is queued, never sent unadmitted.
+    [Fact]
+    public async Task A_role_addressed_put_is_queued_only_for_the_exact_admitted_binding()
+    {
+        const string Seat = "11111111-1111-4111-8111-111111111111", Holder = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        var store = new Store(); var evidence = new Evidence();
+        await using var app = await App(store);
+        var seats = new RoleSeatBackend(new RelayOptions { TokenKey = Convert.ToBase64String(new byte[32]), RoleSeats = { Enabled = true, Table = new RoleSeatTestTable() } });
+        Assert.Null((await seats.Store!.OpenAsync("7", Seat, "builder")).Error);
+        Assert.Null((await seats.Store.ClaimAsync("7", Seat, 0, Holder, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", World.Id("T").ToLowerInvariant())).Error);
+        var ingress = new RelayMessageIngress(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
+            NullLogger<RelayMessageQueue>.Instance, evidence, seats);
+        JsonElement RolePut(string session, int? epoch = 1)
+        {
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), session).GetRawText())!.AsObject();
+            put["roleId"] = Seat;
+            if (epoch is { } e) { put["epoch"] = e; }
+            return JsonSerializer.SerializeToElement(put);
+        }
+
+        foreach (var (put, code) in new[] { (RolePut(Holder, 2), "stale"), (RolePut("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"), "stale"), (RolePut(Holder, null), "bad-request") })
+        {
+            var (refused, record) = await Admit(ingress, evidence, put);
+            Refused(refused, code);
+            Assert.False(record.Admitted);
+        }
+        Assert.Empty(store.Inner.Names);
+        var sent = RolePut(Holder);
+        var (queued, admitted) = await Admit(ingress, evidence, sent);
+        Assert.Equal("queued", queued.GetProperty("state").GetString());
+        Assert.True(admitted.Admitted);
+
+        Assert.Null((await seats.Store.ReleaseAsync("7", Seat, 1, Holder, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")).Error);
+        var (vacant, record2) = await Admit(ingress, evidence, RolePut(Holder, 2));
+        Refused(vacant, "no-holder");
+        Reason(record2, RelayMessageAdmissionReason.RoleRefused, "role-refused", admitted: false);
+        // A retry of the committed put (its reply lost) gets its receipt, not the vacated seat's refusal.
+        Assert.Equal("queued", (await Admit(ingress, evidence, sent)).Reply.GetProperty("state").GetString());
+        Refused((await Admit(Ingress(app, store, evidence), evidence, RolePut(Holder))).Reply, "unsupported");
+    }
     static RelayMessageIngress Ingress(WebApplication app, Store? store, Evidence evidence) =>
         new(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
             NullLogger<RelayMessageQueue>.Instance, evidence);

@@ -110,6 +110,24 @@ public sealed class RoleSeatRelayTests
         Assert.DoesNotContain(RoleSeatIngress.RelayCapability, host.Relay.Capabilities);
     }
 
+    // roleSendV1 needs both seats and messages: a sender may name a role only to a relay that admits it.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public async Task Role_send_is_advertised_only_with_seats_and_messages(bool seats, bool messages, bool advertised)
+    {
+        await using var relay = await TestRelay.StartAsync(o =>
+        {
+            o.TokenKey = Convert.ToBase64String(new byte[32]);
+            if (seats) { o.RoleSeats.Enabled = true; o.RoleSeats.Table = new RoleSeatTestTable(); }
+            if (messages) { o.Messages.Enabled = true; o.Messages.Store = new MemoryRosterStore(); }
+        });
+        await using var host = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "desk", "host");
+        Assert.Equal(advertised, host.Relay.Capabilities.Contains(RelayMessageIngress.RoleSendCapability));
+    }
+
     [Fact]
     public void Enabled_seats_need_a_token_key_and_a_table()
     {

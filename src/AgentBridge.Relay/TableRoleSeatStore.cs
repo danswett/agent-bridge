@@ -171,18 +171,25 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
     // rewrites F, so it is strictly ordered with every end, kill and revocation: no send is admitted to a holder after its
     // removal commits, and a send is already started once its admission commits. Anything short of a committed admission
     // (killed, closed, no active holder, busy, unknown store time, unavailable store) refuses; there is no unadmitted fallback.
-    public async Task<(string? Error, Binding? Holder)> AdmitAsync(string account, string roleId, CancellationToken ct = default)
+    // A role-addressed send names the binding it resolved and sealed its capsule for (epoch, holder session, host): only that
+    // exact binding, still active, is admitted, else stale and the sender resolves again. authorized is the sender's admission,
+    // asked in each fenced attempt.
+    public async Task<(string? Error, Binding? Holder)> AdmitAsync(string account, string roleId, CancellationToken ct = default,
+        int? epoch = null, string? holderSessionId = null, string? hostDevice = null, Func<CancellationToken, Task<bool>>? authorized = null)
     {
         if (Bad(account) || Id(roleId) is not { } id) { return ("bad-request", null); }
+        if (epoch is not null && (Id(holderSessionId) is null || string.IsNullOrEmpty(hostDevice))) { return ("bad-request", null); }
         var result = await RunAsync(account, (s, rows, writes, setFence) =>
         {
             if (s.Fence.Killed) { return new("killed"); }
             if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
             if (row.Seat.State != SeatState.Open) { return new("closed", row.Seat); }
-            if (Routing(row.Seat, s.Now, s.Fence).Holder is null) { return new("no-holder", row.Seat); }
+            if (Routing(row.Seat, s.Now, s.Fence).Holder is not { } holder) { return new("no-holder", row.Seat); }
+            if (epoch is { } e && (row.Seat.HolderEpoch != e || holder.HolderSessionId != Id(holderSessionId) || row.HostDevice != hostDevice))
+            { return new("stale", row.Seat); }
             setFence(s.Fence);
             return new(null, row.Seat);
-        }, ct);
+        }, ct, authorized);
         return (result.Error, result.Error is null ? result.Seat?.Holder : null);
     }
 
