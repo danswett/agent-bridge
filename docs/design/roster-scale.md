@@ -133,8 +133,11 @@ admission. These issue-specific SLO assertions use wall time for CPU work, not
 fake zero-duration measurements; they are not load/soak tests or end-to-end proof.
 Published-scale probes also run through the actual publisher and relay, pinning
 the same latency thresholds over twenty directed samples per operation. Their
-five-nines assertion alone is explicitly skipped against the parent epic's
-64-row completeness gap; measurements still run and report failures, not green SLOs.
+five-nines assertion now runs: paged publication (#6394) removed the 64-row
+completeness gap. `FleetListTests.The_first_page_meets_its_latency_target_end_to_end_at_scale`
+(#6878) times the paged first page through the real operation, authorization and audit
+included, at 1500 and 5000 sessions against p95 < 300 ms (measured on a dev VM: 21 ms
+and 55 ms).
 
 Output starts `OFFLINE`, identifies scope/counts, reports correct/total reads,
 availability against 99.999%, fractional allowed/remaining read-error budget,
