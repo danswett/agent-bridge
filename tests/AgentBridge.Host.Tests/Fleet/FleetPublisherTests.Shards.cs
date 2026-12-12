@@ -35,11 +35,38 @@ public sealed partial class FleetPublisherTests
         return parts.ToDictionary(p => p.Key, p => JsonDocument.Parse(p.Value.Values.SelectMany(b => b).ToArray()).RootElement, StringComparer.Ordinal);
     }
 
+    // The shard pages of one publication; its signed legacy companion, put first, is checked and returned separately.
     async Task<IReadOnlyList<JsonElement>> PublishShards(FleetPublisher publisher, bool force = false)
     {
         var before = sent.Count;
         Assert.True(await publisher.PublishAsync(Put, force: force, relaySupportsSessionId: true, relaySupportsPages: true, relaySupportsShards: true));
-        return sent.Skip(before).ToList();
+        var companion = sent[before];
+        Assert.False(companion.TryGetProperty("view", out _));
+        Assert.True(companion.GetProperty("truncated").GetBoolean());
+        Assert.InRange(companion.GetProperty("sessions").GetArrayLength(), 0, 64);
+        Assert.InRange(Encoding.UTF8.GetByteCount(companion.GetRawText()), 1, RegistryStreamProtocol.LegacyMaxRecordBytes);
+        Assert.All(sent.Skip(before + 1), p => Assert.Equal(companion.GetProperty("seq").GetInt64(), p.GetProperty("seq").GetInt64()));
+        return sent.Skip(before + 1).ToList();
+    }
+
+    // registryShardsV1: the relay pairs each revision's companion with its set, on the first publication (where it committed
+    // as an ordinary record) and once a shard view is held (where it is staged, never shown alone).
+    [Fact]
+    public async Task Each_shard_revision_pairs_with_its_signed_legacy_companion_at_the_relay()
+    {
+        source.Sessions = [.. Enumerable.Range(1, 120).Select(NewSession)];
+        var publisher = new FleetPublisher(source, "machine", time: time, sign: ShardSign);
+        var registry = new SessionRegistry(time);
+        for (var revision = 0; revision < 2; revision++)
+        {
+            var before = sent.Count;
+            var pages = await PublishShards(publisher, force: true);
+            Assert.True(pages.Count > 1);
+            Assert.All(sent.Skip(before), r => Assert.Null(registry.Put("account", "machine", r)));
+            Assert.Equal(sent[before].GetRawText(), registry.Legacy("account", "machine"));
+            Assert.Equal(pages.Select(p => p.GetRawText()), registry.Read("account").Select(r => r.Json));
+            Assert.Equal(64, JsonDocument.Parse(registry.Legacy("account", "machine")!).RootElement.GetProperty("sessions").GetArrayLength());
+        }
     }
 
     [Fact]
@@ -92,7 +119,7 @@ public sealed partial class FleetPublisherTests
         var pages = await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign));
         Assert.Equal(2, ShardGroups(pages).Count);
         var registry = new SessionRegistry(time);
-        Assert.All(pages, p => Assert.Null(registry.Put("account", "machine", p)));
+        Assert.All(sent, p => Assert.Null(registry.Put("account", "machine", p)));
     }
 
     [Fact]
@@ -111,7 +138,7 @@ public sealed partial class FleetPublisherTests
         source.Sessions = [.. Enumerable.Range(1, 120).Select(NewSession)];
         var pages = await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign));
         var registry = new SessionRegistry(time);
-        foreach (var page in pages) { Assert.Null(registry.Put("account", "machine", page)); }
+        foreach (var page in sent) { Assert.Null(registry.Put("account", "machine", page)); }
         var record = new JsonObject
         {
             ["machine"] = "machine", ["epoch"] = JsonNode.Parse(pages[0].GetProperty("epoch").GetRawText()), ["seq"] = JsonNode.Parse(pages[0].GetProperty("seq").GetRawText()),
