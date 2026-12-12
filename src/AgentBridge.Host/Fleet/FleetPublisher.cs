@@ -34,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsWait = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -54,7 +54,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var usable = snapshot.Select(s =>
             {
                 var form = s.Status != SessionStatus.Ending && s.Question is { Kind: QuestionKind.Form } ? s.Question : null;
-                var state = form is not null ? (relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
+                // A form is waiting with a form wait under rosterWaitV1 (Decision 4); else the legacy alias, else plain waiting.
+                var state = form is not null ? (!relaySupportsWait && relaySupportsAwaitingAnswer ? RegistrySessionStates.AwaitingAnswer : "waiting")
                     : JsonNamingPolicy.CamelCase.ConvertName((s.Status == SessionStatus.Errored && !relaySupportsLaneErrors ? SessionStatus.Waiting : s.Status).ToString());
                 return (Session: s, Node: HaContract.NodeId(s.Id), Form: form, State: state, Since: form?.AskedAt ?? s.StatusSince);
             }).Where(entry =>
@@ -87,7 +88,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
-                    var (s, node, _, state, since) = entry;
+                    var (s, node, form, state, since) = entry;
                     var id = node["agent_bridge_".Length..];
                     var fields = captured[s.Id];
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
@@ -107,6 +108,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
+                        wait = relaySupportsWait && form is not null ? new { kind = RosterWait.Form, since } : null,
                         activationId = durableRow?.Activation,
                         errorSupport = durableRow?.Support,
                         error = durable is not null ? durableRow?.Error

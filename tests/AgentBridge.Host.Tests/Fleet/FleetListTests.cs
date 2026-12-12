@@ -127,11 +127,14 @@ public sealed partial class FleetListTests : IDisposable
         }
         var failure = $"{{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"rate\",\"since\":\"{Stamp(60)}\"}}";
         var rows = string.Join(",", Row("n1", "working", "null"), Row("n2", "idle", failure), Row("n3", "idle", "null", durable: false),
-            Row("n4", "working", "null", seconds: 20));
+            Row("n4", "working", "null", seconds: 20), Row("n5", "awaitingAnswer", "null"),
+            Row("n6", "waiting", "null").Replace(",\"fieldObservedAt\"", $",\"wait\":{{\"kind\":\"form\",\"since\":\"{Stamp(80)}\"}},\"fieldObservedAt\""));
         roster.Machines = RelayFleetRoster.Parse([Body($"{{\"machine\":\"m2\",\"online\":true,\"record\":{{\"epoch\":\"aaaaaaaaaaaaaaaa\",\"seq\":3,\"at\":\"{Stamp(90)}\",\"truncated\":false,\"sessions\":[{rows}]}}}}")]);
         var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
         var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
         Assert.Equal(1, counts.GetProperty("working").GetInt32());
+        // Decision 4: the legacy alias counts exactly as the waiting row with a form wait.
+        Assert.Equal(2, counts.GetProperty("waiting").GetInt32());
         Assert.Equal(1, counts.GetProperty("errored").GetInt32());
         Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
         Assert.Equal(0, counts.GetProperty("idle").GetInt32());

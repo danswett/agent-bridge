@@ -19,16 +19,23 @@ internal sealed class FleetDecisionFields
         // from its fieldObservedAt stamps. A row that says stale, or brings its own envelope, is read as it says.
         if (stale is null && observations is null && Synthesized(row, revision) is { } built) { (stale, observations) = (False, built); }
         if (stale is not { ValueKind: JsonValueKind.False } || observations is not { ValueKind: JsonValueKind.Object }) { return result; }
-        result.publishedState = Single(row, "state") is { ValueKind: JsonValueKind.String } state ? state.GetString() : null;
+        result.publishedState = Single(row, "state") is { ValueKind: JsonValueKind.String } state ? Normalized(state.GetString()) : null;
         foreach (var member in Members)
         {
             if (Single(row, member) is { } value && Single(observations.Value, member) is { } observation)
-            { result.fields.Add(member, (value.Clone(), observation.Clone())); }
+            {
+                // The legacy alias is a waiting row (Decision 4), under the same observation and freshness.
+                var read = member == "state" && value.ValueKind == JsonValueKind.String && value.GetString() == RegistrySessionStates.AwaitingAnswer ? Waiting : value.Clone();
+                result.fields.Add(member, (read, observation.Clone()));
+            }
         }
         return result;
     }
 
     static readonly JsonElement False = JsonSerializer.SerializeToElement(false);
+    static readonly JsonElement Waiting = JsonSerializer.SerializeToElement("waiting");
+
+    static string? Normalized(string? state) => state == RegistrySessionStates.AwaitingAnswer ? "waiting" : state;
 
     // Each decision member's stamp becomes {quality: known, revision: the record seq, source: the catalog's, observedAt: the
     // stamp, expiresAt: the stamp plus its catalog freshness profile} (roster-contract.md profiles). No stamp, no observation.

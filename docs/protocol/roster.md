@@ -330,6 +330,16 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   ID/name matching also treats it as live, and optional roster snapshots preserve it.
   Upgrade reader hosts before deploying a publisher/relay pair that enables this state:
   older reader hosts can omit unfamiliar states from their ID/name matching.
+  **Wait axis (Decision 4, #6397).** Under `rosterWaitV1` a pending form instead publishes
+  `state: "waiting"` with `wait: { kind: "form", since }` (`since` equal to `askedAt`), and
+  `awaitingAnswer` stays a legacy alias for exactly that. `wait` is valid only on a `waiting`
+  row, has exactly `kind` and `since`, and `kind` is closed (`form`); anything else refuses the
+  whole record. Reader hosts normalize a legacy `awaitingAnswer` row to `waiting` plus a form
+  wait, so `fleet.list`, `fleet.find` and discovery candidates report six states with an
+  optional `wait`; the discovery filter `awaitingAnswer` matches a form wait, and the roster
+  snapshot keeps printing `awaitingAnswer` for it. **Publishing stays dark** until reader hosts
+  that normalize the wait axis are the fleet floor: older readers would otherwise treat a form
+  wait as plain `waiting`.
   `errored` remains a valid published state, but a host publishes it only to a relay advertising `registryLaneErrors`; otherwise it is published as `waiting`. A parked delivery lane never produces `errored` (#6566): the session publishes its actual state, and a relay advertising `registryLaneErrors` additionally receives the independent `error: {kind:"not-responding",code:"lane-parked",reason:"composer-unverified"|"foreign-draft"}` metadata. A relay without that capability receives the actual state and no error. Lane error metadata is delivery evidence only: it never implies the session failed or grants input authority.
   Optional `sessionId` carries the full lowercase hyphenated 36-character session UUID.
   Older publishers omit it; hosts publish it only when it binds to `node` and verify that
