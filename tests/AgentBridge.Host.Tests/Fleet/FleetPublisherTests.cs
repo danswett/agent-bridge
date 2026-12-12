@@ -506,6 +506,10 @@ public sealed partial class FleetPublisherTests
         public List<Session> Sessions = Enumerable.Range(1, 3).Select(NewSession).ToList();
         public Func<string, SessionProcess?> Binding = _ => null;
         public SessionProcess? ProcessOf(string id) => Binding(id);
+        // Null, as the interface default, unless a test says which transcripts were read.
+        public Func<string, bool>? TranscriptRead;
+        public SessionStopSafetySnapshot? CaptureStopSafety() => TranscriptRead is null ? null
+            : new(0, Held, [.. Sessions.Select(s => new SessionStopSafety(s, Binding(s.Id), TranscriptRead(s.Id), TranscriptRead(s.Id)))]);
         public DiscoveryHeld? Held { get; set; }
         public readonly HashSet<SessionSubscription> Subscriptions = [];
         public int Snapshots;
