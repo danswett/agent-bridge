@@ -8,6 +8,7 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
 {
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
+        sender.Observe();
         var sent = 0;
         foreach (var item in resendable())
         {

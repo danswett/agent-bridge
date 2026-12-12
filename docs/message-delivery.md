@@ -444,11 +444,20 @@ first sealed with (this host, the sender session, its credential tag), same text
 when custody took it. The custodial link re-checks, under the lock every attempt takes, that the item is still
 held and idle, so a stale resend is refused (`resendStale`) and never recreates released custody. The answer
 settles or keeps the item as for a first send. A script's item, or one held before items carried their principal
-(which still accepts its unchanged retry), is never resent. Today a fresh send to an offline host still releases
-its custody and answers `Undeliverable`, so nothing reaches the idle state yet.
-Not in this slice: holding a fresh send to an offline or briefly absent host instead of answering
-`Undeliverable` (#6952 slice 2), upgrading a held lost acknowledgement to `queued`, sender-bound receipt
-lookup from the outbox, and a way for a person to clear held or unreadable items. No relay, grant, pin or policy gate is added.
+(which still accepts its unchanged retry), is never resent.
+
+Hold (#6952 slice 2): an agent's cross-machine send whose host is offline is held, not dropped. If the host was
+present but its channel failed (`peerOffline`), or it is absent from presence now but this sender saw it present
+for the same account within the last 24 hours (memory only, so a sender restart forgets), the item stays in
+custody marked idle and the sender answers `pending` with the code `held: that machine is offline; this host
+keeps the message and sends it, same request id, when it is back` (CLI exit 6: wait, never resend or fall back).
+An absent host is not contacted at all. The answer is the item's fate when the attempt ends, under the custody
+lock: with another attempt of that request id still out, or an earlier attempt that may have left, an offline
+attempt is `unconfirmed` (code `offline now, but an earlier or overlapping attempt with this request id may have
+arrived`), never `undeliverable`, so no caller falls back over it. A retry of a request id custody already holds is answered from
+that custody (`pending` when idle, else `unconfirmed`) even after a sender restart or 24 hours. A script's send, a host never seen or not seen for 24 hours, and a send
+with no custodial link keep their `undeliverable` or `refused: noSuchMachine` answers.
+Not in this slice: upgrading a held lost acknowledgement to `queued`, sender-bound receipt lookup from the outbox, and a way for a person to clear held or unreadable items. No relay, grant, pin or policy gate is added.
 
 ## Exact-turn cancel and next-turn send (unwired; part of https://github.com/danswett/agent-bridge/issues/6431)
 
