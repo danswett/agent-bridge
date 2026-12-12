@@ -168,7 +168,9 @@ public sealed class RecentFleetActivityTests : IDisposable
             var result = await Find(id, Peer);
             Assert.Equal("found", result.GetProperty("result").GetString());
             var row = result.GetProperty("session");
-            Assert.Equal((Peer, Uuid, "recentlyActive"), (row.GetProperty("machine").GetString(), row.GetProperty("sessionId").GetString(), row.GetProperty("state").GetString()));
+            Assert.Equal((Peer, Uuid, "unknown"), (row.GetProperty("machine").GetString(), row.GetProperty("sessionId").GetString(), row.GetProperty("state").GetString()));
+            var hint = row.GetProperty("activity");
+            Assert.Equal(("authenticated-message", row.GetProperty("since").GetDateTimeOffset()), (hint.GetProperty("source").GetString(), hint.GetProperty("at").GetDateTimeOffset()));
         }
         Assert.All(logs, line => Assert.Equal("fleet.find outcome=found", line));
     }
@@ -240,7 +242,46 @@ public sealed class RecentFleetActivityTests : IDisposable
         using var error = new StringWriter();
         Assert.Equal(0, await SendCommands.RunAsync(["send", "--session-id", Uuid, "--text", "reply"], "unused", output, error, "fixture", Exchange));
         Assert.Equal(1, sends);
-        Assert.Equal(published ? "idle" : "recentlyActive", (await Find()).GetProperty("session").GetProperty("state").GetString());
+        var session = (await Find()).GetProperty("session");
+        Assert.Equal(published ? "idle" : "unknown", session.GetProperty("state").GetString());
+        Assert.Equal(!published, session.TryGetProperty("activity", out _));
         if (published) { Assert.Equal("2026-12-10T18:29:00Z", (await Find()).GetProperty("session").GetProperty("startedAt").GetString()); }
+    }
+
+    // Decision 4 (#6397): only the activity hint makes an unknown row routable. A published unknown row stays unreachable.
+    [Fact]
+    public async Task A_plain_unknown_registry_row_stays_unroutable()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        machines = [new(Peer, true, [new(Node, null, "unknown", clock.GetUtcNow(), SessionId: Uuid)], HasRegistryRecord: true)];
+        Assert.Contains("targetUnreachable", (await Assert.ThrowsAsync<InvalidOperationException>(() => Find())).Message);
+    }
+
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task Send_routes_an_unknown_row_only_with_an_activity_hint(bool hinted)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Incoming();
+        var found = System.Text.Json.Nodes.JsonNode.Parse((await Find()).GetRawText())!;
+        Assert.Equal("unknown", (string?)found["session"]!["state"]);
+        if (!hinted) { found["session"]!.AsObject().Remove("activity"); }
+        var reply = JsonSerializer.SerializeToElement(found);
+        var sends = 0;
+        Task<JsonElement> Exchange(string op, object? data)
+        {
+            if (op == FleetList.FindOp) { return Task.FromResult(reply); }
+            if (op == LiteAgentSend.Op)
+            {
+                sends++;
+                return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")),
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        }
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var code = await SendCommands.RunAsync(["send", "--session-id", Uuid, "--text", "reply"], "unused", output, error, "fixture", Exchange);
+        Assert.Equal(hinted ? (0, 1) : (code, 0), (code, sends));
+        if (!hinted) { Assert.NotEqual(0, code); }
     }
 }
