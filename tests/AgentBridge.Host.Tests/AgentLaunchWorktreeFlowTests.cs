@@ -123,7 +123,8 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
     LaunchRequest Copilot() => Request() with { Agent = "copilot" };
 
     // A first agent launch left asking whether to trust its folder; the next two then wait, one at the slot and one queued behind it.
-    async Task<(LaunchService Service, Task<LaunchResult> Waiting, Task<LaunchResult> Queued)> HeldAsync(int queueMax = 32, TimeSpan? queueWait = null)
+    async Task<(LaunchService Service, Task<LaunchResult> Waiting, Task<LaunchResult> Queued)> HeldAsync(int queueMax = 32, TimeSpan? queueWait = null,
+        Func<string?>? waitingDispatch = null, Func<string?>? queuedDispatch = null)
     {
         Repository();
         starter.Registers = false;
@@ -133,11 +134,154 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         var first = await service.LaunchAsync(Copilot(), Principal);
         Assert.True(first.Outcome == LaunchOutcome.Unconfirmed, first.Reason);
         var (second, third) = (Copilot(), Copilot());
-        var waiting = service.LaunchAsync(second, Principal);
+        Task<LaunchResult> Launch(LaunchRequest r, Func<string?>? dispatch) =>
+            dispatch is null ? service.LaunchAsync(r, Principal) : service.LaunchAsync(r, Principal, dispatch);
+        var waiting = Launch(second, waitingDispatch);
         await WaitForLogAsync($"launch {second.Request![..8]}: waiting to start");
-        var queued = service.LaunchAsync(third, Principal);
+        var queued = Launch(third, queuedDispatch);
         await WaitForLogAsync($"launch {third.Request![..8]}: queued at position 1");
         return (service, waiting, queued);
+    }
+
+    void AnswerTrust()
+    {
+        screens.Rows = CopilotReady;
+        starter.Registers = true;
+        starter.Register(starter.Specs[0]);
+    }
+
+    // #5551 S3: the time stands still here, so no deadline can pass: each settles on its next look, not at queue-timeout.
+    // A grant revoked while its launch holds the turn behind a trust question is refused at once; the one behind still starts once it clears.
+    [Fact]
+    public async Task A_grant_revoked_while_waiting_behind_a_trust_question_is_refused_and_the_next_still_starts()
+    {
+        var revoked = false;
+        var (service, waiting, queued) = await HeldAsync(waitingDispatch: () => revoked ? "grant-revoked" : null, queuedDispatch: () => null);
+        var notStarted = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
+        service.RequestNotStarted += notStarted.Enqueue;
+        revoked = true;
+        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "grant-revoked"), await waiting.WaitAsync(Patience));
+        Assert.Single(notStarted);
+        Assert.Single(starter.Specs);
+        Assert.False(queued.IsCompleted);
+
+        AnswerTrust();
+        Assert.Equal(LaunchOutcome.Started, (await queued.WaitAsync(Patience)).Outcome);
+        Assert.Equal(2, starter.Specs.Count);
+        foreach (var spec in starter.Specs) { await Unlocked(spec.WorkingDirectory); }
+    }
+
+    // #5551 S3: the launch kill switch turned off settles every queued agent launch, the one holding the turn and the one behind it.
+    [Fact]
+    public async Task The_kill_switch_turned_off_refuses_every_queued_agent_launch_with_nothing_started()
+    {
+        var off = false;
+        string? Dispatch() => off ? "kill-switch" : null;
+        var (service, waiting, queued) = await HeldAsync(waitingDispatch: Dispatch, queuedDispatch: Dispatch);
+        var notStarted = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
+        service.RequestNotStarted += notStarted.Enqueue;
+        off = true;
+        var refused = new LaunchResult(LaunchOutcome.Refused, "kill-switch");
+        Assert.Equal(refused, await waiting.WaitAsync(Patience));
+        Assert.Equal(refused, await queued.WaitAsync(Patience));
+        Assert.Equal(2, notStarted.Count);
+        Assert.Single(starter.Specs);
+    }
+
+    // #5551 S3: a queued launch whose caller's credential is revoked (FleetGrantLaunch.Check's "policy") leaves the queue; the one ahead still starts.
+    [Fact]
+    public async Task A_queued_launch_whose_caller_credential_is_revoked_is_refused_and_leaves_the_queue()
+    {
+        var live = true;
+        var (service, waiting, queued) = await HeldAsync(queueMax: 1, waitingDispatch: () => null, queuedDispatch: () => live ? null : "policy");
+        live = false;
+        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "policy"), await queued.WaitAsync(Patience));
+        Assert.False(waiting.IsCompleted);
+        // Its place is given up: with room for one, the next queues rather than being refused queue-full.
+        var next = Copilot();
+        var after = service.LaunchAsync(next, Principal);
+        await WaitForLogAsync($"launch {next.Request![..8]}: queued at position 1");
+
+        AnswerTrust();
+        Assert.Equal(LaunchOutcome.Started, (await waiting.WaitAsync(Patience)).Outcome);
+        Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
+        Assert.Equal(3, starter.Specs.Count);
+        foreach (var spec in starter.Specs) { await Unlocked(spec.WorkingDirectory); }
+    }
+
+    // #5551 S3: a dispatch check that throws just as the turn is granted refuses that launch as a no-start and hands the turn on.
+    // A person's launch holds the slot and the agent launch ahead holds the turn; refused, it frees the turn.
+    [Fact]
+    public async Task A_dispatch_check_throwing_as_the_turn_is_granted_refuses_and_hands_the_turn_on()
+    {
+        Repository();
+        screens.Rows = CopilotReady;
+        var service = Service(check: (_, _, _) => null);
+        var (held, gate) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var person = Task.Run(() => service.LaunchAsync(Copilot(), "person-device", () => { held.TrySetResult(); gate.Task.Wait(Patience); return "test-finished"; }));
+        await held.Task.WaitAsync(Patience);
+        var (ahead, mid, next) = (Copilot(), Copilot(), Copilot());
+        var aheadOut = false;
+        var first = service.LaunchAsync(ahead, Principal, () => aheadOut ? "ahead-refused" : null);
+        await WaitForLogAsync($"launch {ahead.Request![..8]}: waiting to start");
+        var armed = false;
+        var (reached, release) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var queued = service.LaunchAsync(mid, Principal, () =>
+        {
+            if (!armed) { return null; }
+            reached.TrySetResult();
+            release.Task.Wait(Patience);
+            throw new InvalidOperationException("unreadable authority");
+        });
+        await WaitForLogAsync($"launch {mid.Request![..8]}: queued at position 1");
+        var after = service.LaunchAsync(next, Principal);
+        await WaitForLogAsync($"launch {next.Request![..8]}: queued at position 2");
+        var notStarted = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
+        service.RequestNotStarted += notStarted.Enqueue;
+        armed = true;
+        await reached.Task.WaitAsync(Patience);
+        aheadOut = true;
+        gate.TrySetResult();
+        Assert.Equal("test-finished", (await person.WaitAsync(Patience)).Reason);
+        // The one ahead is refused and gives up its turn, which goes to the launch whose check is mid-call.
+        Assert.Equal("ahead-refused", (await first.WaitAsync(Patience)).Reason);
+        release.TrySetResult();
+
+        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "the machine couldn't start the session"), await queued.WaitAsync(Patience));
+        Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
+        Assert.Contains(Guid.Parse(mid.Request), notStarted);
+        await Unlocked(Assert.Single(starter.Specs).WorkingDirectory);
+    }
+
+    // #5551 S3: an agent launch holding its turn while a person's launch has the start slot is still rechecked; revoked, it is refused
+    // at once and its turn goes to the next, which starts once the person's launch is done.
+    [Fact]
+    public async Task A_grant_revoked_while_its_launch_waits_for_the_start_slot_is_refused_and_hands_the_turn_on()
+    {
+        Repository();
+        screens.Rows = CopilotReady;
+        var service = Service(check: (_, _, _) => null);
+        var (held, gate) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var person = Task.Run(() => service.LaunchAsync(Copilot(), "person-device", () => { held.TrySetResult(); gate.Task.Wait(Patience * 3); return "test-finished"; }));
+        await held.Task.WaitAsync(Patience);
+        var (ahead, next) = (Copilot(), Copilot());
+        var revoked = false;
+        var first = service.LaunchAsync(ahead, Principal, () => revoked ? "grant-revoked" : null);
+        await WaitForLogAsync($"launch {ahead.Request![..8]}: waiting to start: another launch is starting");
+        var after = service.LaunchAsync(next, Principal);
+        await WaitForLogAsync($"launch {next.Request![..8]}: queued at position 1");
+        var notStarted = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
+        service.RequestNotStarted += notStarted.Enqueue;
+        revoked = true;
+
+        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "grant-revoked"), await first.WaitAsync(Patience));
+        Assert.Equal([Guid.Parse(ahead.Request)], notStarted);
+        await WaitForLogAsync($"launch {next.Request![..8]}: waiting to start: another launch is starting");
+        Assert.False(person.IsCompleted);
+        gate.TrySetResult();
+        Assert.Equal("test-finished", (await person.WaitAsync(Patience)).Reason);
+        Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
+        await Unlocked(Assert.Single(starter.Specs).WorkingDirectory);
     }
 
     // #5551: a trust question holds agent launches, in order, until it is answered; none is refused busy. A person's still is.
@@ -165,7 +309,7 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
     [InlineData(121)]
     public async Task A_full_queue_refuses_queue_full_and_its_deadline_fails_queue_timeout_with_nothing_started(int seconds)
     {
-        var (service, waiting, queued) = await HeldAsync(queueMax: 1, queueWait: TimeSpan.FromMinutes(1));
+        var (service, waiting, queued) = await HeldAsync(queueMax: 1, queueWait: TimeSpan.FromMinutes(1), waitingDispatch: () => null, queuedDispatch: () => null);
         var notStarted = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
         service.RequestNotStarted += notStarted.Enqueue;
         Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "queue-full") { Code = "queue-full" }, await service.LaunchAsync(Copilot(), Principal));
