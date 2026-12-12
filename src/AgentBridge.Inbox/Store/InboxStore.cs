@@ -14,10 +14,12 @@ namespace AgentBridge.Inbox.Store;
 // <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 1, any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
-// every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move).
+// every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
+// envelope it has already checked with Envelope.Validate; the store re-checks only what bounds its own rows (strings, envelope, payload size).
+// The root is caller-supplied; the store-path-synced refusal (§4) is not implemented yet. Writers use BEGIN IMMEDIATE.
 public sealed class InboxStore : IDisposable
 {
-    public const int MaxNameBytes = 256, MaxReasonBytes = 512, MaxEnvelopeBytes = 4096;
+    public const int MaxNameBytes = 256, MaxReasonBytes = 512, MaxEnvelopeBytes = 4096, MaxPayloadBytes = 256 * 1024;
     const int Sealing = 28;
     static readonly byte[] Entropy = "agent-bridge inbox body key v1"u8.ToArray();
     readonly object gate = new();
@@ -87,6 +89,7 @@ public sealed class InboxStore : IDisposable
             { return (null, "field-too-long"); }
             var meta = JsonSerializer.SerializeToUtf8Bytes(new StoredEnvelope(f with { Payload = default }, env.Origin), StoreJson.Default.StoredEnvelope);
             if (meta.Length > MaxEnvelopeBytes) { return (null, "field-too-long"); }
+            if (f.Payload.Length > MaxPayloadBytes) { return (null, "payload-too-large"); }
             if (Sequence(env) is { } closed) { return (null, closed); }
             Exec("INSERT INTO operations VALUES($0, $1, $2, $3, $4, $5, $6, $7, $8)", id, env.Fingerprint, f.Destination.LogicalSessionId, f.StreamId,
                 f.StreamEpoch, f.SenderSequence, (int)f.Verb, clock().UtcTicks, Crypt(id, meta, true, 1));
@@ -150,7 +153,7 @@ public sealed class InboxStore : IDisposable
     {
         if (from.IsTerminal) { return false; }
         if (to.State == from.State) { return to.Reconciling || !from.Reconciling; }
-        if (from.State == CancelRequested) { return to is { State: CancelUnknown, Reconciling: true } || !to.Reconciling && Moves(from, to.State); }
+        if (from.State == CancelRequested && to.State == CancelUnknown) { return to.Reconciling; } // §3: cancel-unknown is always reconciling
         return !to.Reconciling && Moves(from, to.State);
     }
 
@@ -222,7 +225,9 @@ public sealed class InboxStore : IDisposable
 
     sealed class Scope(InboxStore store) : IDisposable { public void Dispose() { store.tx?.Dispose(); store.tx = null; } }
 
-    Scope Begin() { tx = db.BeginTransaction(); return new(this); }
+    Scope Begin() { tx = db.BeginTransaction(deferred: false); return new(this); } // BEGIN IMMEDIATE: every writer reads, then writes
+
+    internal object? Pragma(string name) { lock (gate) { using var c = Cmd("PRAGMA " + name); return c.ExecuteScalar(); } }
 
     void Commit()
     {

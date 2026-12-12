@@ -159,8 +159,8 @@ public sealed class InboxStoreTests : IDisposable
         var (id, claim) = (a.Fields.OperationId, new Receipt(S.Queued).Uncertain("dispatching"));
         Assert.Equal(["ok", "ok"], new[] { R(s, a), R(s, b) });
         Assert.Null(s.Transition(id, 1, claim));
-        Assert.Equal(["stale-revision", "illegal-transition", "illegal-transition"], new[] { s.Transition(id, 1, new Receipt(S.Queued).Move(S.Withdrawn)),
-            s.Transition(id, 2, new Receipt(S.Queued).Move(S.Withdrawn)), s.Transition(id, 2, new Receipt(S.Queued, false, "cleared")) });
+        Assert.Equal(["stale-revision", "illegal-transition", "illegal-transition"], new[] { s.Transition(id, 1, new Receipt(S.Queued).Move(S.Withdrawn))!,
+            s.Transition(id, 2, new Receipt(S.Queued).Move(S.Withdrawn))!, s.Transition(id, 2, new Receipt(S.Queued, false, "cleared"))! });
         Assert.Equal((claim, 2L), (s.Outcome(id)!.Value.Receipt, s.Outcome(id)!.Value.Revision));
         Assert.Equal("hi", Text(s, id));
         Assert.Null(s.Transition(id, 2, claim.Move(S.ProviderAdmitted)));
@@ -170,6 +170,43 @@ public sealed class InboxStoreTests : IDisposable
         Assert.Null(s.Transition(b.Fields.OperationId, 1, claim));
         Assert.Null(s.Transition(b.Fields.OperationId, 2, new Receipt(S.Queued).Move(S.RejectedStale, "proven"), provenNoEffect: true));
         Assert.Null(s.Load(b.Fields.OperationId));
+    }
+    [Fact]
+    public void A_cancel_is_admitted_as_requested_and_cancel_unknown_must_stay_reconciling()
+    {
+        using var s = Open();
+        var (a, b) = (E(1, "", Verb.CancelTurn), E(2, "", Verb.CancelTurn));
+        Assert.Equal((S.CancelRequested, S.CancelRequested), (s.Admit(a).Receipt!.State, s.Admit(b).Receipt!.State));
+        var (ida, idb) = (a.Fields.OperationId, b.Fields.OperationId);
+        Assert.Equal("illegal-transition", s.Transition(ida, 1, new Receipt(S.CancelUnknown)));
+        Assert.Null(s.Transition(ida, 1, new Receipt(S.CancelRequested).Uncertain("no ownership proof")));
+        Assert.Equal("illegal-transition", s.Transition(ida, 2, new Receipt(S.CancelUnknown)));
+        Assert.Null(s.Transition(ida, 2, new Receipt(S.CancelUnknown, true).Move(S.Cancelled)));
+        Assert.Null(s.Transition(idb, 1, new Receipt(S.CancelRequested).Move(S.Cancelled)));
+        Assert.Equal([S.CancelRequested, S.CancelUnknown, S.Cancelled], s.History(ida));
+        Assert.Equal((S.Cancelled, false), (s.Outcome(idb)!.Value.Receipt.State, s.Outcome(idb)!.Value.Receipt.Reconciling));
+    }
+
+    [Fact]
+    public void A_failed_admission_leaves_no_partial_rows_and_oversized_payloads_are_refused()
+    {
+        using var s = Open();
+        var a = E(1);
+        s.Fault = point => { if (point == "after-receipt") { throw new IOException("crash during admission"); } };
+        Assert.Throws<IOException>(() => s.Admit(a));
+        s.Fault = null;
+        Assert.Null(s.Outcome(a.Fields.OperationId));
+        Assert.Null(s.Load(a.Fields.OperationId));
+        Assert.Equal((0, 0L), (s.Outbox(0).Count, s.Watermark(stream, 1)));
+        Assert.Equal(["ok", "payload-too-large"], new[] { R(s, a), R(s, E(2, new string('x', InboxStore.MaxPayloadBytes + 1))) });
+    }
+
+    [Fact]
+    public void The_store_runs_wal_with_full_sync_incremental_vacuum_and_a_page_cap()
+    {
+        using var s = Open();
+        Assert.Equal(new object?[] { "wal", 2L, 2L, 32768L, 4096L, 16777216L },
+            new[] { "journal_mode", "synchronous", "auto_vacuum", "max_page_count", "page_size", "journal_size_limit" }.Select(s.Pragma));
     }
     [Fact]
     public void The_key_wrap_seam_and_fault_hook_are_not_reachable_from_production_code()
