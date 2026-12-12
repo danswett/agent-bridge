@@ -679,7 +679,11 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    refuses `policy-unreadable` as before. The renewal is the host's, under its own lifetime: a
    caller that stops waiting (a request or window gone) neither cancels it nor spends the
    accepted press, and a renewal cut off by its caller keeps the last good policy with a bounded
-   retry rather than the hourly reservation. No code or field is added.
+   retry rather than the hourly reservation. Everything before the commit (policy wait, renewal,
+   lease, announcement) is bounded at 150 s, inside the app's 3 minutes: past it the host never
+   commits but answers `waiting` (`unknown`), the press kept, and the app goes again at the next
+   quiet moment. Any cancellation before the commit, thrown or answered by the lease, keeps the
+   press. No code or field is added.
 
    **Built (slice 1):** the host's half is `UpdateService.DepartAsync(request)`, answering
    committed, waiting past the consent window, or refused (with the code); older hosts may also wait within the window.

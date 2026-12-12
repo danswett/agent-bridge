@@ -398,6 +398,58 @@ public sealed class UpdateNowTests : IAsyncLifetime
             _ => (UpdateDepartureOutcome.Refused, "policy-unreadable", 3) }, (result.Outcome, result.Code, reads));
     }
 
+    // #6516: a cancellation the lease answers as a result, before any commit, gives the accepted
+    // press back as a thrown one does: the next departure goes on it with no second press.
+    [Fact]
+    public async Task A_departure_cancelled_as_its_lease_is_asked_for_gives_the_press_back()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        using var closed = new CancellationTokenSource();
+        readPolicy = _ =>
+        {
+            closed.Cancel();
+            return Task.FromResult(new HaltPolicySnapshot(new(1, """{"v":1,"halted":[]}""", []), time.GetUtcNow(), true));
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => updates.DepartAsync(RequestOf(press), closed.Token));
+
+        Assert.False(restarted.Task.IsCompleted);
+        readPolicy = null;
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press))).Outcome);
+    }
+
+    // #6516: a retry due near PolicyWait's edge whose renewal runs past DepartBound never commits
+    // after the app stops waiting: the press goes back to waiting, kept, and the next attempt goes on.
+    [Fact]
+    public async Task A_departure_that_would_outrun_the_apps_wait_goes_back_to_waiting_with_its_press()
+    {
+        var (phone, ch) = await OpenAsync();
+        var press = Press(phone);
+        Assert.Equal(UpdateAck.Accepted, (await PressAsync(ch, press)).Outcome);
+        var reads = 0;
+        async Task<HaltPolicySnapshot> Slow()
+        {
+            await Task.Delay(TimeSpan.FromSeconds(40), time);
+            return new(new(1, "{}", []), time.GetUtcNow(), true);
+        }
+        readPolicy = _ => ++reads == 1
+            ? Task.FromResult(new HaltPolicySnapshot(new(1, "{}", []), Now.AddHours(-7), false)
+                { Phase = HaltPolicyPhase.RetryPending, RetryAt = time.GetUtcNow() + TimeSpan.FromSeconds(115) })
+            : Slow();
+
+        var leaving = updates.DepartAsync(RequestOf(press));
+        for (var i = 0; i < 60 && !leaving.IsCompleted; i++) { time.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(20); }
+        var result = await leaving.WaitAsync(Bound);
+
+        Assert.Equal((UpdateDepartureOutcome.Waiting, UpdateWaitingCode.Unknown, 2), (result.Outcome, result.Code, reads));
+        Assert.False(restarted.Task.IsCompleted);
+        readPolicy = null;
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(RequestOf(press)).WaitAsync(Bound)).Outcome);
+    }
+
     [Fact]
     public async Task Update_now_on_a_quiet_machine_is_accepted_on_one_press()
     {

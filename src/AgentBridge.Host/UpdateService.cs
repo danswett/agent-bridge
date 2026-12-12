@@ -150,6 +150,9 @@ public sealed class UpdateService
     // How long a departure waits for a policy renewal already due again (#6516), within the app's
     // three minutes for host.update.depart.
     internal TimeSpan PolicyWait { get; init; } = TimeSpan.FromMinutes(2);
+    // The whole departure before its commit (#6516): well inside the app's 3 minutes, so a commit
+    // never lands after the app has stopped waiting and called the press refused.
+    internal TimeSpan DepartBound { get; init; } = TimeSpan.FromSeconds(150);
     // The host's lifetime: the only thing that ends a policy renewal it runs (#6516).
     internal CancellationToken Stopping { get; init; }
     // For tests: runs just before the departure's commit, the press and its restart slot already
@@ -641,13 +644,19 @@ public sealed class UpdateService
             // sent back to waiting is given back, and if that can't be recorded it stays spent
             // (the update is offered again for a new press).
             if (!record.Consume(request)) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
-            try { result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), cancellationToken); }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            // Everything before the commit ends by DepartBound, well inside the app's wait for this
+            // answer (#6516): never a commit the app has stopped waiting for.
+            using var deadline = new CancellationTokenSource(DepartBound, time);
+            using var leave = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
+            try { result = await LeaveAsync(parts, new NowPress(signed, args.Release!, args.Batch == true, args.Unchecked == true), leave.Token); }
+            catch (OperationCanceledException) when (leave.IsCancellationRequested) { result = UpdateDeparture.Refused(ManageReason.Cancelled); }
+            // Cancelled before the commit, thrown or answered (only Committed has committed): the
+            // accepted press is kept for the next departure, as one sent back to waiting is. The
+            // caller's own cancellation is still thrown; the bound's sends the press back to wait.
+            if (result is { Outcome: UpdateDepartureOutcome.Refused, Code: ManageReason.Cancelled } && leave.IsCancellationRequested)
             {
-                // The caller stopped waiting, nothing committed (#6516): the accepted press is kept
-                // for the next departure, as one sent back to waiting is.
-                record.Restore(request);
-                throw;
+                if (cancellationToken.IsCancellationRequested) { record.Restore(request); cancellationToken.ThrowIfCancellationRequested(); }
+                result = UpdateDeparture.Waiting(UpdateWaitingCode.Unknown);
             }
             if (result is { Outcome: UpdateDepartureOutcome.Committed, Transition: { } transition }) { departed = (request, transition); }
             if (result.Outcome == UpdateDepartureOutcome.Waiting && !record.Restore(request))
@@ -729,6 +738,11 @@ public sealed class UpdateService
                     return null;
                 }
                 BeforeCommit?.Invoke();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    late = UpdateDeparture.Refused(ManageReason.Cancelled);
+                    return null;
+                }
                 if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } changed)
                 {
                     late = UpdateDeparture.Refused(changed);
