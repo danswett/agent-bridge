@@ -37,6 +37,9 @@ Two further drops sit on the consumer side:
   allow-list without `sessionId`, `displayRole`, `fieldObservedAt`, evidence or
   screen proof, and accepts only five states (`pwa/js/fleet-registry-reader.js:11`,
   `:42`). Any such member or `awaitingAnswer` silently skips the machine's whole record.
+  Fixed for R-F09 (#6407): the reader now takes its members and states from
+  `pwa/js/roster/field-catalog.js`, generated from `RosterFieldCatalog` and pinned by
+  `RosterFieldCatalogTests.The_pwa_projection_matches_the_catalog`.
 - Publisher isolation is partial. Invalid launch offers, model/context and session
   health are omitted alone (`FleetPublisher.cs:64-70`, `:72-79`); screen proof
   and machine health are not pre-checked (`:82`, `:115-118`), so one bad

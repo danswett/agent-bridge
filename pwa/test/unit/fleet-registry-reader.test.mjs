@@ -176,6 +176,24 @@ test('model and context share native signing bytes and retain signed session row
   }
 });
 
+// R-F09 (#6407): every member the relay admits, and every published state, reaches the reader; anything else still refuses.
+test('a production-shaped row with every admitted column group and state verifies', async () => {
+  const s = await setup();
+  const at = oracle.record.at;
+  let seq = 10;
+  const row = {
+    ...oracle.record.sessions[0], sessionId: '12345678-90ab-cdef-1111-111111111111', sessionRole: 'lead', displayRole: 'builder',
+    fieldObservedAt: { state: at }, attention: 'none', openAsks: 0, observedAt: at, startedAt: '2026-11-17T18:00:00Z',
+    activationId: 'a'.repeat(32), errorSupport: 'durable-v1', error: null, screenIdle: true, mainInputReady: true, screenObservedAt: at,
+  };
+  for (const state of ['working', 'waiting', 'idle', 'ending', 'errored', 'awaitingAnswer']) {
+    const accepted = await s.read(s.make({ sessions: [{ ...row, state }], seq: seq++ }));
+    assert.deepEqual(accepted[0]?.sessions, [{ ...row, state }], state);
+  }
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, prompt: 'x' }], seq: seq++ })), []);
+  assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, state: 'busy' }], seq: seq++ })), []);
+});
+
 test('a waiting row keeps its closed form wait and any other wait drops the record', async () => {
   const s = await setup();
   const row = { ...oracle.record.sessions[0], state: 'waiting', wait: { kind: 'form', since: oracle.record.at } };
