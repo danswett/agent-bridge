@@ -115,4 +115,24 @@ public sealed class RoleSeatIngressTests
         var read = await Send("app", Message("seat-read", new { roleId = Seat }), device: "laptop");
         Assert.Equal("noHolder", read.GetProperty("seat").GetProperty("binding").GetProperty("state").GetString());
     }
+
+    // Review P1 (#7015 at 5f58bca2): a removed device is refused before any store access, reads included.
+    [Theory]
+    [InlineData("seat-read-one")]
+    [InlineData("seat-read-all")]
+    [InlineData("seat-open")]
+    public async Task A_removed_device_is_refused_before_reading_or_changing_seats(string op)
+    {
+        Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
+        removed.Add("phone-1");
+        var reply = op switch
+        {
+            "seat-read-one" => await Send("pwa", Message("seat-read", new { roleId = Seat }), device: "phone-1"),
+            "seat-read-all" => await Send("pwa", Message("seat-read", new { }), device: "phone-1"),
+            _ => await Send("pwa", Message("seat-open", new { roleId = "22222222-2222-4222-8222-222222222222", roleClass = "builder" }), device: "phone-1"),
+        };
+        Assert.Equal("not-allowed", Error(reply));
+        Assert.False(reply.TryGetProperty("seat", out var seat) && seat.ValueKind != JsonValueKind.Null);
+        Assert.False(reply.TryGetProperty("seats", out var seats) && seats.ValueKind != JsonValueKind.Null);
+    }
 }

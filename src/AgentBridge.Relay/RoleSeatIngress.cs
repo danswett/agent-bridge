@@ -46,6 +46,8 @@ public sealed class RoleSeatIngress
         var id = message.ValueKind == JsonValueKind.Object && message.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.Number
             && i.TryGetInt64(out var n) && n > 0 ? n : 0;
         if (pending) { return Reply(id, "needs-device-approval"); }
+        // Every message, reads included, comes from a device admitted now; a removed one never reaches the store (Phase 1 Wire).
+        if (!admitted(account, device)) { return Reply(id, "not-allowed"); }
         if (message.ValueKind != JsonValueKind.Object || id == 0 || Text(message, "t") is not { } op || !Members.TryGetValue(op, out var allowed)
             || !Strict(message, allowed)) { return Reply(id, "bad-request"); }
         var host = kind == "host";
