@@ -196,6 +196,17 @@ alone never override omission, stale/offline status, scope, or a clock discontin
 Deploy reader hosts before enabling publishers; strict older readers may refuse
 the added field. No rollout or new action authority is claimed.
 
+**Widened stamps (#6397, Decision 1 in design/roster-enrichment-decisions.md).** Relays also advertise
+`rosterFieldObservedAtV2` and admit `fieldObservedAt` keyed by any session catalog member the row carries
+(`RosterFieldCatalog`), except `id`, `node` and `fieldObservedAt`; `state` stays required and the four
+original names keep their rules. Unknown, absent-member, malformed and duplicate stamps still reject the
+whole record. A publisher negotiating V2 stamps every member it re-read for that publish with the publish
+time, on each publish, while `since` stays the time the value last changed; stamps go only on what is sent,
+not on the content compared for the 20 s republish. A member the host could not re-read is absent, and so
+is its stamp. Readers accept widened stamps (`RosterFieldObservedAt.Others`); synthesizing `observations`
+from them is a later slice. **Production publishing of V2 stays dark** until reader hosts that accept
+widened stamps are deployed: an older reader rejects them.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
