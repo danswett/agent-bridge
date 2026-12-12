@@ -1,0 +1,173 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using AgentBridge.Local;
+
+namespace AgentBridge.App.Core;
+
+// D1 of #2869: the disabled pointer primitive. Nothing in the app, host or launcher calls it.
+public sealed class SlotPointer(string root)
+{
+    public sealed record Target(SlotPreparation.Prepared Slot, string Package);
+    sealed record State(Target Current, Target? Previous);
+    sealed record StateLease(State State, FileStream File) : IDisposable { public void Dispose() => File.Dispose(); }
+    readonly string root = Path.GetFullPath(root);
+    string Pointer => Path.Combine(root, "active-slot.json");
+    static readonly JsonSerializerOptions Json = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+
+    public sealed class Snapshot : IDisposable
+    {
+        internal readonly List<IDisposable> Held = [];
+        public Target Target { get; }
+        public string Directory { get; }
+        internal Snapshot(Target target, string directory) { Target = target; Directory = directory; }
+        public string EntryPoint(string name) =>
+            name is "AgentBridge.exe" or "agent-bridge-host.exe" or "agent-bridge-hostw.exe"
+                ? Path.Combine(Directory, name) : throw new InvalidDataException("Unknown slot entry point.");
+        public void Dispose()
+        {
+            for (var i = Held.Count - 1; i >= 0; i--) { Held[i].Dispose(); }
+            Held.Clear();
+        }
+    }
+
+    public Snapshot? Read()
+    {
+        var held = LoadState();
+        if (held is null) { return null; }
+        try
+        {
+            var snapshot = Pin(held.State.Current);
+            snapshot.Held.Add(held);
+            return snapshot;
+        }
+        catch { held.Dispose(); throw; }
+    }
+
+    StateLease? LoadState()
+    {
+        NoLinks(Pointer);
+        FileStream pointer;
+        try { pointer = new(Pointer, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        try
+        {
+            if (pointer.Length is <= 0 or > 8192) { throw new InvalidDataException("Invalid slot pointer size."); }
+            using var document = JsonDocument.Parse(pointer, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
+            var state = document.RootElement.Deserialize<State>(Json);
+            if (state?.Current is null) { throw new InvalidDataException("Missing current slot reference."); }
+            CheckReference(state.Current);
+            if (state.Previous is not null) { CheckReference(state.Previous); }
+            return new(state, pointer);
+        }
+        catch { pointer.Dispose(); throw; }
+    }
+
+    public void Publish(Target target, Action? beforeCommit = null) => Commit(target, false, beforeCommit);
+    public void Rollback(Action? beforeCommit = null) => Commit(null, true, beforeCommit);
+
+    void Commit(Target? target, bool rollback, Action? beforeCommit)
+    {
+        NoLinks(root);
+        var lockPath = Path.Combine(root, ".active-slot.lock");
+        NoLinks(lockPath);
+        using var writer = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        // Only the strict metadata of the current pointer is loaded; its (possibly damaged) payload is never resolved.
+        using var old = LoadState();
+        target = rollback ? old?.State.Previous ?? throw new InvalidDataException("No previous slot to restore.") : target;
+        using var next = Pin(target ?? throw new InvalidDataException("Missing target slot."));
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new State(next.Target, old?.State.Current), Json);
+        if (bytes.Length > 8192) { throw new InvalidDataException("Slot pointer exceeds its limit."); }
+        var staging = Path.Combine(root, ".active-slot-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { file.Write(bytes); file.Flush(flushToDisk: true); }
+            beforeCommit?.Invoke();
+            NoLinks(Pointer);
+            // ReplaceFileW on Windows; initial same-directory rename must not overwrite a winner.
+            if (old is not null) { File.Replace(staging, Pointer, null); }
+            else { File.Move(staging, Pointer); }
+        }
+        finally { File.Delete(staging); }
+    }
+
+    static void CheckReference(Target target)
+    {
+        if (target?.Slot is not { RelativePath: not null, Version: not null, Digest.Hex: not null, ManifestIdentity: not null } slot
+            || !Regex.IsMatch(slot.Version, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z")
+            || !Regex.IsMatch(slot.Digest.Hex, slot.Digest.Algorithm switch
+                { PackageDigest.Sha256 => @"\A[0-9a-fA-F]{64}\z", PackageDigest.Sha1 => @"\A[0-9a-fA-F]{40}\z", _ => @"\b\B" })
+            || target.Package is null || !SlotPayloadRules.SafeRelative(target.Package)
+            || target.Package.Split('/') is not ["packages", _]
+            || slot.RelativePath != Path.Combine("slots", $"{slot.Version}-{slot.Digest.Hex.ToLowerInvariant()}"))
+        { throw new InvalidDataException("Invalid relative slot/package reference."); }
+    }
+
+    // Leases the package and every payload file read-only, then verifies the leased bytes against the
+    // digest-checked package; a constructed receipt proves nothing.
+    internal Snapshot Pin(Target target)
+    {
+        CheckReference(target);
+        var slot = target.Slot;
+        var directory = Path.Combine(root, slot.RelativePath);
+        NoLinks(directory);
+        if (!Directory.Exists(directory)) { throw new InvalidDataException("Prepared slot is missing."); }
+        var snapshot = new Snapshot(target, directory);
+        try
+        {
+            var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
+            NoLinks(package);
+            var held = DownloadMark.Hold(package, slot.Digest)
+                ?? throw new PackageMismatchException("Slot package no longer matches its release digest.");
+            snapshot.Held.Add(held);
+            SlotPreparation.BoundArchive(held);
+            using var zip = new ZipArchive(held, ZipArchiveMode.Read, leaveOpen: true);
+            var (files, identity) = SlotPreparation.Payload(zip, slot.Version, UpdateVersions.Identity);
+            if (identity != slot.ManifestIdentity) { throw new InvalidDataException("Slot receipt differs from the verified package."); }
+            var pending = new Stack<string>([directory]);
+            var count = 0;
+            while (pending.TryPop(out var folder))
+            {
+                NoLinks(folder);
+                foreach (var path in Directory.EnumerateFileSystemEntries(folder))
+                {
+                    NoLinks(path);
+                    var name = Path.GetRelativePath(directory, path);
+                    if (Directory.Exists(path))
+                    {
+                        if (!files.Keys.Any(n => n.StartsWith(name + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                        { throw new InvalidDataException($"Slot has an unexpected directory: {name}"); }
+                        pending.Push(path); continue;
+                    }
+                    if (!files.TryGetValue(name, out var entry) || ++count > files.Count)
+                    { throw new InvalidDataException($"Slot has an unexpected file: {name}"); }
+                    var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    snapshot.Held.Add(file);
+                    using var source = entry.Open();
+                    if (file.Length != entry.Length || !SHA256.HashData(source).AsSpan().SequenceEqual(SHA256.HashData(file)))
+                    { throw new InvalidDataException($"Slot payload differs from the verified package: {name}"); }
+                }
+            }
+            if (count != files.Count) { throw new InvalidDataException("Slot payload is incomplete."); }
+            return snapshot;
+        }
+        catch { snapshot.Dispose(); throw; }
+    }
+
+    static void NoLinks(string path)
+    {
+        for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
+        {
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(current); }
+            catch (FileNotFoundException) { continue; }
+            catch (DirectoryNotFoundException) { continue; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            { throw new InvalidDataException($"Slot pointer refuses reparse points: {current}"); }
+        }
+    }
+}
