@@ -23,6 +23,8 @@ public sealed class FleetNameViewModel(Func<string, Task<FleetNameDuplicateStatu
         }
     }
     public bool CanSave => !disposed && !pending && eligible();
+    // A label typed and not saved (#7004): a quit would lose it.
+    public bool HasDraft => name.Length > 0 && savedDuplicateStatus is null;
     public FleetNameDuplicateStatus? SavedDuplicateStatus { get => savedDuplicateStatus; private set => Set(ref savedDuplicateStatus, value); }
     public string StatusText { get => statusText; private set => Set(ref statusText, value); }
     public Tone StatusTone { get => statusTone; private set => Set(ref statusTone, value); }
