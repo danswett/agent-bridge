@@ -2091,6 +2091,15 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
+- **Native Merge rule sweep, not yet wired** (#4956, slice 1 of 3): `agent-bridge-quality merge-rule-sweep --dry-run
+  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]` ports the read-only half of
+  `quality/merge-rule-sweep.ps1`: the same listing, rate-limit stop, paging, run ages, newest-run rule and dry-run
+  lines, tested offline by `MergeRuleSweepTests`. Without `--dry-run` it refuses (exit 2) and calls nothing.
+  `merge-rule-sweep.yml` still runs the script. Planned: slice 2 adds cancel and force-cancel, 409 handling, the
+  budget and the ghost file, and skips a run whose jobs response cannot be parsed (the script ages it as waiting);
+  slice 3 adds the merged, closed or superseded pull-request rule. Switching the workflow and retiring the script and
+  its test is a later pull request. An argument or listing error exits 2 (the script exits 1); an unreadable
+  rate-limit header exits 1; a failed jobs read is skipped and the sweep continues.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
