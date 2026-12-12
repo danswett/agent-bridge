@@ -313,7 +313,7 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
         this.source = source;
         this.options = options;
         time = options.Time ?? TimeProvider.System;
-        log = options.Log ?? (_ => { });
+        log = options.Log is { } sink ? line => sink(line.Replace("\n", " | ", StringComparison.Ordinal)) : _ => { };
         boot = (options.Boot ?? new SystemBootClock(time)).Boot();
         freshLogon = options.Logon?.Fresh() == true;
         logonPending = freshLogon;

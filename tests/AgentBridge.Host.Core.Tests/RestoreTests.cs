@@ -2000,7 +2000,7 @@ public sealed class RestoreTests : IDisposable
     {
         Previous(Fixture.T0, false, E("a"));
         var resumer = new Resumer { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
-        resumer.Answers.Enqueue(new LaunchResult(LaunchOutcome.Failed, "Copilot in App closed before it started; start it at the machine to see why"));
+        resumer.Answers.Enqueue(new LaunchResult(LaunchOutcome.Failed, "Copilot in App closed before it started\nruntime missing"));
         await using var r = Recorder(resumer: resumer);
         r.Start();
         await Until(() => resumer.Asked.Count == 1);
@@ -2008,7 +2008,7 @@ public sealed class RestoreTests : IDisposable
         source.Upsert(S("a"));
         source.Remove("a");
         resumer.Gate!.SetResult();
-        await Until(() => Logged("could not be restored"));
+        await Until(() => Logged("could not be restored")); Assert.True(Logged("started | runtime missing); it stays"));
         Time.Advance(RestoreRecorder.JudgeEvery);
 
         Assert.Equal(["a"], r.Notice!.Offered.Select(o => o.Id));
