@@ -1038,15 +1038,42 @@ public partial class MergeRuleTests
         Assert.Equal("failure", oneFamily.State);
     }
 
-    // #4558: a failed checkout or setup in a job split out of light is excused after one rerun, as light's is; a step that runs the checks never is.
+    // #4558, #6331 R6: a failed checkout or setup in a job split out of light is excused after one rerun; a step that runs the checks never is.
     [Theory]
-    [InlineData("design-gen", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
-    [InlineData("playwright-apt", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*" })]
+    [InlineData("light-node", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
+    [InlineData("light-pwa", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-node@*" })]
+    [InlineData("light-dotnet", new[] { "Set up job", "Complete job", "Run actions/checkout@*", "Post Run actions/checkout@*", "Run actions/setup-dotnet@*", ".NET for the native Quality command callers" })]
     public void The_jobs_split_out_of_light_excuse_only_their_setup_and_teardown_steps(string job, string[] steps)
     {
         var config = MergeRuleConfig.Load(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), "quality", "merge-rule.yml"));
 
         Assert.Equal(steps, config.MainGreen.InfraSteps[job]);
+        Assert.Contains(job, config.MainGreen.Jobs);
+        Assert.DoesNotContain("light", config.MainGreen.Jobs);
+        Assert.DoesNotContain("light", config.MainGreen.InfraSteps.Keys);
+    }
+
+    // #6331 R6: each light-* job holds main on its own, and the old light job, green, stands for none of them.
+    [Theory]
+    [InlineData(false, "success")]
+    [InlineData(true, "failure")]
+    public void Main_green_needs_every_split_light_job_and_never_passes_on_the_old_one(bool oldLight, string state)
+    {
+        string[] names = oldLight ? ["light", "light-node", "light-pwa"] : ["light-node", "light-dotnet", "light-pwa"];
+        var jobs = names.Concat(["app (win-x64)", "app (win-arm64)", "product (ubuntu-latest)", "plan"])
+            .Select((name, i) => new { id = i + 1, name, status = "completed", conclusion = "success", run_attempt = 1 }).ToList();
+        var github = new FakeGitHub(GraphQLPullRequest(Head), mainRuns: MainRuns((5, "completed", "success", 1)),
+            mainJobs: JsonSerializer.Serialize(new { total_count = jobs.Count, jobs }), mainHead: "c5".PadRight(40, '0'));
+        var config = WriteConfig();
+        try
+        {
+            File.WriteAllText(config, File.ReadAllText(config).Replace("jobs: [light,", "jobs: [light-node, light-dotnet, light-pwa,", StringComparison.Ordinal));
+            MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain);
+            var posted = Assert.Single(github.Posted);
+            Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
+            Assert.Equal(oldLight, posted.Contains("named job light-dotnet is not green", StringComparison.Ordinal));
+        }
+        finally { File.Delete(config); }
     }
 
     [Fact]
@@ -4610,7 +4637,7 @@ public partial class MergeRuleTests
     // A finished main run with no product evidence is passed over only when nothing it owes failed or is missing (#4104). These read the
     // repository's real merge-rule.yml and catalog.yml, so the required and post-merge job names are the real ones.
     static Dictionary<string, string?> ProductRun() => new[] { "plan", "product (ubuntu-latest)", "product (windows-latest)", "product-complete", "ha-integration",
-        "light", "app-pack (win-x64)", "app-pack (win-arm64)", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
+        "light-node", "light-dotnet", "light-pwa", "app-pack (win-x64)", "app-pack (win-arm64)", "app (win-x64)", "app (win-arm64)", "app-installer (win-x64)" }.ToDictionary(n => n, _ => (string?)"success");
 
     [Theory]
     [InlineData("success", "success")]
@@ -4669,7 +4696,7 @@ public partial class MergeRuleTests
     // A docs or ordinary-test change's main push: the plan leaves product, ha-integration and the app out.
     static Dictionary<string, string?> NoProductRun() => new()
     {
-        ["plan"] = "success", ["product"] = "skipped", ["product-complete"] = "success", ["ha-integration"] = "skipped", ["light"] = "success", [NoApp] = "skipped",
+        ["plan"] = "success", ["product"] = "skipped", ["product-complete"] = "success", ["ha-integration"] = "skipped", ["light-node"] = "success", ["light-dotnet"] = "success", ["light-pwa"] = "success", [NoApp] = "skipped",
         ["app-pack (${{ matrix.runtime }})"] = "skipped",
     };
 
@@ -4693,7 +4720,7 @@ public partial class MergeRuleTests
         if (scenario == "plan-failed") newest["plan"] = "failure";
         if (scenario == "aggregate-failed") newest["product-complete"] = "failure";
         var runs = new Dictionary<long, Dictionary<string, string?>> { [6] = newest };
-        if (older != "absent") runs[5] = With(ProductRun(), "light", older);
+        if (older != "absent") runs[5] = With(ProductRun(), "light-node", older);
 
         var (posted, output) = JudgeRealMain(runs);
         Assert.Contains($" {state} merge-rule ", posted, StringComparison.Ordinal);
@@ -4786,20 +4813,20 @@ public partial class MergeRuleTests
     }
 
     [Theory]
-    [InlineData("light", "success", "success", "")]
-    [InlineData("light", "skipped", "success", "")]
+    [InlineData("light-node", "success", "success", "")]
+    [InlineData("light-node", "skipped", "success", "")]
     [InlineData("app (win-arm64)", "failure", "success", "")]
     [InlineData("app-installer (win-x64)", "failure", "success", "")]
     [InlineData("plan", "failure", "failure", "(CI c600000): named job plan ")]
     [InlineData("plan", "cancelled", "failure", "named job plan ")]
     [InlineData("plan", "skipped", "failure", "named job plan ")]
     [InlineData("plan", "running", "failure", "named job plan ")]
-    [InlineData("light", "failure", "failure", "(CI c600000): named job light ")]
-    [InlineData("light", "cancelled", "failure", "named job light ")]
-    [InlineData("light", "neutral", "failure", "named job light ")]
-    [InlineData("light", null, "failure", "named job light ")]
-    [InlineData("light", "running", "failure", "named job light ")]
-    [InlineData("light", "absent", "failure", "named job light ")]
+    [InlineData("light-node", "failure", "failure", "(CI c600000): named job light-node ")]
+    [InlineData("light-node", "cancelled", "failure", "named job light-node ")]
+    [InlineData("light-node", "neutral", "failure", "named job light-node ")]
+    [InlineData("light-node", null, "failure", "named job light-node ")]
+    [InlineData("light-node", "running", "failure", "named job light-node ")]
+    [InlineData("light-node", "absent", "failure", "named job light-node ")]
     [InlineData("ha-integration", "failure", "failure", "named job ha-integration ")]
     [InlineData("ha-integration", "absent", "failure", "named job ha-integration ")]
     [InlineData("app (win-x64)", "failure", "failure", "named job app (win-x64) ")]
@@ -4811,7 +4838,7 @@ public partial class MergeRuleTests
         string job, string? conclusion, string state, string says)
     {
         var newest = With(NoProductRun(), job, conclusion);
-        if (job == "plan" && conclusion is "failure" or "cancelled" or "skipped") With(newest, "light", "skipped");
+        if (job == "plan" && conclusion is "failure" or "cancelled" or "skipped") With(newest, "light-node", "skipped");
 
         var (posted, output) = JudgeRealMain(new() { [6] = newest, [5] = ProductRun() });
 
@@ -4862,21 +4889,21 @@ public partial class MergeRuleTests
     {
         var runs = new Dictionary<long, Dictionary<string, string?>>
         {
-            [7] = NoProductRun(), [6] = With(NoProductRun(), "light", "failure"), [5] = ProductRun(),
+            [7] = NoProductRun(), [6] = With(NoProductRun(), "light-node", "failure"), [5] = ProductRun(),
         };
-        if (later == "skipped") With(runs[7], "light", "skipped");
+        if (later == "skipped") With(runs[7], "light-node", "skipped");
         // A newer success lifts only what a run without product evidence holds, never a product run's failure.
-        if (later == "on-a-product-run") runs[6] = With(ProductRun(), "light", "failure");
-        if (later == "covers-failed-plan") runs[6] = With(With(NoProductRun(), "plan", "failure"), "light", "skipped");
+        if (later == "on-a-product-run") runs[6] = With(ProductRun(), "light-node", "failure");
+        if (later == "covers-failed-plan") runs[6] = With(With(NoProductRun(), "plan", "failure"), "light-node", "skipped");
         if (later == "passed-after-infra")
         {
             // Run 6 proved nothing about light, so its judgement looks further back: run 7's success settles that too.
-            (runs[6], runs[5], runs[4]) = (With(NoProductRun(), "light", "infra"), With(NoProductRun(), "light", "failure"), ProductRun());
+            (runs[6], runs[5], runs[4]) = (With(NoProductRun(), "light-node", "infra"), With(NoProductRun(), "light-node", "failure"), ProductRun());
         }
 
         // A newer success covers run 7's failed plan; that run, which recorded nothing, then clears nothing and stops nothing.
         if (later == "past-a-failed-plan-with-no-record")
-            (runs[8], runs[7]) = (NoProductRun(), With(With(NoProductRun(), "plan", "failure"), "light", "skipped"));
+            (runs[8], runs[7]) = (NoProductRun(), With(With(NoProductRun(), "plan", "failure"), "light-node", "skipped"));
 
         var (posted, _) = JudgeRealMain(runs, going: later == "still-running" ? 7 : 0,
             records: later == "relied-on-it" ? new() { [7] = Relies(6) }
@@ -4921,7 +4948,7 @@ public partial class MergeRuleTests
     [Fact]
     public void A_rerun_newer_run_without_product_evidence_still_ends_an_older_ones_hold()
     {
-        var (posted, _) = JudgeRealMain(new() { [6] = With(NoProductRun(), "light", "failure"), [5] = ProductRun() },
+        var (posted, _) = JudgeRealMain(new() { [6] = With(NoProductRun(), "light-node", "failure"), [5] = ProductRun() },
             raw: new() { [7] = Attempts(7, NoProductRun(), FirstPlan, FirstPlan) });
 
         Assert.Contains(" success merge-rule ", posted, StringComparison.Ordinal);
@@ -4983,7 +5010,7 @@ public partial class MergeRuleTests
     public void A_reruns_reliance_is_what_the_attempt_that_ran_plan_recorded(string shape, string state)
     {
         var parent = shape == "rerun-relied-on-parent";
-        var runs = new Dictionary<long, Dictionary<string, string?>> { [5] = ProductRun(), [4] = With(ProductRun(), "light", "failure") };
+        var runs = new Dictionary<long, Dictionary<string, string?>> { [5] = ProductRun(), [4] = With(ProductRun(), "light-node", "failure") };
         if (parent) runs[7] = ProductRun();
         var records = new Dictionary<long, string>();
         if (shape == "copy-of-a-plan-that-relied-on-a-failed-run") records[6] = Relies(4);
@@ -5003,7 +5030,7 @@ public partial class MergeRuleTests
     [InlineData("infra")]
     public void A_passed_over_run_that_lost_its_record_clears_nothing_and_holds_main_naming_it(string older)
     {
-        var runs = new Dictionary<long, Dictionary<string, string?>> { [7] = NoProductRun(), [6] = With(NoProductRun(), "light", older), [5] = ProductRun() };
+        var runs = new Dictionary<long, Dictionary<string, string?>> { [7] = NoProductRun(), [6] = With(NoProductRun(), "light-node", older), [5] = ProductRun() };
 
         var (posted, _) = JudgeRealMain(runs, records: new() { [7] = "" });
 
@@ -5015,10 +5042,10 @@ public partial class MergeRuleTests
     {
         var (posted, _) = JudgeRealMain(new()
         {
-            [6] = With(NoProductRun(), "light", "infra"), [5] = With(NoProductRun(), "light", "failure"), [4] = ProductRun(),
+            [6] = With(NoProductRun(), "light-node", "infra"), [5] = With(NoProductRun(), "light-node", "failure"), [4] = ProductRun(),
         });
 
-        Assert.Contains("named job light (run 5) ", posted, StringComparison.Ordinal);
+        Assert.Contains("named job light-node (run 5) ", posted, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -5502,10 +5529,10 @@ public partial class MergeRuleTests
     {
         var config = RealConfigWithoutRecordCutoff();
         var required = MergeRuleConfig.Load(config).MainGreen.Jobs;
-        // The jobs the merge waits on are the FAST lane's (S2, #4104): product, ha-integration, light and the app build. The browser jobs are
-        // the FULL lane's, so the node-setup family stands in for them here (light's infra_steps); a step of another family is the wrong job.
+        // The jobs the merge waits on are the FAST lane's (S2, #4104): product, ha-integration, the light-* jobs and the app build. The browser jobs are
+        // the FULL lane's, so the node-setup family stands in for them here (light-node's infra_steps); a step of another family is the wrong job.
         var target = scenario is "product-infra" or "build-failure" or "prior-test-failure" || scenario.EndsWith("then-cancelled", StringComparison.Ordinal) ? "product (ubuntu-latest)"
-            : scenario == "wrong-job" ? "ha-integration" : "light";
+            : scenario == "wrong-job" ? "ha-integration" : "light-node";
         var attempt = scenario is "rerun-used" or "prior-test-failure" or "infra-then-infra" or "skipped-after-failure" ? 2 : 1;
         object Step(string name, string conclusion) => new { name, status = "completed", conclusion };
         var setup = target.StartsWith("product", StringComparison.Ordinal) ? "Run actions/setup-dotnet@v6"

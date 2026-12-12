@@ -9,41 +9,54 @@ using static AgentBridge.Inbox.Contract.ReceiptState;
 
 namespace AgentBridge.Inbox.Store;
 
-// a2a store core (§3, §4). INERT: nothing references it yet, and admission has NO capacity enforcement (no budget, WAL gate, session
-// ceiling or protected progress) until cut a2b. Narrowest readings, open until decided: one DB per account at
+// a2a store core (§3, §4); capacity enforcement (a2b) lives in InboxStore.Budget.cs. INERT: nothing references it yet. Narrowest readings, open until decided: one DB per account at
 // <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 1, any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
 // every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
 // envelope it has already checked with Envelope.Validate; the store re-checks only what bounds its own rows (strings, envelope, payload size).
-// The root is caller-supplied; the store-path-synced refusal (§4) is not implemented yet. Writers use BEGIN IMMEDIATE.
-public sealed class InboxStore : IDisposable
+// The root is caller-supplied, one canonical path per host (the gate keys on its full path without a trailing separator; links/8.3 aliases are not resolved); the store-path-synced refusal (§4) is not implemented yet. Writers use BEGIN IMMEDIATE.
+public sealed partial class InboxStore : IDisposable
 {
     public const int MaxNameBytes = 256, MaxReasonBytes = 512, MaxEnvelopeBytes = 4096, MaxPayloadBytes = 256 * 1024;
     const int Sealing = 28;
     static readonly byte[] Entropy = "agent-bridge inbox body key v1"u8.ToArray();
     readonly object gate = new();
-    readonly string account;
+    readonly string root, path, account;
     readonly Func<DateTimeOffset> clock;
+    readonly StoreLimits limits;
     readonly SqliteConnection db;
+    readonly Mutex host;
+    readonly Timer retry;
     SqliteTransaction? tx;
     byte[] key = [];
+    bool disposed;
 
-    InboxStore(string account, Func<DateTimeOffset> clock, SqliteConnection db) => (this.account, this.clock, this.db) = (account, clock, db);
+    InboxStore(string root, string path, string account, Func<DateTimeOffset> clock, StoreLimits limits)
+    {
+        (this.root, this.path, this.account, this.clock, this.limits) = (root, path, account, clock, limits);
+        db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        (host, retry) = (new Mutex(false, HostMutexName(root)), new Timer(_ => Checkpoint()));
+    }
 
     // Test-only fault injection; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action<string>? Fault { get; set; }
 
-    public static InboxStore Open(string root, string account, Func<DateTimeOffset> clock) => OperatingSystem.IsWindows()
-        ? Open(root, account, clock, Dpapi) : throw new PlatformNotSupportedException("The inbox store requires DPAPI.");
+    public static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, StoreLimits? limits = null) => OperatingSystem.IsWindows()
+        ? Open(root, account, clock, Dpapi, limits) : throw new PlatformNotSupportedException("The inbox store requires DPAPI.");
 
     // Test seam for the key wrap so the store logic also runs off Windows; internal, visible only to AgentBridge.Inbox.Tests.
-    internal static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, Func<byte[], bool, byte[]> protect)
+    // §4: a new store's bootstrap DB, WAL and SHM growth is reserved under the host-wide gate before anything is created.
+    internal static InboxStore Open(string root, string account, Func<DateTimeOffset> clock, Func<byte[], bool, byte[]> protect, StoreLimits? limits = null)
     {
         var dir = Path.Combine(Path.GetFullPath(root), Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(account)))[..32]);
-        var path = Path.Combine(Directory.CreateDirectory(dir).FullName, "inbox.db");
-        var store = new InboxStore(account, clock, new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()));
-        try { store.db.Open(); store.Init(protect); return store; } catch { store.Dispose(); throw; }
+        var store = new InboxStore(Path.GetFullPath(root), Path.Combine(dir, "inbox.db"), account, clock, limits ?? StoreLimits.Default);
+        try
+        {
+            using (new HostGate(store.host)) { store.Bootstrap(); Directory.CreateDirectory(dir); store.db.Open(); store.Init(protect); }
+            return store;
+        }
+        catch { store.Dispose(); throw; }
     }
 
     void Init(Func<byte[], bool, byte[]> protect)
@@ -57,7 +70,9 @@ public sealed class InboxStore : IDisposable
             Exec("""
                 CREATE TABLE meta(name TEXT PRIMARY KEY, value BLOB NOT NULL);
                 CREATE TABLE operations(id BLOB PRIMARY KEY, fingerprint TEXT NOT NULL, session TEXT NOT NULL, stream BLOB NOT NULL, stream_epoch INTEGER NOT NULL,
-                    seq INTEGER NOT NULL, verb INTEGER NOT NULL, accepted_at INTEGER NOT NULL, envelope BLOB NOT NULL);
+                    seq INTEGER NOT NULL, verb INTEGER NOT NULL, accepted_at INTEGER NOT NULL, envelope BLOB NOT NULL, payload_bytes INTEGER NOT NULL,
+                    meta_bytes INTEGER NOT NULL);
+                CREATE INDEX operations_session ON operations(session);
                 CREATE TABLE streams(stream BLOB PRIMARY KEY, kind INTEGER NOT NULL, host TEXT NOT NULL, session TEXT, epoch INTEGER NOT NULL);
                 CREATE TABLE bodies(op BLOB PRIMARY KEY, data BLOB NOT NULL);
                 CREATE TABLE receipts(op BLOB PRIMARY KEY, state INTEGER NOT NULL, reconciling INTEGER NOT NULL, reason TEXT, revision INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0);
@@ -75,10 +90,12 @@ public sealed class InboxStore : IDisposable
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
     }
 
-    // §2 admission: dedup first, then bounds and the a1 sequence rules, all inside one transaction. No capacity check until a2b.
+    // §2 admission: dedup first, then bounds and the a1 sequence rules, then the §4 reservations (InboxStore.Budget.cs), in one transaction
+    // under the host gate.
     public (Receipt? Receipt, string? Refused) Admit(Envelope env)
     {
         var (f, id) = (env.Fields, env.Fields.OperationId);
+        using (new HostGate(host))
         lock (gate)
         {
             using var t = Begin();
@@ -90,10 +107,13 @@ public sealed class InboxStore : IDisposable
             var meta = JsonSerializer.SerializeToUtf8Bytes(new StoredEnvelope(f with { Payload = default }, env.Origin), StoreJson.Default.StoredEnvelope);
             if (meta.Length > MaxEnvelopeBytes) { return (null, "field-too-long"); }
             if (f.Payload.Length > MaxPayloadBytes) { return (null, "payload-too-large"); }
+            if (f.Verb == Verb.CancelTurn && f.Payload.Length > 0) { return (null, "cancel-body"); }
             if (Sequence(env) is { } closed) { return (null, closed); }
-            Exec("INSERT INTO operations VALUES($0, $1, $2, $3, $4, $5, $6, $7, $8)", id, env.Fingerprint, f.Destination.LogicalSessionId, f.StreamId,
-                f.StreamEpoch, f.SenderSequence, (int)f.Verb, clock().UtcTicks, Crypt(id, meta, true, 1));
-            Exec("INSERT INTO bodies VALUES($0, $1)", id, Crypt(id, f.Payload.Span, true, 0));
+            var body = f.Verb == Verb.CancelTurn ? [] : Crypt(id, f.Payload.Span, true, 0); // §4: a cancel is a metadata-only record
+            if (Refusal(f, body.Length) is { } refused) { return (null, refused); }
+            Exec("INSERT INTO operations VALUES($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", id, env.Fingerprint, f.Destination.LogicalSessionId, f.StreamId,
+                f.StreamEpoch, f.SenderSequence, (int)f.Verb, clock().UtcTicks, Crypt(id, meta, true, 1), body.Length, MetaPerOp);
+            Exec("INSERT INTO bodies VALUES($0, $1)", id, body);
             Exec("INSERT INTO streams VALUES($0, $1, $2, $3, $4) ON CONFLICT DO UPDATE SET epoch = excluded.epoch", f.StreamId, (int)env.Origin.Kind,
                 env.Origin.Host, env.Origin.Session, f.StreamEpoch);
             var mark = Watermark(f.StreamId, f.StreamEpoch);
@@ -131,21 +151,23 @@ public sealed class InboxStore : IDisposable
 
     // §3 compare-and-set: the expected revision and the move's legality are checked against the persisted receipt inside the transaction,
     // so a stale writer can neither overwrite a newer (e.g. reconciling) receipt nor delete its body. Only a keeper's proof that every
-    // attempt had no effect (provenNoEffect) lets a reconciling receipt take a no-effect outcome.
+    // attempt had no effect (provenNoEffect) lets a reconciling receipt take a no-effect outcome. §4: revisions are bounded so the metadata
+    // reservation covers history growth, keeping the last one for a terminal move; a terminal move also releases the payload reservation.
     public string? Transition(Guid operationId, long expectedRevision, Receipt next, bool provenNoEffect = false)
     {
         if (!Fits(next.Reason, MaxReasonBytes)) { return "field-too-long"; }
-        lock (gate)
+        return Progress(() =>
         {
             using var t = Begin();
             if (Outcome(operationId) is not { } current) { return "unknown-operation"; }
             if (current.Revision != expectedRevision) { return "stale-revision"; }
             if (!Legal(provenNoEffect ? current.Receipt with { Reconciling = false } : current.Receipt, next)) { return "illegal-transition"; }
+            if (expectedRevision >= MaxRevisions || expectedRevision + 1 == MaxRevisions && !next.IsTerminal) { return "revision-limit"; }
             Record(operationId, next, expectedRevision + 1);
-            if (next.IsTerminal) { Exec("DELETE FROM bodies WHERE op = $0", operationId); }
+            if (next.IsTerminal) { Exec("DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0", operationId); }
             Commit();
-            return null;
-        }
+            return (string?)null;
+        });
     }
 
     // A same-state update may change the reason or add reconciling, never clear it; otherwise only Receipt.Move or a cancel becoming unknown.
@@ -173,16 +195,15 @@ public sealed class InboxStore : IDisposable
     }
 
     // §4 AckOutcome: only the matching fingerprint and final revision of a terminal receipt; idempotent; never deletes evidence.
-    public bool AckOutcome(Guid operationId, string fingerprint, long finalRevision)
+    public bool AckOutcome(Guid operationId, string fingerprint, long finalRevision) => Progress(() =>
     {
-        lock (gate)
-        {
-            if (Outcome(operationId) is not { Receipt.IsTerminal: true } o || o.Revision != finalRevision
-                || Scalar<string>("SELECT fingerprint FROM operations WHERE id = $0", operationId) != fingerprint) { return false; }
-            Exec("UPDATE receipts SET acked = 1 WHERE op = $0", operationId);
-            return true;
-        }
-    }
+        if (Outcome(operationId) is not { Receipt.IsTerminal: true } o || o.Revision != finalRevision
+            || Scalar<string>("SELECT fingerprint FROM operations WHERE id = $0", operationId) != fingerprint) { return false; }
+        using var t = Begin();
+        Exec("UPDATE receipts SET acked = 1 WHERE op = $0", operationId);
+        Commit();
+        return true;
+    });
 
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),
@@ -196,7 +217,7 @@ public sealed class InboxStore : IDisposable
             if (Rows("SELECT o.envelope, o.fingerprint, o.accepted_at, b.data FROM operations o JOIN bodies b ON b.op = o.id WHERE o.id = $0",
                 r => ((byte[])r[0], r.GetString(1), r.GetInt64(2), (byte[])r[3]), operationId) is not [var (meta, fingerprint, accepted, body)]) { return null; }
             var stored = JsonSerializer.Deserialize(Crypt(operationId, meta, false, 1), StoreJson.Default.StoredEnvelope)!;
-            var env = Envelope.Create(stored.Fields with { Payload = Crypt(operationId, body, false, 0) }, stored.Origin);
+            var env = Envelope.Create(stored.Fields with { Payload = body.Length == 0 ? default : Crypt(operationId, body, false, 0) }, stored.Origin);
             return env.Fingerprint == fingerprint ? env with { AcceptedAt = new DateTimeOffset(accepted, TimeSpan.Zero) } : throw new InvalidDataException("stored envelope mismatch");
         }
     }
@@ -234,6 +255,7 @@ public sealed class InboxStore : IDisposable
         tx!.Commit();
         tx.Dispose();
         tx = null;
+        AfterCommit();
     }
 
     SqliteCommand Cmd(string sql, params object?[] args)
@@ -260,7 +282,12 @@ public sealed class InboxStore : IDisposable
         }
     }
 
-    public void Dispose() { lock (gate) { tx?.Dispose(); db.Dispose(); } }
+    public void Dispose()
+    {
+        lock (gate) { disposed = true; tx?.Dispose(); db.Dispose(); }
+        retry.Dispose();
+        host.Dispose();
+    }
 }
 
 internal sealed record StoredEnvelope(EnvelopeFields Fields, Origin Origin);

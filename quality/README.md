@@ -421,7 +421,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    each gated job's tier, blocking or post-merge, and each post-merge leg by exact name (item 9).
 
    Native caller: `agent-bridge-quality plan --base REF --head REF
-   --jobs product,ha-integration,app-pack,app,app-installer,light` preserves the wrapper's outputs and
+   --jobs product,ha-integration,app-pack,app,app-installer,light-node,light-dotnet,light-pwa` preserves the wrapper's outputs and
    summary. Options are `--ring`, `--fast-ring`, `--pull-request`, `--main-push`,
    `--compare-ring1`, `--narrow` and `--exclude-platform`; output paths default to
    `GITHUB_OUTPUT` and `GITHUB_STEP_SUMMARY`. All four CI caller branches use the native
@@ -443,7 +443,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    the whole history and diffs from there, so the changes of commits whose own run was replaced,
    or went red, are tested with this one. A base older than needed only tests more; none found,
    or the runs unreadable, runs the whole ring, never "no change". A docs-only push to `main`
-   runs what docs select (`light`'s link check, say), not the app or the product's builds.
+   runs what docs select (`light-pwa`'s link check, say), not the app or the product's builds.
    Main also reads the highest-version **published** release (never drafts or orphaned tags).
    Its base is the common ancestor of that release's commit and that passed commit, with one exception: while the first parent's
    own run is still going and the release is that parent, the base is the parent, and the run records that it relied on it (below).
@@ -558,7 +558,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      on `main` a job runs only when it's true or the whole ring runs; app and installer
      always require their own output to be true;
    - the selected suites, which gate the steps inside `product` (the AOT injector and hook,
-     the build scripts, the relay container) and inside `light`: when the whole ring runs,
+     the build scripts, the relay container) and inside the `light-*` jobs: when the whole ring runs,
      every one of those steps runs;
    - `product`'s test projects, tested through a solution filter, still under
      `dotnet-coverage` with TRX, `--blame-crash` and the existing `--blame-hang` watchdog.
@@ -642,8 +642,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      summary and the separate installer-input artifact retain the input identity (the public
      self-test artifact carries only typed status fields); job duration excludes the wait
      for `app-pack`. Self-test sharding remains a separate #1755 slice.
-   - `light` holds the small Linux checks on one runner: `design-gen`, `a11y-contrast`,
-     `pwa-unit` with its coverage pass, `pwa-site-csp`, `playwright-apt` and `docs-links`. Each step runs when its
+   - The small Linux checks run on three parallel runners grouped by setup (#6331 R6): `light-node` (`design-gen`,
+     `a11y-contrast`, `playwright-apt`, MCP), `light-dotnet` (the .NET and pwsh callers, and the Pages deploy gate of
+     `pwa-site-csp`) and `light-pwa` (`pwa-unit` with its coverage pass, the Pages build, `docs-links`). Each step runs when its
      suite is selected, and every selected one runs even after another fails. It isn't folded
      into `plan`, since a failure there would skip every job that needs the plan.
    - In `full.yml` (the FULL lane since S2 pieces 5b and 5c, never a merge gate) `pwa-ui` runs Playwright on six runners: three Chromium and three WebKit
@@ -928,7 +929,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      infra-only (or as a waived arm64 job). Anything else, a failed or cancelled plan, or a failed, cancelled, unfinished or missing
      required job, holds main red and names it (outside jobless-tip discovery, a run with no plan job, or a successful plan and no product job, is an `error` instead,
      which blocks too). The required jobs are `plan` and each `main_green.jobs` name the catalog doesn't mark post-merge: today
-     `product`, `ha-integration`, `light`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
+     `product`, `ha-integration`, `light-node`, `light-dotnet`, `light-pwa`, both `app-pack` architectures and `app (win-x64)`. **This hold is on a finished run only.** While that run is re-run,
      whichever job is re-run, GitHub reports it queued or in progress, so it is passed over like any run still going: the hold is off
      until the re-run finishes, older evidence decides meanwhile, and the hold returns if the job fails again. It ends when a finished
      re-run passes the job, when a newer finished run, itself passed over this way and relying on no parent, has the same job (`plan`
@@ -936,7 +937,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      run with product evidence still has to be. A newer passed-over run that
      should have a plan-base record and has none clears nothing and holds main, naming it. The single
      `main_green.jobs` list pins exact display names for ha-integration,
-     light and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
+     the three light-* jobs and app (`spikes`, `spikes-linux`, `pwa-ui` and `pwa-e2e` left it with S2 pieces 4, 5b and 5c: they are the FULL lane's), including every static shard and runtime. Product is a
      dynamic family: at least one entry must exist and every present instance must pass; runners
      omitted by the plan are not required. Entirely absent families still hold.
      Product names pin the Ubuntu/Windows shards `1/4` through `4/4` and the exact
@@ -1334,7 +1335,7 @@ request and a main push **green in about 5 to 6 minutes**. The numbers below are
 The table below is historical (Nov 22). The Dec 8 main-path split
 ([tracking issue](https://github.com/danswett/agent-bridge/issues/6325)) makes
 `quality-gate` wait on `plan`, `runner-pool`, `product`, `product-complete`, `ha-integration`
-and `light`, not `app` or `app-installer`. In parallel, `app-gate` still checks the selected
+and the three `light-*` jobs, not `app` or `app-installer`. In parallel, `app-gate` still checks the selected
 app and installer jobs on PRs and main; publish/sign/attest still require both gates, both
 package architectures and the Arm64 SBOM. Required check names and the merge rule are unchanged.
 `main_green`'s existing app-test checks remain unchanged too; this is not an app-test waiver.
@@ -1411,7 +1412,7 @@ PRs HOLD until the first successful post-merge main run supplies it. Do not waiv
 
 **What gates main: two lanes (decided, owner, Nov 23, S2, #4104; built in the pieces below, each marking itself done here).** `ci.yml` is to become the **FAST lane**, the only
 one the merge rule, main-red and the ruleset read (through `quality-gate`): `plan`, `product` (the build and the affected tests, on Windows and on
-Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it compiles; it neither self-tests nor packs). **No `pwa-ui` or
+Linux), `ha-integration`, the three `light-*` jobs, and `app (win-x64)` as a **build only** (it compiles; it neither self-tests nor packs). **No `pwa-ui` or
 `pwa-e2e` is to be in it:** the owner's decision A moved WebKit and `pwa-ui` off the merge path. A second workflow, `full.yml` (built, pieces 4 and 5), is the
 **FULL lane**, which never gates a merge: the x64 app self-test (sharded), `app-pack` and `app-installer` for x64 and Arm64,
 `app (win-arm64)`, `product (windows-11-arm)`, `pwa-ui` and `pwa-e2e` (Chromium and WebKit), `spikes` and `spikes-linux`, and an aggregate
@@ -2121,15 +2122,22 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
-- **Native Merge rule sweep, not yet wired** (#4956, slice 1 of 3): `agent-bridge-quality merge-rule-sweep --dry-run
-  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]` ports the read-only half of
-  `quality/merge-rule-sweep.ps1`: the same listing, rate-limit stop, paging, run ages, newest-run rule and dry-run
-  lines, tested offline by `MergeRuleSweepTests`. Without `--dry-run` it refuses (exit 2) and calls nothing.
-  `merge-rule-sweep.yml` still runs the script. Planned: slice 2 adds cancel and force-cancel, 409 handling, the
-  budget and the ghost file, and skips a run whose jobs response cannot be parsed (the script ages it as waiting);
-  slice 3 adds the merged, closed or superseded pull-request rule. Switching the workflow and retiring the script and
-  its test is a later pull request. An argument or listing error exits 2 (the script exits 1); an unreadable
-  rate-limit header exits 1; a failed jobs read is skipped and the sweep continues.
+- **Native Merge rule sweep, not yet wired** (#4956, slice 2a of 3): `agent-bridge-quality merge-rule-sweep
+  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--dry-run]` ports
+  `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
+  force-cancel (force only past twice a run's limit, by age, never after a refused cancel), HTTP 409 logged and skipped,
+  and output lines, tested offline by `MergeRuleSweepTests`; `--dry-run` makes the same reads and no write.
+  Deliberately narrower, never cancelling on missing data or a run that may be progressing: the listing only nominates
+  runs; just before its write each is re-read (the run, then its attempt's jobs) and judged on that fresh data alone,
+  so a run that started, began a new attempt or finished since it was listed, or cannot be re-read, is skipped. Jobs
+  count only if complete (total_count matches): no jobs yet on a queued, waiting or pending run, or one judge queued,
+  waiting or pending, means waiting; that judge in progress with a start means running (the `backstop` job never
+  counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
+  wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
+  or total_count, or short of its total_count, refuses before any write. Pending: slice 2b adds the ghost file, slice
+  3 the merged, closed or superseded pull-request rule; switching `merge-rule-sweep.yml` and retiring the script is a
+  later pull request. An argument or listing error exits 2 (the script exits 1); an unreadable rate-limit header or a
+  run that could not be stopped exits 1.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
@@ -2219,7 +2227,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
   **from run_started_at** (labelled apart), the full run, the longest wait of a gate job for a runner, and the red rate per Pacific
   day (labelled with the year). The gate is the jobs matching `--gate-pattern` (default `product` and `quality-gate`, which joins
-  plan/runner-pool/product/product-complete/HA/light, not app/installer), and the summary line names the gate jobs it matched. Cancelled
+  plan/runner-pool/product/product-complete/HA/light-*, not app/installer), and the summary line names the gate jobs it matched. Cancelled
   and skipped runs and runs still going are left out of every median and counted apart, other conclusions are counted as "other",
   and red is the red-minutes rule. A median is the nearest-rank (lower) one, and an empty window says "no data". **Re-runs:** a
   re-run keeps its first created_at but restarts run_started_at, so its gate-from-created figure includes the earlier attempt and

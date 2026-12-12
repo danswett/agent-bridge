@@ -7,7 +7,7 @@ using AgentBridge.Inbox.Store;
 using Xunit;
 using S = AgentBridge.Inbox.Contract.ReceiptState;
 
-public sealed class InboxStoreTests : IDisposable
+public sealed partial class InboxStoreTests : IDisposable
 {
     static readonly Guid E1 = Guid.NewGuid();
     static readonly Origin Person = new(OriginKind.Person, "pc", null);
@@ -18,8 +18,8 @@ public sealed class InboxStoreTests : IDisposable
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
     // Off Windows the public Open refuses (see the encryption test); the logic still runs there behind the internal test key wrap.
-    InboxStore Open(string account = "acct") => OperatingSystem.IsWindows()
-        ? InboxStore.Open(root, account, () => now) : InboxStore.Open(root, account, () => now, (key, _) => key);
+    InboxStore Open(string account = "acct", StoreLimits? limits = null) => OperatingSystem.IsWindows()
+        ? InboxStore.Open(root, account, () => now, limits) : InboxStore.Open(root, account, () => now, (key, _) => key, limits);
 
     Envelope E(long seq, string text = "hi", Verb verb = Verb.Append, string session = "ls", Guid? op = null, string account = "acct", Origin? origin = null)
     {

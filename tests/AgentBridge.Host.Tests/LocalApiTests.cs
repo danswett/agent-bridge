@@ -194,6 +194,27 @@ public sealed class LocalApiTests : IAsyncLifetime
         }
     }
 
+    [Theory]
+    [InlineData("agent", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    [InlineData("app", true)]
+    public async Task Fleet_flags_are_set_only_by_the_uncredentialed_person(string reason, bool accepted)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var flags = new AgentBridge.Host.Lite.FleetFlags(profile, new string('a', 32));
+        var sessions = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0")) { FleetFlags = flags };
+        var handler = LocalApi.Handler(sessions, control, new FixedCallerGuard(new Caller(reason == "agent" ? CallerKind.Agent : CallerKind.App, "fixture")), credentials: credentials);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { messaging = "off", relay = "on" });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body))).Message); }
+        else { await handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body); }
+        Assert.Equal(!accepted, flags.MessagingOn);
+    }
+
     [DesktopPriorityFact]
     public async Task Priority_mutations_admit_the_uncredentialed_persons_desktop_cli()
     {

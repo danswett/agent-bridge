@@ -16,6 +16,22 @@ public sealed class DurableSessionErrorTests : IDisposable
 
     public void Dispose() { try { Directory.Delete(root, true); } catch (DirectoryNotFoundException) { } }
 
+    // #6398: the generation is saved before use and stays across reopen; a missing, unusable or generation-less file gets a new one.
+    [Fact]
+    public void The_generation_is_saved_once_kept_on_reopen_and_new_after_a_lost_file()
+    {
+        var first = Open();
+        Assert.False(System.IO.File.Exists(File));
+        first.EnsureGeneration();
+        Assert.Equal(first.Generation, Open().Generation);
+        Open().Record(A, "error", "rate", "rate", Since);
+        Assert.Equal(first.Generation, Open().Generation);
+        System.IO.File.Delete(File);
+        Assert.NotEqual(first.Generation, Open().Generation);
+        System.IO.File.WriteAllText(File, "{}");
+        Assert.NotEqual(first.Generation, Open().Generation);
+    }
+
     [Fact]
     public void Error_survives_restart_and_not_a_new_activation()
     {

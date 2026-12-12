@@ -13,6 +13,27 @@ public sealed class CiMainPathTests
         return (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
     }
 
+    // #6331 R6: light is three parallel jobs, each setting up only what its checks need, and together they still run every suite light ran.
+    [Theory]
+    [InlineData("light-node", "actions/setup-node@", "a11y-contrast ci-gate connector-conformance design-gen mcp-server playwright-apt")]
+    [InlineData("light-dotnet", "actions/setup-dotnet@", "app-installer-input full-red-script halts-upload-test lab-nightly lab-release-verify lab-scripts merge-rule-sweep post-receipt product-crash-diagnostics product-test-retry pwa-site-csp red-minutes")]
+    [InlineData("light-pwa", "actions/setup-node@", "docs-links epic-dashboard-unit pwa-site-csp pwa-unit")]
+    public void Light_is_split_by_setup_and_still_runs_every_light_suite(string id, string setup, string suites)
+    {
+        var jobs = Jobs(Workflow);
+        Assert.False(jobs.Children.ContainsKey("light"));
+        var job = (YamlMappingNode)jobs[id];
+        var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        Assert.Equal("ubuntu-latest", job["runs-on"].ToString());
+        Assert.Equal($"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'", job["if"].ToString());
+        var uses = steps.Where(s => s.Children.ContainsKey("uses")).Select(s => s["uses"].ToString()).ToList();
+        Assert.Contains(uses, u => u.StartsWith(setup, StringComparison.Ordinal));
+        Assert.DoesNotContain(uses, u => u.StartsWith(setup == "actions/setup-node@" ? "actions/setup-dotnet@" : "actions/setup-node@", StringComparison.Ordinal));
+        var tested = steps.Where(s => s.Children.ContainsKey("if"))
+            .SelectMany(s => System.Text.RegularExpressions.Regex.Matches(s["if"].ToString(), @"env\.SUITES\), '([^']+)'").Select(m => m.Groups[1].Value));
+        Assert.Equal(suites, string.Join(' ', tested.Distinct().Order(StringComparer.Ordinal)));
+    }
+
     static string[] Needs(YamlMappingNode job) => job["needs"] is YamlSequenceNode list
         ? list.Children.Select(n => n.ToString()).Order(StringComparer.Ordinal).ToArray()
         : [job["needs"].ToString()];
@@ -117,7 +138,7 @@ public sealed class CiMainPathTests
     {
         var jobs = Jobs(Workflow);
         var quality = (YamlMappingNode)jobs["quality-gate"];
-        Assert.Equal(["ha-integration", "light", "plan", "product", "product-complete", "runner-pool"], Needs(quality));
+        Assert.Equal(["ha-integration", "light-dotnet", "light-node", "light-pwa", "plan", "product", "product-complete", "runner-pool"], Needs(quality));
         var app = (YamlMappingNode)jobs["app-gate"];
         Assert.Equal(["app", "app-installer", "app-pack", "plan"], Needs(app));
         Assert.Equal("always()", quality["if"].ToString());

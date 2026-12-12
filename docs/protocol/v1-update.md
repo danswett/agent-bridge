@@ -83,6 +83,10 @@ out from its record through the same checks, skipping only "already taken"; an U
 check. A lost departure answer ends the press while the app runs; an app that stopped before its answer asks again
 for the same request, and the host that committed it answers `committed` again without departing twice, only
 while that host's departure is still in progress; a host restarted since answers `changed`, and a new press is needed.
+Work cancelled from within the app (a check, download or install before hand-over; not an HTTP timeout) is retried,
+neither a failure nor the owner's cancellation (code `interrupted`); a departed Update now so interrupted is retried
+by the running app asking the host to depart again for the same request, which only the same live host answers
+`committed`. Only the owner's decline at Restart to update is reported `cancelled`.
 Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often
@@ -665,6 +669,21 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    two. Any step failing ends it there, with `announce-failed`,
    `changed` (a lease that ran out), `restart-cap` or the eligibility's reason, and the host
    serves on.
+
+   **Bad-release protection at departure (#6516).** The host reads the halt policy again before
+   the lease and before the commit; a known halt refuses `halted` at once, and nothing departs
+   on stale or unreadable protection without `unchecked` (never for a batch). When the first read finds
+   a renewal that failed for now (a timeout, say) with its retry due within 2 minutes, inside the
+   app's 3 minutes for `host.update.depart`, the departure waits for the retry, up to three times,
+   and goes on once the policy is fresh, so the accepted press needs no second one; past that it
+   refuses `policy-unreadable` as before. The renewal is the host's, under its own lifetime: a
+   caller that stops waiting (a request or window gone) neither cancels it nor spends the
+   accepted press, and a renewal cut off by its caller keeps the last good policy with a bounded
+   retry rather than the hourly reservation. Everything before the commit (policy wait, renewal,
+   lease, announcement) is bounded at 150 s, inside the app's 3 minutes: past it the host never
+   commits but answers `waiting` (`unknown`), the press kept, and the app goes again at the next
+   quiet moment. Any cancellation before the commit, thrown or answered by the lease, keeps the
+   press. No code or field is added.
 
    **Built (slice 1):** the host's half is `UpdateService.DepartAsync(request)`, answering
    committed, waiting past the consent window, or refused (with the code); older hosts may also wait within the window.

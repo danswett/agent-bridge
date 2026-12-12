@@ -103,6 +103,10 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
         }
     }
 
+    // A byte bound, not a row ceiling (#6407): a lossless paged roster of more than 1024 sessions still exports. Over it the
+    // old file stays, never a truncated one.
+    internal const int MaxBytes = 4 * 1024 * 1024;
+
     static byte[] Project(IReadOnlyList<FleetMachine> machines, DateTimeOffset now)
     {
         if (machines.Any(machine => machine.Truncated)) { throw new InvalidDataException("truncated roster"); }
@@ -110,7 +114,6 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
         foreach (var machine in machines)
         foreach (var session in machine.Sessions)
         {
-            if (rows.Count >= 1024) { throw new InvalidDataException("row budget"); }
             if (session.Node is null || (machine.Online && session.State is null)) { throw new InvalidDataException("missing node or state"); }
             if (!Matches(session.Node, @"\Aagent_bridge_[0-9a-f]{16}\z")) { throw new InvalidDataException("invalid node"); }
             var shortId = session.Node.Substring(13, 8);
@@ -128,9 +131,10 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
                 model = (string?)null, compactions = (int?)null,
             });
         }
-        if (rows.Count == 0) { throw new InvalidDataException("empty roster"); }
+        // Empty only when a live machine's complete record says so (#6407); no live record is no evidence, and the old file stays.
+        if (rows.Count == 0 && !machines.Any(machine => machine.Online && machine.HasRegistryRecord)) { throw new InvalidDataException("empty roster"); }
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new { captured_at = Stamp(now), rows });
-        if (bytes.Length > 512 * 1024) { throw new InvalidDataException("byte budget"); }
+        if (bytes.Length > MaxBytes) { throw new InvalidDataException("byte budget"); }
         return bytes;
     }
 

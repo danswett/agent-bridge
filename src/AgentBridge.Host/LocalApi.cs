@@ -125,6 +125,16 @@ public static class LocalApi
         }
         if (op is "scripts.add" or "scripts.revoke" or "scripts.grant-fleet" or "scripts.revoke-fleet" or "scripts.list" or "scripts.confirm")
         { return Cli.ScriptCredentialCommands.Handle(channel, op, data, callers, credentials, audit); }
+        // #6873: the fleet flags are the person's, from the app or the person's own host command line; never an agent, script or credential.
+        if (op == AgentBridge.Host.Lite.FleetFlags.SetOp)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            var person = channel is LocalChannel local && credentials?.IsCredentialed(channel) != true && (caller.Kind == CallerKind.App
+                || caller.Kind == CallerKind.HostCli && GrantCommands.PersonInvocation(local.Peer?.Ancestry ?? ProcessAncestry.Unknown,
+                    () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector())));
+            if (sessions.FleetFlags is not { } flags || !person) { throw Refuse(op, caller, "person-only: only the person in the app or at the host command line may set the fleet flags", log); }
+            return flags.Handle(data);
+        }
         // The person's inbox commands (#5868) take the same gate; `inbox` stays null until the mailbox is activated (#5865).
         if (op is "priority.issue" or "priority.revoke" or MailboxPersonCommands.Op)
         {
