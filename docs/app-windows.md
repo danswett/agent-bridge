@@ -1188,7 +1188,11 @@ controls consume that same contract; this extraction does not disable or remove 
   * **A failed download** is tried again in the background, without asking the feed again, ten
     minutes after it failed, then after twice as long each time it fails again in a row, up to
     four hours (`ObservedUpdater.HoldAfter`); the app keeps running throughout, and a check finding
-    another release starts the count again.
+    another release starts the count again. A connection that failed or timed out (an HTTP timeout
+    included, still logged as a failure) under an accepted Install or Update now keeps the press and
+    its release (#6525): its check and download are tried again by themselves after two minutes,
+    doubling to thirty, plus up to a quarter more at random, saved with the press so a restart
+    keeps the wait. A refusal (4xx), TLS, a checksum mismatch or a halt still ends the press.
   * A read-only host (`delivery.readOnly`) and one beside a running agent-ha-bridge (G5) update
     like any other: those rules guard what other devices may do (the Home Assistant Install
     button below), and replacing the app and host touches neither the agents' consoles nor

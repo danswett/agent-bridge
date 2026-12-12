@@ -4,7 +4,8 @@ using AgentBridge.Protocol;
 using Xunit;
 
 // Work cancelled from within (#6532) is neither a failure nor the owner's cancellation: the press
-// is kept and tried again after CheckAgainAfter. An HTTP timeout is still a failure.
+// is kept and tried again after CheckAgainAfter. An HTTP timeout is still a failure, not an
+// interruption, though one under an accepted press keeps it for a network retry (#6525).
 public sealed partial class UpdateHostRecoveryTests
 {
     [Theory]
@@ -12,7 +13,7 @@ public sealed partial class UpdateHostRecoveryTests
     [InlineData("downloading", false)]
     [InlineData("installing", false)]
     [InlineData("downloading", true)]
-    public async Task Internal_cancellation_keeps_the_press_and_retries_without_a_failure_but_a_timeout_fails(string phase, bool timeout)
+    public async Task Internal_cancellation_keeps_the_press_and_retries_without_a_failure_but_a_timeout_is_no_interruption(string phase, bool timeout)
     {
         connection.Sessions.BeginSnapshot();
         connection.Sessions.EndSnapshot();
@@ -23,8 +24,10 @@ public sealed partial class UpdateHostRecoveryTests
         await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
         if (timeout)
         {
-            Assert.Null(auto.State.Request);
-            Assert.Equal((UpdateOutcome.Failed, "downloading"), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Step));
+            Retained();
+            Assert.NotNull(prefs.UpdateInstallPress?.RetryAt);
+            Assert.Contains("auto-update: fake HTTP timeout", log);
+            Assert.DoesNotContain(log, l => l.EndsWith("(reason=interrupted)", StringComparison.Ordinal));
             return;
         }
         Retained();

@@ -1031,6 +1031,14 @@ public sealed class AutoUpdater
             IdleSince(now, SettleFor);
             // An interruption is tried again only after CheckAgainAfter, its holds and press kept.
             if (interruptedRetryAt is { } retryAt && now < retryAt) { HoldOver(); Changed(); return; }
+            // A check or download that lost the network, after its saved, jittered wait (#6525).
+            if (prefs().UpdateInstallPress is { RetryAt: { } networkAt } kept && kept.Request == Asked(UpdateAskKind.Install))
+            {
+                if (now < networkAt && networkAt - now <= NetworkRetryAtMost * 1.25) { HoldOver(); Changed(); return; }
+                save(prefs() with { UpdateInstallPress = kept with { RetryAt = null } });
+                // A fresh check, never the failure cached before (a clock moved back makes it look recent).
+                (checkNow, lastCheckAt, lastCheckFailed) = (true, null, null);
+            }
             // Held off by discovery or the feed's rate limit: due at the hold's end, however recently a press was
             // answered with it, and the hold over then (rateLimited still doubles the next one);
             // otherwise every CheckEvery.
@@ -1187,6 +1195,7 @@ public sealed class AutoUpdater
             if (e.Message != lastFailure) { log($"auto-update: {e.Message}"); }
             lastFailure = e.Message;
             checkedAt = time.GetUtcNow();
+            if (networkKept is { } kept) { networkKept = null; RetryNetwork(kept, e); }
             Changed();
         }
         finally
@@ -1250,7 +1259,7 @@ public sealed class AutoUpdater
             }
             // A check a moment ago answers: its release, or its failure, unless one from Settings
             // has succeeded since, or the relay's list has moved since.
-            else if (!relayChanged && lastCheckAt is { } at && lastCheckSource == updater.Source && now - at < CheckAgainAfter)
+            else if (!relayChanged && lastCheckAt is { } at && lastCheckSource == updater.Source && now >= at && now - at < CheckAgainAfter)
             {
                 if (lastCheckFailed is { } failed && !(updater.CheckedAt >= at))
                 {
@@ -1300,7 +1309,7 @@ public sealed class AutoUpdater
         {
             var outcome = checksHeldUntil is { } until && now < until && KnownCurrent(prefs().LastUpdate) ? UpdateOutcome.Refused : UpdateOutcome.Failed;
             Finish(ref checkRequest, check, outcome, e.Message);
-            if (!waitingForFeed) { Finish(ref installRequest, install, outcome, e.Message); }
+            if (!waitingForFeed && !KeptForNetwork(e, install)) { Finish(ref installRequest, install, outcome, e.Message); }
             throw;
         }
         if (found is not null) { Downloaded(found); }
@@ -1327,9 +1336,50 @@ public sealed class AutoUpdater
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             Finish(ref checkRequest, check, UpdateOutcome.Failed, e.Message, to, step: "downloading");
-            Finish(ref installRequest, install, UpdateOutcome.Failed, e.Message, to, step: "downloading");
+            if (!KeptForNetwork(e, install)) { Finish(ref installRequest, install, UpdateOutcome.Failed, e.Message, to, step: "downloading"); }
             throw;
         }
+    }
+
+    // A connection that failed or timed out (#6525; an HTTP timeout is still a failure, logged, not
+    // an interruption): the accepted install keeps its press and its release, the old version stays,
+    // and its check and download are tried again by themselves after a wait doubling from
+    // NetworkRetryFirst to NetworkRetryAtMost, plus up to a quarter more at random, saved with the
+    // press so a restart keeps it. A refusal, a status, TLS, a mismatch or a halt still ends it.
+    public static readonly TimeSpan NetworkRetryFirst = TimeSpan.FromMinutes(2);
+    public static readonly TimeSpan NetworkRetryAtMost = CheckEvery;
+    public Func<double> Jitter { get; init; } = Random.Shared.NextDouble;
+    string? networkKept;
+
+    internal static bool Transient(Exception error)
+    {
+        if (UpdatePackageTlsException.IsTls(error) || InternalCancellation(error)) { return false; }
+        for (var e = error; e is not null; e = e.InnerException)
+        {
+            if (e is HttpRequestException { StatusCode: not null } or PackageMismatchException or ReleaseDiscoveryException) { return false; }
+            if (e is System.Net.Sockets.SocketException or TimeoutException or OperationCanceledException
+                || e is HttpRequestException { HttpRequestError: HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError }) { return true; }
+        }
+        return false;
+    }
+
+    bool KeptForNetwork(Exception e, string? install)
+    {
+        if (install is null || !Transient(e)) { return false; }
+        networkKept = install;
+        return true;
+    }
+
+    void RetryNetwork(string request, Exception e)
+    {
+        var p = prefs();
+        if (p.UpdateInstallPress is not { } press || press.Request != request || Asked(UpdateAskKind.Install) != request) { return; }
+        var retries = Math.Min(press.Retries, 16) + 1;
+        var wait = TimeSpan.FromTicks(Math.Min(NetworkRetryAtMost.Ticks, NetworkRetryFirst.Ticks << Math.Min(retries - 1, 8)));
+        var at = time.GetUtcNow() + wait + wait / 4 * Math.Clamp(Jitter(), 0, 1);
+        try { save(p with { UpdateInstallPress = press with { RetryAt = at, Retries = retries } }); }
+        catch (Exception store) when (store is IOException or UnauthorizedAccessException) { log($"auto-update: the network retry was not saved ({store.GetType().Name})"); }
+        log($"auto-update: the accepted install is kept after a network failure ({e.GetType().Name}); trying again at {at.ToUniversalTime():O} UTC");
     }
 
     // Durable owners keep probes alive without this RPC. Legacy hosts still need a hold; only an

@@ -87,6 +87,10 @@ Work cancelled from within the app (a check, download or install before hand-ove
 neither a failure nor the owner's cancellation (code `interrupted`); a departed Update now so interrupted is retried
 by the running app asking the host to depart again for the same request, which only the same live host answers
 `committed`. Only the owner's decline at Restart to update is reported `cancelled`.
+A connection that failed or timed out while an accepted Install or Update now checks or downloads (#6525) is still
+logged as a failure, not `interrupted`, but keeps the press and its release, without another press: they are tried
+again after two minutes, doubling to thirty, plus up to a quarter more at random, a wait saved with the press so an
+app restart keeps it. A refusal (4xx), TLS, a checksum mismatch or a halt still ends the press `failed`.
 Consent and quiet rules are unchanged. Failed apply or quit restores only a host/launcher observed during stop; pending recovery survives retry/Quit.
 
 ## How often
