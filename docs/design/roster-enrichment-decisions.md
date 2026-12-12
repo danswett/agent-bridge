@@ -101,7 +101,7 @@ group travels as `[0, value]` with an explicit observation tuple
 Catalog-derived source is enough while every catalog source is host-observed;
 the first relay- or person-verified group can add an explicit source then.
 
-Ruling: ____ (accept catalog + per-group capabilities / take the envelope / other)
+Ruling: **accepted as recommended** (owner, Dec 11 2026, relayed by Chief S52): catalog plus per-group capabilities.
 
 ## Decision 2: wire version and relay capability for column-selective reads
 
@@ -116,7 +116,7 @@ Open PR #6857 (`builder/lane-roster-6394-pages`) adds the reader `hello` flag
 (`src/AgentBridge.Protocol/RegistryStreamProtocol.cs:13`).
 
 **Recommendation: capability `registryGroupsV1` plus a reader `hello` field
-`registry: { groups: [...] }`, with enrichment in separately signed group records.**
+`registry: { fieldGroups: [...] }`, with enrichment in separately signed field-group records.**
 
 - The host publishes a small base record (identity, `state`, `since`, the
   decision fence) and one signed group record per enriched producer group. A
@@ -126,21 +126,21 @@ Open PR #6857 (`builder/lane-roster-6394-pages`) adds the reader `hello` flag
   group, and sends a reader the base plus only the groups its `hello` names. This
   mirrors `registryPagesV1` and the `registry.pages` flag exactly.
 - During rollout the host also keeps publishing today's full `v:1` record as a
-  legacy projection, and the relay sends that to any reader that names no groups
+  legacy projection, and the relay sends that to any reader that names no field groups
   (older hosts, which read model and role from the session record at
   `FleetList.cs:252-261`, and whose role discovery skips rows without
   `displayRole`, `FleetDiscoveryIndex.cs:16`). Only group-aware readers get base
-  plus groups. The legacy projection is retired once every reader names groups;
+  plus field groups. The legacy projection is retired once every reader names field groups;
   until then the PWA keeps its current view, and a later slice can move it to base
   only to stay inside its budgets.
 
 PWA impact: its reader accepts at most 16 KiB records and 24 KiB frames
 (`fleet-registry-reader.js:74`, `:81`; legacy bound at
-`RegistryStreamProtocol.cs:15`). While it names no groups it gets the legacy full
+`RegistryStreamProtocol.cs:15`). While it names no field groups it gets the legacy full
 record, so its budgets are no better than today; the gain (a base record well under
 16 KiB, so `RegistryFitsReader` never drops it from the stream) comes only when a
 later slice makes the PWA group-aware. Older hosts: an older publisher sends no group records
-(readers see unknown, as today); an older reader host sends no `groups` and keeps
+(readers see unknown, as today); an older reader host sends no `fieldGroups` and keeps
 today's view; an older relay lacks the capability and the publisher keeps
 today's single record.
 
@@ -155,7 +155,25 @@ by version. The relay must admit both versions, and the host must dual-publish
 | Compatibility | Additive while the legacy full record is kept; costs double publish bytes per machine until readers upgrade | Twice the signing and bytes during rollout; every reader rewrites its schema |
 | Consumers that change | `RelayHub`, `RosterFields`, `FleetPublisher`, `RelayRegistryCache`, `FleetList` | Those plus PWA reader, `RosterSnapshotJob`, signature vectors |
 
-Ruling: ____ (accept `registryGroupsV1` + `registry.groups` / take v2 / other)
+Ruling: **accepted as recommended** (owner, Dec 11 2026, relayed by Chief S52): `registryGroupsV1` plus signed field-group
+records, **reconciled with the existing cut-3 shard carrier** as below.
+
+**Reconciliation with the cut-3 shard carrier.** Main already admits a dark envelope
+(`docs/protocol/roster-views.md` "Cut-3 envelope-first carrier";
+`src/AgentBridge.Roster/RosterShardEnvelope.cs`, dispatched from `RosterFields`): a whole
+signed record carrying `view,groups,manifest,shards` instead of `sessions`, under a `view`
+fence (`scope`, `generation`, lossless `revision`, `complete`, `page`), at most 16 KiB per
+carrier, in the existing account/machine staging with its 3 MiB arriving-set cap, and
+refused to readers with `update-needed` until shard-aware readers land (cut 4).
+Field-group records are built on that carrier, not beside it: each producer field
+group is a carrier shard under the same view fence, staging and byte caps, so there is
+one roster store and one revision rule, not a second engine. `registryGroupsV1`
+advertises reader-selectable field groups over the carrier. The reader `hello` field
+is `fieldGroups`, because the carrier's own `groups` member is the snapshot's group
+count. Legacy records and carrier pages are never mixed in one set, as the page rules
+already require. This ruling therefore also shapes contract cuts 3-6 and 10
+(shard admission, streamed page deltas, the host lossless shard publisher and bounded
+list pages), not only rows 1 and 14a.
 
 ## Decision 3: durable-error persistence and the activation fence
 
@@ -207,7 +225,7 @@ would still need an activation identity to key events.
 The log can later replicate the host's record; choosing the host now does not
 block it.
 
-Ruling: ____ (accept host-local by `activationId` / take relay log / other)
+Ruling: **accepted as recommended** (owner, Dec 11 2026, relayed by Chief S52): host-local durable errors keyed by `activationId`.
 
 ## Decision 4: state vocabulary
 
@@ -277,8 +295,8 @@ Under the alternative the same rows change, plus `FleetList.Decisions.cs:53`,
 `:114` (an eight-key `sessionsByState` that every placement and dashboard reader
 must accept) and the PWA reader's state list.
 
-Ruling: ____ (keep six and map / extend to eight / keep six and remove
-`recentlyActive` lookups entirely)
+Ruling: **accepted as recommended** (owner, Dec 11 2026, relayed by Chief S52): keep six states and map. (Options were: keep six and map / extend to eight / keep six and remove
+`recentlyActive` lookups entirely.)
 
 ## Slices that need no ruling
 
@@ -291,7 +309,7 @@ Both fit the existing contract and wire and can start now:
 
 ## Slice order after the rulings (recommended options)
 
-Each slice stays under 460 lines and starts with a failing fake-only test.
+Each slice is planned at most 360 lines (`roster-contract.md` slice rule) and admitted at 400 WHOLE (460 is only the ceiling for review fixes), and starts with a failing fake-only test.
 
 | # | Slice | Red-first test |
 |---|---|---|
@@ -303,7 +321,15 @@ Each slice stays under 460 lines and starts with a failing fake-only test.
 | 6 | Reader synthesizes `observations`/`stale`; fixes #6646 (D1, D3) | `FleetListTests.SessionsByState_counts_a_durable_v1_row_as_its_state` |
 | 7 | `wait` axis with `awaitingAnswer` alias (D4) | `FleetPublisherTests.A_form_publishes_waiting_with_a_form_wait` |
 | 8 | Activity hint replaces `recentlyActive` (D4) | `RecentFleetActivityTests.An_activity_row_is_unknown_with_a_hint` |
-| 9 | Relay group records and `registry.groups` fan-out (D2) | `RegistryGroupTests.A_reader_without_groups_still_gets_the_legacy_full_record` |
+| 9 | Field-group shards on the cut-3 carrier and `registry.fieldGroups` fan-out (D2) | `RegistryGroupTests.A_reader_without_groups_still_gets_the_legacy_full_record` |
 | 10 | Publisher splits groups; reader cache merges by `epoch`/`seq` (D2) | `RelayRegistryCacheTests.A_group_from_another_revision_is_not_merged` |
 
 Slices 1-6 do not wait on Decision 2; slices 7-8 do not wait on Decisions 1-3.
+
+**Out of scope here, so these slices do not close #6397 or #6398.** Of #6398's list,
+`model` is already read on main (`FleetList.cs:255`); the board export's null
+model/compactions is fixed by #6859; `contextUse` and `sessionId` list survival is #6876;
+turn and activity producers are contract cut 14 and the completion adapter is cut 19; the null model in the fleet
+PowerShell module lives in the slipgates-fleet repository. Of #6397's list, incremental
+indexes are on main (#6451, #6467); the fan-out, unused-column byte/parse and blocked
+callback measurements belong to #6878 (roster F8) and contract cut 51.
