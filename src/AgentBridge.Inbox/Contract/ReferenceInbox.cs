@@ -27,10 +27,10 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
             if (Existing(env) is { } retained) { return retained; } // §2 recovery never depends on the runtime
         }
         var n = await Negotiate();
-        if (n is null) { return (null, "runtime-unreachable"); } // before custody; the sender keeps the operation and retries
         lock (gate)
         {
             if (Existing(env) is { } existing) { return existing; }
+            if (n is null) { return (null, "runtime-unreachable"); } // before custody; the sender keeps the operation and retries
             var refused = Envelope.Validate(env, account, clock()) ?? Sequence(env) ?? Fence.Check(env, State(n), Effective(env));
             if (refused is not null || Ended(env)) { return (refused is null ? new Receipt(TargetEnded) : null, refused); }
             if (env.Origin.Kind == OriginKind.Person && env.Fields.Verb is Verb.Append or Verb.Steer or Verb.Answer) { revisions.Add(env.Origin); }

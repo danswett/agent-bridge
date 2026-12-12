@@ -211,6 +211,19 @@ public sealed class InboxContractTests
     }
 
     [Fact]
+    public async Task A_retry_whose_negotiation_fails_still_gets_the_receipt_its_twin_put_in_custody()
+    {
+        var (inbox, f, first, second) = (Inbox(), F(), new TaskCompletionSource(), new TaskCompletionSource());
+        fake.NegotiateGate = first;
+        var a = inbox.AdmitAsync(f, Person);
+        fake.NegotiateGate = second;
+        var b = inbox.AdmitAsync(f, Person);
+        first.SetResult();
+        second.SetException(new TimeoutException());
+        Assert.Equal(((await a).Receipt, null), ((await b).Receipt, (await b).Refused));
+    }
+
+    [Fact]
     public async Task A_notice_that_expires_during_negotiation_is_never_handed_off()
     {
         var (inbox, notice) = (Inbox(), F(cls: MessageClass.Expiring, expires: now.AddMinutes(1)));
