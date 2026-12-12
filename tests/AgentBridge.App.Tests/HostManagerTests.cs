@@ -713,7 +713,11 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     [Trait("Category", "Network")]
     public async Task Failed_update_recovery_leaves_an_answering_host_alone_when_it_refused_the_stop()
     {
-        host.On(HostOps.Stop, _ => throw new InvalidOperationException("a delivery is active"));
+        host.On(HostOps.Stop, data =>
+        {
+            Assert.True(data.GetProperty("plannedReplacement").GetBoolean());
+            throw new InvalidOperationException("a delivery is active");
+        });
         host.Start();
 
         var error = await Assert.ThrowsAsync<HostRefusedException>(() =>
