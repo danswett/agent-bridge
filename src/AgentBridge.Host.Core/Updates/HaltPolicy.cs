@@ -79,7 +79,12 @@ public sealed partial class ReleaseDiscovery
             {
                 return PolicyIoFailure(state, policy, "request budget could not be saved; no policy request made");
             }
-            var answer = await AskAsync(HaltPolicyList, policy.ETag, cancellationToken);
+            // A caller that stops waiting (#6516) never leaves the reservation's revoked freshness for
+            // the hour: the attempt ends failed, its last good policy kept and a bounded retry set.
+            void Abandoned() => Write(state with { HaltPolicy = PolicyRetry(state, policy) });
+            Answer answer;
+            try { answer = await AskAsync(HaltPolicyList, policy.ETag, cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { Abandoned(); throw; }
             state = ObservedQuota(state, answer);
             now = time.GetUtcNow();
             try
@@ -136,6 +141,7 @@ public sealed partial class ReleaseDiscovery
                     else { log?.Invoke($"update policy: GitHub policy unavailable ({GitHubSaid(answer)}); stored policy was not renewed"); }
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { Abandoned(); throw; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException
                 or InvalidOperationException or KeyNotFoundException or FormatException or CryptographicException
                 || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)

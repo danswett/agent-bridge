@@ -247,7 +247,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             }
             foreach (var s in list.EnumerateArray())
             {
-                sessions.Add(reuse?.Invoke(sessions.Count, s) ?? ReadSession(s));
+                sessions.Add(reuse?.Invoke(sessions.Count, s) ?? ReadSession(s, order?.Item2 ?? 0));
             }
             launch = hasRegistryRecord && r.TryGetProperty("launch", out var offer) && FleetLaunchOffers.Valid(offer) ? offer.Clone() : null;
             // An assembled page set (RelayRegistryCache) keeps its signed page 0 as `head`, used only for the same order.
@@ -259,7 +259,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
     }
 
     // A pure function of the row's bytes, so the reducer may reuse it for an identical row.
-    static FleetSession ReadSession(JsonElement s) =>
+    static FleetSession ReadSession(JsonElement s, long seq = 0) =>
         new FleetSession(s.GetProperty("node").GetString()!, s.TryGetProperty("name", out var n) ? n.GetString() : null,
             s.TryGetProperty("state", out var state) && state.ValueKind == JsonValueKind.String ? state.GetString()! : "unknown",
             s.GetProperty("since").GetDateTimeOffset(), s.TryGetProperty("id", out var sid) ? sid.GetString() : null,
@@ -268,7 +268,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
             s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null,
             s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
-        { Decisions = FleetDecisionFields.Read(s), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s) };
+        { Decisions = FleetDecisionFields.Read(s, seq), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s) };
 
     // Only the closed, valid measurement (roster.md "contextUse"); anything else is unknown.
     static ContextWindowUse? ReadContextUse(JsonElement s) =>

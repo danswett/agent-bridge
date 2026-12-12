@@ -130,6 +130,7 @@ if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await Fl
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "fleet" && args.ElementAtOrDefault(1) == "flags") { return await FleetFlagsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet") { return await FleetLaunchCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "launches")
 {
@@ -738,7 +739,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
     // Every messaging gate reads the kill and the fleet flags together (#6873); only the kill's own push and handler take liteKill.
-    var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id);
+    var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id) { Log = Log };
     var liteMode = new AgentBridge.Host.Lite.FleetMode(liteKill, fleetFlags);
     using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
     var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
@@ -870,6 +871,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var updates = new UpdateService(HostVersion(), Log)
     {
         ReadHaltPolicy = haltSource.ReadSnapshotAsync,
+        Stopping = stop.Token,
         ReadOnly = ServeReadOnly,
         OfferedReadOnly = OfferedReadOnly,
         Now = composed.UpdateNow(source, identity.Folder),
@@ -903,7 +905,11 @@ async Task<int> ServeAsync(HostHandover handover)
             DevBoxKeepAwake = DevBoxCommands.RosterHealth(keepAwake?.State, now),
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
-        screen: (id, process) => laneComposition?.Screens.Proof(id, process));
+        screen: (id, process) => laneComposition?.Screens.Proof(id, process),
+        // #6398: the activation and durable-error stores; read only while relaySupportsDurableErrors (dark below), and they
+        // write nothing until then.
+        activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, TimeProvider.System, Log),
+        errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, TimeProvider.System, Log));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
@@ -940,6 +946,7 @@ async Task<int> ServeAsync(HostHandover handover)
         { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay),
             AuthenticatedActivity = recentFleetActivity.Observe },
         LiteKill = liteKill,
+        FleetFlags = fleetFlags,
     };
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an
@@ -1303,19 +1310,11 @@ async Task<int> ServeAsync(HostHandover handover)
             liteLink.Attach(relay, hub);
             if (relayMessages is not null) { _ = relayMessages.AttachAsync(relay, current.Token); }
             // L6: tells the other pinned hosts of a newer kill, including one `agents lite kill` made in another process.
-            _ = Task.Run(async () =>
-            {
-                using var tick = new PeriodicTimer(TimeSpan.FromSeconds(5));
-                try
-                {
-                    while (!relay.Completion.IsCompleted && await tick.WaitForNextTickAsync(current.Token))
-                    {
-                        try { await liteKill.PushAsync(relay, hub, current.Token); }
-                        catch (Exception e) when (e is not OperationCanceledException) { Log($"lite: kill push failed ({e.GetType().Name})"); }
-                    }
-                }
-                catch (OperationCanceledException) { }
-            });
+            _ = Task.Run(() => AgentBridge.Host.Lite.PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => liteKill.PushAsync(relay, hub, t),
+                () => relay.Completion.IsCompleted, e => Log($"lite: kill push failed ({e.GetType().Name})"), current.Token));
+            // #6873: the fleet flags record on its own loop, so a slow flag peer never delays a kill; a peer that reconnects learns it.
+            _ = Task.Run(() => AgentBridge.Host.Lite.PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => fleetFlags.PushAsync(relay, hub, t),
+                () => relay.Completion.IsCompleted, e => Log($"fleet flags: push failed ({e.GetType().Name})"), current.Token));
             fleetRoster.Attach(relay);
             liteRegistry.Attach(relay);
             Volatile.Write(ref pinRelay, relay);
@@ -1345,7 +1344,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsFieldObservedAtV2: false, // Dark until reader hosts accept widened stamps (#6397).
-                relaySupportsDurableErrors: false, // Dark until recovery observations exist, the stores are wired and their fence binds to a store generation (#6398).
+                relaySupportsDurableErrors: false, // Dark until recovery observations exist (#6963) and Eng enables it; the stores are wired with a generation fence (#6398).
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
                 relaySupportsSessionHealth: relay.Capabilities.Contains(RosterSessionHealth.RelayCapability),
                 relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability)));

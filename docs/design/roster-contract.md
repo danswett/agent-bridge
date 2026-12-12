@@ -244,7 +244,9 @@ it keys `{kind,category,code,since}` and revision by `activationId`; only Clear 
 The publisher fills both and publishes them under `rosterDurableErrorV1` (roster.md "Durable errors"), dark in production.
 Its revisions never fall below Unix ms x 1000, but once its file is lost the fence is only
 as good as the clock (a reopen within the same millisecond, or a clock moved backwards, can
-regress it); a later slice binds the fence to a store generation before production publishes it.
+regress it). So the store carries a random generation, saved before use and new whenever its file is missing or unusable,
+and each activation records the generation it was minted under: one minted under another generation (its record may be
+what was lost) never gets an initial no-error-known and stays unknown until a new process.
 
 Clear an existing error only on an explicit structured recovery observation for
 that same activation, durably committing a later recovery revision before

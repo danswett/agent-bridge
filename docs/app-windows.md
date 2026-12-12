@@ -1040,7 +1040,12 @@ controls consume that same contract; this extraction does not disable or remove 
     at the machine. It asks last, after any download and every check, just before the host stops,
     so a session that became busy since the press is counted (and a host reconnecting, or refusing
     the app, is warned of too, since it may carry a question the app can't see); Not now leaves the release offered
-    and says nothing went wrong. After Restart to update is chosen, another profile running from
+    and says nothing went wrong. Only that decline (or cancelling its delivery wait) is logged `reason=cancelled`, and it
+    ends the press the restart was answering as `cancelled`; a bare `not now` hold logs `reason=interrupted`. A check,
+    download or install cancelled from within the app (not an HTTP timeout, still a failure) keeps its press, counts
+    no failure and is retried after a minute (`interrupted`). A departed Update now so interrupted before hand-over
+    departs again for the same request once quiet (never before a delivery retry): the same live host answers
+    `committed`, a restarted one `changed`, which ends it. After Restart to update is chosen, another profile running from
     the installation is looked for again, since the dialog may have stayed open a while. A turn,
     question or session that comes or goes after the person chose Restart to update does not undo
     it or ask again during that install attempt. Persisting the accepted operation and reconciling
@@ -1183,7 +1188,11 @@ controls consume that same contract; this extraction does not disable or remove 
   * **A failed download** is tried again in the background, without asking the feed again, ten
     minutes after it failed, then after twice as long each time it fails again in a row, up to
     four hours (`ObservedUpdater.HoldAfter`); the app keeps running throughout, and a check finding
-    another release starts the count again.
+    another release starts the count again. A connection that failed or timed out (an HTTP timeout
+    included, still logged as a failure) under an accepted Install or Update now keeps the press and
+    its release (#6525): its check and download are tried again by themselves after two minutes,
+    doubling to thirty, plus up to a quarter more at random, saved with the press so a restart
+    keeps the wait. A refusal (4xx), TLS, a checksum mismatch or a halt still ends the press.
   * A read-only host (`delivery.readOnly`) and one beside a running agent-ha-bridge (G5) update
     like any other: those rules guard what other devices may do (the Home Assistant Install
     button below), and replacing the app and host touches neither the agents' consoles nor

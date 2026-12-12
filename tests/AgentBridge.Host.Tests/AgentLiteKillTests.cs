@@ -630,7 +630,9 @@ public sealed class AgentLiteKillTests : IDisposable
         Assert.Contains("RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink,", program);
         Assert.Contains("? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic)",
             File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Lite", "RelayMessageComposition.cs")));
-        Assert.Contains("await liteKill.PushAsync(relay, hub, current.Token);", program);
+        // Kill and fleet flags pushes run on separate loops, so a slow flag peer never delays a kill (#6873).
+        Assert.Contains("PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => liteKill.PushAsync(relay, hub, t),", program);
+        Assert.Contains("PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => fleetFlags.PushAsync(relay, hub, t),", program);
         // The kill op is a host role's under trusted-peer enforcement, like agent.lite.send, and judged by the same channel rule.
         Assert.Contains("Lite.LiteReceiver.Op, Lite.LiteKill.Op,",File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "RemoteAuthorization.cs")));
         Assert.Contains("LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data)", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "SessionService.cs")));

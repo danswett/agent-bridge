@@ -150,7 +150,9 @@ main_green:
     - product
     - product-complete
     - ha-integration
-    - light
+    - light-node
+    - light-dotnet
+    - light-pwa
     - app-pack (win-x64)
     - app-pack (win-arm64)
     - app (win-x64)
@@ -172,25 +174,21 @@ main_green:
     ha-integration: *dotnet_infra
     app-pack: *dotnet_infra
     app: *dotnet_infra
-    light:
+    # light's three parallel jobs (#4340, #6331 R6): their setup and teardown steps, never the checks themselves.
+    light-node: &light_infra
       - Set up job
       - Complete job
       - Run actions/checkout@*
       - Post Run actions/checkout@*
       - Run actions/setup-node@*
-      - .NET for the installer input quality harness
-    # The jobs split out of light (#4340): the same setup and teardown steps, never the checks themselves.
-    design-gen:
+    light-pwa: *light_infra
+    light-dotnet:
       - Set up job
       - Complete job
       - Run actions/checkout@*
       - Post Run actions/checkout@*
-      - Run actions/setup-node@*
-    playwright-apt:
-      - Set up job
-      - Complete job
-      - Run actions/checkout@*
-      - Post Run actions/checkout@*
+      - Run actions/setup-dotnet@*
+      - .NET for the native Quality command callers
 
 # The standing rule (owner decision 2026-11-08): Copilot and Codex reviews are optional extras and
 # never block a merge; the independent-review receipts are the gate. A pull request needs a success

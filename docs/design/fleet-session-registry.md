@@ -457,8 +457,10 @@ The current host's account/membership-fenced registry supplies the rows, without
 network reads or PowerShell. A same-folder flushed temporary file atomically
 replaces the profile's `roster-snapshot.json` only after the completion fence,
 cancellation and enable checks pass. `FLEET_BOARD=off` or the adjacent
-`roster-snapshot.off` prevents reads and publication. Empty, invalid or over-budget
-views preserve the old file: at most 1024 rows and 512 KiB, never silent truncation.
+`roster-snapshot.off` prevents reads and publication. Invalid, truncated or over-budget
+views preserve the old file: at most 4 MiB, never silent truncation, and no row ceiling (#6407), so a lossless paged
+roster of more than 1024 sessions still exports. An empty view publishes `rows: []` only when an online machine's
+complete registry record shows no sessions; with no such machine it preserves the old file.
 The legacy board allow-list is retained: short ID, sanitized role name, state,
 since, minutes/idle minutes, sanitized machine label, null model/compactions;
 only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,

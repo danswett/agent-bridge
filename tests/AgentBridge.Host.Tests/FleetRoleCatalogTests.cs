@@ -98,6 +98,35 @@ public sealed class FleetRoleCatalogTests : IDisposable
         Assert.NotNull(FleetRoleCatalog.Current(Folder).Problem);
     }
 
+    // N8c: a launch naming a role class takes its settings from the catalog; a stated value may only agree or fill what it leaves unset.
+    [Theory]
+    [InlineData("builder", "copilot", null, null, null, null, "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData("builder", null, "claude-opus-5.5", "medium", "long_context", "builder", "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData("reviewer", "claude", "claude-sonnet-5.5", null, "long_context", null, "claude-sonnet-5.5/medium/long_context/reviewer")]
+    [InlineData("reviewer", null, null, null, null, null, "gpt-6.1-sol/high//reviewer")]
+    [InlineData("builder", "claude", null, null, null, null, "role builder launches with agent copilot, not claude")]
+    [InlineData("reviewer", null, "claude-opus-5.5", null, null, null, "role reviewer launches with model gpt-6.1-sol or claude-sonnet-5.5, not claude-opus-5.5")]
+    [InlineData("builder", null, null, "high", null, null, "role builder launches with effort medium, not high")]
+    [InlineData("builder", null, null, null, "", null, "role builder launches with context long_context, not ")]
+    [InlineData("chief", null, null, null, null, "helper", "role chief launches with display role lead, not helper")]
+    [InlineData("tester", null, null, null, null, null, "role tester is not in the role catalog (fleet.roles)")]
+    public void A_role_launch_takes_the_catalogs_settings_and_refuses_a_conflict_or_an_unknown_class(string role, string? agent,
+        string? model, string? effort, string? context, string? kind, string expected)
+    {
+        Write(Catalog);
+        var (launch, problem) = FleetRoleCatalog.ForLaunch(Folder, role, agent, model, effort, context, kind);
+        Assert.Equal(expected, problem ?? $"{launch!.Model}/{launch.Effort}/{launch.Context}/{launch.Kind}");
+        Assert.True(launch is null != (problem is null));
+    }
+
+    [Fact]
+    public void A_role_launch_fails_closed_when_the_catalog_is_unavailable()
+    {
+        Write("""{ "fleet": { "roles": { "builder": {} } } }""");
+        Assert.StartsWith("role catalog unavailable: fleet.roles", FleetRoleCatalog.ForLaunch(Folder, "builder", null, null, null, null, null).Problem);
+        Assert.StartsWith("role catalog unavailable", FleetRoleCatalog.ForLaunch("", "builder", null, null, null, null, null).Problem);
+    }
+
     async Task<(int Exit, string Output, string Error)> Cli(params string[] args)
     {
         using var output = new StringWriter();

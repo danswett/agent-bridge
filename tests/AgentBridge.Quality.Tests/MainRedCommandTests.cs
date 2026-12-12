@@ -183,7 +183,7 @@ public class MainRedCommandTests
     [InlineData("quality-gate", "product (windows-latest, 2/4)", true)]
     [InlineData("quality-gate", "product-complete", true)]
     [InlineData("quality-gate", "ha-integration", true)]
-    [InlineData("quality-gate", "light", true)]
+    [InlineData("quality-gate", "light-dotnet", true)]
     [InlineData("app-gate", "app-pack", true)]
     [InlineData("app-gate", "app-pack (win-x64)", true)]
     [InlineData("app-gate", "app", true)]
