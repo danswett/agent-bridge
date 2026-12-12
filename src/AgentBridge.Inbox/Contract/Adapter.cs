@@ -14,14 +14,15 @@ public enum Cap
 public sealed record Capabilities(IReadOnlyDictionary<Cap, Capability> Declared, int MaxInputBytes)
 {
     public bool Allows(Cap name) => Declared.GetValueOrDefault(name) is { Level: not Support.Unsupported };
-
-    // The first capability this work needs but the adapter did not declare; the core never falls back.
+    // The first capability this work needs but the adapter did not declare; the core never falls back. Answers also need resolution evidence (§3).
     public string? Missing(Envelope e)
     {
-        var cap = new[] { (Cap)(int)e.Fields.Verb, Cap.NextEligibleBoundary + (int)e.Fields.Schedule }.FirstOrDefault(c => !Allows(c), (Cap)(-1));
-        return cap >= 0 ? "unsupported:" + string.Concat(cap.ToString().Select((c, i) => (i > 0 && char.IsUpper(c) ? "-" : "") + char.ToLowerInvariant(c)))
-            : e.Fields.Payload.Length > MaxInputBytes ? "unsupported:max-input-bytes" : null;
+        var verb = (Cap)(int)e.Fields.Verb;
+        var cap = new[] { verb, verb == Cap.Answer ? Cap.AnswerResolution : verb, Cap.NextEligibleBoundary + (int)e.Fields.Schedule }.FirstOrDefault(c => !Allows(c), (Cap)(-1));
+        return cap >= 0 ? Unsupported(cap) : e.Fields.Payload.Length > MaxInputBytes ? "unsupported:max-input-bytes" : null;
     }
+
+    public static string Unsupported(Cap cap) => "unsupported:" + string.Concat(cap.ToString().Select((c, i) => (i > 0 && char.IsUpper(c) ? "-" : "") + char.ToLowerInvariant(c)));
 }
 
 public enum Outcome { Admitted, Refused, Stale, Unsupported, Answered, Cancelled, AlreadyCompleted, CancelUnknown, Evidence, Unknown }

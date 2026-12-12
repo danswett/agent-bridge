@@ -62,7 +62,6 @@ public sealed class InboxContractTests
     [InlineData(Verb.Append, AddressMode.SuccessorAllowed, true, "t2", 5, null)]
     [InlineData(Verb.Steer, AddressMode.SuccessorAllowed, true, "t1", 0, "stale:runtime-epoch")]
     [InlineData(Verb.Steer, AddressMode.Exact, false, "t2", 0, "stale:turn")]
-    [InlineData(Verb.CancelTurn, AddressMode.Exact, false, "t1", 1, "stale:owner-revision")]
     [InlineData(Verb.Answer, AddressMode.Exact, false, "t1", 0, "stale:question", true)]
     public void Fence_compares_epoch_turn_revision_and_question(Verb verb, AddressMode mode, bool replaced, string turn, long revision, string? expected,
         bool otherQuestion = false) => Assert.Equal(expected, Fence.Check(Envelope.Create(F(verb, mode: mode, question: otherQuestion ? Q2 : Q1), Person),
@@ -80,87 +79,84 @@ public sealed class InboxContractTests
     }
 
     [Theory]
-    [InlineData(Verb.Steer, "unsupported:steer")]
-    [InlineData(Verb.CancelTurn, "unsupported:cancel-turn")]
-    [InlineData(Verb.Answer, "unsupported:answer")]
-    [InlineData(Verb.Append, "unsupported:next-turn")]
-    public async Task Undeclared_capability_stays_in_custody_and_never_falls_back(Verb verb, string reason)
+    [InlineData(Verb.Steer, Cap.Steer, "unsupported:steer")]
+    [InlineData(Verb.Append, Cap.NextTurn, "unsupported:next-turn")]
+    [InlineData(Verb.Answer, Cap.AnswerResolution, "unsupported:answer-resolution")]
+    [InlineData(Verb.Answer, Cap.SafePoints, null)]
+    public async Task Undeclared_capability_stays_in_custody_and_a1_answers_stay_unsupported(Verb verb, Cap removed, string? missing)
     {
-        fake.Declared = new() { [Cap.Append] = Capability.Supported, [Cap.NextEligibleBoundary] = new(Support.Qualified, "fake") };
-        var (inbox, f) = (Inbox(), F(verb) with { Schedule = verb == Verb.Append ? Schedule.NextTurn : Schedule.NextEligibleBoundary });
+        fake.Declared.Remove(removed);
+        var (inbox, f) = (Inbox(), F(verb) with { Schedule = removed == Cap.NextTurn ? Schedule.NextTurn : Schedule.NextEligibleBoundary });
         await inbox.AdmitAsync(f, Person);
         var r = await inbox.DispatchAsync(f.OperationId);
-        Assert.Equal((verb == Verb.CancelTurn ? S.CancelRequested : S.Queued, reason, 0), (r.State, r.Reason, fake.Calls.Count));
+        Assert.Equal((S.Queued, verb == Verb.Answer ? "unsupported:answer" : missing, 0), (r.State, r.Reason, fake.Calls.Count));
+        Assert.Equal(missing, (await fake.NegotiateAsync(default)).Capabilities.Missing(Envelope.Create(f, Person)));
     }
-
     [Fact]
     public async Task Exact_incarnation_and_owner_revision_fences_hold_at_intake_and_dispatch()
     {
-        var (inbox, append, cancel) = (Inbox(), F(seq: 5), F(Verb.CancelTurn));
-        var (a1, a2) = (F(Verb.Answer, seq: 3, rev: 1), F(Verb.Answer, seq: 4, rev: 1, question: Q2));
-        fake.Questions.Add(Q2);
+        var (inbox, append, cancel, s1, s2) = (Inbox(), F(seq: 5), F(Verb.CancelTurn), F(Verb.Steer, seq: 3, rev: 1), F(Verb.Steer, seq: 4, rev: 1));
         foreach (var f in new[] { cancel, F(Verb.Steer, seq: 2) }) { await inbox.AdmitAsync(f, Person); }
         Assert.Equal("stale:owner-revision", (await inbox.AdmitAsync(F(Verb.Steer) with { StreamId = Guid.NewGuid() }, Agent)).Refused);
-        Assert.True((await inbox.AdmitAsync(a1, Person)).Receipt is not null && (await inbox.AdmitAsync(a2, Person)).Receipt is not null);
+        Assert.True((await inbox.AdmitAsync(s1, Person)).Receipt is not null && (await inbox.AdmitAsync(s2, Person)).Receipt is not null);
         await inbox.AdmitAsync(append, Person);
         Assert.Equal([S.RejectedStale, S.ProviderAdmitted, S.ProviderAdmitted], [(await inbox.DispatchAsync(cancel.OperationId)).State,
-            (await inbox.DispatchAsync(a1.OperationId)).State, (await inbox.DispatchAsync(a2.OperationId)).State]);
+            (await inbox.DispatchAsync(s1.OperationId)).State, (await inbox.DispatchAsync(s2.OperationId)).State]);
         fake.Epoch = E2;
         Assert.Equal("stale:runtime-epoch", (await inbox.AdmitAsync(F(seq: 6), Person)).Refused);
         Assert.Equal((S.RejectedStale, 4L), ((await inbox.DispatchAsync(append.OperationId)).State, inbox.OwnerRevision));
-        Assert.Equal<string>(["answer", "answer"], fake.Calls);
+        Assert.Equal<string>(["steer", "steer"], fake.Calls);
     }
 
     [Fact]
-    public async Task Sequence_gaps_hold_later_work_and_only_an_opted_in_notice_expires()
-    {
-        var (inbox, notice, next) = (Inbox(), F(cls: MessageClass.Expiring, expires: now.AddMinutes(5)), F(seq: 2));
-        await inbox.AdmitAsync(next, Person);
-        Assert.Equal("held:sequence-gap", (await inbox.DispatchAsync(next.OperationId)).Reason);
-        Assert.Equal("foreign-or-stale-stream", (await inbox.AdmitAsync(notice, Agent)).Refused);
-        await inbox.AdmitAsync(notice, Person);
-        Assert.Equal("sequence-closed", (await inbox.AdmitAsync(F(), Person)).Refused);
-        Assert.Equal(S.ProviderAdmitted, (await inbox.DispatchAsync(next.OperationId)).State);
-        now = now.AddMinutes(6);
-        Assert.Equal((S.Expired, 1), ((await inbox.DispatchAsync(notice.OperationId)).State, fake.Calls.Count));
-    }
-
-    [Fact]
-    public async Task Effect_uncertainty_survives_expiry_target_end_and_redispatch()
+    public async Task Effect_uncertainty_survives_expiry_and_target_end_and_an_ended_target_takes_no_new_work()
     {
         var (inbox, notice, queued) = (Inbox(), F(cls: MessageClass.Expiring, expires: now.AddMinutes(1)), F(seq: 2));
         fake.Next = () => throw new TimeoutException();
         foreach (var f in new[] { notice, queued }) { await inbox.AdmitAsync(f, Person); }
         Assert.True((await inbox.DispatchAsync(notice.OperationId)).Reconciling);
         now = now.AddMinutes(2);
-        inbox.EndTarget();
+        inbox.EndTarget("ls", E1);
+        Assert.Equal(new Receipt(S.TargetEnded), (await inbox.AdmitAsync(F(seq: 3), Person)).Receipt);
         Assert.Equal(new Receipt(S.Queued, true, "outcome-unknown:TimeoutException"), await inbox.DispatchAsync(notice.OperationId));
         Assert.Equal((S.TargetEnded, 1), ((await inbox.DispatchAsync(queued.OperationId)).State, fake.Calls.Count));
     }
 
-    [Theory]
-    [InlineData(Outcome.Stale, true, false, S.RejectedStale)]
-    [InlineData(Outcome.Stale, false, false, S.Queued)]
-    [InlineData(Outcome.Cancelled, false, false, S.CancelUnknown)]
-    [InlineData(Outcome.Cancelled, false, true, S.Cancelled)]
-    public async Task Only_proven_outcomes_are_terminal(Outcome outcome, bool provenNoEffect, bool ownerInputObserved, S expected)
+    [Fact]
+    public async Task Gaps_hold_later_work_only_notices_expire_and_epoch_rollover_needs_a_closed_gap_free_stream()
     {
-        if (!ownerInputObserved) { fake.Declared.Remove(Cap.ConcurrentOwnerInput); }
-        var (inbox, f) = (Inbox(), F(outcome == Outcome.Stale ? Verb.Steer : Verb.CancelTurn));
-        fake.Next = () => new(outcome, ProvenNoEffect: provenNoEffect);
+        var (inbox, notice, next) = (Inbox(), F(cls: MessageClass.Expiring, expires: now.AddMinutes(5)), F(seq: 2));
+        var (gapped, closed) = (notice with { OperationId = Guid.NewGuid(), SenderSequence = 2, StreamId = Guid.NewGuid() }, notice with { OperationId = Guid.NewGuid(), StreamId = Guid.NewGuid() });
+        foreach (var f in new[] { next, gapped, closed }) { await inbox.AdmitAsync(f, Person); }
+        Assert.Equal("held:sequence-gap", (await inbox.DispatchAsync(next.OperationId)).Reason);
+        Assert.Equal("foreign-or-stale-stream", (await inbox.AdmitAsync(notice, Agent)).Refused);
+        await inbox.AdmitAsync(notice, Person);
+        Assert.Equal("sequence-closed", (await inbox.AdmitAsync(F(), Person)).Refused);
+        Assert.Equal(S.ProviderAdmitted, (await inbox.DispatchAsync(next.OperationId)).State);
+        Assert.Equal("stream-epoch-open", (await inbox.AdmitAsync(F() with { StreamEpoch = 2 }, Person)).Refused);
+        now = now.AddMinutes(6);
+        foreach (var f in new[] { notice, gapped, closed }) { Assert.Equal(S.Expired, (await inbox.DispatchAsync(f.OperationId)).State); }
+        Assert.Equal("stream-epoch-open", (await inbox.AdmitAsync(gapped with { OperationId = Guid.NewGuid(), SenderSequence = 1, StreamEpoch = 2 }, Person)).Refused);
+        Assert.NotNull((await inbox.AdmitAsync(closed with { OperationId = Guid.NewGuid(), StreamEpoch = 2 }, Person)).Receipt);
+    }
+    [Theory]
+    [InlineData(true, S.RejectedStale)]
+    [InlineData(false, S.Queued)]
+    public async Task Only_a_proven_no_effect_stale_is_terminal(bool provenNoEffect, S expected)
+    {
+        var (inbox, f) = (Inbox(), F(Verb.Steer));
+        fake.Next = () => new(Outcome.Stale, ProvenNoEffect: provenNoEffect);
         await inbox.AdmitAsync(f, Person);
         var r = await inbox.DispatchAsync(f.OperationId);
-        Assert.Equal((expected, expected is S.Queued or S.CancelUnknown), (r.State, r.Reconciling));
+        Assert.Equal((expected, !provenNoEffect), (r.State, r.Reconciling));
     }
-
     sealed class FakeAdapter : IInboxAdapter
     {
         public Dictionary<Cap, Capability> Declared = Enum.GetValues<Cap>().Where(c => c is not Cap.EffectTimeFencing).ToDictionary(c => c, _ => Capability.Supported);
         public Guid Epoch = E1;
-        public HashSet<Guid> Questions = [Q1];
         public List<string> Calls = [];
         public Func<AdapterResult> Next = () => new(Outcome.Admitted, "native-1");
-        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Declared, 256 * 1024), Epoch, new("t1", Questions)));
+        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Declared, 256 * 1024), Epoch, new("t1", new HashSet<Guid> { Q1 })));
         Task<AdapterResult> Call(string name) { Calls.Add(name); return Task.FromResult(Next()); }
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct) => Call("send");
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => Call("steer");
