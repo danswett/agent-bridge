@@ -1486,6 +1486,21 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Null(UpdateQuit.Refusal(cards, deliveries));
     }
     [Fact]
+    public async Task A_reply_on_its_way_to_another_machine_keeps_an_update_from_quitting_the_app()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var other = new Deliveries(connection, new LockedDispatcher(), clock) { RetryDelay = TimeSpan.FromMilliseconds(50) };
+        var r = new ReplyViewModel(Make.Session(), attach: false, other, connection, machineName: "Build server") { Text = "Done" };
+        r.Send();
+        await Wait.UntilAsync(() => other.AnyOnItsWay, "the reply on its way");
+
+        Assert.Null(UpdateQuit.Refusal([], deliveries));
+        Assert.Equal("an answer or reply in it is still on its way", UpdateQuit.Refusal([], [deliveries, other]));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        await Wait.UntilAsync(() => !other.AnyOnItsWay, "delivered");
+    }
+    [Fact]
     public async Task A_failed_reply_keeps_an_update_from_quitting_the_app_after_its_box_is_cleared()
     {
         host.On(Ops.SessionReply, _ => throw new InvalidOperationException("the host failed after reading it"));

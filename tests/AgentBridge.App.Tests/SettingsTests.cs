@@ -603,6 +603,11 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         Assert.True(settings.RoleCatalog.Add("lead"));
         Assert.True(settings.HasDraft);
+
+        var relay = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        Assert.False(relay.HasDraft);
+        relay.RelayUrl = "https://relay.example";
+        Assert.True(relay.HasDraft);
     }
     [Fact]
     public async Task A_lost_install_reply_keeps_cancellation_visible_and_recovers_host_progress_on_reconnect()

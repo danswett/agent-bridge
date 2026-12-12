@@ -151,8 +151,11 @@ public sealed class FleetNameViewModelTests
                 return;
             }
             model.Name = "Public role";
+            // #7004: the card keeps an update from quitting the app while the label is unsaved.
+            Assert.True(card.HasDraft);
             await model.SaveAsync();
             Assert.Single(host.Sent("session.rename"));
+            Assert.False(card.HasDraft);
             ctx.Current = () => false;
             model.Refresh();
             Assert.False(model.CanSave);
