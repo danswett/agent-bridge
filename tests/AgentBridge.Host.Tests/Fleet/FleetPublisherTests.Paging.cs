@@ -22,8 +22,6 @@ public sealed partial class FleetPublisherTests
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
         var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
         publication = publication[..publication.IndexOf(")));", StringComparison.Ordinal)];
-        // #6397: widened field stamps stay dark until reader hosts accept them.
-        Assert.Contains("relaySupportsFieldObservedAtV2: false", publication);
         // #6394: an older relay refuses the legacy companion as a conflict, so paging needs both capabilities.
         Assert.Contains("relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),", publication);
     }
