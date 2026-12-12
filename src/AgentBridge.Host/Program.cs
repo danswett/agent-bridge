@@ -130,6 +130,7 @@ if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await Fl
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "fleet" && args.ElementAtOrDefault(1) == "flags") { return await FleetFlagsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet") { return await FleetLaunchCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "launches")
 {
@@ -738,7 +739,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // One kill switch feeds receiving, sending and the final typing fences.
     var liteKill = new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);
     // Every messaging gate reads the kill and the fleet flags together (#6873); only the kill's own push and handler take liteKill.
-    var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id);
+    var fleetFlags = new AgentBridge.Host.Lite.FleetFlags(identity.Folder, machine.Id) { Log = Log };
     var liteMode = new AgentBridge.Host.Lite.FleetMode(liteKill, fleetFlags);
     using var replyMarkers = new AgentBridge.Host.Lite.ReplyMarkers(identity.Folder, () => identity.Account?.AccountId);
     var liteDeliver = AgentBridge.Host.Lite.LiteComposition.Create(source, replies, OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => HostSettings.CurrentAgentMessaging(identity.Folder), () => liteMode.On, () => identity.Account?.AccountId, launcher, identity.Folder, identity.Key, Log, drivers, deliveryGate, ServeReadOnly,
@@ -940,6 +941,7 @@ async Task<int> ServeAsync(HostHandover handover)
         { ClaimReply = (reply, marker, replay) => replyMarkers.Claim(marker, reply, source.ProcessOf, replay),
             AuthenticatedActivity = recentFleetActivity.Observe },
         LiteKill = liteKill,
+        FleetFlags = fleetFlags,
     };
     Log(settings.LoadStatus);
     // Who is on the other end of the pipe: the app beside this host, or something inside an
@@ -1303,19 +1305,11 @@ async Task<int> ServeAsync(HostHandover handover)
             liteLink.Attach(relay, hub);
             if (relayMessages is not null) { _ = relayMessages.AttachAsync(relay, current.Token); }
             // L6: tells the other pinned hosts of a newer kill, including one `agents lite kill` made in another process.
-            _ = Task.Run(async () =>
-            {
-                using var tick = new PeriodicTimer(TimeSpan.FromSeconds(5));
-                try
-                {
-                    while (!relay.Completion.IsCompleted && await tick.WaitForNextTickAsync(current.Token))
-                    {
-                        try { await liteKill.PushAsync(relay, hub, current.Token); }
-                        catch (Exception e) when (e is not OperationCanceledException) { Log($"lite: kill push failed ({e.GetType().Name})"); }
-                    }
-                }
-                catch (OperationCanceledException) { }
-            });
+            _ = Task.Run(() => AgentBridge.Host.Lite.PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => liteKill.PushAsync(relay, hub, t),
+                () => relay.Completion.IsCompleted, e => Log($"lite: kill push failed ({e.GetType().Name})"), current.Token));
+            // #6873: the fleet flags record on its own loop, so a slow flag peer never delays a kill; a peer that reconnects learns it.
+            _ = Task.Run(() => AgentBridge.Host.Lite.PushLoop.RunAsync(TimeSpan.FromSeconds(5), t => fleetFlags.PushAsync(relay, hub, t),
+                () => relay.Completion.IsCompleted, e => Log($"fleet flags: push failed ({e.GetType().Name})"), current.Token));
             fleetRoster.Attach(relay);
             liteRegistry.Attach(relay);
             Volatile.Write(ref pinRelay, relay);

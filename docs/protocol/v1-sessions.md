@@ -1667,6 +1667,14 @@ The sender turns that into exactly one outcome:
 
 Each attempt uses a fresh request id. A resend is a new message and is never automatic.
 
+### `agent.fleet.flags` (fleet flags propagation, #6873)
+
+Host to host only, like `agent.lite.kill`: a present same-account host whose channel key hashes to its id, else `{ "applied": false }`.
+Request `data`: the whole v1 fleet flags record, `{ "v": 1, "version": N, "messaging": "on"|"off", "relay": "on"|"off", "setAt": "…", "origin": "<32-hex device id>" }`;
+anything else is an error and changes nothing. Result: `{ "applied": bool, "version": N, "origin": "…" }`, the receiver's record after.
+Applied only when newer (higher `version`, then greater `origin`); never forwarded as such, and never lifts a kill
+([fleet-flags.md](../design/fleet-flags.md#propagation-slice-1b)).
+
 ### Managing a machine
 
 #### Remote lane-delivery configuration: contract only
