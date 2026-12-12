@@ -366,6 +366,9 @@ public sealed partial class SessionCardViewModel : Observable
     public string? OrphanText { get => orphanText; private set { if (Set(ref orphanText, value)) { Raise(nameof(HasOrphan)); } } }
     public string? OrphanNote { get => orphanNote; private set => Set(ref orphanNote, value); }
     public bool HasOrphan => orphanText is not null;
+    // Whether a quit would lose anything typed on this card (#7004): its reply or answer, a reply
+    // parked while the host took none, or words kept from a question that went.
+    public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true;
     public void DismissOrphan() { OrphanText = null; OrphanNote = null; }
 
     // What became of an answer whose question has gone from the card.
