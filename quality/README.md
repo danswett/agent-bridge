@@ -633,7 +633,15 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      this first-stage join validates both complete stage sets independently, not check-count equality.
      No hosted parity, latency reduction, or under-15-minute publication is established by this wiring.
    - `app-installer` keeps its x64 and Arm64 check names and the full install, architecture,
-     distribution-notice and installed-app self-test checks. It waits for `app-pack`, downloads that
+     distribution-notice and installed-app self-test checks. Immediately before launching
+     the installed app on hosted Arm64, `app-self-test-foreground` logs the foreground
+     owner and minimizes it only if both its window class and process identify Windows
+     Terminal. It waits up to five seconds for minimization or exit and foreground release,
+     resampling a changing desktop within that same budget; title changes are not identity changes.
+     It never repeats the request or terminates a process. Refusal, a changed target
+     before the request or exhaustion fails the step; unrelated windows stay untouched. This
+     preflight does not replace the app's foreground and focused-child input checks.
+     The job waits for `app-pack`, downloads that
      run's existing architecture/version release artifact and a small notice/identity artifact,
      and refuses missing input or a different commit, runtime, version, run or release hash
      before starting Setup. It never repacks or fetches a release from another run. The job
