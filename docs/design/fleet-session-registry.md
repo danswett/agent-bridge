@@ -304,6 +304,15 @@ in-memory cache, the purge of unlisted machines, and pinned-roster membership (#
 The relay's `registry-subscribe` and `registry-changed` (slice 2b) exist. `FleetRegistryReader` (slice RC)
 applies the 60 s `at` rule, `registry-changed` frames and `removed` purges the same way; it is not yet
 wired to `fleet.list`. Signature checks are still to come (#1776).
+The PWA (slice 6) mirrors it in `fleet-registry-view.js`: `relay.js` negotiates 128 KiB registry frames and subscribes
+then gets only with `registryStreamV1`. `connection.js` validates request identity, complete parts and watermarks,
+buffers at most 256 changes / 2 MiB, and publishes only contiguous revisions; gaps, generation changes and overflow
+invalidate and trigger bounded resync. A drop clears pending state and leaves no row live. Machine rows prefer their
+own live channel, then a live registry on a ready relay, then a probe, with a stale copy last; offline rows retain stale registry counts. Visible rows redraw at
+freshness/cache expiry and on foreground return; account cleanup cancels these clocks. Counts remain labelled
+`stale` and `unverified` until `hostSign` lands; unsupported relays retain host probes, never an unordered baseline.
+Truncated records without an integer `total` supply no count; probes remain the fallback.
+Sign-out stops registry ingestion before clearing account caches or awaiting account cleanup.
 
 * Connections subscribe before forcing a snapshot, subject to retained failed-put backoff. Source/removal,
   discovery-clear and committed name/role/launch-offer changes wake a serialized publisher through a bounded,

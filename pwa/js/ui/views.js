@@ -1349,7 +1349,7 @@ function machineHealth(bars) {
 // what a host reports is shown; freshness is not a health diagnosis.
 function machineTile({ name, raw, bars, sessions = [], onSelect, onLaunch, more, expanded = false }) {
   const why = raw?.held ? `Discovery is held: ${raw.held}` : raw?.readOnly ? `This machine is view only: ${raw.readOnly}` : null;
-  const running = !raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions;
+  const running = !raw?.sessions ? 'Not reported yet' : raw.sessions === '0 sessions' ? 'No sessions running' : raw.sessions;
   const contents = h('div', { hidden: !expanded },
     sessions.length ? h('ul', { class: 'tile-running-list', role: 'list', 'aria-label': `Running sessions on ${name}` },
       sessions.map((session) => h('li', null, displayName(session)))) : null,
@@ -1436,7 +1436,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     const said = status(id);
     return { el: h('span', { class: 'machine-status' }, said), key: said };
   };
-  const lines = new Map(hosts.map((d) => [d.id, lineOf(d.id)]));
+  const lines = new Map([...hosts, ...offline].map((d) => [d.id, lineOf(d.id)]));
   const summary = list.parentElement?.querySelector(':scope > .machine-summary');
   if (summary) {
     const total = hosts.length + offline.length;
@@ -1449,7 +1449,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
     runningSessions.get(d.id).map((session) => [session.id, displayName(session)])]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
-    offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
+    offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), lines.get(k.id).key, forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
   const loadKey = JSON.stringify([...loads].map(([id, bars]) => [id, bars?.state, bars?.cpu, bars?.memory, measurementAge(bars)]));
   if (drawnAs.get(list) === key) {
     if (drawnMachineLoads.get(list) !== loadKey) {
@@ -1492,7 +1492,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     const s = forget?.stateOf(k.id) ?? { armed: false, busy: false, error: null };
     return machineRow({
       id: k.id, name, offline: true,
-      facts: h('span', { class: 'machine-seen' }, `Last seen ${seen || 'a while ago'}`),
+      facts: h('span', { class: 'machine-seen' }, lines.get(k.id).el, lines.get(k.id).key ? ' \u00b7 ' : '', `Last seen ${seen || 'a while ago'}`),
       state: restarting.has(k.id) ? RESTARTING : startWords(k.start),
       more: [
         rows.get(k.id).el,

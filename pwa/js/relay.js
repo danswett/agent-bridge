@@ -24,6 +24,7 @@ export class Relay {
   // Forget requests waiting for their forget-result, by id.
   #forgets = new Map();
   #nextForget = 0;
+  #nextRegistry = 0;
   // Liveness probes waiting for any frame from the relay (probe()).
   #probes = new Set();
   // When the latest frame of any kind came from the relay (Date.now()), 0 before the first.
@@ -32,11 +33,14 @@ export class Relay {
   blobs = null;
   // Largest stored feedback envelope the relay accepts, or 0 when feedback is disabled.
   feedbackMaxBytes = 0;
+  capabilities = [];
   onData = null;      // (fromDeviceId, payload: Uint8Array) => Promise|void
   // (devices: {id, name, kind, since}[], known: {id, name, kind, lastSeen}[] | null) => void.
   // known: the account's machines that are offline, from the relay's roster
   // (docs/protocol/roster.md); null from a relay that keeps none.
   onPresence = null;
+  // (frame) => void, for each `registry` and `registry-changed` frame (docs/protocol/roster.md); see watchRegistry().
+  onRegistry = null;
   onClose = null;     // ({code, reason}) => void, once, after ready
   onReceive = null;   // () => void, as each frame arrives, before it is handled
   onLog = null;
@@ -59,7 +63,7 @@ export class Relay {
       const ws = new WebSocket(`${this.base.replace(/^http/, 'ws')}/v1/ws?admit=1`);
       this.#ws = ws;
       ws.binaryType = 'arraybuffer';
-      ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token, pub: hex(this.key.public), name: this.name, kind: this.kind }));
+      ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token, pub: hex(this.key.public), name: this.name, kind: this.kind, registry: { maxFrameBytes: 131072 } }));
       ws.onerror = () => {};
       ws.onclose = (e) => {
         const info = { code: e.code, reason: e.reason ?? '' };
@@ -101,11 +105,14 @@ export class Relay {
       } else if (m.t === 'ready') {
         if (m.device !== this.deviceId) { this.close(4000, 'wrong device'); throw new Error('the relay assigned a different device id'); }
         this.login = m.login;
+        this.capabilities = Array.isArray(m.capabilities) ? m.capabilities.filter((c) => typeof c === 'string') : [];
         this.blobs = m.blobs && Number.isFinite(m.blobs.max) && m.blobs.max > 0 ? { max: m.blobs.max } : null;
         this.feedbackMaxBytes = m.feedback && Number.isSafeInteger(m.feedback.max) && m.feedback.max > 0 ? m.feedback.max : 0;
         ready();
       } else if (m.t === 'presence') {
         this.onPresence?.(Array.isArray(m.devices) ? m.devices : [], Array.isArray(m.known) ? m.known : null);
+      } else if (m.t === 'registry' || m.t === 'registry-changed') {
+        this.onRegistry?.(m, utf8.encode(data).byteLength);
       } else if (m.t === 'forget-result') {
         const p = this.#forgets.get(m.id);
         if (p) {
@@ -193,6 +200,16 @@ export class Relay {
       this.#forgets.set(id, { resolve: (r) => { clearTimeout(timer); resolve(r); }, reject: (e) => { clearTimeout(timer); reject(e); } });
       this.#ws.send(JSON.stringify({ t: 'forget', id, machine }));
     });
+  }
+
+  // The subscription first, then the get: the get's reply proves the subscription is already in place, so
+  // nothing changes between them unseen. A relay from before the registry ignores both frames. subscribe false: the get alone, again.
+  watchRegistry(subscribe = true) {
+    if (!this.open) { return; }
+    if (subscribe) { this.#ws.send(JSON.stringify({ t: 'registry-subscribe' })); }
+    const id = ++this.#nextRegistry;
+    this.#ws.send(JSON.stringify({ t: 'registry-get', id }));
+    return id;
   }
 
   close(code = 1000, reason = '') {

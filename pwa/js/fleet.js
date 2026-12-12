@@ -23,6 +23,7 @@ import { USAGE, machineFacts, machineStatus } from './usage.js';
 import { UPDATE, underWay } from './update.js';
 import { SIGN_IN_DEVICES, readSignInDevices } from './signin-devices.js';
 import { DIAGNOSTICS } from './diagnostics.js';
+import { isPageHidden, watchPageVisibility } from './ui/ticker.js';
 
 export const PROBE_EVERY_MS = 5 * 60 * 1000;
 export const REFRESH_EVERY_MS = 60 * 1000;
@@ -64,6 +65,8 @@ export class FleetStatus {
   // draws its row once the hold has lasted HELD_ROW_MS.
   #heldAt = new Map();
   #heldTimers = new Map();
+  #registryTimer = null;
+  #registryUnwatch = null;
   // hosts: a HostSession (host-session.js): links() for the machines shown, link(id), shows(id)
   // and refresh(id).
   // probeEveryMs: how often each machine is looked at. refreshEveryMs: how often a machine shown
@@ -75,6 +78,7 @@ export class FleetStatus {
     Object.assign(this, { connection, hosts, book, me, probeEveryMs, refreshEveryMs, fastMs, now, doc, makeClient });
     connection.on('presence', () => { this.probe(); this.#retime(); });
     connection.on('ready', () => this.probe());
+    connection.on('registry', () => { this.#emit(); this.#registryExpiry(); });
     hosts.onChange(() => this.#onHosts());
     hosts.sessions.onChange(() => { this.#watchHeld(); this.#emit(); });
     doc?.addEventListener?.('visibilitychange', () => {
@@ -91,6 +95,21 @@ export class FleetStatus {
   start() {
     this.#started = true;
     this.#startTimer();
+    this.#registryUnwatch ??= watchPageVisibility(() => {
+      if (!isPageHidden(this.doc)) { this.#emit(); }
+      this.#registryExpiry();
+    }, this.doc);
+    this.#registryExpiry();
+  }
+
+  #registryExpiry() {
+    clearTimeout(this.#registryTimer);
+    this.#registryTimer = null;
+    if (!this.#started || isPageHidden(this.doc)) { return; }
+    const delay = this.connection.registry?.nextExpiry();
+    if (Number.isFinite(delay)) {
+      this.#registryTimer = setTimeout(() => { this.#emit(); this.#registryExpiry(); }, Math.max(1, delay));
+    }
   }
 
   #startTimer() {
@@ -208,12 +227,20 @@ export class FleetStatus {
   }
 
   #known(id) {
-    const m = this.#machines.get(id);
-    if (!m) { return null; }
     // A machine shown has its count live once its snapshot is in.
     const link = this.hosts.shows(id) ? this.hosts.link(id) : null;
     const live = link?.phase === 'open' && link.client?.synced;
-    return { ...m, sessions: live ? link.store.size : m.sessions, held: live && this.#heldLong(id) ? link.store.held?.reason : null };
+    // A machine shown has its channel's count; else a live registry copy (fresher than a probe); else the probe's; a stale copy last.
+    const reg = this.connection.registry?.snapshot().find((x) => x.id === id && x.record
+      && (!x.record.truncated || Number.isInteger(x.record.total)));
+    const m = this.#machines.get(id) ?? (reg ? { hostVersion: null, dev: false, sessions: null } : null);
+    if (!m) { return null; }
+    const offline = !this.connection.presence.some((d) => d.id === id) && this.connection.known?.some((d) => d.id === id);
+    const count = reg?.record.truncated && Number.isInteger(reg.record.total) ? reg.record.total : reg?.record.sessions.length;
+    if (offline) { return reg ? { sessions: count, registry: 'stale' } : null; }
+    const registryLive = this.connection.ready && reg?.live;
+    const from = !live && reg && (registryLive || m.sessions === null) ? (registryLive ? 'live' : 'stale') : null;
+    return { ...m, sessions: live ? link.store.size : from ? count : m.sessions, registry: from, held: live && this.#heldLong(id) ? link.store.held?.reason : null };
   }
 
   // Whether a machine's discovery hold has lasted HELD_ROW_MS (ui.md §6.6, #1064): a hold shorter
@@ -274,6 +301,10 @@ export class FleetStatus {
     this.#generation++;
     this.#started = false;
     this.#stopTimer();
+    clearTimeout(this.#registryTimer);
+    this.#registryTimer = null;
+    this.#registryUnwatch?.();
+    this.#registryUnwatch = null;
     this.#machines.clear();
     this.#queued.clear();
     this.#viewed.clear();
@@ -286,6 +317,7 @@ export class FleetStatus {
     for (const t of this.#heldTimers.values()) { clearTimeout(t); }
     this.#heldTimers.clear();
     this.#heldAt.clear();
+    this.connection.registry?.applyGet([]);
     this.book.clear();
     this.#emit();
   }

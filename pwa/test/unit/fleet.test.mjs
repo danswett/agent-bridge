@@ -5,6 +5,7 @@ import { UsageBook } from '../../js/usage.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { readUpdateState } from '../../js/update.js';
 import { HostClient } from '../../js/host-client.js';
+import { CACHE_AGE_MS, FleetRegistryView } from '../../js/fleet-registry-view.js';
 
 const flush = async () => { for (let i = 0; i < 10; i++) { await new Promise((r) => setImmediate(r)); } };
 const usage = (percent) => ({ agents: [{ agent: 'copilot', label: 'GitHub Copilot', account: 'octo', source: 'api', measuredAt: '2026-10-28T20:00:00.000Z', windows: [{ key: 'plan', label: 'Plan', percent }] }] });
@@ -78,12 +79,12 @@ function fakeHosts() {
   };
 }
 
-function fleetWith(hostsById, { now = () => 0 } = {}) {
+function fleetWith(hostsById, { now = () => 0, doc = null } = {}) {
   const connection = fakeConnection(hostsById);
   const hosts = fakeHosts();
   const book = new UsageBook();
   // Looked at every minute, as the app did before #610: what these tests count is the looking.
-  const fleet = new FleetStatus({ connection, hosts, book, me: 'me', now, doc: null, probeEveryMs: 60000, makeClient: fakeClient(connection) });
+  const fleet = new FleetStatus({ connection, hosts, book, me: 'me', now, doc, probeEveryMs: 60000, makeClient: fakeClient(connection) });
   return { connection, hosts, book, fleet };
 }
 
@@ -651,4 +652,97 @@ test('who can sign Copilot in is read from each machine that offers it, and drop
   assert.equal(fleet.signIns('v'), null);
   fleet.clear();
   assert.equal(fleet.signIns('b'), null);
+});
+// Slice 6 (C2): a machine's row takes its session count from the relay's registry, one socket for the account.
+function withRegistry(hostsById) {
+  const wall = { t: Date.parse('2026-11-22T12:00:00Z') };
+  const { connection, hosts, fleet } = fleetWith(hostsById);
+  connection.registry = new FleetRegistryView({ now: () => wall.t, mono: () => wall.t });
+  const heard = [];
+  fleet.onChange(() => heard.push(1));
+  const put = (machine, sessions, seq = 1, extra = {}) => {
+    connection.registry.applyChanged({ t: 'registry-changed', machine, online: true,
+      record: { v: 1, machine, epoch: '0123456789abcdef', seq, at: new Date(wall.t).toISOString(), truncated: false, sessions, ...extra } });
+    connection.emit('registry', connection.registry);
+  };
+  const session = (n) => ({ id: '000000000000a' + n, node: 'agent_bridge_000000000000000' + n, state: 'idle', since: new Date(wall.t).toISOString() });
+  return { connection, hosts, fleet, wall, heard, put, session };
+}
+
+test("a registry-only count is labelled unverified, redrawn, and discarded at sign-out", async () => {
+  const { connection, fleet, heard, put, session } = withRegistry({ a: { fail: true } });
+  fleet.probe();
+  await fleet.idle();
+  assert.equal(fleet.status('a'), '');
+  put('a', [session(1), session(2)]);
+  assert.equal(fleet.status('a'), '2 sessions · unverified');
+  assert.ok(heard.length > 0);
+  fleet.clear();
+  assert.equal(fleet.status('a'), '');
+  assert.equal(fleet.facts('a'), null);
+  assert.deepEqual(connection.registry.snapshot(), []);
+});
+
+for (const total of [undefined, null, 1.5, 5]) {
+  test(`a truncated registry count uses a known total or falls back to the probe (${total})`, async () => {
+    const { connection, fleet, put, session } = withRegistry({ a: { machine: { sessions: 3 }, capabilities: [] } });
+    put('a', total === undefined ? [] : [session(1)], 1, { truncated: true, ...(total === undefined ? {} : { total }) });
+    assert.equal(fleet.status('a'), total === 5 ? '5 sessions · unverified' : '');
+    fleet.probe(); await fleet.idle();
+    assert.equal(fleet.status('a'), total === 5 ? '5 sessions · unverified' : '3 sessions');
+    connection.presence = []; connection.known = [{ id: 'a', kind: 'host' }];
+    assert.equal(fleet.status('a'), total === 5 ? '5 sessions · stale · unverified' : '');
+    fleet.clear();
+  });
+}
+
+for (const [state, age, fail, ready, offline, expected] of [
+  ['live registry beats a probe', 0, false, true, false, '1 session · 0.1.0 · unverified'],
+  ['stale registry is a last resort', 61_000, true, true, false, '1 session · stale · unverified'],
+  ['a probe beats stale registry', 61_000, false, true, false, '3 sessions · 0.1.0'],
+  ['a disconnected relay cannot validate registry', 0, false, false, false, '3 sessions · 0.1.0'],
+  ['an offline machine keeps a stale count', 61_000, false, true, true, '1 session · stale · unverified'],
+  ['offline presence overrides a fresh record', 0, false, true, true, '1 session · stale · unverified'],
+  ['an offline probe without registry is hidden', null, false, true, true, ''],
+  ['an offline registry count disappears when its cache expires', CACHE_AGE_MS + 1, false, true, true, ''],
+]) {
+  test(`registry count selection: ${state}`, async () => {
+    const { connection, fleet, put, session, wall } = withRegistry({ a: { fail, machine: { hostVersion: '0.1.0', sessions: 3 }, capabilities: ['sessions.read'] } });
+    fleet.probe(); await fleet.idle();
+    if (age !== null) { put('a', [session(1)]); wall.t += age; }
+    connection.ready = ready;
+    if (offline) { connection.presence = []; connection.known = [{ id: 'a', kind: 'host' }]; }
+    assert.equal(fleet.status('a'), expected);
+  });
+}
+
+test("a machine shown keeps its live channel count over the registry's", async () => {
+  const { hosts, fleet, put, session } = withRegistry({ a: { machine: { hostVersion: '0.1.0' }, capabilities: ['sessions.read'] } });
+  const client = { synced: true, on() {}, subscribeUsage: async () => usage(10) };
+  const { store } = hosts.view({ id: 'a', client, machine: { hostVersion: '0.1.0', sessions: 0 }, capabilities: ['sessions.read'] });
+  store.upsert({ id: 's1', agent: 'copilot', status: 'idle', updatedAt: '2026-10-28T20:00:00.000Z', activity: {} });
+  put('a', [session(1), session(2), session(3)]);
+  assert.equal(fleet.status('a'), '1 session · 0.1.0');
+});
+
+test('quiet registry rows redraw at freshness and cache expiry, catch up on foreground return, and stop on clear', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const doc = { visibilityState: 'visible', listeners: [], addEventListener(type, fn) { this.listeners.push(fn); } };
+  const { fleet, connection } = fleetWith({}, { now: () => 0, doc });
+  let time = Date.now();
+  connection.registry = new FleetRegistryView({ now: () => time, mono: () => time });
+  connection.registry.applyChanged({ machine: 'a', online: true, record: { machine: 'a', epoch: '0123456789abcdef', seq: 1, at: new Date(time).toISOString(), sessions: [] } });
+  let drawn = '';
+  fleet.onChange(() => { drawn = fleet.status('a'); });
+  fleet.start(); connection.emit('registry');
+  assert.equal(drawn, '0 sessions · unverified');
+  time += 60_001; t.mock.timers.tick(60_001);
+  assert.equal(drawn, '0 sessions · stale · unverified');
+  doc.visibilityState = 'hidden'; doc.listeners.forEach((fn) => fn());
+  time += 24 * 3600_000;
+  doc.visibilityState = 'visible'; doc.listeners.forEach((fn) => fn());
+  assert.equal(drawn, '');
+  fleet.clear();
+  drawn = 'cleared'; t.mock.timers.tick(24 * 3600_000);
+  assert.equal(drawn, 'cleared');
 });
