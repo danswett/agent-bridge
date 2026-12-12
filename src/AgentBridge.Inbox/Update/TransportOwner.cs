@@ -21,12 +21,17 @@ public interface ITransportLeases
 //   the handoff, and one that cannot complete is withdrawn by the holder: either way the holder keeps the lease and may reconnect, so the
 //   supervisor upgrade is deferred, never the host update (an update opening between the accept's check and its commit still leaves one
 //   owner, the successor);
-// - a gap while offered is a connection gap: pending-unreachable for senders, never an asserted updating window.
+// - owner and successor ids are what the supervisors' authenticated local transport proved, never what a request body claims;
+// - an offered lease has no deadline: if the holder dies after offering and the successor never accepts, nobody may connect until the
+//   holder (the same id, at its epoch) withdraws; recovery of an abandoned offer is a later cut, as is what senders are told during the gap.
 public sealed class TransportOwner(ITransportLeases leases, IUpdateGenerations generations)
 {
     // A first owner takes an unowned lease at epoch 1; a held or offered lease is never taken any other way than Accept.
-    public TransportLease? Claim(string owner) =>
-        leases.Current is null && Named(owner) && leases.Commit(null, new(owner, 1, LeaseState.Held)) ? leases.Current : null;
+    public TransportLease? Claim(string owner)
+    {
+        var first = new TransportLease(owner, 1, LeaseState.Held);
+        return leases.Current is null && Named(owner) && leases.Commit(null, first) ? first : null;
+    }
 
     public bool MayConnect(string owner, long epoch) => leases.Current is { State: LeaseState.Held } l && l.Owner == owner && l.Epoch == epoch;
 
@@ -42,7 +47,8 @@ public sealed class TransportOwner(ITransportLeases leases, IUpdateGenerations g
     {
         if (leases.Current is not { State: LeaseState.Offered } l || l.Successor != successor || l.Epoch != epoch) { return null; }
         if (!NoUpdate()) { leases.Commit(l, l with { State = LeaseState.Held, Successor = null }); return null; }
-        return leases.Commit(l, new(successor, epoch + 1, LeaseState.Held)) ? leases.Current : null;
+        var taken = new TransportLease(successor, epoch + 1, LeaseState.Held);
+        return leases.Commit(l, taken) ? taken : null;
     }
 
     // The holder takes back an offer the successor has not accepted; it keeps its epoch and may reconnect.

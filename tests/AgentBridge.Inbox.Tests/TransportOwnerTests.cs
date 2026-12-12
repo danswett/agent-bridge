@@ -79,4 +79,37 @@ public sealed class TransportOwnerTests
         Assert.Equal((true, false), (Owner().MayConnect("sup-1", lease.Epoch), Owner().MayConnect("sup-2", lease.Epoch + 1)));
         Assert.False(Owner().Offer("sup-1", lease.Epoch, "sup-2"));
     }
+
+    // The epoch alone fences a returning owner id: after A -> B -> A, the stale A at epoch 1 can neither connect, nor accept or withdraw
+    // an offer, while A at epoch 3 holds; while offered, a stale epoch neither accepts nor withdraws.
+    [Fact]
+    public void The_epoch_alone_fences_a_returning_owner_id_and_a_stale_epoch_while_offered()
+    {
+        var a1 = Owner().Claim("sup-a")!;
+        Assert.True(Owner().Offer("sup-a", a1.Epoch, "sup-b"));
+        var b2 = Owner().Accept("sup-b", a1.Epoch)!;
+        Assert.True(Owner().Offer("sup-b", b2.Epoch, "sup-a"));
+        Assert.Null(Owner().Accept("sup-a", a1.Epoch)); // offered to sup-a, but at epoch 2, not 1
+        var a3 = Owner().Accept("sup-a", b2.Epoch)!;
+        Assert.Equal(("sup-a", 3L), (a3.Owner, a3.Epoch));
+        Assert.Equal((false, true), (Owner().MayConnect("sup-a", a1.Epoch), Owner().MayConnect("sup-a", a3.Epoch)));
+        Assert.False(Owner().Offer("sup-a", a1.Epoch, "sup-b"));
+        Assert.True(Owner().Offer("sup-a", a3.Epoch, "sup-b"));
+        Assert.Null(Owner().Accept("sup-b", a1.Epoch));
+        Assert.False(Owner().Withdraw("sup-a", a1.Epoch));
+        Assert.True(Owner().Withdraw("sup-a", a3.Epoch));
+        Assert.Equal(a3, leases.Current);
+    }
+
+    // A handoff withdrawn while an update is open restores the holder, so the lease is served through the update.
+    [Fact]
+    public void A_handoff_withdrawn_during_an_update_lets_the_holder_reconnect()
+    {
+        var lease = Owner().Claim("sup-1")!;
+        Assert.True(Owner().Offer("sup-1", lease.Epoch, "sup-2"));
+        var now = DateTimeOffset.UnixEpoch;
+        Assert.True(generations.Commit(null, new UpdateGeneration("acct", "dev-1", 1, now, now.AddMinutes(2), UpdatePhase.Stopped)));
+        Assert.True(Owner().Withdraw("sup-1", lease.Epoch));
+        Assert.True(Owner().MayConnect("sup-1", lease.Epoch));
+    }
 }
