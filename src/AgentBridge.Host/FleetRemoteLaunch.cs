@@ -27,7 +27,8 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
     }
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly RateCap rates = new(clock ?? TimeProvider.System);
-    // Warm-up: for about 2.5 minutes after a start nothing is accepted, so an envelope sealed before a restart cannot replay.
+    // Warm-up: for about 2.5 minutes after a start nothing is accepted, so an envelope sealed before a restart cannot replay. A verified,
+    // correctly bound envelope refused only by the warm-up says so (`warming-up`), so the sender knows to retry the same request id.
     readonly FleetActionReplayCache replays = new(4096, TimeSpan.FromSeconds(30), startedAt ?? (clock ?? TimeProvider.System).GetUtcNow());
 
     public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data, Task? closed = null)
@@ -56,8 +57,10 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
         try { action = FleetActionEnvelope.Verify(signed, point, channel.Account, channel.PeerId, channel.Self, now); }
         catch (InvalidDataException) { return Reject("policy", input); }
         if (action.GrantId != input.Grant.ToString("D") || action.Request != input.Request
-            || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options))
-            || !replays.TryAdd(action, now)) { return Reject("policy", input, channel.PeerId); }
+            || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)))
+        { return Reject("policy", input, channel.PeerId); }
+        if (replays.WarmingUp(now)) { return Reject("warming-up", input, channel.PeerId); }
+        if (!replays.TryAdd(action, now)) { return Reject("policy", input, channel.PeerId); }
 
         // Phase 1 (#6381, #6384): no grant names the subject, so the sender states it beside the envelope. It is believed only when it
         // hashes to the subject digest the sender's own device key signed, for this account and the authenticated peer device.
