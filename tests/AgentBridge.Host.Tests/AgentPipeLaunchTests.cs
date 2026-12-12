@@ -1645,10 +1645,11 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var data = r.Data();
         Assert.Equal(LaunchOutcome.Unconfirmed, (await r.Receiver.ReceiveAsync(r.Channel, data)).Result.Outcome);
         Assert.Equal(1, launcher.Launches);
-        // The restart loses the in-memory replay cache. The same live envelope must still not start a second launch.
+        // The restart loses the in-memory replay cache. The same live envelope must still not start a second launch: the warm-up
+        // refuses it (it cannot tell a replay from a fresh envelope, so it says only that it is warming up), and it expires before the end.
         var restarted = r.Restart();
         var again = await restarted.ReceiveAsync(r.Channel, data);
-        Assert.Equal((LaunchOutcome.Refused, "policy"), (again.Result.Outcome, again.Reason));
+        Assert.Equal((LaunchOutcome.Refused, "warming-up"), (again.Result.Outcome, again.Reason));
         Assert.Equal(1, launcher.Launches);
     }
 
@@ -1699,11 +1700,26 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task A_freshly_started_receiver_refuses_every_envelope_until_the_replay_warm_up_has_passed()
+    public async Task A_freshly_started_receiver_refuses_every_envelope_as_warming_up_until_the_replay_warm_up_has_passed()
     {
         using var key = P256KeyPair.Generate();
         var r = OpenRemote(key, warm: false);
-        Assert.Equal("policy", (await r.Receiver.ReceiveAsync(r.Channel, r.Data())).Reason);
+        Assert.Equal((LaunchOutcome.Refused, "warming-up"), ((await r.Receiver.ReceiveAsync(r.Channel, r.Data())) is var x ? (x.Result.Outcome, x.Reason) : default));
+        // The truthful reason never vouches for a bad envelope: a payload that does not match its signature is still policy.
+        Assert.Equal("policy", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(prompt: "signed for another prompt"))).Reason);
+        Assert.Equal(0, launcher.Launches);
+    }
+
+    [Fact]
+    public async Task A_peer_warming_up_after_a_restart_reaches_the_caller_as_warming_up_not_policy()
+    {
+        using var key = P256KeyPair.Generate();
+        var s = OpenSender(key);
+        var input = SenderInput(s.Grant);
+        s.Link.ServeCt = (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(FleetGrantLaunch.Receipt(null,
+            new(LaunchOutcome.Refused), input, "warming-up"), ProtocolJson.Options));
+        var receipt = await s.Sender.SendAsync(s.Caller, input, CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "warming-up"), (receipt.Result.Outcome, receipt.Reason));
         Assert.Equal(0, launcher.Launches);
     }
 
