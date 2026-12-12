@@ -527,7 +527,7 @@ In order, for every reply:
    window first seen ready only after `ReadyWait` was still drawing its start: replies stay held
    as "still starting" for `LateReadySettle` (10 s) after it is seen ready, since a reply typed at
    that moment was cut partway by the next redraw and left in the box, holding every later message
-   (VM5, Dec 12). The lane waits and retries; nothing is typed.
+   (Dec 12 incident). The lane waits and retries; nothing is typed.
    Visible trust/startup questions and open transcript `ask_user`, `permission.requested` or
    trust questions still refuse replies, even after activity; the checks below still apply. A
    session whose own transcript shows activity since the launch and has such a question open (a

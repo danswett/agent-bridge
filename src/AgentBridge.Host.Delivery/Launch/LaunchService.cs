@@ -139,7 +139,7 @@ public sealed class LaunchServiceOptions
     public TimeSpan ReadyWait { get; init; } = TimeSpan.FromSeconds(20);
 
     // A Copilot window first seen ready only after ReadyWait was still drawing its start: a reply typed the moment it showed
-    // ready was cut partway by the next redraw and left in the box, which then held every later message (VM5 c77c98a8,
+    // ready was cut partway by the next redraw and left in the box, which then held every later message (session c77c98a8,
     // Dec 12). Replies to such a launch wait this long after it is seen ready; the lane waits and retries, nothing typed.
     public TimeSpan LateReadySettle { get; init; } = TimeSpan.FromSeconds(10);
 

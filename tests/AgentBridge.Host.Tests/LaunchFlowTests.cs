@@ -873,7 +873,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
-    // VM5 c77c98a8 (Dec 12): a Copilot window first seen ready only after ReadyWait was still drawing its start, and a reply typed at
+    // Session c77c98a8 (Dec 12): a Copilot window first seen ready only after ReadyWait was still drawing its start, and a reply typed at
     // that moment was cut partway by the next redraw and left in the box, holding every later message. Replies to such a launch wait
     // LateReadySettle after it shows ready; nothing is typed meanwhile.
     [Fact]
