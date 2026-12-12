@@ -1512,21 +1512,81 @@ public sealed class CardTests : IAsyncLifetime
         Assert.True(card.HasDraft);
     }
 
-    [Fact]
-    public void A_file_still_being_read_into_a_reply_box_rebuilt_meanwhile_keeps_an_update_from_quitting_the_app()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_file_still_being_read_into_a_reply_box_rebuilt_meanwhile_keeps_an_update_from_quitting_the_app(bool fileArrives)
     {
         var caps = new List<string>(connection.Capabilities);
         var card = new SessionCardViewModel(Make.Session(), Context(caps: () => caps));
-        var reading = card.Reply!.Ingesting();
+        var first = card.Reply!;
+        var reading = first.Ingesting();
         // The host stops taking replies and takes them again: the box is rebuilt from the parked one.
         caps.Remove(Capabilities.SessionsReply);
         card.Update(Make.Session());
         caps.Add(Capabilities.SessionsReply);
         card.Update(Make.Session());
+        Assert.NotSame(first, card.Reply);
 
         Assert.True(card.HasDraft);
+        // The read finishes into the box it began in, as SessionView's handlers do.
+        if (fileArrives) { await first.AddAsync("notes.txt", "text/plain", [1, 2, 3]); }
         reading.Dispose();
+
+        // The file is in the box shown now, so it is neither lost nor unseen.
+        Assert.Equal(fileArrives, card.HasDraft);
+        Assert.Equal(fileArrives ? ["notes.txt"] : [], card.Reply!.Attachments.Select(a => a.Name));
+    }
+    [Fact]
+    public async Task A_file_read_into_a_rebuilt_reply_box_counts_against_the_box_shown_now()
+    {
+        var caps = new List<string>(connection.Capabilities);
+        var card = new SessionCardViewModel(Make.Session(), Context(caps: () => caps));
+        var first = card.Reply!;
+        caps.Remove(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        caps.Add(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        for (var i = 0; i < AttachmentLimits.PerReply; i++) { await card.Reply!.AddAsync($"f{i}.txt", "text/plain", [1]); }
+
+        await first.AddAsync("one-too-many.txt", "text/plain", [1]);
+
+        Assert.Equal(AttachmentLimits.PerReply, card.Reply!.Attachments.Count);
+        Assert.Equal($"A reply carries at most {AttachmentLimits.PerReply} attachments.", card.Reply!.Error);
+        card.Reply!.Attachments.Clear();
         Assert.False(card.HasDraft);
+    }
+    sealed class HeldShrinker : IImageShrinker
+    {
+        public readonly TaskCompletionSource<byte[]?> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<byte[]?> ShrinkAsync(byte[] image, int maxBytes) => Result.Task;
+    }
+
+    [Fact]
+    public async Task A_reply_box_rebuilt_while_a_picture_is_made_smaller_waits_for_it_before_sending()
+    {
+        var caps = new List<string>(connection.Capabilities);
+        var shrinker = new HeldShrinker();
+        var ctx = Context(caps: () => caps);
+        var card = new SessionCardViewModel(Make.Session(), new CardContext
+        {
+            Deliveries = ctx.Deliveries, Folds = ctx.Folds, Capabilities = ctx.Capabilities, MachineName = ctx.MachineName, Host = ctx.Host, Time = ctx.Time,
+            Shrinker = shrinker,
+        });
+        var first = card.Reply!;
+        first.Text = "Look at this";
+        var adding = first.AddAsync("big.png", "image/png", new byte[first.MaxBytes + 1]);
+        caps.Remove(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+        caps.Add(Capabilities.SessionsReply);
+        card.Update(Make.Session());
+
+        Assert.False(card.Reply!.CanSend);
+        shrinker.Result.SetResult([1, 2, 3]);
+        await adding;
+
+        Assert.Equal(["big.jpg"], card.Reply!.Attachments.Select(a => a.Name));
+        Assert.True(card.Reply!.CanSend);
     }
     [Fact]
     public async Task A_reply_goes_with_its_files_sent_first_in_chunks_and_leaves_what_was_typed_meanwhile()

@@ -174,6 +174,7 @@ public sealed class ReplyViewModel : Observable
         finally { settingText = false; }
         sent = old.sent;
         replaced = old.Busy ? [old] : [];
+        old.successor = this;
         // The room the old box kept stays kept (a reply's capability coming back rebuilds the box).
         keepRoom = old.keepRoom;
         if (attach) { foreach (var f in old.Attachments) { Attachments.Add(f); } }
@@ -201,7 +202,7 @@ public sealed class ReplyViewModel : Observable
         }
     }
 
-    public bool CanAttach => attach && current() && !Held && !Pending && Attachments.Count + preparing < AttachmentLimits.PerReply;
+    public bool CanAttach => attach && current() && !Held && !Pending && Attachments.Count + Reserved < AttachmentLimits.PerReply;
     public bool ShowAttach => attach;
     public bool Held => session.Question is not null;
     public string? HeldText => session.Question is null ? null : session.Question.AnswerAtMachine == true
@@ -220,7 +221,7 @@ public sealed class ReplyViewModel : Observable
     public bool Pending => deliveries.Get(Key)?.State is DeliveryState.Sending or DeliveryState.Waiting;
     public Func<bool>? Moving { get; set; }
     public void RefreshSend() { Raise(nameof(CanSend)); Raise(nameof(SendEnabled)); }
-    public bool CanSend => current() && !(Moving?.Invoke() ?? false) && !Held && !Pending && !pausedAfterBusy && preparing == 0 && (!string.IsNullOrWhiteSpace(text) || Attachments.Count > 0);
+    public bool CanSend => current() && !(Moving?.Invoke() ?? false) && !Held && !Pending && !pausedAfterBusy && Reserved == 0 && (!string.IsNullOrWhiteSpace(text) || Attachments.Count > 0);
     public bool ShowResend => current() && deliveries.Get(Key)?.State == DeliveryState.Failed;
 
     // Whether a quit would lose anything of this reply (#7004): words or files in the box, a file
@@ -228,10 +229,15 @@ public sealed class ReplyViewModel : Observable
     // failed and keeps what it sent to send again.
     public bool HasDraft => text.Length > 0 || Attachments.Count > 0 || Busy
         || sent is not null && deliveries.Get(Key)?.State == DeliveryState.Failed;
+    // A replaced box counts while a file is still on its way into it; a finished one comes here (AddAsync).
     bool Busy => preparing > 0 || ingesting > 0 || replaced.Any(r => r.Busy);
+    // Files being made ready for this box, here or in a box it replaced, which still come here.
+    int Reserved => preparing + replaced.Sum(r => r.Reserved);
     int ingesting;
     // Boxes this one replaced (TakeDraft) while a file was still on its way into them.
     List<ReplyViewModel> replaced = [];
+    // The box that replaced this one (TakeDraft): a file read into this one after that goes there.
+    ReplyViewModel? successor;
     // Around reading a file or a pasted picture before AddAsync has it (the UI thread's).
     public IDisposable Ingesting()
     {
@@ -300,26 +306,29 @@ public sealed class ReplyViewModel : Observable
     // over it, or empty, is refused with a reason.
     public async Task AddAsync(string? name, string? type, byte[] bytes)
     {
-        Error = null;
-        if (Attachments.Count + preparing >= AttachmentLimits.PerReply)
+        // The box shown now: this one may have been rebuilt while the file was picked or read (#7004),
+        // and is again by the time it is ready, so each is said and counted where the person sees it.
+        var box = Shown();
+        box.Error = null;
+        if (box.Attachments.Count + box.Reserved >= AttachmentLimits.PerReply)
         {
-            Error = $"A reply carries at most {AttachmentLimits.PerReply} attachments.";
+            box.Error = $"A reply carries at most {AttachmentLimits.PerReply} attachments.";
             return;
         }
-        preparing++;
-        Refresh();
+        box.preparing++;
+        box.Refresh();
         try
         {
             type ??= "";
             var fileName = Name(name, type);
             var resized = false;
-            var max = MaxBytes;
+            var max = box.MaxBytes;
             if (bytes.Length > max)
             {
                 var smaller = type.StartsWith("image/", StringComparison.Ordinal) && shrinker is not null ? await shrinker.ShrinkAsync(bytes, AttachmentLimits.Bytes) : null;
                 if (smaller is null || smaller.Length > AttachmentLimits.Bytes)
                 {
-                    Error = $"Couldn't attach {fileName}: it is {Words.Size(bytes.Length)}, over the {Words.Size(max)} limit for an attachment.";
+                    Shown().Error = $"Couldn't attach {fileName}: it is {Words.Size(bytes.Length)}, over the {Words.Size(max)} limit for an attachment.";
                     return;
                 }
                 bytes = smaller;
@@ -328,8 +337,15 @@ public sealed class ReplyViewModel : Observable
                 var stem = Path.GetFileNameWithoutExtension(fileName);
                 fileName = Name($"{(stem.Length > 0 ? stem : "image")}.jpg", type);
             }
-            if (bytes.Length == 0) { Error = $"Couldn't attach {fileName}: it is empty."; return; }
-            Attachments.Add(new ReplyAttachment
+            var into = Shown();
+            if (bytes.Length == 0) { into.Error = $"Couldn't attach {fileName}: it is empty."; return; }
+            if (!into.attach) { into.Error = $"Couldn't attach {fileName}: this session no longer takes files with a reply."; return; }
+            if (into != box && into.Attachments.Count + into.Reserved - 1 >= AttachmentLimits.PerReply)
+            {
+                into.Error = $"A reply carries at most {AttachmentLimits.PerReply} attachments.";
+                return;
+            }
+            into.Attachments.Add(new ReplyAttachment
             {
                 Id = Guid.NewGuid().ToString(),
                 Name = fileName,
@@ -338,14 +354,22 @@ public sealed class ReplyViewModel : Observable
                 Sha256 = AgentBridge.Protocol.Attachments.Base64Url(SHA256.HashData(bytes)),
                 Resized = resized,
             });
+            into.Refresh();
         }
         finally
         {
-            preparing--;
-            Refresh();
+            box.preparing--;
+            box.Refresh();
+            if (Shown() is var shown && shown != box) { shown.Refresh(); }
         }
     }
 
+    ReplyViewModel Shown()
+    {
+        var box = this;
+        while (box.successor is { } next) { box = next; }
+        return box;
+    }
     // The name a file goes by: a pasted image gets one the host can tell its format from, and
     // a name over the limit keeps its extension.
     public static string Name(string? name, string type)
