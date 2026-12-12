@@ -203,8 +203,10 @@ original names keep their rules. Unknown, absent-member, malformed and duplicate
 whole record. A publisher negotiating V2 stamps every member it re-read for that publish with the publish
 time, on each publish, while `since` stays the time the value last changed; stamps go only on what is sent,
 not on the content compared for the 20 s republish. A member the host could not re-read is absent, and so
-is its stamp. Readers accept widened stamps (`RosterFieldObservedAt.Others`); synthesizing `observations`
-from them is a later slice. **Production publishing of V2 stays dark** until reader hosts that accept
+is its stamp. Readers accept widened stamps (`RosterFieldObservedAt.Others`). A row with no `observations` envelope and no
+`stale` member has one synthesized for the decision members (#6646): `quality: known`, `revision` the record `seq`,
+`source` and lifetime from the field catalog (E/V 60 s, S 3 s, L 30 s, U 5 min, T 15 min after the stamp), so a fresh
+durable-v1 row counts in `sessionsByState` as its state; a missing or expired stamp stays unknown. **Production publishing of V2 stays dark** until reader hosts that accept
 widened stamps are deployed: an older reader rejects them.
 
 ### Durable errors
