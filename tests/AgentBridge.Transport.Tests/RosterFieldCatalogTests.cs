@@ -84,4 +84,21 @@ public sealed class RosterFieldCatalogTests
         catch (InvalidOperationException) { got = "throws"; }
         Assert.Equal(verdict, got);
     }
+    // R-F09 (#6407): the PWA registry reader takes its session members and states from a projection generated from this
+    // catalog, so a new admitted column or state can never be refused by a stale hand-kept list.
+    internal static string PwaProjection()
+    {
+        static string List(IEnumerable<string> items) => string.Join(",\n  ", items.Select(i => System.Text.Json.JsonSerializer.Serialize(i)));
+        return "// Generated from RosterFieldCatalog and RegistrySessionStates (src/AgentBridge.Protocol); do not edit by hand.\n"
+            + "// RosterFieldCatalogTests.The_pwa_projection_matches_the_catalog prints this file when they drift.\n"
+            + $"export const sessionMembers = Object.freeze([\n  {List(RosterFieldCatalog.Fields.Select(f => f.Name))},\n]);\n"
+            + $"export const sessionStates = Object.freeze([\n  {List(RegistrySessionStates.Known)},\n]);\n";
+    }
+
+    [Fact]
+    public void The_pwa_projection_matches_the_catalog()
+    {
+        var actual = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "testdata", "field-catalog.js")).Replace("\r\n", "\n");
+        Assert.True(actual == PwaProjection(), "pwa/js/roster/field-catalog.js is stale; replace it with:\n" + PwaProjection());
+    }
 }

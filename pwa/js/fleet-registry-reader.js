@@ -6,9 +6,12 @@ import { frame, utf8 } from './roster/framing.js';
 import { checkRosterSignature, verify } from './roster/p256.js';
 import { isUtc } from './roster/entry.js';
 import { instant, instantOfMs, compareInstants } from './roster/commands.js';
+import { sessionMembers, sessionStates } from './roster/field-catalog.js';
 
 const recordFields = ['v', 'machine', 'epoch', 'seq', 'at', 'truncated', 'total', 'sessions', 'launch', 'health', 'page', 'pages', 'sig'];
-const sessionFields = ['id', 'node', 'name', 'state', 'since', 'startedAt', 'error', 'model', 'contextUse', 'compactions', 'transcriptBytes', 'transcriptBytesUnavailable', 'effort', 'contextTier'];
+// Every member the relay admits (generated from RosterFieldCatalog, R-F09 #6407); the relay has checked their values and the
+// host signature covers them. The members below that this reader interprets keep their own checks.
+const sessionFields = sessionMembers;
 const optionId = (v) => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/.test(v);
 const unavailable = (v) => ['path-unavailable', 'not-a-file', 'not-found', 'access-denied', 'io-error', 'invalid-path'].includes(v);
 const laneError = (v) => members(v, ['kind', 'code', 'reason']) && Object.keys(v).length === 3
@@ -39,8 +42,9 @@ function schema(r, machine) {
     && ((!Object.hasOwn(r, 'page') && !Object.hasOwn(r, 'pages')) || (r.page === 0 && r.pages === 1))
     && (r.total === undefined || (r.truncated && Number.isInteger(r.total) && r.total > r.sessions.length && r.total <= 2147483647))
     && r.sessions.every((s) => members(s, sessionFields) && hex16(s.id) && typeof s.node === 'string'
-      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && ['working', 'waiting', 'idle', 'ending', 'errored'].includes(s.state)
-      && (s.error === undefined || laneError(s.error))
+      && s.node.startsWith('agent_bridge_') && hex16(s.node.slice(13)) && sessionStates.includes(s.state)
+      // A durable error (errorSupport present, #6398) has its own closed shape, checked by the relay; only the legacy lane error is read here.
+      && (s.error === undefined || s.errorSupport !== undefined || laneError(s.error))
       && (s.model === undefined || (typeof s.model === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:[\]-]{0,63}$/.test(s.model)))
       && (s.compactions === undefined || (Number.isInteger(s.compactions) && s.compactions >= 0 && s.compactions <= 2147483647))
       && (s.transcriptBytes === undefined || (Number.isInteger(s.transcriptBytes) && s.transcriptBytes >= 0))
