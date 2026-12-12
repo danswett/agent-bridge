@@ -4,7 +4,7 @@ using Xunit;
 
 namespace AgentBridge.Quality.Tests;
 
-// Parity with quality/test-merge-rule-sweep.ps1 for slice 2a (planning, dry run, cancel and force-cancel), plus the
+// Parity with quality/test-merge-rule-sweep.ps1 for slice 2 (planning, dry run, cancel, force-cancel and ghosts), plus the
 // port's fail-closed narrowings: the same offline stand-in for gh, which answers a run's re-read with its current state
 // and records every POST in order.
 public sealed class MergeRuleSweepTests
@@ -17,6 +17,7 @@ public sealed class MergeRuleSweepTests
     readonly Dictionary<string, string> listBody = [];
     readonly List<string> calls = [], posts = [];
     List<long> jobsFail = [], refuse = [], runGetFail = [];
+    Action? onPost;
     bool listFails;
     int remaining = 900;
     string? rateHeader = "X-Ratelimit-Remaining: {0}";
@@ -70,6 +71,7 @@ public sealed class MergeRuleSweepTests
             var (id, force) = (long.Parse(m.Groups[1].Value), m.Groups[2].Length > 0);
             var error = cancelErrors.GetValueOrDefault(id) ?? (!force && refuse.Contains(id) ? "gh: Conflict (HTTP 409)" : null);
             posts.Add($"{(force ? "f" : "c")}:{id}{(error is null ? "" : "!")}");
+            onPost?.Invoke();
             return error is null ? (0, "", "") : (1, "", error);
         }
         if ((m = Regex.Match(a, @"^api repos/o/r/actions/runs/(\d+)$")).Success)
@@ -93,8 +95,8 @@ public sealed class MergeRuleSweepTests
         throw new InvalidOperationException("Unexpected fake gh request: " + a);
     }
 
-    MergeRuleSweepCommand.Result Plan(bool dryRun = true, int maxPages = 5) => MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, dryRun, Gh, maxPages: maxPages);
-    MergeRuleSweepCommand.Result Sweep() => Plan(dryRun: false);
+    MergeRuleSweepCommand.Result Plan(bool dryRun = true, int maxPages = 5, string ghostFile = "") => MergeRuleSweepCommand.Sweep("o/r", 30, 15, Now, dryRun, Gh, ghostFile, maxPages);
+    MergeRuleSweepCommand.Result Sweep(string ghostFile = "") => Plan(dryRun: false, ghostFile: ghostFile);
     void Set(string status, params JsonObject[] list) => runs[status] = [.. list];
     void Reset() { runs.Clear(); calls.Clear(); posts.Clear(); cancelErrors.Clear(); }
     // Every POST the fake saw, in order: "c:ID" a plain cancel, "f:ID" a force-cancel, "!" when GitHub refused it.
@@ -284,6 +286,21 @@ public sealed class MergeRuleSweepTests
         var r = Sweep();
         Assert.Equal(("f:960,c:963,c:961", 2), (Writes(), Lines(r, "^skipped run 96[25] .*no complete judge evidence")));
     }
+
+    [Theory]
+    [InlineData(400, false)] [InlineData(400, true)] [InlineData(401, false)] [InlineData(401, true)]
+    [InlineData(403, false)] [InlineData(403, true)] [InlineData(500, false)] [InlineData(500, true)]
+    public void Other_cancel_errors_fail_with_a_bounded_single_line_diagnostic(int code, bool force)
+    {
+        Set("queued", Run(830, force ? 90 : 45), Keeper());
+        cancelErrors[830] = $"gh: run is completed or has not been queued yet (HTTP {code})\r\n\t\0{new string('x', 400)}diagnostic-tail";
+        var r = Sweep();
+        Assert.Equal((1, 0, force ? "f:830!" : "c:830!"), (r.Failed, r.Acted, Writes()));
+        var line = Assert.Single(r.Lines, l => l.StartsWith("FAILED to stop run 830 ", StringComparison.Ordinal));
+        Assert.Matches($@"\(HTTP {code}\) x+ \[truncated\]$", line);
+        Assert.DoesNotMatch(@"\p{C}|diagnostic-tail", line);
+        Assert.True(line.Length < 450);
+    }
     [Theory]
     [InlineData(149, null, 0)] [InlineData(150, null, -1)] [InlineData(900, "missing", 1)] [InlineData(900, "X-Ratelimit-Remaining: lots", 1)] [InlineData(900, "X-Ratelimit-Remaining: ", 1)]
     public void Rate_limit_too_low_or_unreadable_stops_after_one_read(int left, string? header, int failed)
@@ -294,6 +311,63 @@ public sealed class MergeRuleSweepTests
         if (failed < 0) { Assert.Equal("f:81,c:80", Writes()); return; }
         Assert.Equal((1, failed, ""), (calls.Count, r.Failed, Writes()));
         Assert.Matches(failed == 0 ? "^warning: .*149 .*rate limit" : "^warning: no readable x-ratelimit-remaining", Assert.Single(r.Lines));
+    }
+
+    [Fact]
+    public void Ghosts_are_logged_skipped_remembered_and_forgotten_once_unlisted()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"sweep-ghosts-{Guid.NewGuid():N}.txt");
+        try
+        {
+            Set("queued", Run(42, 45), Keeper()); cancelErrors[42] = "gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)";
+            var r = Sweep(file);
+            Assert.Equal(("c:42!", 0, 1), (Writes(), r.Failed, Lines(r, "^warning: run 42 .*never queued; skipped")));
+            Assert.Equal(["42"], File.ReadAllLines(file));
+            posts.Clear(); Plan(ghostFile: file + ".dry");
+            Assert.Equal(("", false), (Writes(), File.Exists(file + ".dry")));
+            Reset(); Set("queued", Run(42, 60), Keeper());
+            r = Sweep(file);
+            Assert.Equal(("", 0, 1), (Writes(), Calls("/runs/42"), Lines(r, @"^skipped 1 run\(s\) GitHub said earlier were never queued \(no call\)$")));
+            Assert.Equal(["42"], File.ReadAllLines(file));
+            Set("queued", Keeper());
+            Sweep(file);
+            Assert.Equal("", File.ReadAllText(file).Trim());
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Fact]
+    public void A_ghost_file_that_cannot_be_written_refuses_first_and_a_failed_save_still_prints_every_action()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"sweep-ghosts-{Guid.NewGuid():N}");
+        Set("queued", Run(940, 45), Keeper());
+        var output = new StringWriter();
+        Assert.Equal(2, MergeRuleSweepCommand.Run(["--repository", "o/r", "--ghost-file", Path.Combine(dir, "g.txt")], output, Gh, Now));
+        Assert.Equal(("", 0), (Writes(), calls.Count));
+        Directory.CreateDirectory(dir);
+        onPost = () => Directory.Delete(dir, true);
+        output = new StringWriter();
+        Assert.Equal(1, MergeRuleSweepCommand.Run(["--repository", "o/r", "-GhostFile", Path.Combine(dir, "g.txt")], output, Gh, Now));
+        Assert.Equal("c:940", Writes());
+        Assert.Matches(@"(?s)- cancelled run 940 .*- FAILED to save the ghost file: .*::error title=merge-rule sweep::1 ", output.ToString());
+    }
+
+    [Fact]
+    public void Budgets_go_oldest_first_refusals_spend_reads_and_running_runs_are_never_starved()
+    {
+        Set("queued", [.. Enumerable.Range(1, 25).Select(i => Run(100 + i, 45)), Keeper()]);
+        var r = Sweep();
+        Assert.Equal((string.Join(',', Enumerable.Range(101, 10).Select(i => $"c:{i}")), true, 1), (Writes(), calls.Count <= 35, Lines(r, "^budget: 15 more")));
+        Reset(); refuse = [520, 519];
+        Set("queued", [Keeper(), .. Enumerable.Range(1, 20).Select(i => Run(500 + i, 30 + i))]);
+        r = Sweep();
+        Assert.Equal(("c:520!,c:519!," + string.Join(',', Enumerable.Range(511, 8).Reverse().Select(i => $"c:{i}")), 1), (Writes(), Lines(r, "^budget: 10 more")));
+        Reset(); Set("in_progress", [.. Enumerable.Range(1, 25).Select(i => Run(700 + i, 20, pr: 200 + i, runningMinutes: 1))]);
+        r = Sweep();
+        Assert.Equal(("", 10, 1), (Writes(), Calls(@"/jobs\?"), Lines(r, "^budget: 15 more")));
+        Reset(); Set("in_progress", [.. Enumerable.Range(1, 21).Select(i => Run(300 + i, 1 + i / 10.0, pr: 100 + i)), Run(399, 200, pr: 99, runningMinutes: 50)]);
+        r = Sweep();
+        Assert.Equal(("f:399", 1, 0), (Writes(), Calls(@"/jobs\?"), Lines(r, "^budget")));
     }
 
     [Fact]

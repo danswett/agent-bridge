@@ -1,18 +1,20 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
 
-// Native port of quality/merge-rule-sweep.ps1 (#4956), slice 2a: the same reads, limits, cancel and force-cancel and output
-// lines, with every run re-read just before its write. Not yet: the ghost file (2b) and the pull-request rule (slice 3).
+// Native port of quality/merge-rule-sweep.ps1 (#4956), slice 2: the same reads, limits, cancel and force-cancel, ghost
+// file and output lines, with every run re-read just before its write. Not yet: the pull-request rule (slice 3).
 static class MergeRuleSweepCommand
 {
     const string Usage = """
-          merge-rule-sweep [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--dry-run]
+          merge-rule-sweep [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]
+                           [--ghost-file FILE] [--dry-run]
               Cancel Merge rule runs stuck past a limit, as quality/merge-rule-sweep.ps1 does, re-reading each
               run just before cancelling it; dry run makes no writes. Also accepts
-              -Repository/-WaitingMaxMinutes/-RunningMaxMinutes/-DryRun.
+              -Repository/-WaitingMaxMinutes/-RunningMaxMinutes/-GhostFile/-DryRun.
         """;
     internal const string Workflow = ".github/workflows/merge-rule.yml";
     internal static readonly Regex Judge = new(@"^merge-rule-(scoped|sweep)-v\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -42,9 +44,9 @@ static class MergeRuleSweepCommand
                 var name = args[i].ToLowerInvariant() switch
                 {
                     "-repository" => "--repository", "-waitingmaxminutes" => "--waiting-max-minutes",
-                    "-runningmaxminutes" => "--running-max-minutes", "-dryrun" => "--dry-run", _ => args[i],
+                    "-runningmaxminutes" => "--running-max-minutes", "-ghostfile" => "--ghost-file", "-dryrun" => "--dry-run", _ => args[i],
                 };
-                if (name is not ("--repository" or "--waiting-max-minutes" or "--running-max-minutes" or "--dry-run") ||
+                if (name is not ("--repository" or "--waiting-max-minutes" or "--running-max-minutes" or "--ghost-file" or "--dry-run") ||
                     !options.TryAdd(name, name == "--dry-run" ? "" : ++i < args.Count ? args[i] : throw new ArgumentException("Missing option value.")))
                     throw new ArgumentException("Invalid or duplicate merge-rule-sweep option.");
             }
@@ -54,7 +56,7 @@ static class MergeRuleSweepCommand
             var waiting = Minutes("--waiting-max-minutes", 30, 15);
             var running = Minutes("--running-max-minutes", 15, 11);
             var repository = options.GetValueOrDefault("--repository") ?? Environment.GetEnvironmentVariable("GITHUB_REPOSITORY") ?? "";
-            var result = Sweep(repository, waiting, running, now, options.ContainsKey("--dry-run"), gh);
+            var result = Sweep(repository, waiting, running, now, options.ContainsKey("--dry-run"), gh, options.GetValueOrDefault("--ghost-file") ?? "");
             var summary = new List<string> { $"### Merge rule sweep (waiting over {waiting} min, judging over {running} min)" };
             summary.AddRange(result.Lines.Count > 0 ? result.Lines.Select(l => "- " + l) : ["- nothing stuck"]);
             foreach (var line in summary) output.WriteLine(line);
@@ -100,13 +102,21 @@ static class MergeRuleSweepCommand
     // The script's sweep. The listing only nominates runs; each is re-read (run, then its attempt's jobs) and judged on
     // that fresh data alone, just before its write; a dry run makes the same reads and no write.
     internal static Result Sweep(string repository, int waitingMax, int runningMax, DateTimeOffset now, bool dryRun,
-        Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, int maxPages = 5)
+        Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string ghostFile = "", int maxPages = 5)
     {
         if (!Regex.IsMatch(repository, @"^[\w.-]+/[\w.-]+$")) throw new ArgumentException("Give owner/repository.");
-        int acted = 0, failed = 0, deferred = 0, reads = 0, old = 0;
+        int acted = 0, failed = 0, deferred = 0, reads = 0, old = 0, known = 0;
         var lines = new List<string>();
         (bool Ok, string Out, string All) Call(params string[] a)
         { var r = gh(a); return (r.Exit == 0, r.Out, string.Join(' ', (r.Out + "\n" + r.Err).Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.TrimEnd('\r')))); }
+        // A ghost file that can't be written fails here, before any read or write, never after cancelling.
+        if (ghostFile.Length > 0 && !dryRun) using (new FileStream(ghostFile, FileMode.OpenOrCreate, FileAccess.Write)) { }
+        // Ghosts from earlier sweeps: run ids GitHub answered 'never queued'. Never called again.
+        var ghosts = new HashSet<long>();
+        if (ghostFile.Length > 0 && File.Exists(ghostFile))
+            foreach (var l in File.ReadLines(ghostFile))
+                if (Regex.Match(l, @"^\s*(\d{1,19})\s*$") is { Success: true } m) ghosts.Add(long.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture));
+        var newGhosts = new List<long>();
         var listed = new HashSet<long>();
         var all = new List<Entry>();
         foreach (var status in Unfinished)
@@ -148,6 +158,7 @@ static class MergeRuleSweepCommand
                     if (!string.Equals(Text(Field(run, "path")), Workflow, StringComparison.Ordinal)) continue;
                     var id = Number(Field(run, "id"));
                     if (!listed.Add(id)) continue;
+                    if (ghosts.Contains(id)) { known++; continue; }
                     var attempt = Truthy(Field(run, "run_attempt")) ? (int)Number(Field(run, "run_attempt")) : 1;
                     var since = AttemptStart(run, attempt) ?? throw new InvalidOperationException($"run {id} has no created_at; nothing was cancelled");
                     if ((now - since).TotalDays > IgnoreOlderThanDays) { old++; continue; }
@@ -209,9 +220,19 @@ static class MergeRuleSweepCommand
             var call = Call("api", "-X", "POST", $"repos/{repository}/actions/runs/{entry.Id}/{action}");
             if (call.Ok) { acted++; lines.Add($"{(action == "cancel" ? "cancelled" : "force-cancelled")} {what}"); continue; }
             var moot = Moot(call.All);
+            if (moot.Contains("never queued", StringComparison.Ordinal)) newGhosts.Add(entry.Id);
             if (moot.Length > 0) lines.Add($"warning: {what}: {moot}; skipped; {Diagnostic(call.All)}");
             else { failed++; lines.Add($"FAILED to stop {what}: {Diagnostic(call.All)}"); }
         }
+        // Remember the ghosts still listed; a save that fails still prints every action above, and fails the sweep.
+        if (ghostFile.Length > 0 && !dryRun)
+            try
+            {
+                File.WriteAllLines(ghostFile, ghosts.Where(listed.Contains).Concat(newGhosts).Distinct().Order()
+                    .Select(g => g.ToString(CultureInfo.InvariantCulture)), new UTF8Encoding(false));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed++; lines.Add($"FAILED to save the ghost file: {Diagnostic(e.Message)}"); }
+        if (known > 0) lines.Add($"skipped {known} run(s) GitHub said earlier were never queued (no call)");
         if (old > 0) lines.Add($"skipped {old} run(s) older than {IgnoreOlderThanDays} days outright (ghosts GitHub still lists)");
         if (deferred > 0) lines.Add($"budget: {deferred} more run(s) left for the next sweep (at most {MaxReads} run and jobs reads per sweep, 2 per run)");
         return new(acted, failed, lines);
