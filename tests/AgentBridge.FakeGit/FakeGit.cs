@@ -8,6 +8,8 @@ public static class FakeGit
     public const string PushUrl = "https://github.com/offline/repository.git";
     public static int Main(string[] args)
     {
+        if (Environment.GetEnvironmentVariable("FAKE_GH_ROOT") is { } folder)
+            return FakeGh.Run(args, folder);
         string? Env(string name) => Environment.GetEnvironmentVariable(name);
         var basic = Convert.ToBase64String(Encoding.ASCII.GetBytes($"x-access-token:{Token}"));
         var safe = Env("GIT_TRACE") == "0" && Env("GIT_TRACE2") == "0" &&
