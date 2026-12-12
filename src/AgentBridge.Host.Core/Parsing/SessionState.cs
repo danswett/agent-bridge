@@ -57,6 +57,12 @@ internal sealed class SessionState
     // The newest event of any kind, however little it changes (a model call, a hook, a delegate's
     // tool): a session still writing these is busy, not stalled (the Not responding watchdog).
     public DateTimeOffset? LastEventAt;
+    // When the model was last seen answering: its own text or a tool it asked for, never the CLI's turn-error notice
+    // (the #800 rule). Durable-error recovery for the same activation (#6398); null where a parser does not say.
+    public DateTimeOffset? AnsweredAt;
+    // The latest error or sign-in failure, so the skim keeps reading the main agent's replies until one answers past it.
+    // Both are this execution's only: a resume clears them, so an earlier process's answer never recovers a later error.
+    public DateTimeOffset? FailedAt;
     // Prompts the user sent; turnCount is these less the one still in progress.
     public int Prompts;
     // When the newest of them was sent, by its own record: a restore tells a prompt after it by this.
@@ -143,7 +149,7 @@ internal sealed class SessionState
         ResponseBy = null; ReasoningBy = null; OwnResponse = null; OwnResponseCut = false; OwnReasoning = null; OwnAt = null;
         Notice = null; ResponseId = null; ResponseRef = null;
         MainText = null;
-        Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null;
+        Cwd = null; Branch = null; Repository = null; StartedAt = null; UpdatedAt = null; LastActivityAt = null; LastEventAt = null; AnsweredAt = null; FailedAt = null;
         Prompts = 0; LastPromptAt = null; Compactions = 0; Seen = false; UncountedTurn = false;
         Status = SessionStatus.Idle; StatusSince = null; EffectiveSince = null;
         Tools.Clear();

@@ -218,12 +218,14 @@ such a relay mints the session's activation (`FleetActivations`) and commits its
 (`DurableSessionErrors`) before publishing. Only a structured error or sign-in attention that began at or after the
 process's start records it (a repeat keeps `since`); older attention is the previous execution's and is never
 inherited. An explicit no-error-known is committed only when the activation has no record and one coherent source
-snapshot shows the same process, its transcript read and no attention at all; until then the row publishes `unknown`. Recovery is never
-inferred: attention that merely disappears leaves the error standing until an explicit recovery observation clears it
-(a later slice). Not-responding comes from inactivity and is not recorded. A row with no process carries no durable
+snapshot shows the same process, its transcript read and no attention at all; until then the row publishes `unknown`. Recovery is the
+model seen answering (the #800 rule: its own text or a tool it asked for, never the CLI's turn-error notice) strictly
+after the error began, in the same activation; it clears the record once. Attention that merely disappears, an answer at
+or before the error, or a parser that records no answer (only Copilot's does today) leaves it standing, and attention the
+model has since answered past is not recorded again. Not-responding comes from inactivity and is not recorded. A row with no process carries no durable
 members; one with an unknown start, or whose store fails, publishes `unknown`.
 The record survives a host restart for the same live process; a new process inherits nothing. **Production stays
-dark** (`Program.cs`) until recovery observations exist, the stores are wired and their fence binds to a store generation.
+dark** (`Program.cs`) until the stores are wired and their fence binds to a store generation.
 
 ### Screen and composer proof
 

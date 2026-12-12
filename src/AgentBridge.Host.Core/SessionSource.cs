@@ -1528,6 +1528,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry.GuardForm = guardForm;
             if (json == entry.Json && _entries.ContainsKey(full.Id))
             {
+                // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
+                // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
+                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt)
+                {
+                    entry.GetForm = getForm;
+                    entry.ListForm = listForm;
+                    entry.Unbudgeted = shown;
+                }
                 if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for

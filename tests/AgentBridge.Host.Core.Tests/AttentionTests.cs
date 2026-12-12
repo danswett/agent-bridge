@@ -218,6 +218,30 @@ public class AttentionTests
         Assert.Null(after.Attention);
     }
 
+    // #6398: the same proof marks when the model last answered, the durable-error recovery observation; nothing else does.
+    [Fact]
+    public async Task Only_the_models_own_answer_sets_answered_at()
+    {
+        await using var s = new Session_();
+        var before = await s.After(Copilot.User("Carry on", 1), Copilot.TurnStart(2), Error(SignedOut, 3), Copilot.TurnEnd(10),
+            Copilot.Event("assistant.message", new { messageId = "m10", content = "\u26A0\uFE0F Turn error: Authorization error." }, 11),
+            Copilot.TurnStart(12), Copilot.Assistant("", 13));
+        Assert.Null(before.AnsweredAt);
+        var after = await s.After(Copilot.Assistant("Done.", 20));
+        Assert.Equal(Fixture.T0.AddSeconds(20), after.AnsweredAt);
+    }
+
+    // #6398: a tool-only answer changes nothing a client sees, yet moves the host-only AnsweredAt the publisher reads.
+    [Fact]
+    public async Task A_tool_only_answer_still_reaches_the_snapshot()
+    {
+        await using var s = new Session_();
+        await s.After(Copilot.User("Carry on", 1), Copilot.TurnStart(2), Copilot.Assistant("Working.", 3));
+        await s.After(Copilot.Event("assistant.message", new { messageId = "m4", content = "", toolRequests = new[] { new { toolCallId = "call-4", name = "powershell" } } }, 4));
+        Assert.Equal(Fixture.T0.AddSeconds(4), Assert.Single(s.Source.Snapshot()).AnsweredAt);
+        Assert.Equal(Fixture.T0.AddSeconds(4), s.Source.Get(Id)!.AnsweredAt);
+    }
+
     // The later of node-a's two failures, as the fixture's times are taken from it.
     static readonly DateTimeOffset Failed = Fixture.T0.AddSeconds(400);
 

@@ -105,6 +105,36 @@ public sealed class FleetDurableErrorTests : IDisposable
         Assert.Equal(JsonValueKind.Null, Row.GetProperty("error").ValueKind);
     }
 
+    // Eng ruling A (#6398): the model seen answering strictly after the error began clears it once, in the same activation; an
+    // answer at or before it, or none, keeps it; attention it answered past is not recorded again; a later error starts afresh.
+    [Fact]
+    public async Task Only_a_model_answer_after_the_error_recovers_it()
+    {
+        var started = time.GetUtcNow().AddMinutes(-5);
+        var failedAt = time.GetUtcNow().AddSeconds(-30);
+        source.Sessions = [FleetPublisherTests.NewSession(1) with { Attention = new Attention { Kind = AttentionKind.Error, ErrorClass = ErrorClass.Model, Since = failedAt } }];
+        source.Binding = _ => new SessionProcess(10, started);
+        var publisher = Publisher();
+        Assert.True(await Publish(publisher));
+        var error = Row.GetProperty("error").GetRawText();
+        Assert.Equal("model", Row.GetProperty("error").GetProperty("code").GetString());
+
+        source.Sessions[0] = source.Sessions[0] with { AnsweredAt = failedAt };
+        Assert.True(await Publish(publisher));
+        Assert.Equal(error, Row.GetProperty("error").GetRawText());
+
+        source.Sessions[0] = source.Sessions[0] with { AnsweredAt = failedAt.AddSeconds(1) };
+        Assert.True(await Publish(publisher));
+        Assert.Equal(JsonValueKind.Null, Row.GetProperty("error").ValueKind);
+        Assert.True(await Publish(publisher));
+        Assert.Equal(JsonValueKind.Null, Row.GetProperty("error").ValueKind);
+
+        var again = time.GetUtcNow().AddSeconds(-5);
+        source.Sessions[0] = source.Sessions[0] with { Attention = new Attention { Kind = AttentionKind.Error, ErrorClass = ErrorClass.Model, Since = again } };
+        Assert.True(await Publish(publisher));
+        Assert.Equal(again, Row.GetProperty("error").GetProperty("since").GetDateTimeOffset());
+    }
+
     [Fact]
     public void Production_keeps_durable_errors_dark()
     {
