@@ -96,7 +96,7 @@ public sealed class ReplyOptions
 //     read just before typing, that is the reply typed, with every file it carried.
 //     Anything else is unconfirmed. Never retyped; for Claude and Codex, Enter alone may be
 //     pressed again while the reply still sits in the input box.
-public sealed partial class ReplyService : ISessionReplier
+public sealed partial class ReplyService : ISessionReplier, IProtectedInputObserver
 {
     readonly ISessionSource source;
     readonly IProcessInspector processes;
@@ -228,6 +228,25 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Tests: what is kept of a session's transcript.
     internal CopilotInput? InputOf(string sessionId) => inputs.GetValueOrDefault(CopilotTranscript(sessionId));
+
+    public ProtectedInput ObserveProtectedInput(string sessionId, long sourceRevision, SessionProcess process)
+    {
+        bool Current() => process.StartedAt is not null && source.Revision == sourceRevision && source.Held is null
+            && source.GetForDelivery(sessionId) is { Agent: AgentKind.Copilot } session && session.ProcessId == process.Id
+            && source.ProcessOf(sessionId) == process
+            && processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == process.Id && p.StartedAt == process.StartedAt)
+            && source.Revision == sourceRevision;
+        if (!Guid.TryParseExact(sessionId, "D", out _) || !Current()) { return new(ProtectedInputKind.Unknown); }
+        var path = CopilotTranscript(sessionId);
+        try
+        {
+            var input = inputs.GetOrAdd(path, p => new CopilotInput(p)).Read().ProtectedInput;
+            if (!Current() || input.Kind is (ProtectedInputKind.Form or ProtectedInputKind.Permission or ProtectedInputKind.Competing)
+                && (input.OpenedAt is null || input.OpenedAt < process.StartedAt)) { return new(ProtectedInputKind.Unknown); }
+            return input;
+        }
+        finally { if (source.Get(sessionId) is null) { inputs.TryRemove(path, out _); } }
+    }
 
     public bool Available => options.PlatformSupported && probe.Recent() is null;
 
