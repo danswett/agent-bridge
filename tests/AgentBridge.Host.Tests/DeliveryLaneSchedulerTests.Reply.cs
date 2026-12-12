@@ -61,9 +61,10 @@ public sealed partial class DeliveryLaneSchedulerTests
         var sender = new DeliverySender("agent", Owner: beforeEnter.StartsWith("narrow", StringComparison.Ordinal)
             || beforeEnter.StartsWith("urgent", StringComparison.Ordinal));
         var ids = sender.Owner ? new[] { Guid.NewGuid() } : new[] { Guid.NewGuid(), Guid.NewGuid() };
+        // A person's reply is typed as written, so it needs its own 100-column text.
+        var body = beforeEnter == "oversize" ? new string('x', 4096) : sender.Owner ? string.Join(' ', Enumerable.Repeat("owner", 25)) : "body";
         foreach (var request in ids)
-            Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender,
-                beforeEnter == "oversize" ? new string('x', 4096) : "body", () => console.Current).State);
+            Assert.Equal(DeliveryOfferState.Pending, scheduler.Offer(request, id, sender, body, () => console.Current).State);
         var result = await scheduler.DeliverNextAsync(id);
         if (beforeEnter == "oversize")
         {
@@ -102,8 +103,12 @@ public sealed partial class DeliveryLaneSchedulerTests
         if (ids.Length > 1) { Assert.Contains("  [ab:", console.Text); }
         if (success)
         {
-            Assert.Equal(ids.Select(i => i.ToString()), DeliveryEnvelope.Parse(id, console.Text, journal.VerifyHandoff)
-                .Where(e => e.Header is not null).Select(e => e.Header!.Id));
+            if (sender.Owner) { Assert.Equal(body, console.Text); }
+            else
+            {
+                Assert.Equal(ids.Select(i => i.ToString()), DeliveryEnvelope.Parse(id, console.Text, journal.VerifyHandoff)
+                    .Where(e => e.Header is not null).Select(e => e.Header!.Id));
+            }
             Assert.False(scheduler.HasPending(id));
         }
     }

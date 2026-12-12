@@ -535,6 +535,7 @@ The host's exact-prompt driver arm supplies trusted sender metadata to live and
 history clients; neither header text nor an unverified journal-looking prefix
 can promote a person's prompt. The envelope kernel below remains an audit/parser
 contract, not the production agent UI frame or an independently wired UI verifier.
+A person's own lane reply is typed as written, one reply per turn, never in the kernel frame.
 Restart-recovered durable offers retain that kernel frame without restoring the
 memory-only driver arm; clients do not promote them to trusted agent prompts from text.
 

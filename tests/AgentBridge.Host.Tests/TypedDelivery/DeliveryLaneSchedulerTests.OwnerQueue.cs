@@ -104,7 +104,8 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.Equal(revoked ? 0 : 1, console.Submits);
             if (!revoked)
             {
-                Assert.Contains(request.Text!, console.Text);
+                // The person's own words, typed as written: no audit envelope reaches their transcript.
+                Assert.Equal(request.Text, console.Text);
                 var changed = await owner!.OfferAsync(request with { Text = "changed reply" }, proof, () => true);
                 Assert.Equal(AnswerOutcome.Refused, changed?.Outcome);
                 var again = await owner!.OfferAsync(request, proof, () => true);

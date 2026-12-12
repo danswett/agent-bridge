@@ -107,7 +107,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
                     catch { uncertain = true; gate.MarkJournalUncertain(); throw; }
                     lane.RemoveAll(i => i.Header.Id == item.Header.Id);
                 }
-                try { await send(session, item.Header, DeliveryEnvelope.Format(item.Header, item.Body)); }
+                try { await send(session, item.Header, Text(item.Header, item)); }
                 catch
                 {
                     lock (sync) { uncertain = true; }
