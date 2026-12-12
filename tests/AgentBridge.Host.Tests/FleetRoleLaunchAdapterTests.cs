@@ -174,6 +174,30 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         Assert.Equal(1, launcher.Starts);
     }
 
+    // #5551 S3: the looks while a role launch waits for its turn add no allowed row each: it records exactly what a launch that
+    // never waited does. A look that finds the kill switch off records that one refusal and starts nothing.
+    [Fact]
+    public async Task Looks_while_queued_add_no_allowed_rows_and_a_refusal_is_recorded_once()
+    {
+        policy = policy with { LivePerMachine = 3, LaunchesPerCallerPerHour = 3 };
+        using var adapter = Adapter();
+        Assert.Equal(LaunchOutcome.Started, (await adapter.LaunchAsync(Request())).Outcome);
+        var unqueued = Decisions().Length;
+        launcher.Looks = 50;
+        Assert.Equal(LaunchOutcome.Started, (await adapter.LaunchAsync(Request())).Outcome);
+        Assert.Equal(Enumerable.Repeat("allowed", 2 * unqueued), Decisions());
+
+        launcher.BeforeLook = () => policy = policy with { Enabled = false };
+        Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "kill-switch"), await adapter.LaunchAsync(Request()));
+        Assert.Equal("refused", Decisions()[^1]);
+        Assert.Single(Decisions(), d => d == "refused");
+        Assert.Equal(2, launcher.Starts);
+    }
+
+    string[] Decisions() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "*.jsonl").Order()
+        .SelectMany(File.ReadAllLines).Where(l => l.Contains("fleet.role.authorize"))
+        .Select(l => l.Contains("\"refused\"") ? "refused" : "allowed").ToArray();
+
     sealed class Launcher : ISessionLauncher
     {
         internal static readonly StopTarget Target = new("22222222-2222-4222-8222-222222222222", new(43, DateTimeOffset.UnixEpoch));
@@ -182,7 +206,8 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         internal StopTarget CurrentTarget = Target;
         internal Action<StopTarget>? RegisterSession;
         internal bool Pending, Fail, QueueTimeout;
-        internal Action? BeforeStart, BeforeDispatch, BeforeTerminal, RegisterLate;
+        internal Action? BeforeStart, BeforeDispatch, BeforeTerminal, RegisterLate, BeforeLook;
+        internal int Looks;
         public bool Available => true;
         public LaunchConfig FleetConfig => LaunchConfig.Default with { Workspaces = [new("API", "unused", true)] };
         public event Action<Guid>? RequestNotStarted;
@@ -196,6 +221,16 @@ public sealed class FleetRoleLaunchAdapterTests : IDisposable
         {
             // As LaunchService answers a launch whose start turn never came: before dispatch, nothing prepared or started.
             if (QueueTimeout) { return Task.FromResult(new LaunchResult(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" }); }
+            // As LaunchService looks again on each poll while the launch waits for its turn.
+            for (var look = 0; look < Looks; look++)
+            {
+                BeforeLook?.Invoke();
+                if (LaunchService.LookWhileWaiting(dispatch) is { } lost)
+                {
+                    RequestNotStarted?.Invoke(Guid.Parse(request.Request));
+                    return Task.FromResult(new LaunchResult(LaunchOutcome.Refused, lost));
+                }
+            }
             BeforeDispatch?.Invoke();
             if (dispatch() is { } problem) { return Task.FromResult(new LaunchResult(LaunchOutcome.Refused, problem)); }
             if (prepare(Guid.Parse(request.Request)) is not { } registered)

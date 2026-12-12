@@ -89,9 +89,11 @@ them. A person's launch does not queue and is still told
 `busy`. A hold that begins after an agent launch's worktree is prepared still
 answers `busy`, as does a resume while discovery is held. **S3a recheck while
 queued:** a waiting agent launch, queued or holding its turn behind a hold, asks
-its route's dispatch check again every `PollInterval` (the same side-effect-free
-check as at the slot: grant revoked or expired, credential, policy, launch kill
-switch); a refusal settles it `refused` with that reason at once, gives up its
+its route's dispatch check again every `PollInterval` (the same check as at
+the slot: grant revoked or expired, credential, policy, launch kill switch); such
+a look writes nothing when it allows, so the role route records its allowed
+decisions only at admission and the slot, never once per poll; a refusal
+is recorded and settles it `refused` with that reason at once, gives up its
 place and raises `RequestNotStarted`, nothing started, so the kill switch turned
 off settles every queued agent launch within one look. The legacy
 `agents.fleetLaunch` route has no dispatch check and is rechecked only at the

@@ -268,7 +268,8 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         var revoked = false;
         var first = service.LaunchAsync(ahead, Principal, () => revoked ? "grant-revoked" : null);
         await WaitForLogAsync($"launch {ahead.Request![..8]}: waiting to start: another launch is starting");
-        var after = service.LaunchAsync(next, Principal);
+        var seen = new System.Collections.Concurrent.ConcurrentQueue<bool>();
+        var after = service.LaunchAsync(next, Principal, () => { seen.Enqueue(LaunchService.WaitingLook); return null; });
         await WaitForLogAsync($"launch {next.Request![..8]}: queued at position 1");
         var notStarted = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
         service.RequestNotStarted += notStarted.Enqueue;
@@ -277,10 +278,16 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "grant-revoked"), await first.WaitAsync(Patience));
         Assert.Equal([Guid.Parse(ahead.Request)], notStarted);
         await WaitForLogAsync($"launch {next.Request![..8]}: waiting to start: another launch is starting");
+        // It looks at least once while the slot is held before the person's launch lets it go.
+        for (var waited = System.Diagnostics.Stopwatch.StartNew(); seen.IsEmpty && waited.Elapsed < Patience;) { await Task.Delay(10); }
         Assert.False(person.IsCompleted);
         gate.TrySetResult();
         Assert.Equal("test-finished", (await person.WaitAsync(Patience)).Reason);
         Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
+        // Its looks while it waited are marked as looks; the check at the slot, which decides the start, is not.
+        Assert.Contains(true, seen);
+        Assert.False(seen.Last());
+        Assert.False(LaunchService.WaitingLook);
         await Unlocked(Assert.Single(starter.Specs).WorkingDirectory);
     }
 

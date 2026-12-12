@@ -1276,6 +1276,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // S3: a dispatch check asked while a launch waits is a look, not the decision to start: a route that records its decisions
+    // (FleetRoleLaunchAdapter) records a refusal but no allowed row for it, so a launch queued for minutes adds no audit rows.
+    // The check is synchronous, so the mark is exact for the call it wraps.
+    [ThreadStatic] static bool waitingLook;
+    public static bool WaitingLook => waitingLook;
+    public static string? LookWhileWaiting(Func<string?> dispatch)
+    {
+        var outer = waitingLook;
+        waitingLook = true;
+        try { return dispatch(); }
+        finally { waitingLook = outer; }
+    }
+
     // #5551: an agent's launch takes a start turn, first in, first out, and keeps it while a trust or Bypass Permissions question or
     // held discovery would have made it busy, so later ones stay behind it; at its queue deadline it fails queue-timeout, nothing
     // started. A person's launch takes the slot alone and is still told busy. Returns holding `starting` unless it returns an outcome.
@@ -1293,7 +1306,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         LaunchResult? Lost()
         {
             string? denied;
-            try { denied = dispatch?.Invoke(); }
+            try { denied = dispatch is null ? null : LookWhileWaiting(dispatch); }
             catch (Exception e)
             {
                 log($"launch {Short(key)}: the dispatch check failed while waiting to start: {e.GetType().Name}");
