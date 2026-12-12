@@ -1,0 +1,130 @@
+# Phase 1 role seats: kill linearization and storage, wire, visibility (OPEN 3, OPEN 6)
+
+Status: **PROPOSED**, docs only, for Eng's ruling by exact head. Part of
+[issue 5764](https://github.com/danswett/agent-bridge/issues/5764) and
+[issue 6865](https://github.com/danswett/agent-bridge/issues/6865).
+
+Scope: the Phase 1 minimal seat registry (Eng ruling A, Dec 12 2026; provisional until the
+owner confirms) and its custody store, not
+[S9 as specced](fleet-launch-role-permission.md#s9---per-seat-successor-cas-and-fencing-350-whole),
+which stays Phase 2 ([issue 6381](https://github.com/danswett/agent-bridge/issues/6381)).
+It answers [OPEN 3 and OPEN 6](fleet-launch-role-permission.md#implementation-boundaries-and-open-rulings)
+only for that registry. Builds on PR 6994 (`RoleSeatRegistry`) and PR 6996
+(`SubjectCustodyRegistry`), whose in-memory forms stay the test implementation. No grants,
+permission checks, succession, drain or new keys.
+
+## Storage (OPEN 6)
+
+**Azure Table, one partition per account**, following `TableSessionLogStore`
+(`src/AgentBridge.Relay/TableSessionLogStore.cs`): an HMAC-derived partition key, point reads that
+return the store's response time, and entity-group transactions (at most 100 actions, all in one
+partition). Rows:
+
+| RowKey | Holds |
+|---|---|
+| `F` | The account **fence**: `generation` (n64, only rises), `killed` (bool) and `killEpoch` (n64, the highest kill applied; only rises). |
+| `S~<roleId>` | One seat: `roleClass`, `state`, `holderEpoch`, and the binding (`holderSessionId`, `activationId`, `hostDevice`, `expiresAt`) or none. |
+| `C~<roleClass>~<subject key>` | One custody record: `subject`, `roleId`, `state`, `revision`, `expiresAt`. |
+
+**Every mutation is one transaction that also rewrites `F` with `If-Match` on the `F` ETag read
+at the start**, plus `If-Match` on each row it reads. All seat and custody changes in an account
+are therefore totally ordered through `F`, across relay replicas, with no in-process lock.
+A transaction that loses the race re-reads and re-decides once, then reports `busy`.
+
+**Order inside every mutation:** capture `F` (and its ETag), then verify the caller's admission
+against the current device roster, then decide and commit against the captured ETag. After a
+conflict, both the admission check and the decision repeat. A preliminary pending/removed-device
+gate still runs before any registry read.
+
+**Time.** Lease checks use the store's response time from the same read (the Table `Date`
+header, as `ISessionLogTable.GetAsync` returns it), never a replica clock. With no store time the
+answer is unknown (HOLD), not a guess. A replica never writes an `expiresAt` earlier than the
+`expiresAt` it read.
+
+**Expiry is durable.** A replica that reads a binding past its `expiresAt` (by store time) first
+commits that seat's epoch + 1 with no holder (and the same for an expired custody's `state`),
+and only then reports no holder. So no other replica can renew it afterwards, whatever its clock,
+and expiry advances the epoch like every other holder-removing transition.
+
+**Bounds.** At most 64 seats and 1024 custody records per account, and the kill transaction
+below fits one 100-action group (64 seats + `F`). Over a bound the request is refused
+(`too-many`); nothing is evicted. Records are never deleted, so a released custody or closed seat
+can never be resurrected.
+
+## Kill linearization (OPEN 3)
+
+**Rule.** Every transition that removes a holder (release, end, host revocation, kill, expiry)
+advances that seat's `holderEpoch` in a transaction ordered by `F`. After it commits, any
+request carrying the old epoch is `stale` for good, and any request that read `F` before it
+loses its `If-Match` and must re-decide against the new state.
+
+| Event | Transaction | Guarantee |
+|---|---|---|
+| Holder releases | Seat: epoch + 1, no holder | Ordered by `F`; later old-epoch requests are `stale`. |
+| Holder's session ends | The host sends `seat-end` with the exact holder session, activation and epoch; seat: epoch + 1, no holder | Only an exact match commits; an old report never ends a newer holder. |
+| Host revoked (relay roster revocation, `RelayHub.cs` revocation path) | After the roster revocation is persisted: `generation` + 1, and every seat bound to that host device: epoch + 1, no holder | A claim that captured `F` before this transaction fails its `If-Match`; one that captures `F` after it sees the persisted revocation in its admission check and is refused. Either way the revoked host cannot claim. |
+| Account kill (`seat-kill` with kill epoch `k`) | Only if `k` > `killEpoch`: `generation` + 1, `killed = true`, `killEpoch = k`, every held seat: epoch + 1, no holder | One transaction, committed before the kill is acknowledged. A claim racing it, **including on an empty seat**, fails on `F`; while `killed`, every claim and renew is refused (`killed`). Clearing `killed` is a person action (`seat-unkill`), which keeps `killEpoch`, so a delayed or retried `seat-kill` of an already-applied epoch is a no-op and cannot undo the unkill. |
+| Lease lapses | Durable expiry, as above | First observation commits the epoch advance. |
+
+The fleet kill switch is host-side today (`src/AgentBridge.Host/Lite/LiteKill.cs`, whose kill epochs
+already make equal or older kills no-ops): a host that applies a kill also sends `seat-kill` with
+that kill's epoch, and the relay commits the row above. A lost `seat-kill` is retried by every host
+that holds the kill; equal or older epochs are no-ops, so the account converges without re-killing.
+
+**Sends.** A role-addressed send (issue 6866) is admitted on the relay, and **a send is already
+started once its admission commits**. End and kill do not recall it; stopping sessions stays with
+the existing end and kill paths and their gates. Two options for Eng:
+
+- **S1 (recommended): admission is a transaction.** The relay captures `F` and the seat, checks
+  that the resolved binding is still active by store time, and commits an admission (rewriting
+  `F` with `If-Match`) before enqueueing. Admission is then strictly ordered with end, kill and
+  revocation: no send is admitted to a holder after its removal commits. Cost: one
+  account-serialized write per role-addressed send.
+- **S2: admission is a read.** It is cheaper, but a send whose read preceded an end may still
+  enqueue after the end commits. That window is **not bounded** (a paused relay handler can
+  enqueue arbitrarily late), so S2 gives no ordering guarantee between ends and sends.
+
+**Custody is bound to the holder.** `custody-assign`, `custody-renew` and `custody-release`
+carry the seat's exact `(roleId, holderEpoch, holderSessionId, activationId)`, and the
+transaction includes the seat row with `If-Match`. A delayed request from an old holder fails:
+its epoch is stale or its seat row has changed, even when the successor runs on the same host.
+Custody itself stays with the seat across holders. It expires on its own 60-second lease unless
+the current holder renews it, and expired custody reads unknown, never unowned.
+
+## Wire (OPEN 6, additive)
+
+New relay messages: older relays refuse them as unknown. They are advertised by the
+`roleSeatsV1` capability only once wired, so they stay dark until then. **Every message requires
+an admitted device** of the account, as the registry already does (`RelayHub.cs` admission).
+Pending and removed devices are refused before any read.
+
+| Message | Admitted device kind | Fields |
+|---|---|---|
+| `seat-read`, `custody-read` | Any admitted device | `roleId` or `roleClass`; `roleClass` and `subject` |
+| `seat-claim`, `seat-renew`, `seat-release`, `seat-end` | Host, for a session it hosts | `roleId`, `epoch`, `holderSessionId`, `activationId` |
+| `custody-assign`, `custody-renew`, `custody-release` | Host whose hosted session holds the seat | `roleClass`, `subject`, and the seat's `roleId`, `epoch`, `holderSessionId`, `activationId`, plus `revision` |
+| `seat-kill` | Host | — |
+| `seat-open`, `seat-close`, `seat-unkill` | Person device (`PersonKinds`, signed-roster admitted) | `roleId`, `roleClass` |
+
+Replies (`seat-result`, `custody-result`) carry an outcome code (`stale`, `held`, `closed`,
+`seat`, `killed`, `busy`, `too-many`, `bad-request`) and the current record. Phase 1 adds no
+permission checks beyond account admission and device kind.
+
+## Visibility (OPEN 6)
+
+A reader sees only seat state:
+- seats: `roleId`, `roleClass`, `state`, `holderEpoch`, binding `state` (`active`/`noHolder`),
+  `holderSessionId`, `activationId` and `expiresAt`;
+- custody: `roleClass`, `subject`, `roleId`, `state`, `revision` and `expiresAt`.
+
+Never shown: `hostDevice`, host keys or tokens, connection or device credentials, process IDs,
+paths, titles, prompts, message text or proofs. The holder's session and activation IDs are
+routing identifiers the roster already publishes for live sessions, not secrets. Reads are
+same-account only: another account's seats are never listed, counted or confirmed to exist.
+
+## Build after the ruling
+
+1. The Table adapter and transactions for both registries, with replica-race and expiry tests.
+2. Relay messages and `roleSeatsV1` (dark): admission, `seat-end`, revocation, `seat-kill` and
+   `seat-unkill`, each red-first.
+3. The roster projection (issue 6865) and role-addressed send with relay admission (issue 6866).
