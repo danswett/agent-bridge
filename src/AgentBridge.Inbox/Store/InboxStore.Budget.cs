@@ -1,0 +1,153 @@
+using System.Security.Cryptography;
+using System.Text;
+using AgentBridge.Inbox.Contract;
+using Microsoft.Data.Sqlite;
+
+namespace AgentBridge.Inbox.Store;
+
+// §4 caps in bytes, aggregate across every account store under one profile root. Defaults are the contract's; a fixture may lower them.
+public sealed record StoreLimits(long Payload, long Metadata, long Db, long Wal, long WalBackpressure, long CheckpointAbove, long Shm, long SessionBytes, int SessionOps)
+{
+    public static readonly StoreLimits Default = new(64L << 20, 48L << 20, 128L << 20, 16L << 20, 8L << 20, 4L << 20, 1L << 20, 2L << 20, 128);
+}
+
+public sealed record StoreUsage(long Db, long Wal, long Shm, long Payload, long Metadata, long ReservedPayload, long ReservedMetadata);
+
+public sealed class StoreBackpressureException(string reason) : IOException(reason);
+
+// a2b capacity (§4). Every writer takes the host-wide named mutex (per profile root, across processes) and then the store lock, and
+// holds both through measurement, reservation and commit; usage is always remeasured from disk and durable rows, so an abandoned mutex
+// needs no ledger repair. Admission refuses with named backpressure and never evicts; progress writers (transitions, acks) wait for WAL
+// headroom, retrying the checkpoint on a timer. Readings: each session with unacknowledged work holds its protected answer/cancel/gap
+// reserve against the host payload and metadata caps and its own 2 MiB; WAL completion headroom is the gap between the 8 MiB admission
+// threshold and the 16 MiB cap. Deferred: GC and 24 h retention, CloseGap use of the gap reserve, principal quotas, store-path-synced.
+public sealed partial class InboxStore
+{
+    internal const int MaxRevisions = 12;
+    const long Cell = 64, Int = 9, Id = 16, MaxBody = 256 << 10;
+    // Worst-case encoded bytes per operation: the row (with its encrypted envelope) and its id/session indexes, the body's index entry, ahead
+    // and window rows with their indexes, a stream row with its index, the receipt row, and per revision a history row with its index plus an
+    // outbox row. Strings and the envelope at their admission bounds.
+    const long OpRows = (2 * Id + 64 + MaxNameBytes + MaxEnvelopeBytes + Sealing + 7 * Int + Cell) + (Id + Int + Cell) + (MaxNameBytes + Int + Cell)
+        + (Id + Int + 2 * Cell) + 4 * (Id + 2 * Int + Cell) + (Id + 2 * MaxNameBytes + 2 * Int + 2 * Cell) + (Id + MaxReasonBytes + 4 * Int + Cell) + (Id + Int + Cell);
+    const long RevisionRows = (Id + 4 * Int + MaxReasonBytes + Cell) + (Id + 2 * Int + Cell) + (Id + 4 * Int + Cell);
+    internal const long MetaPerOp = OpRows + MaxRevisions * RevisionRows;
+    const int Answers = 2, Cancels = 2, Gaps = 4;
+    const long ReservePayload = Answers * (MaxBody + Sealing), ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
+    const long AdmissionWal = 320 << 10, ProgressWal = 64 << 10;
+    internal const long BootstrapDb = 128 << 10, BootstrapWal = 256 << 10, ShmPerStore = 32 << 10;
+    const string Reserved = """
+        SELECT (SELECT coalesce(sum(payload_bytes), 0) FROM operations), (SELECT coalesce(sum(meta_bytes), 0) FROM operations),
+            coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0) FROM (SELECT
+            sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) AND r.acked = 0 THEN o.meta_bytes ELSE 0 END) m
+            FROM operations o JOIN receipts r ON r.op = o.id GROUP BY o.session HAVING sum(r.acked = 0) > 0)
+        """;
+
+    internal int WalWaits, CheckpointBusy;
+    internal long PeakWal;
+
+    internal static string HostMutexName(string root) => @"Global\AgentBridge.Inbox." +
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root)))[..32];
+
+    sealed class HostGate : IDisposable
+    {
+        readonly Mutex mutex;
+        public HostGate(Mutex mutex)
+        {
+            this.mutex = mutex;
+            try { mutex.WaitOne(); } catch (AbandonedMutexException) { } // now owned; usage is remeasured from disk anyway
+        }
+        public void Dispose() => mutex.ReleaseMutex();
+    }
+
+    public StoreUsage Usage() { lock (gate) { return Measure(); } }
+
+    StoreUsage Measure()
+    {
+        var u = new StoreUsage(0, 0, 0, 0, 0, 0, 0);
+        foreach (var file in Directory.Exists(root) ? Directory.EnumerateDirectories(root).Select(d => Path.Combine(d, "inbox.db")).Where(File.Exists) : [])
+        {
+            var (size, wal, shm) = (Size(file), Size(file + "-wal"), Size(file + "-shm"));
+            using var other = file == path && db.State == System.Data.ConnectionState.Open ? null
+                : new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
+            other?.Open();
+            using var c = (other ?? db).CreateCommand();
+            (c.CommandText, c.Transaction) = (Reserved, other is null ? tx : null);
+            c.Parameters.AddWithValue("$0", ReservePayload);
+            c.Parameters.AddWithValue("$1", ReserveMetadata);
+            using var r = c.ExecuteReader();
+            r.Read();
+            u = new(u.Db + size, u.Wal + wal, u.Shm + shm, u.Payload + r.GetInt64(0), u.Metadata + r.GetInt64(1), u.ReservedPayload + r.GetInt64(2), u.ReservedMetadata + r.GetInt64(3));
+        }
+        return u;
+    }
+
+    static long Size(string file) => File.Exists(file) ? new FileInfo(file).Length : 0;
+
+    // §4: a new store charges its bootstrap DB/WAL growth, and any open charges its SHM, before anything is created.
+    void Bootstrap()
+    {
+        var (u, fresh) = (Measure(), !File.Exists(path));
+        var refused = fresh && u.Db + BootstrapDb > limits.Db ? "backpressure: db" : fresh && u.Wal + BootstrapWal > limits.WalBackpressure ? "backpressure: wal"
+            : !File.Exists(path + "-shm") && u.Shm + ShmPerStore > limits.Shm ? "backpressure: shm" : null;
+        if (refused is not null) { throw new StoreBackpressureException(refused); }
+    }
+
+    // Admission: the reservation after acceptance must fit every host component and the session, including the protected reserve the session
+    // will hold. Progress work (answers, metadata-only cancels) draws on that reserve within its own slots; ordinary work never does.
+    string? Refusal(EnvelopeFields f, long payload)
+    {
+        var u = Measure();
+        if (u.Wal + AdmissionWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
+        var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
+        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
+            " AND o.verb = $1), 0), coalesce(sum(o.payload_bytes + o.meta_bytes), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
+            " coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0) FROM operations o JOIN receipts r" +
+            " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5)),
+            f.Destination.LogicalSessionId, (int)f.Verb)[0];
+        var (beforeP, beforeM) = live == 0 ? (0L, 0L) : (Math.Max(0, ReservePayload - answerPayload), Math.Max(0, ReserveMetadata - progressMeta));
+        var (afterP, afterM) = (Math.Max(0, ReservePayload - answerPayload - (answer ? payload : 0)), Math.Max(0, ReserveMetadata - progressMeta - (progress ? MetaPerOp : 0)));
+        var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
+        return needP > limits.Payload ? "backpressure: payload" : needM > limits.Metadata ? "backpressure: metadata"
+            : u.Db + payload + MetaPerOp > limits.Db ? "backpressure: db"
+            : progress && sameVerb >= (answer ? Answers : Cancels) ? "backpressure: protected"
+            : !progress && ordinary >= limits.SessionOps - Answers - Cancels - Gaps ? "backpressure: session"
+            : bytes + payload + MetaPerOp + (progress ? 0 : afterP + afterM) > limits.SessionBytes ? "backpressure: session" : null;
+    }
+
+    // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.
+    T Progress<T>(Func<T> write)
+    {
+        var deadline = Environment.TickCount64 + 30_000;
+        while (true)
+        {
+            using (new HostGate(host))
+            lock (gate)
+            {
+                if (Measure().Wal + ProgressWal <= limits.Wal) { return write(); }
+                WalWaits++;
+            }
+            if (!Checkpoint() && Environment.TickCount64 > deadline) { throw new StoreBackpressureException("backpressure: wal-wait"); }
+            Thread.Sleep(20);
+        }
+    }
+
+    void AfterCommit()
+    {
+        var wal = Size(path + "-wal");
+        PeakWal = Math.Max(PeakWal, wal);
+        if (wal > limits.CheckpointAbove) { Checkpoint(); }
+    }
+
+    // A busy checkpoint is never ignored: it re-arms an independent timer that retries until the WAL is truncated.
+    bool Checkpoint()
+    {
+        lock (gate)
+        {
+            if (disposed) { return true; }
+            var busy = Rows("PRAGMA wal_checkpoint(TRUNCATE)", r => r.GetInt64(0))[0] != 0;
+            if (busy) { CheckpointBusy++; retry.Change(50, Timeout.Infinite); }
+            return !busy;
+        }
+    }
+}
