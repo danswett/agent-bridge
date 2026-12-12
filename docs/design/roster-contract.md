@@ -211,6 +211,8 @@ revision at the stop effect fence; a changed binding keeps the session.
 not parsing error text. `state` has exactly six values; consumers normalize every
 absent or unrecognised state to `unknown` and fail closed. Producers older than
 this contract publish only working/waiting/idle/ending; none proves health by itself.
+Lookup activity is a hint, not a state: a host-minted `fleet.find` row known only from
+authenticated message activity reads `unknown` with `activity` ([Decision 4][d4]).
 
 Apply these rules in order at one scope/view/activation and producer revision:
 
@@ -671,3 +673,4 @@ Rows 1, 3-6, 10 and 14a follow the [enrichment decisions](roster-enrichment-deci
 [alarm]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/alarm/stall_alarm.py#L273-L296
 [alarm-role]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/alarm/stall_alarm.py#L140-L150
 [lead-launch]: https://github.com/danswett/slipgates-fleet/blob/375fdb644e10cbe9ee745f1bdba43900502c12e7/tools/launch-lead.ps1#L44-L51
+[d4]: roster-enrichment-decisions.md#decision-4-state-vocabulary

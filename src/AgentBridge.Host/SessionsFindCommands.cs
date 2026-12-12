@@ -154,7 +154,8 @@ public static class SessionsFindCommands
         var machineId = machine;
         var state = Text(row, "state");
         if (node.Length != 29 || !FleetSessionMatch.IsId(node)
-            || !FleetSessionMatch.Active(state) || row.GetProperty("online").ValueKind != JsonValueKind.True)
+            || !FleetSessionMatch.Routable(state, row.TryGetProperty("activity", out var activity) && activity.ValueKind == JsonValueKind.Object)
+            || row.GetProperty("online").ValueKind != JsonValueKind.True)
         { throw new InvalidDataException("candidate has an invalid node or is not live"); }
         if (Text(row, "trust") != LiteFleetRoster.Trust) { throw new HostErrorException("refused: candidate is not own-account"); }
         var fullId = row.TryGetProperty("sessionId", out var published) && published.ValueKind == JsonValueKind.String ? published.GetString() : null;

@@ -614,8 +614,10 @@ no transport, background worker, shared state or identity-bearing log lines.
 
 An exact-ID lookup with no live registry match may use this evidence while the
 sender's host remains present on the same account, even during a registry-stream
-gap. Such a `found` row says `state: "recentlyActive"` and `trust: "own-account"`;
-it does not assert an idle input box or roster verification. Exact machine pins,
+gap. Such a `found` row says `state: "unknown"`, `activity: { source: "authenticated-message", at }`
+and `trust: "own-account"` ([Decision 4](roster-enrichment-decisions.md); `recentlyActive` is no longer a
+state). The activity is a routing hint: it may route a send, which re-fences, but never counts in
+`sessionsByState` or qualifies a decision, and a plain `unknown` row stays unroutable. It does not assert an idle input box or roster verification. Exact machine pins,
 account and kill checks, fresh send rechecks and receiver delivery fences remain.
 A live registry match keeps its existing fields, including execution start time.
 On the same machine, a current trusted `ended`/`dead` row wins if its state
