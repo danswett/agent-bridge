@@ -20,6 +20,11 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     (string Exe, IReadOnlyList<ResumeEntry> Entries)? scanned;
     long nextScan, publishedScan;
     bool scanning, again;
+    Task scanTask = Task.CompletedTask;
+    string? scanningAgency;
+    readonly bool bounded = runner is SessionScanCommandRunner;
+    // After a failed scan: when the runner's backoff ends and the held list should be scanned again.
+    (string Exe, DateTimeOffset At)? retry;
     (string Exe, DateTimeOffset At, IReadOnlyList<string>? Names)? profiles;
     // When a scan was last waited for with a list to answer with after it.
     (string Exe, DateTimeOffset At)? asked;
@@ -55,16 +60,30 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     // worked, and then the next ask scans again. Which of these are running is the caller's to check.
     public async Task<IReadOnlyList<ResumeEntry>> SessionsAsync(string agency, CancellationToken ct = default)
     {
+        Task shared;
         await sessionsGate.WaitAsync(ct);
         try
         {
-            if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; }
-            await ScanAsync(agency, ct);
+            lock (scanLock) { if (asked is { } a && a.Exe == agency && time.GetUtcNow() - a.At < TimeSpan.FromMinutes(1) && Held(agency) is { } kept) { return kept; } }
+            // Only the bounded runner joins the shared scan; a plain runner scans in the foreground as before.
+            if (!bounded) { await ScanAsync(agency, ct); return Answer(agency); }
+            shared = StartScan(agency, refresh: false);
+        }
+        finally { sessionsGate.Release(); }
+        // The gate is not held while waiting, so each caller waits its own 4 s, not the queue's.
+        try { await shared.WaitAsync(TimeSpan.FromSeconds(4), time, ct); }
+        catch (TimeoutException) { log("launch.options: foreground sessions wait reached 4000 ms; scan continues in background"); }
+        return Answer(agency);
+    }
+
+    IReadOnlyList<ResumeEntry> Answer(string agency)
+    {
+        lock (scanLock)
+        {
             if (Held(agency) is not { } entries) { return []; }
             asked = (agency, time.GetUtcNow());
             return entries;
         }
-        finally { sessionsGate.Release(); }
     }
 
     IReadOnlyList<ResumeEntry>? Held(string agency)
@@ -79,24 +98,35 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
     {
         lock (scanLock)
         {
-            if (scanned is { } s && s.Exe == agency) { return (s.Entries, true); }
+            if (scanned is { } s && s.Exe == agency)
+            {
+                // A refresh skipped during a failure backoff is retried once the backoff ends.
+                if (scanning || retry is not { } r || r.Exe != agency || time.GetUtcNow() < r.At) { return (s.Entries, true); }
+                retry = null;
+            }
             // A scan already running is the answer to this ask; queuing another would double the work.
-            if (scanning) { return ([], false); }
+            else if (scanning) { return ([], false); }
         }
-        Refresh(agency);
-        return ([], false);
+        _ = StartScan(agency, refresh: false);
+        return Held(agency) is { } held ? (held, true) : ([], false);
     }
 
     // Scans again in the background, for a data event (the host starting, a session ending or
     // registering), not a clock. One scan at a time; an event during one asks for another after.
-    public void Refresh(string agency)
+    public void Refresh(string agency) => _ = StartScan(agency, refresh: true);
+
+    Task StartScan(string agency, bool refresh)
     {
         lock (scanLock)
         {
-            if (scanning) { again = true; return; }
+            if (scanning && scanningAgency != agency) { return AfterScanAsync(scanTask); }
+            if (scanning) { if (refresh) { again = true; } return scanTask; }
             scanning = true;
+            scanningAgency = agency;
+            return scanTask = Task.Run(Run);
         }
-        _ = Task.Run(async () =>
+        async Task AfterScanAsync(Task prior) { await prior; await StartScan(agency, refresh); }
+        async Task Run()
         {
             while (true)
             {
@@ -112,7 +142,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
                     return;
                 }
             }
-        });
+        }
     }
 
     // Both scan paths publish here: a slower earlier scan must not resurrect dropped sessions.
@@ -143,6 +173,7 @@ public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = nu
                 }
             }
         }
+        lock (scanLock) { var now = time.GetUtcNow(); retry = entries is not null ? null : retry is { } p && p.Exe == agency && now < p.At ? retry : (agency, now + SessionScanCommandRunner.Backoff); }
     }
 
     // A "Profiles:" heading, then one indented name a line; anything with a colon is not a name
