@@ -20,11 +20,14 @@ connection's single stream task, never by lookup callers.
 Exact-ID queries require the latest local publication through completion. No live match
 reports `notFound` with `basis: "coverage"` when every in-scope machine is online, recorded,
 complete and verified or own-account, or `basis: "terminal"` when such a machine's current
-row records the ID ended, even beside an offline bystander. Otherwise an empty scope or an
-offline, unrecorded or untrusted machine reports `coverageUnknown`; a matching row that is
-stale, not ended or cached from an offline machine reports `targetUnreachable`; truncation retains `incomplete`.
-An unknown ID with an offline bystander in scope stays `coverageUnknown`, never `notFound`;
-authoritative offline-absence evidence is a follow-up slice.
+row records the ID ended, even beside an offline bystander. A machine offline for over 24
+hours by its `lastSeen` (a host constant) is lapsed: it stops blocking `basis: "coverage"`
+when every other in-scope machine covers, and the answer lists it as `lapsed: [machine ids]`.
+Otherwise an empty scope, a scope of only lapsed machines, or an
+offline (not lapsed; no `lastSeen` never lapses), unrecorded or untrusted machine reports `coverageUnknown`; a matching row that is
+stale, not ended or cached from an offline machine, lapsed or not, reports `targetUnreachable`; truncation retains `incomplete`.
+An unknown ID beside a briefly offline bystander stays `coverageUnknown`, never `notFound`.
+A by-ID send still refuses on `notFound`, lapsed or not; nothing is sent.
 The host retries transient registry/publication and I/O failures, `coverageUnknown` and
 `targetUnreachable` after 1, 2 and 4 seconds (seven seconds of injected/cancellable delay,
 at most four attempts), then returns the last code. Publication lag exhausts as
