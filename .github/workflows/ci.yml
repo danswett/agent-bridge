@@ -613,7 +613,7 @@ jobs:
         run: |
           args=()
           for dll in tests/*/bin/Release/net10.0/*.Tests.dll; do args+=(--dll "$dll"); done
-          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 "${args[@]}"
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll shard-verify --plan quality/test-shards.json --max-seconds 120 --max-remainder-share 0.4 --fail-remainder-share 0.6 "${args[@]}"
         timeout-minutes: 5
       - name: Save NuGet packages to main's cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && matrix.shard == 1
@@ -649,8 +649,8 @@ jobs:
           exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
-        # Windows shards 1/2/3 took 3.3/2.3/9.3m; Ubuntu shard 4 took 5.0m.
-        # Follow up by rebalancing Host.Tests; keep the per-test 5m hang timeout.
+        # Plan regenerated Dec 11 from main run 48884344756: 2489/2481/2489/2819 s serial per Windows shard.
+        # Keep the per-test 5m hang timeout.
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'

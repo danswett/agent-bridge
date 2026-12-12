@@ -17,6 +17,7 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [property: JsonIgnore] bool HasRegistryRecord = false,
     [property: JsonIgnore] (string Epoch, long Seq, DateTimeOffset At)? Order = null)
 {
+    [JsonIgnore] internal bool ExpiredRead { get; init; }
     [JsonIgnore] internal string? MessagingTrust { get; init; }
     [JsonIgnore] internal bool ConnectionUnavailable { get; init; }
     [JsonIgnore] internal bool Rehydrated { get; init; }
@@ -114,7 +115,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         {
             var m = machines[i];
             if (enforceFreshness && m.HasRegistryRecord && (m.Order is not { } order || (order.At - clock.GetUtcNow()).Duration() > FleetRegistryReader.LiveWindow))
-            { machines[i] = m = m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false }; }
+            { machines[i] = m = m with { Sessions = [], Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = true }; }
             FleetMachine? held = cache.TryGetValue(m.Id, out var c) ? c.Machine : null;
             if (m.Rehydrated && held is null || m.Online && m.HasRegistryRecord && (held?.Rehydrated == true || held?.Order is not { } a || m.Order is { } b && (a.Epoch == b.Epoch ? b.Seq >= a.Seq : b.At > a.At)))
             {
@@ -122,7 +123,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             }
             else if (held is not null)
             {
-                machines[i] = held with { Online = false, Verified = false, HasRegistryRecord = false, Name = m.Name ?? held.Name, LastSeen = m.LastSeen ?? held.LastSeen };
+                // A fresh online record refused as out of order is a stale read, not offline history.
+                machines[i] = held with { Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = m.ExpiredRead || m.Online && m.HasRegistryRecord, Name = m.Name ?? held.Name, LastSeen = m.LastSeen ?? held.LastSeen };
             }
         }
         return machines;
@@ -392,8 +394,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     IFleetRoster? RoutingRoster => messagingRoster ?? roster;
     internal IScopedFleetRoster? WarningRoster => roster as IScopedFleetRoster;
     internal bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
-    internal Func<TimeSpan, CancellationToken, Task> LookupRetryDelay { get; init; } = Task.Delay;
+    // Unset: the legacy backoff waits on real time, as before; an opted-in wait (waitMs) waits on the lookup's own clock.
+    internal Func<TimeSpan, CancellationToken, Task>? LookupRetryDelay { get; init; }
     internal Action<string> LogLookup { get; init; } = HostLog.Write;
+    // Wakes an opted-in fleet.find wait when the routing registry publishes; null leaves only the fallback poll.
+    internal Func<Task>? LookupChanged { get; init; }
+    // fleet.find's optional waitMs cap (#6877): longer than a relay blip, inside a client's reply wait.
+    public const int MaxFindWaitMs = 35_000;
+    static readonly TimeSpan FindWaitPoll = TimeSpan.FromSeconds(2);
 
     // Notification only: the required audit append succeeds before this hook or any roster read.
     public Action<string>? AuditFleetList { get; set; }
@@ -491,7 +499,16 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             }
         }
         AuditFleetList?.Invoke(credentials!.PrincipalOf(caller));
+        TimeSpan? wait = null;
+        if (data.TryGetProperty("waitMs", out var w))
+        {
+            if (w.ValueKind != JsonValueKind.Number || !w.TryGetInt32(out var ms) || ms is < 0 or > MaxFindWaitMs)
+            { throw new InvalidOperationException($"refused: fleet.find waitMs must be an integer from 0 to {MaxFindWaitMs}"); }
+            wait = TimeSpan.FromMilliseconds(ms);
+        }
         if (RoutingRoster is not IScopedFleetRoster scoped) { throw new InvalidOperationException("refused: fleet.find needs an authenticated account-scoped registry"); }
+        var clock = time ?? TimeProvider.System;
+        var started = clock.GetTimestamp();
         var outcome = "unavailable";
         using var pin = sessionId is not null ? RegistryReads.PinAccount() : null;
         // A client that hangs up ends the wait: no further registry read or backoff runs for it (#6877).
@@ -506,6 +523,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             for (var attempt = 0; ; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                // Captured before the read, so a publication between a failed read and the wait still wakes it.
+                var change = wait is null ? null : LookupChanged?.Invoke();
                 try
                 {
                     // A negative ID answer needs the current publication, not an earlier usable capture.
@@ -515,7 +534,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     var snapshot = await read;
                     if (string.IsNullOrWhiteSpace(snapshot.FleetScope)) { throw new InvalidOperationException("refused: fleet.find has no authenticated account scope"); }
                     var pending = "found";
-                    var found = discovery is null ? Find(snapshot, sessionId!, machine, out pending) : Discover(snapshot, discovery);
+                    var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending) : Discover(snapshot, discovery);
                     var result = snapshot.CompleteRead(() => Complete(caller, found));
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
                     outcome = pending;
@@ -523,9 +542,21 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 }
                 catch (Exception e) when (sessionId is not null && TransientLookup(e))
                 {
-                    if (attempt < 3)
+                    var left = wait - clock.GetElapsedTime(started);
+                    if (wait is null ? attempt < 3 : left > TimeSpan.Zero)
                     {
-                        await UntilGone(LookupRetryDelay(TimeSpan.FromSeconds(1 << attempt), gone.Token));
+                        if (left is { } remaining)
+                        {
+                            // One deadline: a publication wakes the wait, else a jittered poll; the last poll lands on the deadline.
+                            using var poll = CancellationTokenSource.CreateLinkedTokenSource(gone.Token);
+                            var jittered = FindWaitPoll * (0.5 + Random.Shared.NextDouble());
+                            var pause = jittered < remaining ? jittered : remaining;
+                            var fallback = LookupRetryDelay?.Invoke(pause, poll.Token) ?? Task.Delay(pause, clock, poll.Token);
+                            await UntilGone(change is null ? fallback : Task.WhenAny(change, fallback));
+                            poll.Cancel();
+                            gone.Token.ThrowIfCancellationRequested();
+                        }
+                        else { await UntilGone((LookupRetryDelay ?? Task.Delay)(TimeSpan.FromSeconds(1 << attempt), gone.Token)); }
                         // A credential revoked or ended during backoff gets no further reads.
                         if (!credentials!.IsLive(caller)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
@@ -555,9 +586,10 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             || !e.Message.StartsWith("refused: local fleet registry unavailable: unsupported", StringComparison.Ordinal)
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
 
-    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine) => Find(snapshot, sessionId, machine, out _);
+    internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset? now = null) =>
+        Find(snapshot, sessionId, machine, now ?? DateTimeOffset.UtcNow, out _);
 
-    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, out string outcome)
+    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome)
     {
         outcome = "unavailable";
         var fleetScope = snapshot.FleetScope;
@@ -577,10 +609,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             var rows = scope.SelectMany(x => x.Sessions.Where(s => FleetSessionMatch.MatchesId(s.Node, s.SessionId, sessionId)).Select(s => (Machine: x, Session: s))).ToList();
             if (rows.Any(r => !r.Machine.Online || FleetSessionMatch.IsStale(r.Session) || r.Session.State is not ("dead" or "ended")))
             { return new FindRefusal("refused: " + FleetLookupOutcome.TargetUnreachable); }
-            var basis = rows.Any(r => FleetLookupOutcome.Covers(r.Machine)) ? "terminal" : scope.Count > 0 && scope.All(FleetLookupOutcome.Covers) ? "coverage" : null;
-            if (basis is null) { return new FindRefusal("refused: " + FleetLookupOutcome.CoverageUnknown); }
+            if (rows.Any(r => FleetLookupOutcome.Covers(r.Machine))) { outcome = "notFound"; return new { result = "notFound", fleetScope, basis = "terminal" }; }
+            // Machines offline past the lapse window stop blocking coverage, but only beside one that covers.
+            var lapsed = scope.Where(x => FleetLookupOutcome.Lapsed(x, now)).ToList();
+            var counted = scope.Except(lapsed).ToList();
+            if (counted.Count == 0 || !counted.All(FleetLookupOutcome.Covers)) { return new FindRefusal("refused: " + FleetLookupOutcome.CoverageUnknown); }
             outcome = "notFound";
-            return new { result = "notFound", fleetScope, basis };
+            return lapsed.Count == 0 ? new { result = "notFound", fleetScope, basis = "coverage" }
+                : new { result = "notFound", fleetScope, basis = "coverage", lapsed = lapsed.Select(x => x.Id).ToList() };
         }
         // One live routing match; messaging trust never authorizes another operation.
         outcome = "found";

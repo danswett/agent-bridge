@@ -20,11 +20,14 @@ connection's single stream task, never by lookup callers.
 Exact-ID queries require the latest local publication through completion. No live match
 reports `notFound` with `basis: "coverage"` when every in-scope machine is online, recorded,
 complete and verified or own-account, or `basis: "terminal"` when such a machine's current
-row records the ID ended, even beside an offline bystander. Otherwise an empty scope or an
-offline, unrecorded or untrusted machine reports `coverageUnknown`; a matching row that is
-stale, not ended or cached from an offline machine reports `targetUnreachable`; truncation retains `incomplete`.
-An unknown ID with an offline bystander in scope stays `coverageUnknown`, never `notFound`;
-authoritative offline-absence evidence is a follow-up slice.
+row records the ID ended, even beside an offline bystander. A machine offline for over 24
+hours by its `lastSeen` (a host constant) is lapsed: it stops blocking `basis: "coverage"`
+when every other in-scope machine covers, and the answer lists it as `lapsed: [machine ids]`.
+Otherwise an empty scope, a scope of only lapsed machines, or an
+offline (not lapsed; no `lastSeen` never lapses), unrecorded or untrusted machine reports `coverageUnknown`; a matching row that is
+stale, not ended or cached from an offline machine, lapsed or not, reports `targetUnreachable`; truncation retains `incomplete`.
+An unknown ID beside a briefly offline bystander stays `coverageUnknown`, never `notFound`.
+A by-ID send still refuses on `notFound`, lapsed or not; nothing is sent.
 The host retries transient registry/publication and I/O failures, `coverageUnknown` and
 `targetUnreachable` after 1, 2 and 4 seconds (seven seconds of injected/cancellable delay,
 at most four attempts), then returns the last code. Publication lag exhausts as
@@ -34,10 +37,12 @@ Signed-in reconnect gaps also use that backoff: the lookup pins the current sign
 account even when no connection exists yet. Only that typed reconnect failure is
 transient, not arbitrary `notConnected` refusals. A later account switch, sign-out,
 kill or credential revocation refuses before another account's records can be read.
-The `unsupported` refusal is preserved. This bounded recovery does not promise to
-cover a 30-second outage. The 30-second-blip test required by
-[6308, done-when 4](https://github.com/danswett/agent-bridge/issues/6308) remains
-an open implementation requirement; this docs-only slice neither meets nor relaxes it.
+The `unsupported` refusal is preserved. This default bounded recovery does not cover a
+30-second outage; a caller that sends `waitMs` (#6877, at most 35000) instead gets one
+deadline-bounded wait, woken by each registry or presence publication with a jittered
+1–3 s fallback poll, that refuses `lookupUnavailable` (never `notFound`) if the outage
+outlasts it. [6308, done-when 4](https://github.com/danswett/agent-bridge/issues/6308)'s
+30-second blip is met when the caller opts in; a request without `waitMs` is unchanged.
 Each ID query writes one text/token-free `host.log` line,
 `fleet.find outcome=<found|notFound|coverageUnknown|targetUnreachable|unavailable|registryIncomplete|ambiguous>`,
 after completion or final failure; unverified matches and read failures log `unavailable`.

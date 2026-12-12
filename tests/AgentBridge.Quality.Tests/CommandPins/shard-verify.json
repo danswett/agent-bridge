@@ -1,8 +1,11 @@
 {"Order":5,"Args":[],"Code":null,"Text":"shard-verify needs --plan.","Usage":[
   "  shard-verify --plan FILE --dll TESTS.dll [--dll ...] [--max-seconds N]",
+  "               [--max-remainder-share FRACTION] [--fail-remainder-share FRACTION]",
   "      The verify-only CI gate for the shards: reads each built test assembly's methods from",
   "      metadata alone (no test code runs) and fails unless every one runs in exactly one shard",
   "      under VSTest's containment rule; also fails on an unreadable plan or assembly, an assembly",
-  "      with no tests, or none given. Names the offending methods.",
+  "      with no tests, or none given. Names the offending methods. The remainder guard: a share of",
+  "      methods in the remainder shard (unlisted by the plan) above --max-remainder-share prints a",
+  "      ::warning:: and still passes; above --fail-remainder-share it fails.",
   ""
 ]}
