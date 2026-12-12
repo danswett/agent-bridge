@@ -818,8 +818,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    head; GitHub merges when required checks pass. Builders never arm or merge.
    The [single Fleet pipeline register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md)
    owns standing decisions/exceptions; this section describes Bridge operations only.
-   **Reader enforcement is STALE:** the current evaluator/config can accept one
-   independent receipt plus completed Copilot instead of the required second family.
+   **Reader enforcement is partial:** the evaluator requires both distinct-family
+   receipts on a sensitive head and never counts Copilot as a family (#2677), but it
+   checks only the poster, state and named model family.
    Before arming or permitting merge, Quality MUST manually verify authorized
    posters and that each reader posted its own receipt and status (owner decision
    2026-11-21, option A; Quality spot-checks); actual approved model/effort (or approved
