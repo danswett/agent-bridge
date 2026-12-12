@@ -96,7 +96,12 @@ jobs:
             if [ "$state" != CLEAN ]; then
               [ "$armed" = true ] && return 0
               if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$enable" 2>&1); then echo "#$pr armed at $head"; return 0; fi
-              case "$err" in *"clean status"*) ;; *) echo "::warning::#$pr could not be armed at $head: $err"; return 1 ;; esac
+              case "$err" in
+                *"clean status"*) ;;
+                # GitHub never auto-merges a stacked pull request; a person lands the stack, so it is not a failure.
+                *"not supported for stacked pull requests"*) echo "#$pr not armed at $head: GitHub does not auto-merge a stacked pull request"; return 0 ;;
+                *) echo "::warning::#$pr could not be armed at $head: $err"; return 1 ;;
+              esac
             fi
             if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head"
             else echo "::warning::#$pr not merged at $head: $err"; fi
