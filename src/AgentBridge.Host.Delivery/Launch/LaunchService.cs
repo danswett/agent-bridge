@@ -272,7 +272,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Alive: the launcher's process, or, once that handed the session on and exited, the session's own
     // (AgentHeld). Transcript: only this session's Copilot events.jsonl.
-    sealed record Unready(Func<bool> Alive, string Label, bool RegistersBeforeReady, CopilotInput? Transcript, DateTimeOffset StartedAt);
+    sealed record Unready(Func<bool> Alive, string Label, bool RegistersBeforeReady, CopilotInput? Transcript, DateTimeOffset StartedAt, bool Settle = false);
+
+    // A window never seen ready and never seen asking: its first transcript turn says the agent started, not that its screen has
+    // finished drawing, so the first reply waits LateReadySettle (c1ed40b3, Dec 12). A person past a question has used the window.
+    bool SettlesOnActivity(Pending p) =>
+        p.ReadyMissed && p.Question == StartupQuestion.None && p.Launcher.RegistersBeforeReady && options.LateReadySettle > TimeSpan.Zero;
     readonly ILaunchCredentials? credentials;
     readonly ILaunchAccount? launchAccount;
     readonly List<Pending> pending = [];
@@ -1980,7 +1985,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
                     neverReady[unready] = new Unready(alive, p.Launcher.Label, p.Launcher.RegistersBeforeReady,
-                        string.Equals(p.SessionId, unready, StringComparison.OrdinalIgnoreCase) ? p.Transcript : null, p.Started.StartedAt);
+                        string.Equals(p.SessionId, unready, StringComparison.OrdinalIgnoreCase) ? p.Transcript : null, p.Started.StartedAt, SettlesOnActivity(p));
                     holding = true;
                 }
             }
@@ -2120,9 +2125,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 neverReady.Remove(sessionId);
             }
             Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = sessionId, Launched = p.Launched });
-            // Its own transcript shows a turn since it started: past its start, so no settle.
-            lock (pendingGate) { settling.Remove(sessionId); }
-            return null;
+            lock (pendingGate)
+            {
+                // Its own transcript shows a turn since it started: past its start, so no settle, unless its window was never seen.
+                if (!SettlesOnActivity(p)) { settling.Remove(sessionId); return null; }
+                settling.TryAdd(sessionId, (options.Time.GetUtcNow(), p.Launcher.Label));
+                return Settling(sessionId);
+            }
         }
         // session.resume alone is not activity, and an old resumed transcript is not this launch.
         var heldState = held!.RegistersBeforeReady ? held.Transcript?.Read() : null;
@@ -2134,7 +2143,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             if (alive && !past) { return WorkingAndAsking(heldState, held.StartedAt) ? FirstReplyWords.WaitingForAnAnswer(held.Label) : FirstReplyWords.NotSeenReady(held.Label); }
             neverReady.Remove(sessionId);
-            return null;
+            if (!alive || !held.Settle) { return null; }
+            settling[sessionId] = (options.Time.GetUtcNow(), held.Label);
+            return Settling(sessionId);
         }
     }
 

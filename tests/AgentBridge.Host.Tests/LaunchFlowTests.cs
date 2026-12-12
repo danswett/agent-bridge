@@ -897,6 +897,30 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    // Session c1ed40b3 (Dec 12): a Copilot window never seen ready released its hold the moment its first turn showed in the
+    // transcript, and the reply typed into that turn was never recorded. With no question seen, that release settles too.
+    [Fact]
+    public async Task A_reply_waits_to_settle_when_a_never_seen_ready_Copilot_first_shows_a_turn()
+    {
+        screens.Rows = null;
+        var launcher = Launcher(Config(), readyWait: TimeSpan.FromMilliseconds(50));
+        var o = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, o.Outcome);
+        var id = o.Session!;
+        await WaitWhileClockRunsAsync(() => Task.FromResult(logged.Any(l => l.Contains("but its window was not seen ready within", StringComparison.Ordinal))));
+        Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"),
+            Copilot.User("the launch prompt", 1).Replace(Copilot.At(1), DateTimeOffset.UtcNow.ToString("O")), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        clock.Freeze();
+
+        Assert.Equal(FirstReplyWords.StillStarting("Copilot", false), launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(9));
+        Assert.NotNull(launcher.HeldForReply(id));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(launcher.HeldForReply(id));
+        Assert.Empty(screens.Typed);
+    }
+
     // A launch answered Unconfirmed (its window at folder trust) whose window is then seen ready while it
     // is still followed says so, once, for the restore record to count and show it restored then (#780).
     [Fact]
