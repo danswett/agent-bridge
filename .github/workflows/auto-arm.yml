@@ -78,8 +78,9 @@ jobs:
         run: |
           set -euo pipefail
           owner=${GITHUB_REPOSITORY%/*} name=${GITHUB_REPOSITORY#*/}
-          enable='mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }'
-          merge='mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }'
+          # shellcheck disable=SC2016 # $id and $head are GraphQL variables, not shell expansions
+          enable='mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
+          merge='mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
           disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }'
           # Acts on one verdict: merges or arms only on arm-check's yes, pinned to the head it names.
           act() {
@@ -120,6 +121,7 @@ jobs:
           esac
           if [ -z "$prs" ]; then
             # Same-repository pull requests that could arm (merge-rule green, ready) or must be checked to disarm (armed).
+            # shellcheck disable=SC2016 # $owner and $name are GraphQL variables, not shell expansions
             prs=$(gh api graphql -F owner="$owner" -F name="$name" -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
               pullRequests(states: OPEN, baseRefName: "main", first: 50, orderBy: {field: CREATED_AT, direction: ASC}) { nodes {
                 number isDraft isCrossRepository autoMergeRequest { enabledAt }
