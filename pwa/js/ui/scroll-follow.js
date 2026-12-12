@@ -1,7 +1,9 @@
 import { h } from './dom.js';
 import { HistoryView } from './history-view.js';
+import { awayFrom } from './jump-latest.js';
 
 export const BOTTOM_TOLERANCE_PX = 4;
+const JUMP_LIMIT_MS = 1500;
 const streamedTurns = new WeakMap();
 
 // A history page may lag the live words of the current deferred turn.
@@ -30,7 +32,10 @@ export class ScrollFollow {
   following = true;
   #top = 0;
   #max = 0;
+  #client = 0;
+  #told = { away: false, count: 0 };
   #app = null;
+  #jump = null;
   #listeners = new AbortController();
   #observer;
   #observed = new Set();
@@ -41,8 +46,8 @@ export class ScrollFollow {
   #tail = null;
   #rendered = null;
 
-  constructor(element, { input = element, content = () => element.children, scroll = (fn) => fn(), visible = () => element.getClientRects().length > 0, canFollow = () => true, canDefer = () => true, onFollow = () => {} } = {}) {
-    Object.assign(this, { element, content, scroll, visible, canFollow, canDefer, onFollow });
+  constructor(element, { input = element, content = () => element.children, scroll = (fn) => fn(), visible = () => element.getClientRects().length > 0, canFollow = () => true, canDefer = () => true, onFollow = () => {}, onPosition = () => {} } = {}) {
+    Object.assign(this, { element, input, content, scroll, visible, canFollow, canDefer, onFollow, onPosition });
     const { signal } = this.#listeners;
     element.addEventListener('scroll', () => this.read(), { signal, passive: true });
     for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
@@ -52,14 +57,29 @@ export class ScrollFollow {
     const win = element.ownerDocument.defaultView;
     if (typeof win.ResizeObserver === 'function') {
       this.#observer = new win.ResizeObserver((entries) => this.changed(entries));
+      this.#observer.observe(element);
       this.#observe();
     }
     this.remember();
   }
 
   remember() {
+    const client = this.element.clientHeight;
     this.#top = this.element.scrollTop;
-    this.#max = this.element.scrollHeight - this.element.clientHeight;
+    this.#max = this.element.scrollHeight - client;
+    this.#client = client;
+    this.#tell();
+  }
+
+  get away() { return !this.following && awayFrom({ top: this.#top, max: this.#max, client: this.#client }); }
+  get newCount() { return this.#pending.size; }
+
+  #tell() {
+    if (!this.#client) { return; }
+    const state = { away: this.away, count: this.#pending.size };
+    if (state.away === this.#told.away && state.count === this.#told.count) { return; }
+    this.#told = state;
+    this.onPosition(state);
   }
 
   get reading() { return this.following && this.#max - this.#top <= BOTTOM_TOLERANCE_PX; }
@@ -101,6 +121,45 @@ export class ScrollFollow {
     return el.scrollTop;
   }
 
+  jump(behavior = 'auto', onMove = () => {}) {
+    if (this.#listeners.signal.aborted) { return; }
+    const el = this.element;
+    this.following = true;
+    this.resume();
+    const ended = new AbortController();
+    let release = () => {};
+    const done = () => { ended.abort(); release(); if (this.#jump === done) { this.#jump = null; } };
+    this.#listeners.signal.addEventListener('abort', done, { signal: ended.signal, once: true });
+    onMove();
+    this.scroll(() => {
+      release = this.appScroll(() => {
+        if (this.#pending.size) { this.#rejoin(); }
+        el.scrollTo({ top: Math.max(0, el.scrollHeight - el.clientHeight), behavior });
+      }, false);
+    });
+    this.#jump = done;
+    const finish = () => {
+      if (ended.signal.aborted || this.#jump !== done) { return; }
+      this.following = true;
+      if (this.#pending.size) { this.#rejoin(); }
+      if (ended.signal.aborted) { return; }
+      done();
+      this.scroll(() => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight); });
+      this.after(false);
+      onMove();
+    };
+    const atEnd = () => el.scrollHeight - el.clientHeight - el.scrollTop <= BOTTOM_TOLERANCE_PX;
+    if (atEnd()) { finish(); return; }
+    const { signal } = ended;
+    el.addEventListener('scroll', () => { onMove(); if (atEnd()) { finish(); } }, { signal });
+    el.addEventListener('scrollend', finish, { signal });
+    const limit = setTimeout(finish, JUMP_LIMIT_MS);
+    signal.addEventListener('abort', () => clearTimeout(limit));
+    for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
+      (this.input ?? el).addEventListener(type, () => { done(); this.following = atEnd(); this.remember(); }, { signal, capture: true, passive: true });
+    }
+  }
+
   // Choosing a cached session starts at its latest, not at the previous reading position.
   open() {
     this.following = true;
@@ -110,6 +169,7 @@ export class ScrollFollow {
 
   #rejoin() {
     this.#pending.clear();
+    this.#tell();
     this.shown = this.#latest;
     this.onFollow();
     if (this.#tail) {
@@ -127,6 +187,7 @@ export class ScrollFollow {
       this.shown = session;
     } else if (session.activity.turn !== this.shown.activity.turn) {
       this.#pending.add(session.activity.turn);
+      this.#tell();
     } else {
       this.shown = session;
     }
@@ -196,6 +257,7 @@ export class ScrollFollow {
 
   // A deliberate reveal (for example a question) is not the person's scroll input.
   appScroll(change, protect = true) {
+    this.#jump?.();
     const hold = this.#app = { active: true };
     change();
     this.remember();

@@ -150,6 +150,7 @@ export class ReplyBox {
   #onGoToQuestion = null;
   // Told whenever the box's words or state are drawn again (a phone's compact copy of them).
   #onChange = null;
+  #onSend = null;
   #onReturn = () => {
     this.els.send.title = replyReturnHint();
     this.els.send.setAttribute('aria-description', replyReturnHint());
@@ -158,10 +159,11 @@ export class ReplyBox {
   // replying: { service, hostId, sessionId }. attach: whether the machine takes files.
   // largeMax: the largest it takes through the blob store, 0 for none. onGoToQuestion: the
   // phone notice's link, to the question the reply waits on. onChange: told when the words change.
-  constructor({ machineName, replying, attach = false, largeMax = 0, onGoToQuestion = null, onChange = null, uuid = () => globalThis.crypto.randomUUID() }) {
+  constructor({ machineName, replying, attach = false, largeMax = 0, onGoToQuestion = null, onChange = null, onSend = null, uuid = () => globalThis.crypto.randomUUID() }) {
     this.machineName = machineName;
     this.#onGoToQuestion = onGoToQuestion;
     this.#onChange = onChange;
+    this.#onSend = onSend;
     this.replying = replying;
     this.uuid = uuid;
     this.idBase = `r${++seq}`;
@@ -575,6 +577,7 @@ export class ReplyBox {
     if (!entry) { for (const f of files) { f.offered = false; } return; }
     this.#sent = { request: entry.request, text: entry.answer.text === sentText ? text : entry.answer.text, files: entry.answer.attachments };
     this.#show(this.entry);
+    if (!this.#lifecycle.signal.aborted) { this.#onSend?.(); }
   }
 
   #cancel() {
