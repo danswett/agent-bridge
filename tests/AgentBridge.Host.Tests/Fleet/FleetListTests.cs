@@ -112,6 +112,31 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal(2, counts.EnumerateObject().Sum(p => p.Value.GetInt32()));
     }
 
+    // #6646, #6397 slice 6: a durable-v1 row from a widened-stamp publisher needs no observations envelope; the reader builds
+    // one from its stamps, so it counts as its state. A row without durable support stays unknown, and so does a stale stamp.
+    [AgentBridge.Transport.Tests.WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task SessionsByState_counts_a_durable_v1_row_as_its_state()
+    {
+        string Stamp(int seconds) => Started.AddSeconds(seconds).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+        string Row(string node, string state, string error, int seconds = 89, bool durable = true)
+        {
+            var at = Stamp(seconds);
+            var stamps = durable ? $"{{\"state\":\"{at}\",\"since\":\"{at}\",\"activationId\":\"{at}\",\"errorSupport\":\"{at}\",\"error\":\"{at}\"}}" : $"{{\"state\":\"{at}\"}}";
+            var support = durable ? $",\"activationId\":\"{new string('a', 32)}\",\"errorSupport\":\"durable-v1\",\"error\":{error}" : "";
+            return $"{{\"node\":\"{node}\",\"state\":\"{state}\",\"since\":\"2026-11-07T12:00:00Z\"{support},\"fieldObservedAt\":{stamps}}}";
+        }
+        var failure = $"{{\"kind\":\"error\",\"category\":\"rate\",\"code\":\"rate\",\"since\":\"{Stamp(60)}\"}}";
+        var rows = string.Join(",", Row("n1", "working", "null"), Row("n2", "idle", failure), Row("n3", "idle", "null", durable: false),
+            Row("n4", "working", "null", seconds: 20));
+        roster.Machines = RelayFleetRoster.Parse([Body($"{{\"machine\":\"m2\",\"online\":true,\"record\":{{\"epoch\":\"aaaaaaaaaaaaaaaa\",\"seq\":3,\"at\":\"{Stamp(90)}\",\"truncated\":false,\"sessions\":[{rows}]}}}}")]);
+        var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
+        var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
+        Assert.Equal(1, counts.GetProperty("working").GetInt32());
+        Assert.Equal(1, counts.GetProperty("errored").GetInt32());
+        Assert.Equal(2, counts.GetProperty("unknown").GetInt32());
+        Assert.Equal(0, counts.GetProperty("idle").GetInt32());
+    }
+
     static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
         string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60, string errorSource = "host-observed")
     {
