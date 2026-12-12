@@ -28,6 +28,26 @@ public sealed class PackageProcessesTests
             [agent, Process(701, "agent-bridge-host", "serve --profile work")]));
     }
 
+    [Fact]
+    public void Another_profiles_stable_root_launcher_beside_update_exe_still_refuses()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "agent-bridge-hostw.exe");
+            PackageProcesses.Observed launcher = new(702, "agent-bridge-hostw", image, $"\"{image}\" serve --profile work") { StartedAt = DateTimeOffset.UnixEpoch };
+
+            Assert.Contains("'work' launcher (pid 702)", PackageProcesses.Others(current, "default", 10, null, [launcher]), StringComparison.Ordinal);
+            Assert.Null(PackageProcesses.Others(current, "work", 10, null, [launcher]));
+            var elsewhere = Path.Combine(install, "tools", "agent-bridge-hostw.exe");
+            Assert.Null(PackageProcesses.Others(current, "default", 10, null, [launcher with { Image = elsewhere }]));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
+
     [Theory]
     [InlineData(true, "serve --profile work")]
     [InlineData(false, "serve --profile default")]

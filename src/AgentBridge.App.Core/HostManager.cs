@@ -19,7 +19,12 @@ public sealed record InstallLayout(string AppFolder, string DataRoot, string Pro
 {
     public string ProfileFolder => Path.Combine(DataRoot, Profile);
     public string HostExe => Path.Combine(AppFolder, OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host");
-    public string LauncherExe => Path.Combine(AppFolder, OperatingSystem.IsWindows() ? "agent-bridge-hostw.exe" : "agent-bridge-hostw");
+    // Once a slot is active (#6636, D2) the root's stable launcher beside Update.exe, which forwards
+    // to the active slot's copy; the payload's own until a root launcher is installed. A missing or
+    // damaged root copy after activation throws: there is no fallback to a stale payload.
+    public string LauncherExe => OperatingSystem.IsWindows()
+        ? SlotEntry.StablePath(AppFolder, "agent-bridge-hostw.exe") ?? Path.Combine(AppFolder, "agent-bridge-hostw.exe")
+        : Path.Combine(AppFolder, "agent-bridge-hostw");
     public string AppDataFolder => Path.Combine(DataRoot, "app");
     public string LogFile => Path.Combine(ProfileFolder, "logs", "host.log");
     public IReadOnlyList<string> ServeArguments => ["serve", "--profile", Profile];
@@ -235,7 +240,20 @@ public sealed partial class HostManager
 
     public InstallLayout Layout => layout;
     public string TaskName => LogonTaskXml.TaskName(layout.Profile, userSid);
-    public bool HostInstalled => File.Exists(layout.HostExe) && File.Exists(layout.LauncherExe);
+    // The launcher to start or register, or null (said in the log) when the stable entry cannot be resolved.
+    string? LauncherPath
+    {
+        get
+        {
+            try { return layout.LauncherExe; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                Log($"stable-entry failed: {e.GetType().Name}: {e.Message}");
+                return null;
+            }
+        }
+    }
+    public bool HostInstalled => File.Exists(layout.HostExe) && File.Exists(LauncherPath);
     public bool StartsAtSignIn => tasks.Exists(TaskName);
 
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
@@ -273,8 +291,9 @@ public sealed partial class HostManager
     {
         if (on)
         {
-            if (!HostInstalled) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
-            tasks.Register(TaskName, LogonTaskXml.Build(userId, layout.LauncherExe, layout.ServeArguments, $"{Product.Name} host for profile \"{layout.Profile}\": shows this machine's agent sessions to the {Product.App} and the user's devices."));
+            var launcher = LauncherPath;
+            if (launcher is null || !File.Exists(layout.HostExe) || !File.Exists(launcher)) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
+            tasks.Register(TaskName, LogonTaskXml.Build(userId, launcher, layout.ServeArguments, $"{Product.Name} host for profile \"{layout.Profile}\": shows this machine's agent sessions to the {Product.App} and the user's devices."));
         }
         else if (tasks.Exists(TaskName)) { tasks.Delete(TaskName); }
     }
@@ -452,7 +471,8 @@ public sealed partial class HostManager
     // and nothing starts, or writes once the launcher exists, which keeps it. Held only while the
     // process is created, and let go as Start returns: the launcher waits for it (2 s) to clear an
     // earlier marker. Not had within 2 s, nothing starts.
-    void StartLauncher() => UnlessStopped(() => launcher = processes.Start(layout.LauncherExe, layout.ServeArguments));
+    void StartLauncher() => UnlessStopped(() => launcher = processes.Start(LauncherPath
+        ?? throw new HostRefusedException("the host's stable launcher could not be resolved, so nothing was started; repair the installation"), layout.ServeArguments));
 
     // The look for a marker and the start, under the marker's lock, as above.
     void UnlessStopped(Action start) => WithStopMarkerLock(() =>

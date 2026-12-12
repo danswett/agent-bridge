@@ -62,7 +62,27 @@ static class Paths
     public static string? DiagnosticRoot { get; set; }
     public static string DataRoot => Identity.DefaultRoot;
     public static string AppData => DiagnosticRoot ?? Path.Combine(DataRoot, "app");
-    public static string Exe => Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AgentBridge.exe");
+    // The root's stable AgentBridge.exe once a stable entry is installed (#6636, D2), so the Run
+    // entry and toasts outlive a slot switch; this process's own image until then. A stable entry
+    // that cannot be resolved (logged) still names the root's path, never a slot-specific one a
+    // switch would leave behind, and never keeps the app from starting.
+    public static string Exe
+    {
+        get
+        {
+            var own = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AgentBridge.exe");
+            try
+            {
+                return SlotEntry.StablePath(AppContext.BaseDirectory, "AgentBridge.exe") ?? own;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                AppLog.Write($"stable-entry failed: {e.GetType().Name}: {e.Message}");
+                try { return SlotEntry.RootForPayload(AppContext.BaseDirectory) is { } root ? Path.Combine(root, "AgentBridge.exe") : own; }
+                catch (Exception again) when (again is IOException or UnauthorizedAccessException or InvalidDataException) { return own; }
+            }
+        }
+    }
 }
 
 static class CrashLog
