@@ -60,7 +60,9 @@ public sealed partial class HostManagerTests
         {
             await Apply();
             Assert.True(applied);
-            Assert.Equal(0, connections);
+            // Its pipe is asked for its account (#6497); dead, the update goes on as before but never restores it.
+            Assert.Contains("\"Participants\":null", File.ReadAllText(Path.Combine(m.Layout.ProfileFolder, "host.update.json")));
+            Assert.NotEqual(0, connections);
         }
         else
         {
