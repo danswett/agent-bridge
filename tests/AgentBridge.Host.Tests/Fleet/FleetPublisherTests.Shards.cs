@@ -104,6 +104,16 @@ public sealed partial class FleetPublisherTests
         Assert.True(await new FleetPublisher(source, "machine", time: time, sign: ShardSign).PublishAsync(Put, relaySupportsPages: true));
         Assert.All(sent, r => Assert.Equal(3, r.GetProperty("sessions").GetArrayLength()));
     }
+    // The serving connection declares shard pages, so a relay streams this host other hosts' shard sets rather than refusing
+    // its reads with update-needed; whether this host publishes shards stays the separate relaySupportsShards flag.
+    [Fact]
+    public void Production_host_connection_reads_shard_pages()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        Assert.Contains("\"host\", current.Token, streamRegistry: true, registryShards: true);", program);
+    }
     // Cut 5 to cut 6: what the host publishes, the relay admits, and another host reads back row for row.
     [Fact]
     public async Task A_published_shard_set_reads_back_whole_on_another_host()
