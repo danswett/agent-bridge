@@ -45,7 +45,7 @@ public sealed partial class FleetPublisher
         }
         if (!relaySupportsPages)
         {
-            // Keep the legacy partial snapshot available while production paging is dark.
+            // A relay without page sets and dual view keeps the legacy partial snapshot.
             var record = Fitting(budget, report: true);
             record = sign?.Invoke(record) ?? record;
             if (Bytes(record) > budget) { throw new InvalidDataException("signed registry publication exceeds the record limit"); }
@@ -55,7 +55,9 @@ public sealed partial class FleetPublisher
         var rows = signatureReserve + sizes.Sum(s => (long)s) + Math.Max(0, sessions.Length - 1);
         var wholeBytes = Bytes(Record([])) + rows;
         List<JsonElement> records;
-        if (wholeBytes <= budget) { records = [Record(sessions)]; }
+        // Over the legacy record cap a revision is always a set, even when it fits one record, so it carries the legacy
+        // companion that readers unable to take it are served instead (dual view, #6394).
+        if (wholeBytes <= RegistryStreamProtocol.LegacyMaxRecordBytes || wholeBytes <= budget && sessions.Length < 2) { records = [Record(sessions)]; }
         else
         {
             // Reserve maximum-width page counters before packing; signatures cover the final counters.
@@ -77,6 +79,7 @@ public sealed partial class FleetPublisher
                 used += size + (current.Count == 0 ? 0 : 1);
                 current.Add(sessions[i]);
             }
+            if (pages is [{ Count: > 1 } only]) { pages = [only.GetRange(0, only.Count / 2), only.GetRange(only.Count / 2, only.Count - only.Count / 2)]; }
             if (pages.Count == 0)
             {
                 // Above 32 pages the host still heartbeats (#6394): one whole record with no rows, truncated with the
