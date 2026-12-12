@@ -175,6 +175,18 @@ already require. This ruling therefore also shapes contract cuts 3-6 and 10
 (shard admission, streamed page deltas, the host lossless shard publisher and bounded
 list pages), not only rows 1 and 14a.
 
+**Deferred (Eng, Dec 12 2026): slices 9-10.** Cuts 4-6 shipped the carrier
+(#6982, #6984, #6988), but the cut-5 publisher keys one group per session row
+(`session-<hash>`, `launch`, `health`) and packs several groups on a page. Nothing
+user-facing waits on selective fan-out, so re-keying a merged carrier for no
+consumer is not worth it now. Reopen when a real consumer needs `fieldGroups`.
+The intended design then: a base group (identity, `state`, `since`, the decision
+fence) plus one group per producer field group (for example `modelContext`,
+`sessionHealth`), each on its own **group-homogeneous** signed pages under one view
+fence. The relay cannot split a signed page, so only whole pages can be
+withheld from a reader that does not name their group. Keeping per-row groups and
+dropping selective fan-out was rejected: it drops Decision 2.
+
 ## Decision 3: durable-error persistence and the activation fence
 
 **Today.** The contract keys a durable `{kind,category,code,since}` and its
@@ -319,10 +331,10 @@ Each slice is planned at most 360 lines (`roster-contract.md` slice rule) and ad
 | 4 | Durable error store keyed by activation (D3) | `DurableSessionErrorTests.Error_survives_restart_and_not_a_new_activation` |
 | 5 | Relay admission `rosterDurableErrorV1`; publisher sends `errorSupport`/`error`/`activationId` (D3) | `RosterFieldsTests.Durable_error_members_need_the_capability` |
 | 6 | Reader synthesizes `observations`/`stale`; fixes #6646 (D1, D3) | `FleetListTests.SessionsByState_counts_a_durable_v1_row_as_its_state` |
-| 7 | `wait` axis with `awaitingAnswer` alias (D4) | `FleetPublisherTests.A_form_publishes_waiting_with_a_form_wait` |
+| 7 | `wait` axis with `awaitingAnswer` alias (D4) | `FleetPublisherTests.A_pending_form_is_a_form_wait_on_another_machines_roster_never_busy` |
 | 8 | Activity hint replaces `recentlyActive` (D4) | `RecentFleetActivityTests.An_activity_row_is_unknown_with_a_hint` |
-| 9 | Field-group shards on the cut-3 carrier and `registry.fieldGroups` fan-out (D2) | `RegistryGroupTests.A_reader_without_groups_still_gets_the_legacy_full_record` |
-| 10 | Publisher splits groups; reader cache merges by `epoch`/`seq` (D2) | `RelayRegistryCacheTests.A_group_from_another_revision_is_not_merged` |
+| 9 | Field-group shards on the cut-3 carrier and `registry.fieldGroups` fan-out (D2). **Deferred** (see Decision 2) | `RegistryGroupTests.A_reader_without_groups_still_gets_the_legacy_full_record` |
+| 10 | Publisher splits groups; reader cache merges by `epoch`/`seq` (D2). **Deferred** (see Decision 2) | `RelayRegistryCacheTests.A_group_from_another_revision_is_not_merged` |
 
 Slices 1-6 do not wait on Decision 2; slices 7-8 do not wait on Decisions 1-3.
 

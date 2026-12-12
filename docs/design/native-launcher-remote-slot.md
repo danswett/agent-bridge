@@ -2,7 +2,8 @@
 
 **Status: proposed contract. Row 1 (codec only, not wired) is implemented in
 [LaunchSlotRevalidation](../../src/AgentBridge.AgentEnvelope/LaunchSlotRevalidation.cs);
-nothing registers `fleet.launch.revalidate`. Rows 2-4 and rollout remain unimplemented.**
+row 2's source responder is implemented in [LaunchSlotResponder](../../src/AgentBridge.Host/Lite/LaunchSlotResponder.cs),
+which answers `fleet.launch.revalidate` but no target asks it yet. Rows 3-4 and rollout remain unimplemented.**
 Completes the design note in [issue 5669](https://github.com/danswett/agent-bridge/issues/5669),
 part of [native launcher 5292](https://github.com/danswett/agent-bridge/issues/5292).
 Refines [native-launcher.md sections 4.1 and 7](native-launcher.md#7-slice-plan), S3.
@@ -25,7 +26,10 @@ proves that the caller is still authorized at the start slot.
 Run the exchange on whichever source and target hosts the original request binds,
 never a named machine, elected substitute or successor session. Queue state stays
 in the target's protected launch store. The source retains non-secret forwarding
-identity/binding metadata in its protected request record, not another queue or ledger.
+identity/binding metadata, not another queue or ledger. **Amendment (Eng ruling,
+Dec 12, option C):** the source keeps it in memory only, with no new durable field
+or format version; a source restart forgets it, so a later challenge is refused
+`unavailable` (fail closed, never answered unbound and never reported as success).
 Challenges and accepted answers are short-lived in-memory state, never authority
 restored from disk. If either node leaves, nothing starts without fresh evidence.
 An unavailable source refuses; another host cannot attest for it. A target restart
@@ -89,7 +93,9 @@ wire form is base64url body plus low-S DER signature. Shared vectors with refusa
 [launch-slot.json](../protocol/vectors/launch-slot.json).
 
 The binding hash is the target's persisted admission binding, not a reconstruction
-from current defaults, a claim label or a mutable roster entry. Both hosts compare
+from current defaults, a claim label or a mutable roster entry: the admission
+envelope's signed `payloadSha256` of the forwarded launch, which the source keeps.
+Both hosts compare
 it to the original request they retained. Source verification also matches target,
 grant id and exact subject to the forwarded request; a challenge cannot select an
 arbitrary local credential. The source echoes the target's generation but does not
@@ -127,6 +133,12 @@ or no-longer-permitted credential gives `policy`. Unknown evidence is
 `unavailable`, never inferred death or success. This is a point-in-time attestation,
 not a distributed lock: a caller may end immediately after the source checks it.
 The short window bounds that residual; the target still runs its own final gates.
+Row 2 binds the answer to the exact process start the source observes at the
+forward, which must precede the sender's own liveness check, so a PID reused after
+that check is never `live`. One residual is inherited, not added: the credential's
+incarnation match allows one second of start-time slack across platforms (the same
+rule that binds the admission envelope's subject), so a caller that exits within
+that second of starting, with its PID reused in it, is not distinguished.
 
 ## 4. Target acceptance and replay refusal
 
@@ -156,8 +168,8 @@ Count the existing reservation once and never recharge the request.
 
 Never persist a successful answer as restored permission. After target restart,
 clear all outstanding challenges and obtain a new one for never-started work.
-After source restart, only recovered exact forwarding metadata plus freshly
-verified original credentials/process evidence can answer; otherwise refuse.
+After source restart, the forwarding binding is gone (memory only, section 1), so
+the source refuses `unavailable`.
 The existing admission-envelope replay warm-up remains unchanged. This challenge
 does not make a `starting`/`following` record eligible for relaunch.
 
@@ -198,7 +210,7 @@ S7's continuation scope; S3 does not depend on downstream S4/S7 recovery wiring.
 | Order | Native slice | Required fake-only tests before wiring |
 |---|---|---|
 | 1 | AgentEnvelope/Protocol codec and peer-operation contract | Shared signed byte vectors; tampering, wrong domain/key/account/audience/subject, bounds and noncanonical data refuse |
-| 2 | Source Host forwarding metadata retention, credential/process revalidator and signed responder | Persist exact non-secret forwarding binding before the original send; absent/damaged metadata refuses; ended/revoked/expired/successor/PID-reused/unknown caller; kill/revocation during signer wait; replay/cache-full refusal |
+| 2 | Source Host forwarding metadata retention, credential/process revalidator and signed responder | Retain the exact non-secret forwarding binding (in memory) before the original send; absent metadata, including after a source restart, refuses; ended/revoked/expired/successor/PID-reused/unknown caller; kill/revocation during signer wait; replay/cache-full refusal |
 | 3 | Target Host/Host.Delivery start-slot adapter, after parent S2, protected intent and row 2 | Valid proof starts once; duplicate/late/wrong-attempt answers start zero; grant/policy/cap/kill change and deadline after answer start zero; no recharge |
 | 4 | Restart/transport composition, after parent S4 and S7 | Fresh challenge after restart; missing source metadata refuses; stale answer/reconnect/cancellation cannot relaunch; post-dispatch lost result stays uncertain |
 

@@ -176,6 +176,16 @@ test('model and context share native signing bytes and retain signed session row
   }
 });
 
+test('a waiting row keeps its closed form wait and any other wait drops the record', async () => {
+  const s = await setup();
+  const row = { ...oracle.record.sessions[0], state: 'waiting', wait: { kind: 'form', since: oracle.record.at } };
+  assert.deepEqual((await s.read(s.make({ sessions: [row] })))[0].sessions, [row]);
+  for (const changes of [{ state: 'idle' }, { wait: null }, { wait: { kind: 'tool', since: oracle.record.at } },
+    { wait: { kind: 'form' } }, { wait: { kind: 'form', since: 'soon' } }, { wait: { ...row.wait, extra: 1 } }]) {
+    assert.deepEqual(await s.read(s.make({ sessions: [{ ...row, ...changes }] })), []);
+  }
+});
+
 test('model and context fields remain bounded closed metadata', async () => {
   const s = await setup();
   const usage = { windowTokens: 200000, usedTokens: 50000, percent: 25.5, coverage: 'partial' };

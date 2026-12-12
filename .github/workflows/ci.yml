@@ -1827,8 +1827,7 @@ jobs:
         run: pwsh -NoProfile -File quality/test-product-crash.ps1
       - name: Windows failed-test retry is bounded and fails closed
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-test-retry')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-product-retry.ps1
+        run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ProductTestRetryTests|FullyQualifiedName~ProductTestShardsTests"
       - name: Installer input refuses missing, foreign and altered artifacts
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
         shell: pwsh
