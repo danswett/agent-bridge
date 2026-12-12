@@ -27,6 +27,7 @@ public sealed partial class HostManagerTests
         host.Status = host.Status with { Account = new HostAccount("octo", "1") };
         other.Status = other.Status with { ProcessId = 4343, Account = account };
         other.On(HostOps.ProbeHold, _ => new ProbeHoldResult(false, null));
+        other.StopsWhenAsked(_ => processes.Alive.Remove(4343));
         other.Start();
         processes.Alive.UnionWith([4242, 4343]);
         processes.StartTimes[4242] = Make.T0;
@@ -52,7 +53,8 @@ public sealed partial class HostManagerTests
         Assert.Equal(1, applied);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.NotEmpty(other.Sent(HostOps.ProbeHold));
-        Assert.Empty(other.Sent(HostOps.Stop));
+        // The participant leaves through its own delivery-fenced planned stop, never only by Update.exe's kill.
+        Assert.True(Assert.Single(other.Sent(HostOps.Stop)).GetProperty("plannedReplacement").GetBoolean());
 
         // Update.exe ends every process of the installation; the new app's start brings both back.
         await other.StopAsync();
@@ -91,10 +93,71 @@ public sealed partial class HostManagerTests
         }
 
         Assert.Equal(sameAccount, applied);
-        // Durable ownership spares the probe wait either way.
+        // Durable ownership spares the probe wait either way, never the participant's own stop.
         Assert.Empty(other.Sent(HostOps.ProbeHold));
-        Assert.Empty(other.Sent(HostOps.Stop));
+        Assert.Equal(sameAccount ? 1 : 0, other.Sent(HostOps.Stop).Count);
         Assert.Empty(processes.Killed);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_participant_whose_delivery_outlasts_its_fence_keeps_the_update_back_and_is_never_cut()
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        other.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        processes.OnStart = () => host.Start();
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+        var applied = false;
+
+        var refused = await Assert.ThrowsAsync<HostRefusedException>(() => m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false));
+
+        // The same refusal as this profile's host's, so the update backs off (#6493) rather than failing.
+        Assert.Equal(HostStopRequest.DeliveryBusy, refused.Message);
+        Assert.False(applied);
+        Assert.Single(other.Sent(HostOps.Stop));
+        Assert.Contains(4343, processes.Alive);
+        Assert.Empty(processes.Killed);
+        Assert.Equal(["serve --profile test"], processes.Started.Select(s => string.Join(' ', s.Args)));
+        Assert.False(File.Exists(Path.Combine(manager.Layout.ProfileFolder, "host.update.json")));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_participant_unreachable_at_the_hand_over_but_still_running_keeps_the_update_back()
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        var gone = false;
+        other.On(HostOps.ProbeHold, _ => { Volatile.Write(ref gone, host.Sent(HostOps.Stop).Count > 0); return new ProbeHoldResult(false, null); });
+        processes.OnStart = () => host.Start();
+        var m = SharedInstall((_, ct) => Volatile.Read(ref gone)
+            ? throw new IOException("its pipe hung")
+            : LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+        var applied = false;
+
+        var busy = await Assert.ThrowsAsync<HostBusyException>(() => m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false));
+
+        Assert.Contains("pid 4343", busy.Message, StringComparison.Ordinal);
+        Assert.False(applied);
+        Assert.Empty(other.Sent(HostOps.Stop));
+        Assert.Equal(["serve --profile test"], processes.Started.Select(s => string.Join(' ', s.Args)));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_participant_stopped_for_an_update_that_then_fails_is_started_again_at_once()
+    {
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        processes.OnStart = () => (processes.Started[^1].Args[^1] == "other" ? other : host).Start();
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => m.StopAndApplyAsync(() => { }, () => throw new InvalidOperationException("apply failed"), waitForFiles: false));
+
+        Assert.Single(other.Sent(HostOps.Stop));
+        Assert.Equal(["serve --profile other", "serve --profile test"], processes.Started.Select(s => string.Join(' ', s.Args)));
+        Assert.False(File.Exists(Path.Combine(manager.Layout.ProfileFolder, "host.update.json")));
     }
 
     [Theory]

@@ -1202,7 +1202,11 @@ controls consume that same contract; this extraction does not disable or remove 
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
     with it. Such a profile joins the one transaction: its host is held, any other account's host
-    refuses before anything is held or stopped, and the transaction records it so the next start
+    refuses before anything is held or stopped, and just before the hand-over its host is asked
+    to stop as a planned replacement, as this profile's is, so its delivery/typing stop lease is
+    taken and nothing it is typing is cut (one that refuses because a delivery outlasted its fence
+    keeps the update back, and one that does not go refuses it; either way a participant already
+    stopped is started again at once). The transaction records it so the next start
     after the update starts its host again (its logon task, else its launcher) unless that profile
     was stopped since or its pipe answers. Its app is not restored, so another profile's app
     still refuses, as does a host no pipe proves.
