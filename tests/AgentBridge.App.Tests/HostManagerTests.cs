@@ -447,9 +447,18 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         tasks.OnRun = () => host.Start();
         tasks.StillRunningLooks = state is "probe-failure" or "crashed" or "stopped-meanwhile" ? 0 : 3;
 
-        var failed = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
+        if (state == "stopped-meanwhile")
+        {
+            // A Stop made mid-update changes the installation's stop marker: the update gives way
+            // before applying (#6755) and does not undo that Stop (#6608).
+            await Assert.ThrowsAsync<OperationCanceledException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
+        }
+        else
+        {
+            var failed = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
+            Assert.Equal("the package is damaged", failed.Message);
+        }
 
-        Assert.Equal("the package is damaged", failed.Message);
         Assert.Empty(tasks.Ignored);
         Assert.Equal(state != "stopped-meanwhile", await manager.IsRunningAsync());
     }
@@ -468,7 +477,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
             if (pipeDown()) { throw new IOException("the old host's pipe is closed"); }
             return LocalClient.ConnectAsync(endpoint?.Invoke() ?? host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
         }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        { Time = clock, Poll = TimeSpan.FromMilliseconds(1), InstallHostImage = _ => manager.Layout.HostExe };
         Hermetic(m);
         return m;
     }
@@ -2224,9 +2233,11 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(launcherFiles.Stopped());
     }
 
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Starting_with_no_task_starts_no_launcher_when_the_stop_markers_lock_cannot_be_had()
+    public async Task A_stop_marker_lock_miss_starts_no_launcher_and_names_the_refused_operation(bool update)
     {
         var logged = new List<string>();
         var m = new HostManager(manager.Layout, tasks, processes, _ => throw new IOException("not listening"),
@@ -2242,10 +2253,14 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         using var held = HostLauncherContract.LockStopMarker(manager.Layout.ProfileFolder, TimeSpan.FromSeconds(1));
         Assert.NotNull(held);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => m.StartAsync());
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => update
+            ? m.StopAndApplyAsync(() => Assert.Fail("begin ran without the lock"), () => Assert.Fail("apply ran without the lock"))
+            : m.StartAsync());
 
         Assert.Empty(processes.Started);
-        Assert.Contains(logged, l => l.Contains("was not started", StringComparison.Ordinal));
+        var reason = update ? "was not updated" : "was not started";
+        Assert.Contains(logged, l => l.Contains(reason, StringComparison.Ordinal));
+        Assert.Contains(reason, failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]
