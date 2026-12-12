@@ -1,0 +1,107 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Protocol;
+using AgentBridge.Relay;
+using AgentBridge.Roster;
+using Xunit;
+
+// Roster cut 5 (#6129): the host's lossless shard-carrier publication.
+public sealed partial class FleetPublisherTests
+{
+    // The relay checks signature framing on the carrier, not device authority.
+    static JsonElement ShardSign(JsonElement record)
+    {
+        var signed = JsonNode.Parse(record.GetRawText())!.AsObject();
+        signed["sig"] = Codec.Base64Url(P256.Der(1, 1));
+        return JsonSerializer.SerializeToElement(signed);
+    }
+
+    // Each group's parts joined in order, as a reader assembles them.
+    static Dictionary<string, JsonElement> ShardGroups(IEnumerable<JsonElement> pages)
+    {
+        var parts = new Dictionary<string, SortedDictionary<int, byte[]>>(StringComparer.Ordinal);
+        foreach (var page in pages)
+        {
+            var manifest = page.GetProperty("manifest"); var shards = page.GetProperty("shards");
+            for (var i = 0; i < manifest.GetArrayLength(); i++)
+            {
+                var group = manifest[i].GetProperty("group").GetString()!;
+                if (!parts.TryGetValue(group, out var data)) { parts[group] = data = new(); }
+                Assert.True(data.TryAdd(manifest[i].GetProperty("part").GetInt32(), Convert.FromBase64String(shards[i].GetProperty("data").GetString()!)));
+            }
+        }
+        return parts.ToDictionary(p => p.Key, p => JsonDocument.Parse(p.Value.Values.SelectMany(b => b).ToArray()).RootElement, StringComparer.Ordinal);
+    }
+
+    async Task<IReadOnlyList<JsonElement>> PublishShards(FleetPublisher publisher, bool force = false)
+    {
+        var before = sent.Count;
+        Assert.True(await publisher.PublishAsync(Put, force: force, relaySupportsSessionId: true, relaySupportsPages: true, relaySupportsShards: true));
+        return sent.Skip(before).ToList();
+    }
+
+    [Fact]
+    public async Task The_shard_carrier_publishes_every_row_with_no_row_or_page_cap_and_never_evicts_an_idle_one()
+    {
+        // 300 rows: past the legacy 64-row snapshot. The oldest is the one idle row, last in publication order.
+        source.Sessions = [.. Enumerable.Range(1, 300).Select(i => NewSession(i) with { Status = i == 1 ? SessionStatus.Idle : SessionStatus.Working })];
+        var pages = await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign));
+
+        Assert.True(pages.Count > 1);
+        Assert.All(pages, p => Assert.InRange(Encoding.UTF8.GetByteCount(p.GetRawText()), 1, RosterShardEnvelope.MaxRecordBytes));
+        Assert.All(pages, p => Assert.False(p.GetProperty("truncated").GetBoolean()));
+        var registry = new SessionRegistry(time);
+        foreach (var page in pages) { Assert.Null(registry.Put("account", "machine", page)); }
+        Assert.Equal(pages.Count, registry.Read("account").Count);
+        var rows = ShardGroups(pages);
+        Assert.Equal(300, rows.Count);
+        Assert.Equal(300, pages[0].GetProperty("groups").GetInt32());
+        Assert.Single(rows.Values, r => r.GetProperty("state").GetString() == "idle");
+    }
+
+    [Fact]
+    public async Task A_session_that_ended_is_absent_from_the_next_shard_revision()
+    {
+        var publisher = new FleetPublisher(source, "machine", time: time, sign: ShardSign);
+        var first = ShardGroups(await PublishShards(publisher)).Keys.ToHashSet();
+        Assert.Equal(3, first.Count);
+        source.Sessions.RemoveAt(1);
+        var next = ShardGroups(await PublishShards(publisher, force: true)).Keys.ToHashSet();
+        Assert.Equal(2, next.Count);
+        Assert.True(next.IsProperSubsetOf(first));
+    }
+
+    [Fact]
+    public async Task Past_the_set_budget_the_host_heartbeats_an_empty_incomplete_page_rather_than_trimming()
+    {
+        source.Sessions = [.. Enumerable.Range(1, 15000).Select(NewSession)];
+        var page = Assert.Single(await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign)));
+        Assert.True(page.GetProperty("truncated").GetBoolean());
+        Assert.False(page.GetProperty("view").GetProperty("complete").GetBoolean());
+        Assert.Equal(0, page.GetProperty("groups").GetInt32());
+        Assert.Null(new SessionRegistry(time).Put("account", "machine", page));
+    }
+
+    [Fact]
+    public async Task Two_sessions_with_one_row_id_are_two_groups()
+    {
+        // The 16-digit row id comes from the session ID's first digits; the group name comes from the whole ID.
+        source.Sessions = [NewSession(1) with { Id = new string('a', 16) + "1" }, NewSession(2) with { Id = new string('a', 16) + "2" }];
+        var pages = await PublishShards(new FleetPublisher(source, "machine", time: time, sign: ShardSign));
+        Assert.Equal(2, ShardGroups(pages).Count);
+        var registry = new SessionRegistry(time);
+        Assert.All(pages, p => Assert.Null(registry.Put("account", "machine", p)));
+    }
+
+    [Fact]
+    public async Task Without_a_signer_signing_custody_or_the_relay_flag_the_legacy_publication_is_unchanged()
+    {
+        Assert.True(await new FleetPublisher(source, "machine", time: time).PublishAsync(Put, relaySupportsPages: true, relaySupportsShards: true));
+        // A signer without enrolled custody returns records unsigned (FleetTrust.Sign).
+        Assert.True(await new FleetPublisher(source, "machine", time: time, sign: r => r).PublishAsync(Put, relaySupportsPages: true, relaySupportsShards: true));
+        Assert.True(await new FleetPublisher(source, "machine", time: time, sign: ShardSign).PublishAsync(Put, relaySupportsPages: true));
+        Assert.All(sent, r => Assert.Equal(3, r.GetProperty("sessions").GetArrayLength()));
+    }
+}

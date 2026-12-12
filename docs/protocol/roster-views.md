@@ -130,3 +130,20 @@ and measures the established registry envelope plus reply and manifest overhead.
 A four-full-shard recipe exercises the maximum page payload, not just small rows.
 Its assembler is test-only: C# contract replay, not production admission proof.
 PWA/Swift replay and worst-case signed-envelope admission remain later work.
+
+## Host shard publisher (cut 5)
+
+[Issue 6129](https://github.com/danswett/agent-bridge/issues/6129): when the relay flag is on, the host
+publishes its roster on this carrier with no row or page cap (`FleetPublisher.Shards.cs`). Each
+session row, and the launch offers and machine health, is one field group of its exact bytes
+(`session-<SHA-256 of the full session ID>`, since row ids are not unique; `launch`; `health`), split into parts of at most 8 KiB and packed at most four to a
+signed page of at most 16 KiB. Nothing is dropped to fit and no cap evicts a row, idle or not; a
+session that ended is absent from the next revision. `view` is scope `fleet-roster`, the host
+epoch as generation and the publication sequence as revision; `complete` is false (and
+`truncated` true) only while an agent kind's discovery is held. Past the relay's 3 MiB
+arriving-set budget the host publishes one empty incomplete page, never a trimmed view.
+
+A host whose signer has no enrolled custody keeps the legacy publication: every signed page must pass the relay's envelope check first. Publishing stays dark (`relaySupportsShards: false`) until hosts read shard pages (cut 6,
+[issue 6121](https://github.com/danswett/agent-bridge/issues/6121)); every other reader refuses them.
+A relay that has held a shard revision refuses later legacy records from the same host epoch as
+stale until the host reconnects (which drops its held revision), so turning the flag off again, or a host losing signing custody after it has published shards, refuses its legacy heartbeat until then. Turning publishing on needs that fallback to reconnect first.
