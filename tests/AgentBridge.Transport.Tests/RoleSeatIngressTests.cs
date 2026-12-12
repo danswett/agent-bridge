@@ -1,0 +1,93 @@
+using System.Text.Json;
+using AgentBridge.Relay;
+using Xunit;
+
+namespace AgentBridge.Transport.Tests;
+
+// The roleSeatsV1 messages (roster-seats-phase1.md "Wire" and "Visibility"): admission, device kinds, strict members.
+public sealed class RoleSeatIngressTests
+{
+    const string Account = "account-a", Seat = "11111111-1111-4111-8111-111111111111";
+    const string A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", ActA = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    readonly RoleSeatTestTable table = new();
+    readonly RoleSeatIngress ingress;
+    readonly HashSet<(string Device, string Session)> published = [("host-a", A)];
+
+    public RoleSeatIngressTests() => ingress = new(new TableRoleSeatStore(new RoleSeatFence(table, new byte[32])),
+        (account, device, session) => account == Account && published.Contains((device, session)));
+
+    static long next;
+    static JsonElement Message(string t, object? fields = null)
+    {
+        var m = JsonSerializer.SerializeToNode(fields ?? new { })!.AsObject();
+        m["t"] = t; m["id"] = ++next;
+        return JsonSerializer.SerializeToElement(m);
+    }
+
+    Task<JsonElement> Send(string kind, JsonElement message, string device = "host-a", bool pending = false) =>
+        ingress.HandleAsync(Account, device, kind, pending, message);
+
+    static string? Error(JsonElement reply) => reply.GetProperty("error").ValueKind == JsonValueKind.Null ? null : reply.GetProperty("error").GetString();
+
+    JsonElement Claim(int epoch, string session = A) => Message("seat-claim", new { roleId = Seat, epoch, holderSessionId = session, activationId = ActA });
+
+    [Fact]
+    public async Task A_person_opens_a_host_claims_renews_and_ends_and_every_reader_sees_only_seat_state()
+    {
+        Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
+        var claimed = await Send("host", Claim(0));
+        Assert.Null(Error(claimed));
+        Assert.Equal(("active", 1), (claimed.GetProperty("seat").GetProperty("binding").GetProperty("state").GetString(),
+            claimed.GetProperty("seat").GetProperty("holderEpoch").GetInt32()));
+        Assert.Null(Error(await Send("host", Message("seat-renew", new { roleId = Seat, epoch = 1, holderSessionId = A, activationId = ActA }))));
+        var read = await Send("app", Message("seat-read", new { roleId = Seat }), device: "laptop");
+        Assert.Equal(A, read.GetProperty("seat").GetProperty("binding").GetProperty("holderSessionId").GetString());
+        Assert.DoesNotContain("host-a", read.GetRawText());
+        Assert.Null(Error(await Send("host", Message("seat-end", new { roleId = Seat, epoch = 1, holderSessionId = A, activationId = ActA }))));
+        var after = await Send("app", Message("seat-read", new { roleClass = "builder" }), device: "laptop");
+        Assert.Equal("noHolder", Assert.Single(after.GetProperty("seats").EnumerateArray()).GetProperty("binding").GetProperty("state").GetString());
+    }
+
+    [Fact]
+    public async Task Pending_devices_wrong_kinds_and_foreign_sessions_are_refused_before_any_effect()
+    {
+        Assert.Equal("needs-device-approval", Error(await Send("pwa", Message("seat-read"), pending: true)));
+        Assert.Equal("not-allowed", Error(await Send("host", Message("seat-open", new { roleId = Seat, roleClass = "builder" }))));
+        Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
+        Assert.Equal("not-allowed", Error(await Send("pwa", Claim(0), device: "phone-1")));
+        Assert.Equal("needs-device-approval", Error(await Send("host", Claim(0), pending: true)));
+        // A host claims only for a session it publishes.
+        Assert.Equal("not-allowed", Error(await Send("host", Claim(0), device: "host-b")));
+        Assert.Equal("not-allowed", Error(await Send("host", Claim(0, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"))));
+        Assert.Equal("not-allowed", Error(await Send("app", Message("seat-kill", new { killEpoch = 1 }), device: "laptop")));
+        Assert.Equal("not-allowed", Error(await Send("host", Message("seat-unkill"))));
+        Assert.Equal(0, (await Send("app", Message("seat-read", new { roleId = Seat }), device: "laptop")).GetProperty("seat").GetProperty("holderEpoch").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("""{"t":"seat-claim","id":1,"roleId":"11111111-1111-4111-8111-111111111111","epoch":0,"holderSessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","hostDevice":"x"}""")]
+    [InlineData("""{"t":"seat-claim","id":1,"roleId":"11111111-1111-4111-8111-111111111111","holderSessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}""")]
+    [InlineData("""{"t":"seat-claim","id":0,"roleId":"11111111-1111-4111-8111-111111111111","epoch":0,"holderSessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}""")]
+    [InlineData("""{"t":"seat-claim","id":1,"id":2,"roleId":"11111111-1111-4111-8111-111111111111","epoch":0,"holderSessionId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","activationId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}""")]
+    [InlineData("""{"t":"seat-teleport","id":1}""")]
+    [InlineData("""{"t":"seat-read","id":1,"roleId":123}""")]
+    [InlineData("""{"t":"seat-read","id":1,"roleClass":false}""")]
+    [InlineData("""{"t":"seat-read","id":1,"\uD800":0}""")]
+    [InlineData("""{"t":"seat-kill","id":1,"killEpoch":"1"}""")]
+    public async Task Unlisted_missing_duplicate_or_mistyped_members_are_bad_requests(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal("bad-request", Error(await Send("host", doc.RootElement)));
+    }
+
+    [Fact]
+    public async Task A_host_kill_and_a_person_unkill_go_through_the_store()
+    {
+        Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
+        Assert.Null(Error(await Send("host", Claim(0))));
+        Assert.Null(Error(await Send("host", Message("seat-kill", new { killEpoch = 3 }))));
+        Assert.Equal("killed", Error(await Send("host", Claim(2))));
+        Assert.Null(Error(await Send("phone", Message("seat-unkill"), device: "phone-1")));
+        Assert.Null(Error(await Send("host", Claim(2))));
+    }
+}
