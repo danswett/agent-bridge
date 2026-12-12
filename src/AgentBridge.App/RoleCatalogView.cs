@@ -35,8 +35,8 @@ public sealed class RoleCatalogView : UserControl
             Children =
             {
                 heading, note, classes, editor,
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { name, add, remove } },
-                new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { save, reload } },
+                new WrapRow { Spacing = 8, Children = { name, add, remove } },
+                new WrapRow { Spacing = 8, Children = { save, reload } },
                 status,
             },
         };
