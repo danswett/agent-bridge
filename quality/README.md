@@ -614,15 +614,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
-     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
-     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners consume the same
+     run's publish folder, each on its own desktop, on win-x64 only.
      `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
      `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
      and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
      Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
      either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
      do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
-     Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Quality must record three main-run comparisons for both architectures before a separate promotion. Arm64 has met
+     it: the win-arm64 compare step passed on six consecutive main commits (8d0749f2f, a320792cc, 16337cb96, d6b4a5462,
+     c8ff97b9b, c8227e7bc; read Dec 11, 2026), so its three shard legs and its comparison were removed to free Arm64
+     runners for `app-installer (win-arm64)`, which they starved. The gating `app (win-arm64)` job still runs the whole Arm64
+     self-test whenever the plan selects the app (and in every whole-ring run); the x64 shadow and comparison continue unchanged.
      Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
      Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
      this first-stage join validates both complete stage sets independently, not check-count equality.
@@ -2097,8 +2101,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   attempt, so every delivery order converges. The completed event preserves its attempt and verdict
   if a retry has already started; job evidence comes from that exact attempt. Duplicate evidence,
   including a recovered incident, is not reposted; a recovery whose close failed is closed on redelivery.
-  An intervening successful attempt resets consecutive failures and quarantine-request state even when its
-  event is delayed; retained evidence from a recovered attempt cannot generate a quarantine request.
+  An intervening successful attempt resets consecutive failures even when its event is delayed.
   Historical entries remain, and a newer red verdict keeps the incident open.
   Older-run red evidence is not backfilled across a newer decisive run; output explains this explicitly.
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
@@ -2118,25 +2121,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   a pull request's merge verdict. The issue stays open until main's CI is green. Missing or unreadable tier data
   means blocking (an unreadable catalog warns; it never loses the alert). If a later entry has a blocking
   failure, a post-merge-only issue title is promoted to the ordinary main-red title before that entry is posted.
-  B3b: when two entries in a row (no green between) name the same single test, and every failed job in
-  each, excluding only explained gate echoes, is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
-  line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
-  command. The native detector then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
-  only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078
-  lands, the request is only recorded). The generator keeps its own fences: the repository variable rechecked
-  before each write, and only attempt 2 of one failed run; a refusal is a warning, never a failed detection.
-  The first request reserves the one opportunity for that test across the unrecovered streak, not one
-  per distinct test. The intent line is written to the alert before the generator runs, so a failed write
-  runs nothing. A successful generator invocation then adds `quarantine-completed: test=<name> run=<id>
-  attempt=<n>` in its own comment, naming the attempt that requested it; a refusal, nonzero exit, missing
-  script, disabled switch or failed completion write leaves the intent pending. Later eligible entries for
-  the requested test may try again until completion; duplicate events still do nothing. A completion is
-  bound to its streak: it suppresses that unrecovered streak only (a change of the latest failing test alone
-  is not a new streak), never a fresh streak after a recovery. A legacy completion without `run=` applies
-  only to the streak open when GitHub recorded the comment (`createdAt`), which ends at the next recovery. If
-  a completion comment is malformed, lacks a timestamp, or shares its second with entries on both sides of a
-  recovery, that entry's evaluation fails before its own write or any generator call rather than guess (a
-  retained earlier entry published by the same detection is independent evidence and may already be recorded).
+  Main-red never quarantines or skips a test, however often it repeats (owner ruling A,
+  [issue 3073](https://github.com/danswett/agent-bridge/issues/3073)): its entries are evidence for the flake rule
+  above, under which Quality proposes and the owner approves.
   Nothing here posts a status, check or label, so no merge verdict reads it.
   Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests`, `MainRedWorkflowTests` and
   `MainRedParityTests`, which pins the retired legacy script's behaviour on

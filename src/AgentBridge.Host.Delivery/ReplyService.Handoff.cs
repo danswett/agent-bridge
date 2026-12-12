@@ -132,9 +132,14 @@ public sealed partial class ReplyService
             : write.TextWritten is int length && length > 0 && length <= words.Length
             && (write.SubmitWritten ?? write.EnterWritten) == false && write.TextFingerprint == InjectionResult.Fingerprint(words[..length]) ? words[..length] : null;
         var reason = "composer-unverified";
+        // A proven-unsent owner steer must not sit pasted for the rest of a turn after a redraw.
+        // An unrecorded Enter is uncertain, not unsent, and keeps its existing idle-only recovery.
+        var workingSubmit = request is { Urgent: true, Sender.Owner: true, RequireIdle: false }
+            && unrecorded is null && !clearOnly && owned == words;
         // Readiness comes from this recovery's fresh screen and live state; the original send's readiness read a pre-paste screen.
-        bool Current(bool ready) => authority(false) is null && (!ready || !gate.HasUncertainWorker
-            && source.GetForDelivery(session.Id) is { Status: SessionStatus.Idle, Question: null });
+        bool Current(bool ready, bool allowWorking = false) => authority(false) is null && (!ready || !gate.HasUncertainWorker
+            && source.GetForDelivery(session.Id) is { Question: null } live
+            && (live.Status == SessionStatus.Idle || allowWorking && live.Status == SessionStatus.Working));
         // #6110: a refused look logs why, once per reason; one that keeps ownership leaves the Enter to the next safe point.
         string? refused = null;
         int? drawing = null;
@@ -189,25 +194,29 @@ public sealed partial class ReplyService
                     // A lapse may keep ours owned, but never undo a keyless observation of replacement text.
                     if (!Current(false)) { return Refuse("authority", keep: true); }
                     var footer = box.Rows[^1].Row + 1;
+                    var workingReady = workingSubmit && text == words && Exact(box, words)
+                        && !CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
-                    if (clearOnly || text.Length < words.Length || box.Working || !Current(true))
+                    if (clearOnly || text.Length < words.Length || box.Working && !workingReady || !Current(true, workingReady))
                     {
+                        var preempt = box.Working && request.OwnerWaiting?.Invoke() == true;
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
-                        // generates, ours alone is taken back out of the box: exactly ours, on one row or soft-wrapped, no Enter,
+                        // generates, or a current owner needs the box, only ours is taken out: one row or soft-wrapped, no Enter,
                         // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
                         // box at its line cap, whose rows above may hide a person's words, is never cleared, one row or many.
                         // Under 80 columns a turn's or background wait's footer drops the shell and vim labels, so no mode is proven.
-                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly
+                        if (unrecorded is not null || box.Working && !box.BackgroundWait && !box.BackgroundOnly && !preempt
                             || !UnderCap(box) || !Exact(box, text) && !SoftWrapped(box, text)
                             || (box.Working || box.BackgroundWait || box.BackgroundOnly) && CopilotInputBoxReader.Narrow(new(box.Rows, box.Content)))
                         { return Refuse("busy", keep: true); }
                         string? Fenced() => Current(false) && !gate.HasUncertainWorker && source.GetForDelivery(session.Id) is { Question: null }
+                            && (!preempt || request.OwnerWaiting?.Invoke() == true)
                             ? null : "recovery authority changed";
                         var clear = new KeyPlan([new KeySend("\u001b[1;5F\u0015", false, 0, 0, box.Rows,
                         [
                             new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
                             new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
-                            .. SubmitGuard.IdleChecks(box, footer, held: true),
+                            .. !preempt ? SubmitGuard.IdleChecks(box, footer, held: true) : Array.Empty<ScreenRowCheck>(),
                             new(footer + 1, ScreenCheck.BlankFrom, []),
                             new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                         ])]) { Proceed = Fenced, Final = Fenced };
@@ -221,17 +230,19 @@ public sealed partial class ReplyService
                         return reason;
                     }
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
-                    string? Fence() => !Current(true) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
+                    string? Fence() => !Current(true, workingReady) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
                     [
                         new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
                         new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
-                        new(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns),
+                        .. !workingReady ? [new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns)] : Array.Empty<ScreenRowCheck>(),
                         new(footer + 1, ScreenCheck.BlankFrom, []),
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                     ])]) { Proceed = Fence, Final = Fence };
-                    owned = null;
-                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return Refuse("fence"); }
+                    var unsent = owned; owned = null;
+                    var sent = await injector.InjectAsync(session.ProcessId!.Value, plan);
+                    if (sent.Status == InjectionStatus.NothingTyped && workingSubmit) { owned = unsent; return Refuse("fence", keep: true); }
+                    if (sent.Status != InjectionStatus.Typed) { return Refuse("fence"); }
                     log($"lane recovered {request.Request}");
                 }
                 finally { gate.DoneTyping(); }
