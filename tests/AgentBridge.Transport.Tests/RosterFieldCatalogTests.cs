@@ -61,6 +61,10 @@ public sealed class RosterFieldCatalogTests
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true,\"mainInputReady\":false,\"screenObservedAt\":\"2026-12-11T00:00:00.000Z\"", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"model\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    // #6397 widened stamps: any catalog member the row carries, never an absent, unknown or identity member.
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"compactions\":2,\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"since\":\"2026-12-11T00:00:00.000Z\",\"compactions\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"compactions\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\",\"id\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"metadata\":7", "bad-record")]
     public void Every_vector_keeps_its_verdict(string id, string state, string extra, string verdict)
     {

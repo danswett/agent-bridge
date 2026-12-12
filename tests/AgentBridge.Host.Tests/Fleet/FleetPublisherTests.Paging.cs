@@ -23,6 +23,8 @@ public sealed partial class FleetPublisherTests
         var publication = program[program.IndexOf("fleetPublication.RunAsync(", StringComparison.Ordinal)..];
         publication = publication[..publication.IndexOf(")));", StringComparison.Ordinal)];
         Assert.Contains("relaySupportsPages: false", publication);
+        // #6397: widened field stamps stay dark until reader hosts accept them.
+        Assert.Contains("relaySupportsFieldObservedAtV2: false", publication);
         Assert.DoesNotContain("RegistryStreamProtocol.PagesCapability", publication);
     }
 
