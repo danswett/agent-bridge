@@ -356,7 +356,7 @@ public sealed class LiteDeliver(
         void Unarm() { if (driver is not null && armed is { } arm) { driver.Restore(arm.Before, arm.Generation); } }
     }
 
-    static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
+    internal static LiteDelivery FromLane(DeliveryOfferStatus status) => new(status.State == DeliveryOfferState.Delivered, status.Code ?? (status.Deferral is { } why
         ? $"{status.Reason?.TrimEnd('.')}; deferred: {why.Reason} since {why.Since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture)}"
         : status.Reason))
     {
@@ -369,6 +369,7 @@ public sealed class LiteDeliver(
             _ => LiteKind.Refused,
         },
         At = status.State == DeliveryOfferState.Delivered ? status.At?.ToUniversalTime() : null,
+        Durable = status.State == DeliveryOfferState.Queued,
     };
 
     // Any gate allowing is enough; one that throws allows nothing.

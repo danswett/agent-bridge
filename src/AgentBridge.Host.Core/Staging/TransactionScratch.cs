@@ -22,7 +22,8 @@ internal static class TransactionScratch
             return total;
         }
     }
-    internal static void Write(string path, byte[] bytes, int budget, bool overwrite = true, bool sharedFolder = false)
+    internal static void Write(string path, byte[] bytes, int budget, bool overwrite = true, bool sharedFolder = false,
+        Func<string, string, bool>? publish = null)
     {
         lock (Gate)
         {
@@ -40,7 +41,9 @@ internal static class TransactionScratch
                     stream.Write(bytes);
                     stream.Flush(true);
                 }
-                File.Move(temp, path, overwrite);
+                // A caller-supplied publish (e.g. a write-through move) that fails throws, as a failed move does.
+                if (publish is null) { File.Move(temp, path, overwrite); }
+                else if (!publish(temp, path)) { throw new IOException("scratch publish failed", System.Runtime.InteropServices.Marshal.GetHRForLastWin32Error()); }
             }
             finally { if (created) { File.Delete(temp); } }
         }

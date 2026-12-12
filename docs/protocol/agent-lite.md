@@ -196,6 +196,8 @@ Tab; exact adapter/terminal qualification still refuses it. No flag is enabled.
 An enqueue-only Claude receipt is not strict after-turn delivery and settles
 unconfirmed, never authorizing another handoff.
 The receiver and sender preserve `pending`, `queued` and `unconfirmed` separately.
+Only this lane `queued` adds the optional `durable: true` (#6809), which lets the sending host
+release its sender custody; busy Claude's memory-only `queued` and older receivers omit it.
 A durable `queued` acknowledgement's `code` is `accepted; typing at next safe point`
 (messaging audit item 6): admission, not a stall. Once the item is more than 30 s old,
 an authenticated same-ID reoffer's acknowledgement adds `; deferred: <reason> since <UTC time>`

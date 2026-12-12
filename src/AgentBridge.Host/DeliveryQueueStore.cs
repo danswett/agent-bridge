@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -23,6 +24,8 @@ internal sealed class DeliveryQueueStore
     internal static readonly JsonSerializerOptions PayloadJson = new(JsonSerializerDefaults.Web)
         { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull };
     readonly string folder;
+    // Test-only seam for this async flow. Production renames write-through and never replaces, so the name is durable before queued.
+    internal static readonly AsyncLocal<Func<string, string, bool>?> PublishOverride = new();
 
     internal DeliveryQueueStore(string folder)
     {
@@ -82,7 +85,9 @@ internal sealed class DeliveryQueueStore
         {
             if (plain.Length > MaxItemBytes) { throw new InvalidDataException("Queued payload exceeds the message byte limit."); }
             var bytes = Protect(plain, unprotect: false);
-            TransactionScratch.Write(path, bytes, MaxItemBytes + 8192, overwrite: false);
+            // A publish that may not be durable throws, as a failed move did, so the offer is never answered queued.
+            TransactionScratch.Write(path, bytes, MaxItemBytes + 8192, overwrite: false,
+                publish: PublishOverride.Value ?? ((from, to) => MoveWindows(from, to, 0x8))); // WRITE_THROUGH, no replace
             return true;
         }
         finally { CryptographicOperations.ZeroMemory(plain); }
@@ -141,6 +146,7 @@ internal sealed class DeliveryQueueStore
     internal void Remove(Guid request) => File.Delete(FileOf(request));
     internal bool Exists(Guid request) => File.Exists(FileOf(request));
 
+    [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool MoveWindows(string from, string to, int flags);
     static byte[] Protect(byte[] bytes, bool unprotect)
     {
         if (!OperatingSystem.IsWindows()) { throw new PlatformNotSupportedException("The delivery queue requires DPAPI."); }

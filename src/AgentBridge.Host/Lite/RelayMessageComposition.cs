@@ -59,9 +59,9 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
 
     // Off, exactly AgentLiteSender.ForHost; on, the same sender with the relay route set.
     public static AgentLiteSender LiteSender(RelayMessageComposition? relay, string folder, ILiteMode mode, ILiteLink link,
-        AgentCredentials? credentials, byte[] staticPublic) => relay is null
-        ? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic)
-        : new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, new LiteSenderOutbox(folder)) : link,
+        AgentCredentials? credentials, byte[] staticPublic, LiteSenderOutbox? outbox = null) => relay is null
+        ? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic, outbox)
+        : new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, outbox ?? new LiteSenderOutbox(folder)) : link,
             c => credentials?.IsLive(c) == true, AgentLiteSender.HostSigner(folder, mode), staticPublic) { Relay = relay.Sender };
 
     // Binds a fresh message connection to the relay loop's signed-in socket and subscribes. The relay loop owns the
