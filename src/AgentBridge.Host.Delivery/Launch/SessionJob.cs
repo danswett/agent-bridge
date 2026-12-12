@@ -10,19 +10,23 @@ public sealed record SessionJobCaps(int CpuPercent = 0, int MemoryMiB = 0);
 // Held outside the package until the job empties, including launcher handoffs. No inherited
 // handle or breakaway: closing the console also ends detached descendants.
 [SupportedOSPlatform("windows")]
-internal sealed class SessionJob : IDisposable
+internal sealed class SessionJob : IStartupTree
 {
     readonly SafeFileHandle handle;
+    readonly SafeFileHandle? root;
+    readonly Action? exited;
+    public Started Identity { get; } = new(0, default);
     nint storage;
     readonly bool initialized;
     public nint Attributes => storage;
 
-    public SessionJob(SessionJobCaps caps)
+    public SessionJob(SessionJobCaps caps, string? name = null)
     {
-        handle = CreateJobObjectW(0, null);
+        handle = CreateJobObjectW(0, name);
         try
         {
             if (handle.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+            if (name is not null && Marshal.GetLastWin32Error() == 183) { throw new IOException("startup job already exists"); }
             var limits = LimitsFor(caps);
             if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf<Limits>())) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
             if (caps.CpuPercent > 0)
@@ -56,8 +60,48 @@ internal sealed class SessionJob : IDisposable
         return accounting.ActiveProcesses;
     }
 
+    SessionJob(SafeFileHandle handle, SafeFileHandle root, Started identity, Action exited) =>
+        (this.handle, this.root, Identity, this.exited) = (handle, root, identity, exited);
+    internal void PersistStartup()
+    {
+        var limits = default(Limits);
+        if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf<Limits>())) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+    }
+    internal static SessionJob OpenStartup(Started identity, Action exited)
+    {
+        var job = OpenJobObjectW(0xC, false, identity.Tree!);
+        var root = OpenProcess(0x1000, false, identity.ProcessId);
+        var absent = root.IsInvalid && Marshal.GetLastWin32Error() == 87;
+        var held = new SessionJob(job, root, identity, exited);
+        try
+        {
+            if (job.IsInvalid) { throw new IOException("startup tree is unavailable"); }
+            long at = 0;
+            var own = false;
+            var readable = !root.IsInvalid && GetProcessTimes(root, out at, out _, out _, out _) && IsProcessInJob(root, job, out own);
+            LaunchStartup.VerifyRoot(identity, absent, readable ? DateTimeOffset.FromFileTime(at) : null, own);
+            return held;
+        }
+        catch { root.Dispose(); job.Dispose(); throw; }
+    }
+    public void Terminate()
+    {
+        if (!TerminateJobObject(handle, 1)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+    }
+    public async Task<bool> WaitForExitAsync(TimeSpan timeout)
+    {
+        var began = Environment.TickCount64;
+        while (ActiveProcesses() != 0)
+        {
+            if (Environment.TickCount64 - began >= timeout.TotalMilliseconds) { return false; }
+            await Task.Delay(25);
+        }
+        return true;
+    }
+    public void ExitVerified() => exited?.Invoke();
     public void Dispose()
     {
+        root?.Dispose();
         var released = Interlocked.Exchange(ref storage, 0);
         if (released != 0) { if (initialized) { DeleteProcThreadAttributeList(released); } Marshal.FreeHGlobal(released); }
         handle.Dispose();
@@ -87,6 +131,16 @@ internal sealed class SessionJob : IDisposable
     }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateJobObjectW(nint attributes, string? name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle OpenJobObjectW(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern SafeFileHandle OpenProcess(uint access, bool inherit, int id);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessTimes(SafeFileHandle process, out long creation, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(SafeFileHandle process, SafeFileHandle job, out bool own);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool TerminateJobObject(SafeFileHandle job, uint code);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetInformationJobObject(SafeFileHandle job, int informationClass, ref Limits information, uint length);
     [DllImport("kernel32.dll", SetLastError = true)]
