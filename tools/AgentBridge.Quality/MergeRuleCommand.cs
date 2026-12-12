@@ -215,7 +215,7 @@ static partial class MergeRuleCommand
     const string ChecksFields = """
             checkSuites(last: 80) { totalCount nodes {
               app { slug }
-              workflowRun { databaseId event workflow { name } }
+              workflowRun { databaseId event workflow { name } file { path } }
               status conclusion
               checkRuns(last: 60) { totalCount nodes { databaseId name status conclusion } }
             } }
@@ -1873,6 +1873,15 @@ static partial class MergeRuleCommand
     }
 
     /// <summary>
+    /// A run of an ignore_workflow_paths file, by its executed file's path (a name anyone can take),
+    /// under an event that runs main's copy, never one a pull request's edit of the file could start.
+    /// </summary>
+    static bool IgnoredRun(MergeRuleConfig config, JsonElement run) =>
+        run.GetProperty("event").GetString() is "pull_request_target" or "workflow_run" or "schedule"
+        && run.TryGetProperty("file", out var file) && file.ValueKind == JsonValueKind.Object
+        && config.IgnoreWorkflowPaths.Contains(file.GetProperty("path").GetString() ?? "", StringComparer.Ordinal);
+
+    /// <summary>
     /// The head's check runs, as the verdict reads them. A workflow that ran more than once on the
     /// head (a draft's run, then ready for review's; a cancelled run, then its replacement) counts
     /// by its latest run only, and a job retried within a run by its latest attempt. The merge
@@ -1904,7 +1913,7 @@ static partial class MergeRuleCommand
                     }
                     continue;
                 }
-                if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal))
+                if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal) || IgnoredRun(config, wr))
                     continue;
                 if (!latestRun.TryGetValue(workflow, out var current) || id > current.Id)
                     latestRun[workflow] = (id, suite);
