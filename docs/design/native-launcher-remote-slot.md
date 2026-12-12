@@ -1,6 +1,8 @@
 # Remote launch slot: signed peer revalidation
 
-**Status: proposed contract, documentation only; no implementation or rollout.**
+**Status: proposed contract. Row 1 (codec only, not wired) is implemented in
+[LaunchSlotRevalidation](../../src/AgentBridge.AgentEnvelope/LaunchSlotRevalidation.cs);
+nothing registers `fleet.launch.revalidate`. Rows 2-4 and rollout remain unimplemented.**
 Completes the design note in [issue 5669](https://github.com/danswett/agent-bridge/issues/5669),
 part of [native launcher 5292](https://github.com/danswett/agent-bridge/issues/5292).
 Refines [native-launcher.md sections 4.1 and 7](native-launcher.md#7-slice-plan), S3.
@@ -70,6 +72,21 @@ versions/kinds, invalid signatures and bodies over 2 KiB. Digests are canonical
 unpadded base64url SHA-256; ids and subject use the existing grant/envelope types.
 The answer's result is only `live`, `caller-ended`, `policy`, `kill-switch` or
 `unavailable`; peer text is never a reason code.
+
+Pinned by row 1. Kinds are `launch.slot.challenge` and `launch.slot.answer`. Member order:
+`v`, `kind`, `account`, `sourceHost`, `targetHost`, `requestId`, `bindingSha256`, `grantId`,
+`generation`, `subject`, `attemptId`, `nonce`, `issuedAt`, `expiresAt`; the answer appends
+`checkedAt`, `result`. The subject mirrors the grant subject:
+`{account, sourceHost, session, credential, processInstance: {pid, startedAt}}`, equal to the
+top-level account and source host. `startedAt` is UTC `yyyy-MM-ddTHH:mm:ss.fffffffZ`
+(100 ns ticks). `issuedAt`, `expiresAt` and `checkedAt` are integer Unix milliseconds.
+Device ids are 32 lowercase hex characters. Request, grant and attempt ids are lowercase
+hyphenated GUIDs; the attempt id differs from the request id. `generation` is at least 1, or 0
+with the all-zero grant id for a grantless (Phase 1) launch, and the all-zero grant only with 0.
+`bindingSha256` and the 256-bit `nonce` are 43-character unpadded base64url.
+Session and credential ids are 1-128 of `[A-Za-z0-9._:-]`. JSON has no whitespace;
+wire form is base64url body plus low-S DER signature. Shared vectors with refusal codes:
+[launch-slot.json](../protocol/vectors/launch-slot.json).
 
 The binding hash is the target's persisted admission binding, not a reconstruction
 from current defaults, a claim label or a mutable roster entry. Both hosts compare
