@@ -2,6 +2,7 @@ using AgentBridge.Host.Core.Updates;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using static AgentBridge.App.Core.ObservedUpdater;
 
 namespace AgentBridge.App.Core;
 
@@ -252,6 +253,11 @@ public sealed class AutoUpdater
     // The host's waiting code while an Update now waits for a quiet moment, which a usage-check
     // hold under it gives way to and returns to.
     string? quietCode;
+    // An Update now the host departed for, its install interrupted from within before hand-over:
+    // kept, and departed for again once quiet (the same live host answers committed again, a
+    // restarted one changed); and when an interrupted check, download or install is tried again.
+    string? interruptedDeparture;
+    DateTimeOffset? interruptedRetryAt;
 
     // How long an Update now waits for a Codex usage check on the host to end (#238, settled Q5):
     // HostManager.ProbeWait, the wait every install gives one.
@@ -614,6 +620,7 @@ public sealed class AutoUpdater
                 accepted = incoming;
                 acceptedHostFailure = null;
                 installVetted = null;
+                interruptedDeparture = null;
                 (installTpmDeferred, installStatusRecovered, installNeedsRevet) = (null, null, false);
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
@@ -622,6 +629,7 @@ public sealed class AutoUpdater
         }
         Keep();
         log($"update: {(now is not null ? "update now" : kind == UpdateAskKind.Install ? "install" : "check")} asked for");
+        interruptedRetryAt = null;
         checkNow = true;
         Changed();
         return TickAsync();
@@ -667,6 +675,7 @@ public sealed class AutoUpdater
             {
                 now = installNow is not null;
                 accepted = null;
+                interruptedDeparture = null;
                 (installTpmDeferred, installStatusRecovered, installNeedsRevet) = (null, null, false);
                 (installNow, installBy, nowWaiting, usageHoldSince, nowWaitsForQuiet, quietCode) = (null, null, null, null, false, null);
             }
@@ -738,7 +747,10 @@ public sealed class AutoUpdater
         // waiting over a whole snapshot, settled for SettleFor.
         if (NowPress)
         {
-            if (!nowWaitsForQuiet) { return "Update now was pressed on another device"; }
+            // An interrupted departure goes again at a quiet moment, never before a delivery retry is due.
+            var retrying = interruptedDeparture == installRequest;
+            if (retrying && DeliveryRetryAt(Pending, now) is not null) { return null; }
+            if (!nowWaitsForQuiet && !retrying) { return "Update now was pressed on another device"; }
             if (IdleSince(now, SettleFor)) { return "Update now was pressed on another device, and no session here has a turn running or a question waiting"; }
             if (idleSince is not null) { Arm(now); }
             return null;
@@ -799,7 +811,7 @@ public sealed class AutoUpdater
     // is due once it has settled.
     void Gap()
     {
-        if (Pending is null || !(BetweenTurns || (NowPress && nowWaitsForQuiet)) || !Idle) { return; }
+        if (Pending is null || !(BetweenTurns || (NowPress && (nowWaitsForQuiet || interruptedDeparture is not null))) || !Idle) { return; }
         var now = time.GetUtcNow();
         idleSince ??= now;
         Arm(now);
@@ -1017,6 +1029,8 @@ public sealed class AutoUpdater
             if (why is not null && Chosen(why) && Asked(UpdateAskKind.Check) is null) { Refused(why); idleSince = null; Changed(); return; }
             var now = time.GetUtcNow();
             IdleSince(now, SettleFor);
+            // An interruption is tried again only after CheckAgainAfter, its holds and press kept.
+            if (interruptedRetryAt is { } retryAt && now < retryAt) { HoldOver(); Changed(); return; }
             // Held off by discovery or the feed's rate limit: due at the hold's end, however recently a press was
             // answered with it, and the hold over then (rateLimited still doubles the next one);
             // otherwise every CheckEvery.
@@ -1162,6 +1176,7 @@ public sealed class AutoUpdater
             }
             finally { Volatile.Write(ref claimed, 0); }
         }
+        catch (Exception e) when (InternalCancellation(e)) { RetryInterrupted(e); }
         catch (StatusReadDeferredException) { Changed(); }
         // A check that cannot reach the network, a download cut off: tried again at the next check.
         // InstallAsync handles its own failures, so the installing flag is not this catch's.
@@ -1281,7 +1296,7 @@ public sealed class AutoUpdater
             // An explicit Install retries once; Checks and background work keep the download hold.
             if (found is not null && updater.Ready != found) { await DownloadAsync(check, install, found); }
         }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             var outcome = checksHeldUntil is { } until && now < until && KnownCurrent(prefs().LastUpdate) ? UpdateOutcome.Refused : UpdateOutcome.Failed;
             Finish(ref checkRequest, check, outcome, e.Message);
@@ -1309,7 +1324,7 @@ public sealed class AutoUpdater
     async Task DownloadAsync(string? check, string? install, string to)
     {
         try { await updater.DownloadAsync(_ => { }, retryRelease: install is not null ? to : null); }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             Finish(ref checkRequest, check, UpdateOutcome.Failed, e.Message, to, step: "downloading");
             Finish(ref installRequest, install, UpdateOutcome.Failed, e.Message, to, step: "downloading");
@@ -1429,7 +1444,7 @@ public sealed class AutoUpdater
         if (host.State == LinkState.Connected)
         {
             try { fresh = await ReadInstallStatusAsync(request); }
-            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
             {
                 if (request is not null && DeferInstallForTpm(request))
                 {
@@ -1678,6 +1693,9 @@ public sealed class AutoUpdater
         if (Interlocked.Exchange(ref localRestart, 1) == 1) { return "an update is already being installed"; }
         try
         {
+            // Only the person's own decline here is the owner's cancellation (reason=cancelled).
+            var declined = false;
+            if (confirm is { } ask) { confirm = async warning => { var yes = await ask(warning); declined |= !yes; return yes; }; }
             var consent = new LocalInstall();
             var why = await RestartToUpdateCoreAsync(confirm, consent);
             var now = time.GetUtcNow();
@@ -1692,7 +1710,7 @@ public sealed class AutoUpdater
                 {
                     await pause;
                 }
-                catch (OperationCanceledException) when (waiting.IsCancellationRequested) { why = NotNow; }
+                catch (OperationCanceledException) when (waiting.IsCancellationRequested) { (why, declined) = (NotNow, true); }
                 finally { deliveryWait = null; Changed(); }
                 if (!waiting.IsCancellationRequested)
                 {
@@ -1703,7 +1721,13 @@ public sealed class AutoUpdater
                     why = confirmed ? await RestartToUpdateCoreAsync(confirm, consent) : NotNow;
                 }
             }
-            if (why is not null) { LogManualRefusal(why); }
+            // Declining ends the press this restart was answering (not a newer one) as cancelled.
+            if (declined && why == NotNow)
+            {
+                Finish(ref installRequest, consent.Request, UpdateOutcome.Refused, NotNow, code: ManageReason.Cancelled);
+                log($"auto-update: manual Restart to update refused reason={ManageReason.Cancelled}: {NotNow}");
+            }
+            else if (why is not null) { LogManualRefusal(why); }
             return why;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -1719,7 +1743,7 @@ public sealed class AutoUpdater
 
     static string RefusalCode(string why) => why switch
     {
-        NotNow => ManageReason.Cancelled,
+        NotNow or Interrupted => InterruptionCode,
         NotInstalled or DevelopmentCopy or HostGone or SessionsUnread => ManageReason.Unavailable,
         SwitchedOff => ManageReason.Disabled,
         PolicyHold => UpdateCode.PolicyUnreadable,
@@ -1855,7 +1879,7 @@ public sealed class AutoUpdater
         }
         UpdateDepartResult left;
         try { left = await host.CallAsync<UpdateDepartResult>(HostOps.UpdateDepart, new UpdateDepartRequest(request), timeout: DepartWait); }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException) && !InternalCancellation(e))
         {
             Finish(ref installRequest, request, UpdateOutcome.Refused, $"the host could not be asked to leave for the update: {e.Message}", code: ManageReason.Unavailable);
             return;
@@ -1891,8 +1915,11 @@ public sealed class AutoUpdater
         }
     }
 
-    // The person, warned what a restart would interrupt, chose not to: nothing to report.
+    // Nothing installed now, nothing to report: the person's decline (logged cancelled by
+    // RestartToUpdateAsync alone), or a hold; never proof of the owner's cancellation by itself.
     public const string NotNow = "not now";
+    public const string Interrupted = "the update was interrupted internally";
+    public const string InterruptionCode = "interrupted";
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
     int localRestart;
@@ -1906,6 +1933,18 @@ public sealed class AutoUpdater
         public string? Source { get; set; }
         public bool Accepted { get; set; }
         public bool Retrying { get; set; }
+        public string? Request { get; set; }
+    }
+
+    // Cancelled from within (ObservedUpdater.InternalCancellation): no failure counted, the press
+    // kept, tried again after CheckAgainAfter.
+    void RetryInterrupted(Exception error)
+    {
+        checkNow = true;
+        interruptedRetryAt = time.GetUtcNow() + CheckAgainAfter;
+        (lastCheckAt, lastCheckFailed) = (null, null);
+        log($"auto-update: {Interrupted}: {error.Message} (reason={InterruptionCode})");
+        Changed();
     }
 
     async Task<InstallationFiles.Budget> WaitForFilesAsync()
@@ -1940,6 +1979,7 @@ public sealed class AutoUpdater
         var departed = answers is { Departed: true } ? request : null;
         var local = answers is null;
         var asked = !local && request is not null;
+        if (consent is not null) { consent.Request ??= request; }
         var accepted = consent?.Accepted == true;
         bool open;
         try { open = WindowOpen(); }
@@ -2081,6 +2121,16 @@ public sealed class AutoUpdater
             acceptedHostFailure = why;
             Changed();
             return NotNow;
+        }
+        // Cancelled from within before hand-over: nothing failed. The press is kept, its journal with
+        // it (D2); a departed Update now departs again once quiet, the host deciding (GoAhead).
+        catch (Exception e) when (InternalCancellation(e) && !prefs().UpdateHandedOver)
+        {
+            installing = false;
+            lock (asks) { if (departed is not null && installRequest == departed) { (interruptedDeparture, idleSince) = (departed, null); } }
+            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            RetryInterrupted(e);
+            return Interrupted;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
