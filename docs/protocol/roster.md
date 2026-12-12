@@ -206,8 +206,9 @@ not on the content compared for the 20 s republish. A member the host could not 
 is its stamp. Readers accept widened stamps (`RosterFieldObservedAt.Others`). A row with no `observations` envelope and no
 `stale` member has one synthesized for the decision members (#6646): `quality: known`, `revision` the record `seq`,
 `source` and lifetime from the field catalog (E/V 60 s, S 3 s, L 30 s, U 5 min, T 15 min after the stamp), so a fresh
-durable-v1 row counts in `sessionsByState` as its state; a missing or expired stamp stays unknown. **Production publishing of V2 stays dark** until reader hosts that accept
-widened stamps are deployed: an older reader rejects them.
+durable-v1 row counts in `sessionsByState` as its state; a missing or expired stamp stays unknown. **A host publishes V2 whenever its relay advertises it** (Eng flip), now that every online machine that
+reads the roster runs #6947 or later (v0.1.13043; host floors met per the owner, Dec 12 2026): an older reader would reject widened stamps, including those
+for `activationId` and `errorSupport`, and fail its whole read. Without the capability the V1 change-based stamps stay.
 
 ### Durable errors
 
@@ -228,8 +229,10 @@ model has since answered past is not recorded again. Not-responding comes from i
 members; one with an unknown start, or whose store fails, publishes `unknown`.
 The record survives a host restart for the same live process; a new process inherits nothing. The error store carries a
 generation (new whenever its file is lost or unusable); an activation minted under another generation never gets an initial
-no-error-known. The host constructs both stores in its profile folder; they write nothing while dark. **Production stays
-dark** (`Program.cs`) until Eng enables it.
+no-error-known. The host constructs both stores in its profile folder; they write nothing until used. **A host publishes these
+whenever its relay advertises `rosterDurableErrorV1`** (Eng flip, #6398); readers have tolerated the members since #6092,
+and without the capability the old path is unchanged. With the widened stamps also on, readers synthesize their decisions
+(`sessionsByState`) from them.
 
 ### Screen and composer proof
 
