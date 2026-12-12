@@ -136,8 +136,10 @@ public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 public sealed record UpdateDeliveryRetry(string Release, string Source, int Attempts, DateTimeOffset RetryAt);
 public sealed record UpdateJournal(UpdatePhase Phase, string? From, string? To, string? Request);
 // An accepted install press (AutoUpdater.Ask): when it was pressed, its signed Update now terms
-// (null for a plain Install), the device that pressed it, and the host it was accepted on.
-public sealed record UpdatePress(string Request, DateTimeOffset? At = null, UpdateNowAsk? Now = null, string? By = null, UpdateAcceptedOn? On = null);
+// (null for a plain Install), the device that pressed it, and the host it was accepted on; and,
+// after its check or download lost the network (#6525), when they are tried again and how often they have been.
+public sealed record UpdatePress(string Request, DateTimeOffset? At = null, UpdateNowAsk? Now = null, string? By = null, UpdateAcceptedOn? On = null,
+    DateTimeOffset? RetryAt = null, int Retries = 0);
 public sealed record UpdateAcceptedOn(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
