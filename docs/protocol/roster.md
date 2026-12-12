@@ -224,8 +224,10 @@ snapshot shows the same process, its transcript read and no attention at all; un
 inferred: attention that merely disappears leaves the error standing until an explicit recovery observation clears it
 (a later slice). Not-responding comes from inactivity and is not recorded. A row with no process carries no durable
 members; one with an unknown start, or whose store fails, publishes `unknown`.
-The record survives a host restart for the same live process; a new process inherits nothing. **Production stays
-dark** (`Program.cs`) until recovery observations exist, the stores are wired and their fence binds to a store generation.
+The record survives a host restart for the same live process; a new process inherits nothing. The error store carries a
+generation (new whenever its file is lost or unusable); an activation minted under another generation never gets an initial
+no-error-known. The host constructs both stores in its profile folder; they write nothing while dark. **Production stays
+dark** (`Program.cs`) until recovery observations exist (#6963) and Eng enables it.
 
 ### Screen and composer proof
 

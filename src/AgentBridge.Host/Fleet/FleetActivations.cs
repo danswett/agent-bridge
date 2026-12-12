@@ -18,7 +18,8 @@ public sealed class FleetActivations
     static readonly TimeSpan Skew = TimeSpan.FromMinutes(5);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    sealed record Entry(string ActivationId, int Pid, string StartedAt, string MintedAt);
+    // ErrorGeneration: the durable-error store generation the activation was minted under (#6398); absent is none known.
+    sealed record Entry(string ActivationId, int Pid, string StartedAt, string MintedAt, string? ErrorGeneration = null);
     sealed record Saved(string? Schema, Dictionary<string, Entry>? Entries);
 
     readonly string path;
@@ -41,7 +42,7 @@ public sealed class FleetActivations
 
     public int Count { get { lock (gate) { return entries.Count; } } }
 
-    public string Get(string sessionId, SessionProcess? process)
+    public string Get(string sessionId, SessionProcess? process, string? errorGeneration = null)
     {
         if (process is not { Id: > 0 }) { return Mint(); }
         if (process.StartedAt is not { } started) { return Uncertain(sessionId, process.Id); }
@@ -50,7 +51,7 @@ public sealed class FleetActivations
         {
             if (entries.TryGetValue(sessionId, out var known) && known.Pid == process.Id && known.StartedAt == start)
             { return known.ActivationId; }
-            var minted = new Entry(Mint(), process.Id, start, Stamp(time.GetUtcNow()));
+            var minted = new Entry(Mint(), process.Id, start, Stamp(time.GetUtcNow()), errorGeneration);
             var next = new Dictionary<string, Entry>(entries, StringComparer.Ordinal) { [sessionId] = minted };
             foreach (var old in next.OrderBy(e => e.Value.MintedAt, StringComparer.Ordinal).Take(next.Count - bound).ToList())
             { next.Remove(old.Key); }
@@ -73,6 +74,13 @@ public sealed class FleetActivations
             while (uncertain.Count > bound) { uncertain.Remove(uncertainOrder.Dequeue()); }
             return id;
         }
+    }
+
+    // The durable-error store generation this saved activation was minted under, or null when none is known: an uncertain or
+    // replaced activation, or one minted before the store had a saved generation (#6398).
+    public string? ErrorGenerationOf(string sessionId, string activationId)
+    {
+        lock (gate) { return entries.TryGetValue(sessionId, out var e) && e.ActivationId == activationId ? e.ErrorGeneration : null; }
     }
 
     // Drops the records of sessions the host no longer lists.
@@ -104,7 +112,8 @@ public sealed class FleetActivations
         foreach (var (key, e) in loaded)
         {
             if (key.Length == 0 || e is null || e.Pid <= 0 || e.ActivationId is not { Length: 32 } id || !id.All(char.IsAsciiHexDigitLower)
-                || !Parses(e.StartedAt, out _) || !Parses(e.MintedAt, out var minted) || minted > now + Skew)
+                || !Parses(e.StartedAt, out _) || !Parses(e.MintedAt, out var minted) || minted > now + Skew
+                || e.ErrorGeneration is { } generation && !(generation.Length == 32 && generation.All(char.IsAsciiHexDigitLower)))
             { return null; }
         }
         return new(loaded, StringComparer.Ordinal);

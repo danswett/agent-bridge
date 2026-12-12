@@ -903,7 +903,11 @@ async Task<int> ServeAsync(HostHandover handover)
             DevBoxKeepAwake = DevBoxCommands.RosterHealth(keepAwake?.State, now),
         },
         // Cut 22: the lane's own fresh screen reads ride the row; each read that changes them wakes the publication.
-        screen: (id, process) => laneComposition?.Screens.Proof(id, process));
+        screen: (id, process) => laneComposition?.Screens.Proof(id, process),
+        // #6398: the activation and durable-error stores; read only while relaySupportsDurableErrors (dark below), and they
+        // write nothing until then.
+        activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, TimeProvider.System, Log),
+        errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, TimeProvider.System, Log));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetNames.Committed += fleetPublication.MetadataCommitted;
     launcher.RegistryMetadataCommitted += fleetPublication.MetadataCommitted;
@@ -1345,7 +1349,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsFieldObservedAtV2: false, // Dark until reader hosts accept widened stamps (#6397).
-                relaySupportsDurableErrors: false, // Dark until recovery observations exist, the stores are wired and their fence binds to a store generation (#6398).
+                relaySupportsDurableErrors: false, // Dark until recovery observations exist (#6963) and Eng enables it; the stores are wired with a generation fence (#6398).
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
                 relaySupportsSessionHealth: relay.Capabilities.Contains(RosterSessionHealth.RelayCapability),
                 relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability)));
