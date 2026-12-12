@@ -94,6 +94,48 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
+    public async Task A_switch_code_starts_the_other_slots_launcher_exactly_once()
+    {
+        LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        var store = new SlotPointer(Root);
+        var old = PointerTarget("old");
+        var next = PointerTarget("next");
+        store.Publish(old);
+        var started = new List<(string File, string? Mode)>();
+
+        var code = await StableEntryMode.RunAsync(Path.Combine(Root, "agent-bridge-hostw.exe"), ["serve", "--profile", "fixture"], info =>
+        {
+            started.Add((info.FileName, info.Environment[AgentBridge.Local.HostLauncherContract.StableEntryVariable]));
+            if (started.Count > 1) { return Task.FromResult(0); }
+            // The old slot's host restarted for the switch, after the pointer moved.
+            store.Publish(next);
+            return Task.FromResult(AgentBridge.Local.HostLauncherContract.Switch);
+        });
+
+        Assert.Equal(0, code);
+        Assert.Equal(
+            [(Path.Combine(Root, old.Slot.RelativePath, "agent-bridge-hostw.exe"), "1"),
+             (Path.Combine(Root, next.Slot.RelativePath, "agent-bridge-hostw.exe"), "switch")],
+            started);
+    }
+
+    [Fact]
+    public async Task The_apps_stable_entry_returns_a_switch_code_as_it_is()
+    {
+        LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        var runs = 0;
+        var code = await StableEntryMode.RunAsync(Path.Combine(Root, "AgentBridge.exe"), [], info =>
+        {
+            runs++;
+            Assert.False(info.Environment.ContainsKey(AgentBridge.Local.HostLauncherContract.StableEntryVariable));
+            return Task.FromResult(AgentBridge.Local.HostLauncherContract.Switch);
+        });
+        Assert.Equal((AgentBridge.Local.HostLauncherContract.Switch, 1), (code, runs));
+    }
+
+    [Fact]
     public async Task A_selected_copy_windows_refuses_to_start_fails_closed()
     {
         LegacyFile();

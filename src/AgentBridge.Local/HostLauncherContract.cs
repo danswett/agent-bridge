@@ -83,4 +83,16 @@ static class HostLauncherContract
     // launcher starts it again at once, still watching it, rather than the host starting a
     // replacement of its own that nothing watches. A small code, so never mistaken for a crash.
     public const int Restart = 75;
+
+    // A slot's launcher started by the installation's stable root launcher (#6636, D2) ends with
+    // this instead of starting the host again itself after Restart: its own folder may be the old
+    // slot, so the root launcher reads the pointer once and starts the active slot's launcher.
+    // A small code, so never mistaken for a crash; only a wake hint, never custody.
+    public const int Switch = 76;
+
+    // Set by the stable root launcher for the slot launcher it starts: "1", so the slot launcher
+    // passes Restart up as Switch; "switch" for the one it starts after a Switch, which also leaves
+    // a stop marker standing (a Stop during the switch is never taken for an earlier one). The slot
+    // launcher clears it at once, so nothing it starts inherits it. Anything else is ignored.
+    public const string StableEntryVariable = "AGENT_BRIDGE_STABLE_ENTRY";
 }
