@@ -101,6 +101,7 @@ public sealed class InboxContractTests
         Assert.Equal([S.RejectedStale, S.ProviderAdmitted, S.ProviderAdmitted], [(await inbox.DispatchAsync(cancel.OperationId)).State,
             (await inbox.DispatchAsync(s1.OperationId)).State, (await inbox.DispatchAsync(s2.OperationId)).State]);
         fake.Epoch = E2;
+        inbox.EndTarget("ls", E2); // a stale exact operation settles, never waits for a successor of the ended E2
         Assert.Equal("stale:runtime-epoch", (await inbox.AdmitAsync(F(seq: 6), Person)).Refused);
         Assert.Equal((S.RejectedStale, 4L, "steer,steer"), ((await inbox.DispatchAsync(append.OperationId)).State, inbox.OwnerRevision, string.Join(",", fake.Calls)));
     }

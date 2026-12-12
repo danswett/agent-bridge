@@ -34,8 +34,8 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
         if (f.ExpiresAt <= clock()) { return op.Receipt = r.Move(Expired); }
         if (f.SenderSequence - 1 > WindowOf(f).Mark) { return op.Receipt = r with { Reason = "held:sequence-gap" }; }
         var n = await Negotiate();
-        if (ended.Contains((f.Destination.LogicalSessionId, n.RuntimeEpoch))) { return op.Receipt = r with { Reason = "held:target-ended" }; }
         if (Fence.Check(op.Env, State(n), Effective(op.Env)) is { } stale) { return op.Receipt = r.Move(RejectedStale, stale); }
+        if (ended.Contains((f.Destination.LogicalSessionId, n.RuntimeEpoch))) { return op.Receipt = r with { Reason = "held:target-ended" }; }
         var unsupported = f.Verb is Verb.Append or Verb.Steer ? n.Capabilities.Missing(op.Env) : Capabilities.Unsupported((Cap)(int)f.Verb);
         if (unsupported is not null) { return op.Receipt = r with { Reason = unsupported }; }
         AdapterResult result;
