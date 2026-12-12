@@ -33,10 +33,10 @@ static partial class CiPlan
     };
     static readonly HashSet<string> Delivery = new(DeliveryNeeds.Keys, StringComparer.Ordinal);
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
-    // A pull request's whole ring leaves windows-11-arm to main (#1249).
+    // A pull request's or main push's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
     static string RunnerList(IEnumerable<string> runners) => $"'[{string.Join(",", runners.Select(r => $"\"{r}\""))}]'";
     static readonly string ProductOsBinding =
-        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && (github.event_name == 'pull_request' && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
+        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     internal const string ProductShardName = "product (${{ matrix.os == 'windows-11-arm' && 'windows-11-arm' || format('{0}, {1}/4', matrix.os, matrix.shard) }})";
 

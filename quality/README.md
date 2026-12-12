@@ -492,7 +492,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    the entire range since the CI/released common ancestor when that base is known, so earlier
    untested or unpaid app changes still build. If no proven ancestor is found or the evidence is
    unreadable, main runs the whole ring without narrowing: the HEAD^1 fallback cannot prove
-   that earlier app changes were packaged. Main keeps the `windows-11-arm` product leg;
+   that earlier app changes were packaged. Main leaves the `windows-11-arm` product leg to the daily schedule (#6331 R2);
    manual whole-ring runs remain un-narrowed. A proven docs-only range skips packaging
    even when main needs the whole ring.
 
@@ -530,8 +530,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    only names hold together: every job whose `if:` reads the plan has exactly the one gate shape
    (its own output, and it runs in the whole ring whatever the plan says, except `app-pack`, `app` and
    `app-installer`, which always require their own output to be true: the whole ring alone
-   brings none of these jobs to a pull request or main push, and a pull request's whole ring leaves the
-   `windows-11-arm` product leg to `main`, #1249; a job whose every leg is post-merge puts
+   brings none of these jobs to a pull request or main push, and a pull request's or main push's whole ring leaves the
+   `windows-11-arm` product leg to the daily schedule, #1249 and #6331 R2; a job whose every leg is post-merge puts
    `github.event_name != 'pull_request' &&` before it, #3209); the plan
    step's `JOBS`, the jobs gated on the plan and the plan's outputs, bound to the steps that
    compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app-pack`, `app` and
@@ -722,7 +722,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      that one on an Azure fetch too, and dropped it). A run by hand runs every
      job (the whole ring), but is never a release (the one exception: `critical-release` on main, with a reason,
      docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
-     (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included, to catch runner image and SDK
+     (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included (the only run of `product (windows-11-arm)`, #6331 R2), to catch runner image and SDK
      drift; it never releases, signs or saves a cache, never counts toward `main_green` (push runs only), and a
      red one is a single comment on the standing ring-drift issue #6020 (`ring-drift` job, native `ring-drift`).
    - `spikes-linux` is S2's and S4's checks, on one runner since both install the same browsers;
@@ -1392,8 +1392,8 @@ or if a workflow or `quality/` negated test-name filter, literal or same-file va
 failure waiver. Each leg still builds the whole solution; binary/container checks, shard verification and cache saves run once per OS, on shard 1.
 PR runs start at most four product legs at once, rather than all eight x64 legs, to reduce hosted-runner
 contention alongside main and app jobs. This is a per-run cap, not reserved capacity or a repository-wide limit:
-all selected shards still run, potentially in two waves. Main and critical-release dispatches retain all nine
-possible product legs in parallel (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
+all selected shards still run, potentially in two waves. Main pushes run all eight x64 legs in parallel (Arm64 is the daily schedule's, #6331 R2);
+critical-release dispatches and the schedule retain all nine (four per x64 OS plus Arm64); their cancellation and publish rules are unchanged.
 `product-complete`, required by both `quality-gate` and `main_green`, matches typed result records to every planned OS/shard and the current run/SHA.
 Missing, duplicate, cancelled or failed blocking legs fail closed. Successful records from earlier attempts of the same run/SHA support failed-only reruns.
 Each leg records its status after build-server cleanup and preserves cleanup failures; only artifact uploads may follow that final script.
