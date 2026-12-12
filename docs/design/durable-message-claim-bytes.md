@@ -23,7 +23,10 @@ corpus and golden frames in `pwa/test/unit/durable-message-claim-reader.test.mjs
 shared `invalidValues` corpus in the browser. Slice 5's unwired Swift codec,
 `apple/Sources/AgentBridgeAppleCore/DurableMessageClaimBytes.swift`, replays the
 same fixture in `apple/Tests/AgentBridgeAppleCoreTests/DurableMessageClaimBytesTests.swift`.
-Swift crypto parity (slice 6) and its strict wrapper remain incomplete.
+Slice 6's unwired Swift signing and device proof,
+`apple/Sources/AgentBridgeAppleCore/DurableMessageClaimProof.swift`, verifies every
+published artifact; committing a CryptoKit-produced artifact (from the Apple CI
+log) and the Swift strict wrapper remain incomplete.
 
 ## Existing implementation and boundaries
 
