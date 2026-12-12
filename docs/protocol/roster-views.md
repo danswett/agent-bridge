@@ -51,9 +51,9 @@ shard pages, and a committed set streams as one `registry-changed` frame per pag
 order, on consecutive stream revisions under the account gate, so a set's coverage is contiguous
 and of one view revision. A gap in stream revisions makes the reader resync from a baseline
 read, and after a disconnect the baseline read returns the whole committed set. Every other
-reader and subscriber still refuses with `update-needed`, even for a single shard page.
-Minted projection cursors remain later work, as does any shard capability advertisement (the
-host shard publisher, cut 5); sharing defaults are unchanged. The unrestricted logical
+reader and subscriber is served the revision's signed legacy companion instead (`registryShardsV1`, see roster.md Shard companion), reads the machine offline when there is none, and only a subscriber with no companion to receive is refused with `update-needed`.
+Minted projection cursors remain later work; the relay advertises the carrier as `registryShardsV1`,
+which the host shard publisher (cut 5) requires; sharing defaults are unchanged. The unrestricted logical
 contract and vectors below remain the target.
 
 ## View fence
@@ -157,7 +157,7 @@ epoch as generation and the publication sequence as revision; `complete` is fals
 `truncated` true) only while an agent kind's discovery is held. Past the relay's 3 MiB
 arriving-set budget the host publishes one empty incomplete page, never a trimmed view.
 
-A host whose signer has no enrolled custody keeps the legacy publication: every signed page must pass the relay's envelope check first. Publishing stays dark (`relaySupportsShards: false`) until hosts read shard pages (cut 6,
+Each shard revision is preceded by its signed legacy companion (roster.md, Shard companion), so readers without `registry.shards` keep reading the machine. A host whose signer has no enrolled custody keeps the legacy publication: every signed page must pass the relay's envelope check first. Publishing stays dark (`relaySupportsShards: false`) until hosts read shard pages (cut 6,
 [issue 6121](https://github.com/danswett/agent-bridge/issues/6121)); every other reader refuses them.
 A relay that has held a shard revision refuses later legacy records from the same host epoch as
 stale until the host reconnects (which drops its held revision), so turning the flag off again, or a host losing signing custody after it has published shards, refuses its legacy heartbeat until then. So a host that loses the carrier after putting a shard page on a connection ends that connection rather than fall back (`ShardFallbackReconnectException`), and the next connection publishes legacy records.
