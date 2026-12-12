@@ -1,0 +1,104 @@
+using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Host;
+using AgentBridge.Inbox.Store;
+
+namespace AgentBridge.Inbox.Keeper;
+
+// f1 keeper dedup (§7.4) over one session's runtime adapter, journaling to the account store. INERT: nothing constructs it yet; the keeper
+// process, its pipe to the host and launch-once (§7.6) are later f cuts. Narrowest readings, open:
+// - every submit (send, steer, answer, cancel) commits `submitting` before the runtime call, only while the host's live claim stands, and
+//   afterwards `admitted` or a proven no-effect `not-submitted`; an unknown outcome, a crash or a failed record leaves it `submitting`;
+// - an admitted row replays its recorded result and a submitting row answers unknown, neither calling the runtime again; a not-submitted
+//   row allows the next attempt on the same row and ID;
+// - QueryOutcome: no row, or not-submitted, is proven no effect, since no call starts without a committed row and none commits once the claim
+//   is marked or settled. Otherwise the runtime's own declared query is asked first, then the journal: admitted is provider-admitted evidence,
+//   submitting stays unknown. Negotiation therefore qualifies DurableIngestionQuery for admission evidence only.
+public sealed class KeeperJournal(InboxStore store, IInboxAdapter runtime) : IInboxAdapter
+{
+    public const string Submitting = "keeper:submitting", NotSubmitted = "keeper:not-submitted";
+    readonly SemaphoreSlim session = new(1, 1);
+    volatile Capabilities? declared;
+
+    // Test-only crash points; internal, visible only to AgentBridge.Inbox.Tests.
+    internal Action<string>? Fault { get; set; }
+
+    public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
+    {
+        var n = await runtime.NegotiateAsync(ct);
+        declared = n.Capabilities;
+        return n.Capabilities.Allows(Cap.DurableIngestionQuery) ? n : n with
+        {
+            Capabilities = n.Capabilities with
+            {
+                Declared = new Dictionary<Cap, Capability>(n.Capabilities.Declared) { [Cap.DurableIngestionQuery] = new(Support.Qualified, "keeper-journal:admission-only") },
+            },
+        };
+    }
+
+    public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SendAsync(envelope, ct), ct);
+    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Submit(envelope.Fields.OperationId, () => runtime.SteerAsync(envelope, ct), ct);
+    public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct) =>
+        Submit(envelope.Fields.OperationId, () => runtime.AnswerAsync(questionId, envelope, ct), ct);
+    public Task<AdapterResult> CancelAsync(Guid controlId, Guid runtimeEpoch, string expectedTurnId, long expectedOwnerRevision, CancelScope scope, CancellationToken ct) =>
+        Submit(controlId, () => runtime.CancelAsync(controlId, runtimeEpoch, expectedTurnId, expectedOwnerRevision, scope, ct), ct);
+
+    // The session lock serializes this keeper's submits, so a same-ID retry always sees the journal row of the attempt before it.
+    async Task<AdapterResult> Submit(Guid id, Func<Task<AdapterResult>> call, CancellationToken ct)
+    {
+        await session.WaitAsync(ct);
+        try
+        {
+            var prior = store.Submission(id);
+            if (prior is { State: KeeperState.Admitted, Result: { } recorded }) { return recorded; }
+            if (prior is { State: KeeperState.Submitting }) { return new(Outcome.Unknown, Reason: Submitting); }
+            var attempt = (prior?.Attempt ?? 0) + 1;
+            if (store.BeginSubmit(id, attempt, InboxHost.Dispatching) is { } refused) { return new(Outcome.Refused, Reason: "keeper:" + refused, ProvenNoEffect: true); }
+            Fault?.Invoke("after-submitting");
+            AdapterResult result;
+            try { result = await call(); }
+            catch (Exception error) when (error is not OutOfMemoryException) { return new(Outcome.Unknown, Reason: "outcome-unknown:" + error.GetType().Name); }
+            Fault?.Invoke("after-call");
+            // The runtime's answer is returned as is; if it cannot be recorded the row stays submitting, so a retry never resends.
+            store.EndSubmit(id, attempt, result);
+            return result;
+        }
+        finally { session.Release(); }
+    }
+
+    public async Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct)
+    {
+        var none = new AdapterResult(Outcome.Evidence, Reason: NotSubmitted, ProvenNoEffect: true);
+        if (store.Submission(operationId) is not { State: not KeeperState.NotSubmitted } row) { return none; }
+        if (declared?.Allows(Cap.DurableIngestionQuery) == true && await RuntimeQuery(operationId, ct) is { Outcome: Outcome.Evidence } q)
+        {
+            if (q.State is not null) { return q; }
+            if (q.ProvenNoEffect && row.State == KeeperState.Submitting && await Absent(operationId, row.Attempt, ct)) { return none; }
+        }
+        return row is { State: KeeperState.Admitted, Result: var r } ? new(Outcome.Evidence, r!.NativeId, State: ReceiptState.ProviderAdmitted) : new(Outcome.Unknown, Reason: Submitting);
+    }
+
+    // The runtime's proof that an uncertain attempt never arrived clears it for a same-row retry. It is asked again under the session lock, so
+    // no call of this keeper is in flight.
+    async Task<bool> Absent(Guid operationId, long attempt, CancellationToken ct)
+    {
+        await session.WaitAsync(ct);
+        try
+        {
+            return store.Submission(operationId) is { State: KeeperState.Submitting } row && row.Attempt == attempt
+                && await RuntimeQuery(operationId, ct) is { Outcome: Outcome.Evidence, State: null, ProvenNoEffect: true }
+                && store.EndSubmit(operationId, attempt, new(Outcome.Refused, Reason: "runtime:no-effect", ProvenNoEffect: true)) is null;
+        }
+        finally { session.Release(); }
+    }
+
+    // A failed runtime query is no answer; the committed journal still is.
+    async Task<AdapterResult?> RuntimeQuery(Guid operationId, CancellationToken ct)
+    {
+        try { return await runtime.QueryOutcomeAsync(operationId, ct); }
+        catch (Exception error) when (error is not OutOfMemoryException) { return null; }
+    }
+
+    public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => runtime.SubscribeAsync(afterCursor, ct);
+    public Task QuiesceAsync(CancellationToken ct) => runtime.QuiesceAsync(ct);
+    public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtime.ResumeAsync(runtimeEpoch, ct);
+}

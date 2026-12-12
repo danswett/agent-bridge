@@ -10,7 +10,7 @@ using static AgentBridge.Inbox.Contract.ReceiptState;
 namespace AgentBridge.Inbox.Store;
 
 // a2a store core (§3, §4); capacity enforcement (a2b) lives in InboxStore.Budget.cs. INERT: nothing references it yet. Narrowest readings, open until decided: one DB per account at
-// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 1, any other version refused (no migration policy yet); the AES-GCM
+// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 2 (a version 1 store gains the keeper journal in place), any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
 // every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
@@ -84,8 +84,20 @@ public sealed partial class InboxStore : IDisposable
                 PRAGMA user_version=1;
                 """);
             Commit();
+            version = 1;
         }
-        else if (version != 1) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        if (version == 1)
+        {
+            using var t = Begin(); // 2: the f1 keeper journal (InboxStore.Keeper.cs), added in place to a new or a version 1 store, whose rows take its charge
+            // and whose claims, made with no journal, keep what they proved: uncertain stays submitting, admitted progress stays admitted. A missing
+            // row proves no call only for claims made after this.
+            Exec("CREATE TABLE keeper_submissions(op BLOB PRIMARY KEY, attempt INTEGER NOT NULL, state INTEGER NOT NULL, outcome INTEGER, native TEXT, reason TEXT);" +
+                " INSERT INTO keeper_submissions(op, attempt, state, outcome) SELECT op, 1, 1 - reconciling, CASE WHEN reconciling = 0 THEN $1 END FROM receipts" +
+                " WHERE reconciling = 1 OR state IN ($2, $3, $4); UPDATE operations SET meta_bytes = $0; PRAGMA user_version=2;",
+                MetaPerOp, (int)Contract.Outcome.Admitted, (int)ProviderAdmitted, (int)RuntimeIngested, (int)Applied);
+            Commit();
+        }
+        else if (version != 2) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
     }
