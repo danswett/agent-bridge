@@ -64,6 +64,24 @@ public partial class AgentLiteSenderTests
         Assert.Equal((true, false), (custody.Held.ContainsKey(request), custody.Idled.Contains(request)));
     }
 
+    // N6b: a custody resend that ends unconfirmed is recorded under the credential tag the envelope signed, so the agent that first sent
+    // it can look up what it became.
+    [Fact]
+    public async Task A_resend_that_ends_unconfirmed_can_be_looked_up_by_the_agent_that_sent_it()
+    {
+        using var rig = new Rig();
+        var custody = new Custody();
+        var request = Guid.NewGuid();
+        var sender = Custodial(rig, custody);
+        rig.Link.Reply = (_, _) => throw new LitePeerOfflineException("gone");
+        Assert.Equal(LiteKind.Pending, (await sender.SendAsync(Caller, Held(request), default)).Kind);
+        rig.Link.Reply = (_, _) => throw new IOException("channel lost");
+        await new LiteSenderResend(sender, () => [.. custody.Held.Values]).RunOnceAsync(default);
+        var digest = Codec.Base64Url(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("held words")));
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck("receipt", "delivered", request.ToString("D"), 0) { DataSha256 = digest });
+        Assert.Equal(new LiteReceiptReply("delivered", null, request.ToString("D")), await sender.ReceiptAsync(Caller, request.ToString("D"), default));
+    }
+
     // #6952 slice 2: an agent's send whose host turns out offline is held for resend and answered pending; it goes when the host is back.
     [Fact]
     public async Task A_send_to_an_offline_host_is_held_answered_pending_and_resent_once_the_host_is_back()
