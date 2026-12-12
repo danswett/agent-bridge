@@ -33,7 +33,7 @@ public sealed partial class AutoUpdaterTests
         var retry = shared.RetryAt;
         Assert.NotNull(retry);
 
-        prefs = prefs with { UpdateInstallPress = new("pre-restart-install") };
+        prefs = prefs with { LegacyInstallAsked = "pre-restart-install" };
         RestartPackageRecovery();
         updater.DownloadFails = null;
         await auto.TickAsync();

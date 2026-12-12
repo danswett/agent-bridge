@@ -94,18 +94,21 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    // An accepted press survives an app restart (D2): replayed from its one saved record, through
-    // the normal path, the signed one departing once.
+    // An accepted press survives an app restart (D2), however old: replayed from its one saved
+    // record, through the normal path, the signed one departing once (the host's checks decide).
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task An_accepted_press_survives_an_app_restart_and_installs(bool signed)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task An_accepted_press_survives_an_app_restart_and_installs(bool signed, bool old)
     {
         connection.Sessions.BeginSnapshot();
         connection.Sessions.EndSnapshot();
         channel.FailAt = 1;
         if (signed) { await Press(); } else { await auto.Ask(UpdateAskKind.Install, Request, Make.T0, by: "test device"); }
         Retained();
+        if (old) { clock.Advance(UpdateProtocol.NowLife + TimeSpan.FromHours(1)); }
         Restart();
         Assert.Equal(Request, auto.State.Request);
         Assert.Null(prefs.LastUpdate);
@@ -117,21 +120,18 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Equal(Request, prefs.UpdateRequest);
     }
 
+    // A press an older app saved only by its request is ended as that app ended it, not dropped.
     [Fact]
-    public async Task A_signed_press_past_its_life_after_a_restart_ends_expired()
+    public void A_legacy_saved_install_press_is_ended_as_restarted()
     {
-        channel.FailAt = 1;
-        await Press();
-        Retained();
-        clock.Advance(UpdateProtocol.NowLife + TimeSpan.FromSeconds(1));
-        Restart();
+        var path = Path.Combine(folder, "preferences.json");
+        File.WriteAllText(path, $$"""{"updateInstallAsked":"{{Request}}"}""");
+        prefs = AppPreferences.Load(path);
+        Create();
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Reason, prefs.LastUpdate?.Request));
         Assert.Null(auto.State.Request);
-        Assert.Null(prefs.UpdateInstallAsked);
-        Assert.Equal((UpdateOutcome.Refused, Request, AutoUpdater.Expired, ManageReason.Expired),
-            (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request, prefs.LastUpdate?.Reason, prefs.LastUpdate?.Code));
-        channel.FailAt = null;
-        await auto.TickAsync();
-        NothingCarriedOut(0);
+        prefs.Save(path);
+        Assert.DoesNotContain("updateInstallAsked", File.ReadAllText(path));
     }
 
     // Completed work (handed over, applying, answered) is never replayed after a restart.

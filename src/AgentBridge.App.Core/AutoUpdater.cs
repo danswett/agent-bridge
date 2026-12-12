@@ -310,42 +310,37 @@ public sealed class AutoUpdater
 
     // The presses the app before this start had taken and not finished (UpdateInstallPress,
     // UpdateCheckAsked). One an update answered was reported by Announce, with its request. An
-    // accepted install press (D2) is carried out now, through the same ticks, unless its update was
-    // handed over or applied, or it is past its life: a plain Install past UpdateProtocol.Lapses
-    // (it was never watched for since), an Update now past its signed life. Anything else is
-    // ended as Restarted (the install first, there being one last outcome).
+    // accepted install press (D2) is carried out now, through the same ticks, however old (#6507:
+    // the host's departure checks decide), unless its update was handed over or applied. Anything
+    // else, an older app's press saved by its request alone included, is ended as Restarted (the
+    // install first, there being one last outcome).
     void Resume()
     {
         var p = prefs();
         var journal = p.UpdateInProgress;
         var press = p.UpdateInstallPress;
-        if (journal is null && press is null && p.UpdateCheckAsked is null) { return; }
-        var now = time.GetUtcNow();
-        var open = press is { At: { } at } && press.Request != p.LastUpdate?.Request && !p.UpdateHandedOver && p.UpdatedFrom is null;
-        string? ended = null, code = null;
-        if (!open) { ended = Restarted; }
-        else if (press!.Now is { } terms) { if (now >= terms.Until) { (ended, code) = (Expired, ManageReason.Expired); } }
-        else if (now - press.At > UpdateProtocol.Lapses) { ended = Lapsed; }
-        var resumes = ended is null;
-        var left = new[] { resumes ? null : press?.Request, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request);
+        var install = press?.Request ?? p.LegacyInstallAsked;
+        if (journal is null && install is null && p.UpdateCheckAsked is null) { return; }
+        var resumes = press is not null && press.Request != p.LastUpdate?.Request && !p.UpdateHandedOver && p.UpdatedFrom is null;
+        var left = new[] { resumes ? null : install, p.UpdateCheckAsked }.FirstOrDefault(r => r is not null && r != p.LastUpdate?.Request);
         var interrupted = left is not null || (journal is not null && !(resumes && journal.Request == press!.Request));
         // Consume the journal and record the interruption together: another process loss must not
         // erase it, nor may saved progress revive an install or claim it succeeded.
         save(p with
         {
             UpdateInstallPress = resumes ? press : null,
+            LegacyInstallAsked = null,
             UpdateCheckAsked = null,
             UpdateInProgress = null,
             LastUpdate = !interrupted ? p.LastUpdate : new UpdateResult
             {
                 Outcome = left is not null ? UpdateOutcome.Refused : UpdateOutcome.Failed,
-                Reason = left is null ? "the app on this machine restarted before the update work finished" : left == press?.Request ? ended : Restarted,
-                Code = left == press?.Request ? code : null,
+                Reason = left is not null ? Restarted : "the app on this machine restarted before the update work finished",
                 From = journal?.From ?? updater.InstalledVersion,
                 To = journal?.To,
                 Request = left ?? journal?.Request,
                 Step = journal?.Phase.ToString().ToLowerInvariant(),
-                At = now,
+                At = time.GetUtcNow(),
             },
         });
         if (interrupted) { log("update: interrupted work from before the app restarted was not carried out"); }

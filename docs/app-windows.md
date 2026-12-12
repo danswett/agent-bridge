@@ -1134,7 +1134,7 @@ controls consume that same contract; this extraction does not disable or remove 
     is cut; the install keeps its press and retries after 1, 2, 4, then at most 5 minutes (#6493).
     This delivery backoff survives app restarts, keyed by a hash of the feed and pre-release choice,
     never its private location or a process-local change counter, separately from failed-update backoff; an accepted
-    device press survives an app restart (D2), still within its own bound and through every install check.
+    device press survives an app restart (D2), however old, and goes through every install check.
     Local Restart to update releases the updater while waiting, pins its release and source, and
     retries once after at most five minutes, checking the package and machine and asking for fresh
     confirmation. Cancel restart in the banner ends that wait without stopping the host.
@@ -1247,8 +1247,8 @@ controls consume that same contract; this extraction does not disable or remove 
     downloaded target stay queued while discovery retries; nothing installs on the strength
     of the failed recheck. A successful fresh check resumes the ordinary download and install
     guards, and a source change drops the old source's hold. An accepted Update now stays queued
-    past its 15 minutes in a run; after an app restart it is carried out from its one saved record (D2),
-    departing once, unless it is past its signed life then, when it ends `expired`.
+    past its 15 minutes, across an app restart too: it is carried out from its one saved record (D2),
+    departing once.
     Rate-limit refusals still answer a device's Check immediately, as above. Discovery's
     existing validation and verified-fallback rules are unchanged.
   * Settings and the background updates share one updater, and only the release actually

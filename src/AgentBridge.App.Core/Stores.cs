@@ -205,6 +205,10 @@ public sealed record AppPreferences
     public UpdatePress? UpdateInstallPress { get; init; }
     [JsonIgnore]
     public string? UpdateInstallAsked => UpdateInstallPress?.Request;
+    // What an older app saved for its install press, its request only: the next start ends it as
+    // that app did (AutoUpdater.Resume), never carries it out.
+    [JsonPropertyName("updateInstallAsked")]
+    public string? LegacyInstallAsked { get; init; }
     // A check pressed on another device: one the app had not finished when it last stopped is
     // reported as such by its next start.
     public string? UpdateCheckAsked { get; init; }

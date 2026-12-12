@@ -212,10 +212,9 @@ the outcome when it reconnects. Restart to update at the machine (its banner or 
 an Install a device pressed and the app had not yet carried out, and one that fails there is
 reported `failed` too, its download failing included. An Install or Update now the app accepted and had not
 finished when it stopped for anything else (quit, sign-out, the machine restarting) is carried out by its next
-start (D2), unless its update was handed over or applied, or it outlived its bound: a plain Install pressed more
-than ten minutes before ends `refused` as lapsed, and an Update now past its signed 15 minutes ends `refused`
-`expired`, never installed. A Check still ends `refused`, "the app on this machine restarted before carrying it
-out; press it again".
+start (D2), however old (an Update now past its 15 minutes leaves only a quiet machine, #6507), unless its
+update was handed over or applied. A Check, or an install press an older app saved by its request alone, still
+ends `refused`, "the app on this machine restarted before carrying it out; press it again".
 
 When an installed app reports `updated` or `current` but its reported `current` differs
 from the host's own known version, the host forwards `last` as `failed`, with
@@ -514,8 +513,7 @@ waiting. A quiet machine updates on one press.
   sessions known), never over work it was not shown. It is carried by the host's record across
   the host's restart and still ends on `permissions.remoteManage` off, read-only, the sign-in
   entrypoint, a halted or unreadable release policy, a release change, the restart cap, a newer
-  press replacing it; an app restart carries it on (D2), unless the press is past its life then, when it
-  ends `expired`; nobody has to press again.
+  press replacing it; an app restart carries it on (D2); nobody has to press again.
 
 `UpdateState` gains, for this, **`waitingCode`** (#1159, built in slice 2): with phase `waiting`, why,
 as a code a client words itself: `turn-running`, `question-waiting`, `unknown` or `usage-check`. The host's
