@@ -103,7 +103,7 @@ public sealed class InboxHostTests : IDisposable
         var (a, b, c) = (E(1), E(2, Guid.NewGuid()), E(3));
         Assert.All(new[] { a, b, c }, e => host.Admit(e));
         runtime.Next = () => new(Outcome.Refused, Reason: "busy", ProvenNoEffect: true);
-        Assert.Equal((S.Queued, false, "busy"), Tuple(await host.DispatchAsync(a.Fields.OperationId)));
+        Assert.Equal((S.Queued, false, "no-effect 1/3: busy"), Tuple(await host.DispatchAsync(a.Fields.OperationId)));
         Assert.Equal((S.RejectedStale, false, "stale:runtime-epoch"), Tuple(await host.DispatchAsync(b.Fields.OperationId)));
         runtime.Next = () => throw new TimeoutException();
         Assert.Equal((S.Queued, true, "outcome-unknown:TimeoutException"), Tuple(await host.DispatchAsync(c.Fields.OperationId)));
@@ -115,22 +115,104 @@ public sealed class InboxHostTests : IDisposable
 
     static (S, bool, string?) Tuple(HostReply r) => (r.Receipt!.State, r.Receipt.Reconciling, r.Receipt.Reason);
 
+    async Task<Guid> Queued(Envelope e)
+    {
+        using var host = Host();
+        await host.StartAsync();
+        host.Admit(e);
+        return e.Fields.OperationId;
+    }
+
+    [Fact]
+    public async Task Startup_owns_its_live_claim_so_neither_external_dispatch_nor_a_second_dispatcher_sends_again()
+    {
+        runtime.Query = true;
+        var a = await Queued(E(1));
+        using var host = Host();
+        runtime.Hold = new();
+        var external = host.DispatchAsync(a); // during Starting: must not claim, or startup would see a "foreign" claim and resend
+        var start = host.StartAsync(); // its drain claims a and is held inside SendAsync
+        var during = await host.DispatchAsync(a);
+        Assert.Equal((S.Queued, true, InboxHost.Dispatching, InboxHost.Updating), (during.Receipt!.State, during.Receipt.Reconciling, during.Receipt.Reason, during.Pending));
+        runtime.Hold.SetResult(new(Outcome.Admitted, "n"));
+        await Task.WhenAll(external, start);
+        Assert.Equal(InboxHost.Updating, (await external).Pending);
+        Assert.Equal((S.ProviderAdmitted, 1), (host.Query(a).Receipt!.State, runtime.Sends(a)));
+        var b = E(2);
+        host.Admit(b);
+        runtime.Hold = new();
+        var first = host.DispatchAsync(b.Fields.OperationId);
+        Assert.True((await host.DispatchAsync(b.Fields.OperationId)).Receipt!.Reconciling);
+        await host.StartAsync();
+        runtime.Hold.SetResult(new(Outcome.Admitted, "n"));
+        Assert.Equal((S.ProviderAdmitted, 1), ((await first).Receipt!.State, runtime.Sends(b.Fields.OperationId)));
+    }
+
+    [Theory]
+    [InlineData(false, S.ProviderAdmitted)]
+    [InlineData(true, S.RuntimeIngested)]
+    public async Task Restart_queries_retained_admitted_progress_forward_only(bool query, S final)
+    {
+        var a = E(1);
+        using (var host = Host())
+        {
+            await host.StartAsync();
+            host.Admit(a);
+            Assert.Equal(S.ProviderAdmitted, (await host.DispatchAsync(a.Fields.OperationId)).Receipt!.State);
+        }
+        runtime.Query = query;
+        using (var host = Host())
+        {
+            await host.StartAsync();
+            Assert.Equal((final, false, 1), (host.Query(a.Fields.OperationId).Receipt!.State, host.Query(a.Fields.OperationId).Receipt!.Reconciling, runtime.Sends(a.Fields.OperationId)));
+        }
+    }
+
+    [Fact]
+    public async Task No_effect_retries_are_bounded_and_the_revision_limit_is_explicit_with_the_terminal_still_reachable()
+    {
+        using var host = Host();
+        await host.StartAsync();
+        var (a, b) = (E(1), E(2));
+        var (ida, idb) = (a.Fields.OperationId, b.Fields.OperationId);
+        host.Admit(a);
+        host.Admit(b);
+        runtime.Next = () => new(Outcome.Refused, Reason: "busy", ProvenNoEffect: true);
+        var reasons = new List<string?>();
+        for (var i = 0; i < 4; i++) { reasons.Add((await host.DispatchAsync(ida)).Receipt!.Reason); }
+        Assert.Equal(["no-effect 1/3: busy", "no-effect 2/3: busy", "held: no-effect-retries-exhausted: busy", "held: no-effect-retries-exhausted: busy"], reasons);
+        Assert.Equal((3, 7L), (runtime.Sends(ida), host.Query(ida).Revision));
+        HostReply last = null!;
+        for (var i = 0; i < 6; i++) { runtime.Append = i % 2 == 1; last = await host.DispatchAsync(idb); } // unsupported and refused, alternately
+        Assert.Equal(("revision-limit", "held: revision-limit", 9L), (last.Refused, last.Receipt!.Reason, last.Revision));
+        Assert.Equal((2, "held: revision-limit"), (runtime.Sends(idb), (await host.DispatchAsync(idb)).Receipt!.Reason));
+        Assert.Null(host.Store.Transition(idb, 9, new Receipt(S.Queued).Move(S.Withdrawn)));
+    }
+
     sealed class FakeRuntime : IInboxAdapter
     {
         readonly Dictionary<Guid, int> sends = [];
-        public bool Query;
+        readonly HashSet<Guid> ingested = [];
+        public bool Query, Append = true;
+        public TaskCompletionSource<AdapterResult>? Hold;
         public Func<AdapterResult> Next = () => new(Outcome.Admitted, "native");
         public int Sends(Guid id) => sends.GetValueOrDefault(id);
         public Task<Negotiation> NegotiateAsync(CancellationToken ct) => Task.FromResult(new Negotiation(new(Enum.GetValues<Cap>()
-            .Where(c => Query || c != Cap.DurableIngestionQuery).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
+            .Where(c => (Query || c != Cap.DurableIngestionQuery) && (Append || c != Cap.Append)).ToDictionary(c => c, _ => Capability.Supported), 256 * 1024), E1, new("t1", new HashSet<Guid>())));
         public Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
         {
             sends[e.Fields.OperationId] = Sends(e.Fields.OperationId) + 1;
-            return Task.FromResult(Next());
+            return Ingest(Hold?.Task ?? Task.FromResult(Next()), e.Fields.OperationId);
         }
-        // A durable ingestion query: ingested if any send reached the runtime, otherwise proven absent.
-        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(Sends(id) > 0
+        // A durable ingestion query: ingested once an admitted call completed in the runtime, otherwise proven absent (an in-flight call is not yet seen).
+        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(ingested.Contains(id)
             ? new AdapterResult(Outcome.Evidence, State: S.RuntimeIngested) : new AdapterResult(Outcome.Evidence, ProvenNoEffect: true));
+        async Task<AdapterResult> Ingest(Task<AdapterResult> call, Guid id)
+        {
+            var result = await call;
+            if (result.Outcome == Outcome.Admitted) { ingested.Add(id); }
+            return result;
+        }
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
