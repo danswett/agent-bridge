@@ -2143,7 +2143,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
   exact archive file lists, installed file hashes and source identity, but is no longer published.
   The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
-  reconstructed by `quality/stage-ci-diagnostics.ps1` with typed `failed`, `exitCode`,
+  reconstructed by native `stage-ci-diagnostics` with typed `failed`, `exitCode`,
   `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
   The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its

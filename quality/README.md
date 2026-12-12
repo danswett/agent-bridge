@@ -1981,7 +1981,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   The baseline at #363: 86.3% of lines
   and 76.5% of branches on Windows, 83.8% and 75.1% on Linux (which skips Windows-only tests),
   and 76.4% of lines in the PWA. HostLauncher has no tests.
-  - **Public diagnostic artifacts are rebuilt, never copied** (`quality/stage-ci-diagnostics.ps1`).
+  - **Public diagnostic artifacts are rebuilt, never copied** (native `stage-ci-diagnostics`).
     Both known `product` runner pools may publish numeric coverage totals and sanitized TRX;
     unknown environments publish nothing. App/installed-self-test artifacts remain hosted-only,
     containing failure/exit status, failed-check count and result-presence booleans per attempt.
