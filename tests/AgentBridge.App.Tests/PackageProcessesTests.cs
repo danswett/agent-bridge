@@ -59,6 +59,19 @@ public sealed class PackageProcessesTests
 
         Assert.Equal(["Work", null, null], PackageProcesses.Apps(Root, 10, running));
     }
+    [Fact]
+    public void A_joined_profiles_app_joins_only_when_the_update_asks_apps_to_quit()
+    {
+        var proven = new Dictionary<int, PackageProcesses.Participant> { [35080] = new(DateTimeOffset.UnixEpoch, "work") };
+        var app = Process(35081, "AgentBridge", "--profile work");
+
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [app], proven));
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [app], proven, appsJoin: true));
+        // Not a joined profile's, nor a demo app, nor one that cannot be looked at.
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35082, "AgentBridge", "--profile else")], proven, appsJoin: true));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35083, "AgentBridge", "--profile work --demo")], proven, appsJoin: true));
+        Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [app with { Image = null }], proven, appsJoin: true));
+    }
     [Theory]
     [InlineData(true, "serve --profile work")]
     [InlineData(false, "serve --profile default")]

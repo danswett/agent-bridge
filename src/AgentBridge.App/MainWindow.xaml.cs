@@ -293,10 +293,18 @@ public sealed partial class MainWindow : Window
         GrantsPane.Opened();
     }
 
+    // Where something may be typed that no session card keeps (#7004): Launch, Settings, Grants, any dialog,
+    // flyout or menu open, or a text box with words in it that has the focus.
+    internal bool EditorOpen => page is "launch" or "settings" || GrantsPane.Visibility == Visibility.Visible || feedbackDialogOpen || SettingsPane.HasDraft
+        || Content?.XamlRoot is { } root && (Microsoft.UI.Xaml.Media.VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count > 0
+            || Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root) is TextBox { Text.Length: > 0 } or AutoSuggestBox { Text.Length: > 0 } or PasswordBox { Password.Length: > 0 } or RichEditBox);
+    string? page;
+
     void OnNavigate(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
     {
         GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
+        page = tag;
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         SyncSessionsOnScreen();
         MachinesPage.Visibility = Ui.Show(tag == "machines");
