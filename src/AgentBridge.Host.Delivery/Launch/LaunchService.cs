@@ -1320,7 +1320,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, ct);
-        if (early is not null) { return early; }
+        // queue-full or queue-timeout: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
+        if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
         string? reservation = null, reserved = null;
         WorktreeResult? created = null;
         try

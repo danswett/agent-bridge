@@ -76,8 +76,16 @@ it; it then rechecks dispatch authority, agent-ha-bridge and everything else
 before any effect, and releases the turn where the start slot is released. A
 launch still waiting at its deadline answers `failed queue-timeout` with nothing
 started; overflow answers `refused queue-full`; `AgentPipeLaunch` records both
-codes. The bounds are `launch.queue.maxQueued` and `launch.queue.waitSeconds`
-(Q5, at most the caps above). A person's launch does not queue and is still told
+codes, and both raise `RequestNotStarted`, so a role launch's live-cap reservation
+is refunded; a fleet resume reports `failed queue-timeout`. The bounds are
+`launch.queue.maxQueued` and `launch.queue.waitSeconds` (Q5, at most the caps
+above), measured by both wall clock and elapsed time. The question's existing
+two-minute age rule (`TrustBusyFor`) still applies, so a question left unanswered
+longer stops holding queued launches. For now the hold is rechecked every
+`PollInterval`, an interim deviation from the event-driven rule below
+(`LaunchStartQueue.SetBlocked` is the intended event path). Queued launches hold
+delivery admission, so a planned departure or restart waits up to its timeout for
+them. A person's launch does not queue and is still told
 `busy`. A hold that begins after an agent launch's worktree is prepared still
 answers `busy`, as does a resume while discovery is held. Not yet done: C1's
 protected intent and restart re-queue (S4), S3's queued-path kill switch and

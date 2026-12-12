@@ -166,6 +166,8 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
     public async Task A_full_queue_refuses_queue_full_and_its_deadline_fails_queue_timeout_with_nothing_started(int seconds)
     {
         var (service, waiting, queued) = await HeldAsync(queueMax: 1, queueWait: TimeSpan.FromMinutes(1));
+        var notStarted = new System.Collections.Concurrent.ConcurrentQueue<Guid>();
+        service.RequestNotStarted += notStarted.Enqueue;
         Assert.Equal(new LaunchResult(LaunchOutcome.Refused, "queue-full") { Code = "queue-full" }, await service.LaunchAsync(Copilot(), Principal));
 
         clock.Advance(TimeSpan.FromSeconds(seconds));
@@ -173,6 +175,8 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         Assert.Equal(timedOut, await waiting.WaitAsync(Patience));
         Assert.Equal(timedOut, await queued.WaitAsync(Patience));
         Assert.Single(starter.Specs);
+        // Each told as a proven no-start, which settles a role launch's live-cap reservation (FleetRoleLaunchAdapter).
+        Assert.Equal(3, notStarted.Count);
     }
 
     // #5551: the start slot held past an agent launch's deadline (here by a person's launch) fails it queue-timeout, never a late start.
