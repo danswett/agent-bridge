@@ -187,4 +187,13 @@ public sealed class LaunchSlotRevalidationTests
         Assert.Throws<ArgumentException>(() => S.SealAnswer(Answer with { Result = "ok" }, signer));
         Assert.Equal(43, S.NewNonce().Length);
     }
+
+    // Phase 1 launches are grantless: the all-zero grant pairs with generation 0, and only with it.
+    [Fact]
+    public void A_grantless_launch_carries_the_zero_grant_with_generation_0_and_no_other_pairing()
+    {
+        var grantless = Challenge with { Binding = Binding with { GrantId = Guid.Empty }, Generation = 0 };
+        Assert.Equal(grantless, S.VerifyChallenge(S.SealChallenge(grantless, new EcdsaEnvelopeSigner(Target)), Point(Target), grantless.Binding, Now));
+        Assert.Throws<ArgumentException>(() => S.SealChallenge(grantless with { Generation = 7 }, new EcdsaEnvelopeSigner(Target)));
+    }
 }

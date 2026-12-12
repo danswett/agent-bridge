@@ -81,7 +81,8 @@ Pinned by row 1. Kinds are `launch.slot.challenge` and `launch.slot.answer`. Mem
 top-level account and source host. `startedAt` is UTC `yyyy-MM-ddTHH:mm:ss.fffffffZ`
 (100 ns ticks). `issuedAt`, `expiresAt` and `checkedAt` are integer Unix milliseconds.
 Device ids are 32 lowercase hex characters. Request, grant and attempt ids are lowercase
-hyphenated GUIDs; the attempt id differs from the request id. `generation` is at least 1.
+hyphenated GUIDs; the attempt id differs from the request id. `generation` is at least 1, or 0
+with the all-zero grant id for a grantless (Phase 1) launch, and the all-zero grant only with 0.
 `bindingSha256` and the 256-bit `nonce` are 43-character unpadded base64url.
 Session and credential ids are 1-128 of `[A-Za-z0-9._:-]`. JSON has no whitespace;
 wire form is base64url body plus low-S DER signature. Shared vectors with refusal codes:

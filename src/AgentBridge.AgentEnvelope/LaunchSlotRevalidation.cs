@@ -135,9 +135,11 @@ public static class LaunchSlotRevalidation
     static bool Valid(LaunchSlotAnswer? a) => a is not null && Valid(a.Challenge) && Millis(a.CheckedAt) && Results.Contains(a.Result);
     static bool Valid(LaunchSlotChallenge? c) => c?.Binding is { Subject: { } s } b && EnvelopeChecks.IsAccountId(b.Account)
         && Codec.IsId(b.SourceHost) && Codec.IsId(b.TargetHost) && b.SourceHost != b.TargetHost && b.RequestId != Guid.Empty
-        && Digest(b.BindingSha256) && b.GrantId != Guid.Empty && s.Account == b.Account && s.SourceHost == b.SourceHost
+        && Digest(b.BindingSha256) && s.Account == b.Account && s.SourceHost == b.SourceHost
         && Text(s.Session) && Text(s.Credential) && s.Pid > 0 && s.StartedAt.Offset == TimeSpan.Zero
-        && c.Generation is > 0 and <= StrictJson.MaxInteger && c.AttemptId != Guid.Empty && c.AttemptId != b.RequestId
+        // A grantless (Phase 1) launch is the all-zero grant at generation 0; a granted one is generation 1 or more.
+        && (b.GrantId == Guid.Empty ? c.Generation == 0 : c.Generation is > 0 and <= StrictJson.MaxInteger)
+        && c.AttemptId != Guid.Empty && c.AttemptId != b.RequestId
         && Digest(c.Nonce) && Millis(c.IssuedAt) && Millis(c.ExpiresAt);
 
     // 32 bytes as canonical unpadded base64url: SHA-256 digests and the 256-bit nonce.
