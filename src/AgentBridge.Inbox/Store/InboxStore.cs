@@ -15,7 +15,7 @@ namespace AgentBridge.Inbox.Store;
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
 // every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
 // envelope it has already checked with Envelope.Validate; the store re-checks only what bounds its own rows (strings, envelope, payload size).
-// The root is caller-supplied; the store-path-synced refusal (§4) is not implemented yet. Writers use BEGIN IMMEDIATE.
+// The root is caller-supplied, one canonical path per host (the gate keys on its full path without a trailing separator; links/8.3 aliases are not resolved); the store-path-synced refusal (§4) is not implemented yet. Writers use BEGIN IMMEDIATE.
 public sealed partial class InboxStore : IDisposable
 {
     public const int MaxNameBytes = 256, MaxReasonBytes = 512, MaxEnvelopeBytes = 4096, MaxPayloadBytes = 256 * 1024;

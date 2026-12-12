@@ -25,7 +25,7 @@ public sealed partial class InboxStoreTests
         using var release = new ManualResetEventSlim();
         var holder = new Thread(() =>
         {
-            using var mutex = new Mutex(false, InboxStore.HostMutexName(Path.GetFullPath(root)));
+            using var mutex = new Mutex(false, InboxStore.HostMutexName(Path.GetFullPath(root) + Path.DirectorySeparatorChar)); // any spelling of the root
             mutex.WaitOne();
             held.Set();
             release.Wait();

@@ -71,8 +71,8 @@ public sealed partial class InboxStore
     internal long PeakWal;
     (long Used, long Model, long Free, long Reserved) own; // this store's share of the last Measure
 
-    internal static string HostMutexName(string root) => @"Global\AgentBridge.Inbox." +
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root)))[..32];
+    internal static string HostMutexName(string root) => MutexName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)));
+    static string MutexName(string root) => @"Global\AgentBridge.Inbox." + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root)))[..32];
 
     sealed class HostGate : IDisposable
     {
