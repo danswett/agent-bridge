@@ -80,6 +80,16 @@ public sealed class LaunchSlotChallengerTests : IDisposable
 
     static GrantProcessObservation Live(int pid) => new(GrantProcessStatus.Live, new(pid, Started));
 
+    // Owner, Dec 12: the host turns revalidation on, so every remote launch's slot asks its source.
+    [Fact]
+    public void The_host_wires_the_remote_route_to_challenge_its_source()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"grantPipe\.RemoteSlotProof = new AgentBridge\.Host\.Lite\.LaunchSlotChallenger\(liteLink, liteMode, hostSigner\)\.ProveAsync;"));
+    }
+
     // The source forwards one remote launch through the real sender, which remembers it for its responder; the target holds the
     // same launch as the remote receiver admits it.
     async Task<(LaunchSlotChallenger, FleetLaunchContext, Link)> ForwardedAsync()
