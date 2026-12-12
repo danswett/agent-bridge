@@ -2121,15 +2121,22 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
-- **Native Merge rule sweep, not yet wired** (#4956, slice 1 of 3): `agent-bridge-quality merge-rule-sweep --dry-run
-  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]` ports the read-only half of
-  `quality/merge-rule-sweep.ps1`: the same listing, rate-limit stop, paging, run ages, newest-run rule and dry-run
-  lines, tested offline by `MergeRuleSweepTests`. Without `--dry-run` it refuses (exit 2) and calls nothing.
-  `merge-rule-sweep.yml` still runs the script. Planned: slice 2 adds cancel and force-cancel, 409 handling, the
-  budget and the ghost file, and skips a run whose jobs response cannot be parsed (the script ages it as waiting);
-  slice 3 adds the merged, closed or superseded pull-request rule. Switching the workflow and retiring the script and
-  its test is a later pull request. An argument or listing error exits 2 (the script exits 1); an unreadable
-  rate-limit header exits 1; a failed jobs read is skipped and the sweep continues.
+- **Native Merge rule sweep, not yet wired** (#4956, slice 2a of 3): `agent-bridge-quality merge-rule-sweep
+  [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--dry-run]` ports
+  `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
+  force-cancel (force only past twice a run's limit, by age, never after a refused cancel), HTTP 409 logged and skipped,
+  and output lines, tested offline by `MergeRuleSweepTests`; `--dry-run` makes the same reads and no write.
+  Deliberately narrower, never cancelling on missing data or a run that may be progressing: the listing only nominates
+  runs; just before its write each is re-read (the run, then its attempt's jobs) and judged on that fresh data alone,
+  so a run that started, began a new attempt or finished since it was listed, or cannot be re-read, is skipped. Jobs
+  count only if complete (total_count matches): no jobs yet on a queued, waiting or pending run, or one judge queued,
+  waiting or pending, means waiting; that judge in progress with a start means running (the `backstop` job never
+  counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
+  wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
+  or total_count, or short of its total_count, refuses before any write. Pending: slice 2b adds the ghost file, slice
+  3 the merged, closed or superseded pull-request rule; switching `merge-rule-sweep.yml` and retiring the script is a
+  later pull request. An argument or listing error exits 2 (the script exits 1); an unreadable rate-limit header or a
+  run that could not be stopped exits 1.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):

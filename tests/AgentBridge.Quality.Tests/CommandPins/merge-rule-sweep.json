@@ -1,6 +1,6 @@
 {"Order":100,"Args":["--running-max-minutes","10"],"Code":2,"Text":"--running-max-minutes must be 11 to 360.","Usage":[
-  "  merge-rule-sweep --dry-run [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]",
-  "      Lists the Merge rule runs quality/merge-rule-sweep.ps1 would cancel, and why; read-only.",
-  "      Cancelling is not ported yet: without --dry-run it refuses (exit 2). Also accepts",
+  "  merge-rule-sweep [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--dry-run]",
+  "      Cancel Merge rule runs stuck past a limit, as quality/merge-rule-sweep.ps1 does, re-reading each",
+  "      run just before cancelling it; dry run makes no writes. Also accepts",
   "      -Repository/-WaitingMaxMinutes/-RunningMaxMinutes/-DryRun."
 ]}
