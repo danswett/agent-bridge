@@ -1,0 +1,129 @@
+using System.Text;
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
+using Xunit;
+
+// X2 (#5671): relayMessages.enabled composes the host's relay message pieces, and nothing of them while it is off.
+public sealed class RelayMessageCompositionTests : IDisposable
+{
+    const string Account = "123", TargetSession = "agent_bridge_00000000000000c1", SenderSession = "agent_bridge_00000000000000c2";
+    readonly string folder = Path.Combine(Path.GetTempPath(), "ab-relay-compose-" + Guid.NewGuid().ToString("N"));
+    readonly P256KeyPair key = P256KeyPair.Generate(), sender = P256KeyPair.Generate(), target = P256KeyPair.Generate();
+    readonly Mode mode = new();
+    readonly Handoff handoff = new();
+    string Self => Wire.DeviceId(key.Public);
+
+    sealed class Mode : ILiteMode
+    {
+        public bool On { get; set; } = true;
+        public long KillEpoch => 0;
+        public void TurnOff(string why) => On = false;
+        public void RaiseEpoch(long epoch) { }
+    }
+    sealed class Link(string self) : ILiteLink
+    {
+        public string Self => self;
+        public string Account => RelayMessageCompositionTests.Account;
+        public IReadOnlyList<PresenceEntry> Presence => [];
+        public Task<LiteAck> SendAsync(string peerId, string account, object request, CancellationToken ct) => throw new LitePeerOfflineException("none");
+    }
+    sealed class Handoff : IRelayLaneHandoff
+    {
+        public readonly List<RelayLaneMessage> Offers = [];
+        public DeliveryOfferStatus Offer(RelayLaneMessage message) { lock (Offers) { Offers.Add(message); } return new(DeliveryOfferState.Queued); }
+    }
+    // A signed-in relay socket that answers every message control as the relay would.
+    sealed class Socket(string device) : IRelayMessageSocket
+    {
+        public readonly List<JsonElement> Sent = [];
+        public bool Disposed;
+        public string AccountId => Account;
+        public string DeviceId => device;
+        public Task Completion { get; } = new TaskCompletionSource().Task;
+        public event Action<JsonElement>? MessageControl;
+        public Task SendMessageControlAsync(object control, CancellationToken ct)
+        {
+            var frame = JsonSerializer.SerializeToElement(control);
+            lock (Sent) { Sent.Add(frame); }
+            var type = frame.GetProperty("t").GetString();
+            object answer = type == "message-subscribe" ? new { t = "message-result", state = "subscribed" }
+                : new { t = "message-result", request = frame.GetProperty("request").GetGuid(), host = frame.GetProperty("host").GetString(), state = "queued" };
+            _ = Task.Run(() => Raise(answer));
+            return Task.CompletedTask;
+        }
+        public void Raise(object control) => MessageControl?.Invoke(JsonSerializer.SerializeToElement(control));
+        public string[] Types() { lock (Sent) { return [.. Sent.Select(f => f.GetProperty("t").GetString()!)]; } }
+        public ValueTask DisposeAsync() { Disposed = true; return default; }
+    }
+
+    RelayMessageComposition.Parts Parts() => new(folder, key, () => Account, mode, _ => new SessionProcess(42, DateTimeOffset.UnixEpoch), _ => { })
+    { Handoff = handoff, ResolveKey = _ => (target.Public, 7) };
+
+    public void Dispose()
+    {
+        key.Dispose(); sender.Dispose(); target.Dispose();
+        if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void The_setting_is_off_unless_relayMessages_enabled_is_exactly_true()
+    {
+        Assert.False(HostSettings.Default.RelayMessages);
+        Assert.False(HostSettings.Parse("{}", "c").Settings.RelayMessages);
+        Assert.False(HostSettings.Parse("""{"relayMessages":{"enabled":"true"}}""", "c").Settings.RelayMessages);
+        Assert.False(HostSettings.Parse("""{"relayMessages":true}""", "c").Settings.RelayMessages);
+        Assert.True(HostSettings.Parse("""{"relayMessages":{"enabled":true}}""", "c").Settings.RelayMessages);
+    }
+
+    [Fact]
+    public async Task Off_composes_nothing_relay_message_related()
+    {
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default, Parts());
+        Assert.Null(composed);
+        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, new Link(Self), null, key.Public);
+        Assert.Null(lite.Relay);
+        Assert.False(Directory.Exists(Path.Combine(folder, "relay-message-outbox")));
+        Assert.Empty(handoff.Offers);
+    }
+
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task On_composes_the_sender_route_the_lane_and_the_subscribed_socket()
+    {
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts());
+        Assert.NotNull(composed);
+        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, new Link(Self), null, key.Public);
+        Assert.Same(composed.Sender, lite.Relay);
+        Assert.True(Directory.Exists(Path.Combine(folder, "relay-message-outbox")));
+
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        Assert.Equal(["message-subscribe"], socket.Types());
+
+        // The sender route puts over the attached socket.
+        var put = Guid.NewGuid().ToString("D");
+        var sent = await composed.Sender.SendAsync(Account, Self, SenderSession, new LiteSendInput(Wire.DeviceId(target.Public), TargetSession, "out", Request: put),
+            put, () => true, () => true, CancellationToken.None);
+        Assert.Equal(LiteKind.Queued, sent.Kind);
+        Assert.Contains("message-put", socket.Types());
+
+        // A delivery for this host is opened, handed to the lane and acknowledged.
+        var request = Guid.NewGuid();
+        var senderHost = Wire.DeviceId(sender.Public);
+        var principal = $"agent:{senderHost}/{SenderSession}";
+        var capsule = DurableMessageCapsule.Seal(Encoding.UTF8.GetBytes("in"),
+            new(Account, senderHost, principal, Self, TargetSession, RelayMessageSender.AnyInstance, request), key.Public);
+        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule) });
+        for (var i = 0; i < 200 && !socket.Types().Contains("message-ack"); i++) { await Task.Delay(25); }
+        var offer = Assert.Single(handoff.Offers);
+        Assert.Equal((request, TargetSession, "in", principal), (offer.Request, offer.Target, offer.Body, offer.Sender.Id));
+        Assert.NotNull(offer.Durable);
+        Assert.Contains("message-ack", socket.Types());
+        Assert.False(socket.Disposed);
+    }
+}
