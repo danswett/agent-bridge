@@ -746,19 +746,27 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(ids.Select(id => id.ToString()), f.Sent.Select(h => h.Id));
     }
 
-    [Fact]
-    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_returns_keys_marked_UUIDs_to_pending()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_partial_batch_reservation_failure_sends_no_keys_and_recovers_only_without_cleanup_evidence(bool transient)
     {
         using var f = new Fake(dispatch: true, batch: true);
         var first = Guid.NewGuid(); var second = Guid.NewGuid();
         f.Scheduler.Offer(first, "target", new("a"), "first", () => true);
         f.Scheduler.Offer(second, "target", new("b"), "second", () => true);
         f.FailAtWrite = f.Disk.Count + 1;
+        if (transient) f.Writing = () =>
+        {
+            if (f.Disk.Count != f.FailAtWrite) { return; }
+            f.FailAtWrite = null; f.Writing = null;
+            throw new IOException("transient reservation failure");
+        };
         await Assert.ThrowsAsync<IOException>(() => f.Next());
         Assert.Equal(0, f.Dispatches); Assert.Empty(f.Sent);
-        // #6414: the first reservation is keys-marked with no Typed after it, so no key went and it returns to pending.
         using var restarted = new Fake(f.Records, dispatch: true, batch: true);
-        Assert.True(restarted.Journal.RecoverPending("target", first, "first", out _));
+        Assert.Equal(!transient, restarted.Journal.RecoverPending("target", first, "first", out _));
+        if (transient) { Assert.Equal(DeliveryOfferState.Unconfirmed, restarted.Scheduler.Query(first, "target", new("a")).State); }
         Assert.True(restarted.Journal.RecoverPending("target", second, "second", out _));
     }
 
@@ -1333,6 +1341,26 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Equal(LaneResult.Waiting, await f.Next());
         Assert.Equal([normal.ToString(), urgent.ToString()], f.Sent.Select(h => h.Id));
         Assert.All(f.Sent, h => Assert.Equal("normal", h.Priority));
+    }
+
+    [Fact]
+    public async Task Mixed_priority_restart_keeps_quarantined_pre_key_urgent_unconfirmed_and_recovers_normal_work()
+    {
+        using var original = new Fake(dispatch: true); original.Grant();
+        var normal = Guid.NewGuid(); var urgent = Guid.NewGuid(); var sender = new DeliverySender("agent");
+        original.Urgent(urgent);
+        original.Scheduler.Offer(normal, "target", sender, "body", () => true);
+        original.Journal.ReserveHandoff("target", original.Journal.Find(urgent)!.Header, "body", 'u', marked: true);
+        using var f = new Fake(original.Records, dispatch: true, batch: true);
+        f.Scheduler.Restore([Saved(urgent, "body", sender), Saved(normal, "body", sender)], _ => (() => true, () => false));
+        Assert.Equal(DeliveryOfferState.Queued, f.Scheduler.Query(normal, "target", sender).State);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(urgent, "target", sender).State);
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        var sent = Assert.Single(f.Sent);
+        Assert.Equal(normal.ToString(), sent.Id);
+        Assert.Equal("normal", sent.Priority);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, f.Scheduler.Query(urgent, "target", sender).State);
     }
 
     [Fact]

@@ -160,6 +160,89 @@ public sealed class DeliveryJournalTests : IDisposable
         using var tampered = Replay(forged);
         Assert.Contains(tampered.PendingRecords(), r => r.Header.Id == header.Id);
         Assert.False(tampered.RecoverPending("s", request, "secret words", out _));
+        Assert.Equal(DeliveryState.Unconfirmed, tampered.State("s", header.Id));
+        var scheduler = new DeliveryLaneScheduler(tampered, new(), _ => (true, true),
+            (_, _, _) => throw new InvalidOperationException("No resend."), _ => { }, TimeProvider.System);
+        Assert.Equal(DeliveryOfferState.Unconfirmed, scheduler.Query(request, "s", new("user")).State);
+        var writes = lines.Count;
+        Assert.Equal(DeliveryOfferState.Refused, scheduler.Offer(request, "s", new("user"), "secret words", () => true).State);
+        Assert.Equal(DeliveryState.Unconfirmed, tampered.State("s", header.Id));
+        Assert.Null(tampered.Terminal(request, "s", new("user")));
+        Assert.Equal(writes, lines.Count);
+    }
+
+    [Theory]
+    [InlineData(DeliveryState.Handoff)]
+    [InlineData(DeliveryState.Typed)]
+    [InlineData(DeliveryState.Unconfirmed)]
+    public void Possible_send_or_repeated_reservations_never_return_to_pending(DeliveryState state)
+    {
+        var lines = new List<byte[]>();
+        var request = Guid.NewGuid();
+        var header = Header with { Id = request.ToString("D"), Seq = null };
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", header, "secret words", DeliveryState.Enqueued);
+            var reserved = writer.ReserveHandoff("s", header, "secret words", 'q', marked: true);
+            if (state != DeliveryState.Handoff) { writer.Write("s", reserved, "secret words", state); }
+        }
+        if (state != DeliveryState.Handoff)
+        {
+            using var neverTyped = new DeliveryJournal(new byte[32], lines.Add, _ => { },
+                lines.Take(2).Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray());
+            Assert.True(neverTyped.RecoverPending("s", request, "secret words", out _));
+            neverTyped.ReserveHandoff("s", header, "secret words", 'q', marked: true);
+        }
+        var records = lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray();
+        using var replay = new DeliveryJournal(new byte[32], _ => Assert.Fail("No append."), _ => { },
+            state == DeliveryState.Handoff ? records.Append(records[1]) : records);
+        Assert.Equal(DeliveryState.Unconfirmed, replay.State("s", header.Id));
+        Assert.False(replay.RecoverPending("s", request, "secret words", out _));
+        Assert.Empty(replay.PendingRecords());
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void Recovered_pre_key_chains_keep_demotion_and_verify_the_latest_typed_reservation(bool demote, bool marked)
+    {
+        var lines = new List<byte[]>();
+        var request = Guid.NewGuid();
+        var header = Header with { Id = request.ToString("D"), Seq = null, Priority = demote ? "urgent" : "normal" };
+        DeliveryJournal Replay() => new(new byte[32], lines.Add, _ => { },
+            lines.Select(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!).ToArray());
+        using (var writer = new DeliveryJournal(new byte[32], lines.Add, Assert.Fail))
+        {
+            writer.Write("s", header, "secret words", DeliveryState.Enqueued);
+            writer.ReserveHandoff("s", header, "secret words", demote ? 'u' : 'q', marked: true);
+        }
+        using (var first = Replay())
+        {
+            Assert.True(first.RecoverPending("s", request, "secret words", out _));
+            if (demote)
+            {
+                header = header with { Priority = "normal" };
+                first.Write("s", header, "secret words", DeliveryState.Demoted, reason: "expired");
+            }
+        }
+        DeliveryHeader reserved;
+        using (var second = Replay())
+        {
+            Assert.True(second.RecoverPending("s", request, "secret words", out var recovered));
+            Assert.Equal(header, recovered);
+            reserved = second.ReserveHandoff("s", header, "secret words", 'q', marked: true);
+        }
+        using (var third = Replay())
+        {
+            Assert.True(third.RecoverPending("s", request, "secret words", out _));
+            reserved = third.ReserveHandoff("s", header, "secret words", 'q', marked);
+            third.Write("s", reserved, "secret words", DeliveryState.Typed);
+        }
+        using var final = Replay();
+        Assert.True(final.VerifyHandoff("s", reserved, "secret words"));
+        Assert.Equal(DeliveryState.Delivered, final.Write("s", reserved, "secret words", DeliveryState.Delivered));
+        Assert.Equal(DeliveryState.Acked, final.Write("s", reserved, "secret words", DeliveryState.Acked));
     }
 
     [Fact]
