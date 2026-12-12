@@ -92,7 +92,9 @@ jobs:
       app-pack: ${{ steps.select.outputs.app-pack }}
       app: ${{ steps.select.outputs.app }}
       app-installer: ${{ steps.select.outputs.app-installer }}
-      light: ${{ steps.select.outputs.light }}
+      light-node: ${{ steps.select.outputs.light-node }}
+      light-dotnet: ${{ steps.select.outputs.light-dotnet }}
+      light-pwa: ${{ steps.select.outputs.light-pwa }}
       suites: ${{ steps.select.outputs.suites }}
       test-projects: ${{ steps.select.outputs.test-projects }}
       # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2).
@@ -347,7 +349,7 @@ jobs:
           # The jobs gated below; the native plan gives each a true or false output. The catalog check
           # fails when this list, the jobs whose if: reads the plan, the plan's outputs and
           # quality-gate's needs disagree (quality/README.md §4.7).
-          JOBS: product ha-integration app-pack app app-installer light
+          JOBS: product ha-integration app-pack app app-installer light-node light-dotnet light-pwa
         run: |
           $ErrorActionPreference = 'Stop'
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
@@ -1704,8 +1706,10 @@ jobs:
           subject-path: ${{ runner.temp }}/release/win-arm64/*
           sbom-path: ${{ runner.temp }}/sbom/agent-bridge-windows-win-arm64-${{ env.APP_VERSION }}.cdx.json
 
-  light:
-    # The small Linux checks, on one runner instead of one each (#459): each step runs when its
+  light-node:
+    # The small Linux checks (#459), on three runners grouped by setup so they run in parallel (#6331 R6): light-node (Node,
+    # design-gen to playwright-apt), light-dotnet (.NET and pwsh, lab-scripts to the Pages deploy gate) and light-pwa (the PWA,
+    # its Pages build, the epic dashboard and docs-links). Each runs when the plan selects one of its suites; each step runs when its
     # suite is selected, and every selected one runs even after another fails. When the whole
     # ring runs, every step runs, whatever the plan selected (#487).
     #  - design-gen, a11y-contrast: every client's generated copy matches design/, so a token or
@@ -1727,7 +1731,7 @@ jobs:
     #  - docs-links: relative links and their #anchors in every Markdown file resolve.
     # Not in plan's own runner: a failing check there would skip every job that needs the plan.
     needs: plan
-    if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light == 'true'
+    if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-node == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -1752,6 +1756,29 @@ jobs:
       - name: Selected package gates evaluate the actual jq query
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'ci-gate')) }}
         run: node --test tools/ci-gate/gate.test.mjs
+      - name: The MCP server's packages
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'mcp-server')) }}
+        working-directory: mcp
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: MCP server tests
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'mcp-server')) }}
+        run: node --test "mcp/test/*.test.mjs"
+      - name: Playwright's system packages leave a slow apt mirror only for Canonical's archive
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'playwright-apt')) }}
+        run: bash .github/actions/playwright-system-packages/test.sh
+
+  light-dotnet:
+    needs: plan
+    if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-dotnet == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SUITES: ${{ needs.plan.outputs.suites }}
+      WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: The lab drafts plan only and refuse execution
         # Against a stand-in for az: nothing reaches Azure.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-scripts')) }}
@@ -1778,19 +1805,19 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
       - name: .NET for the native Quality command callers
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'app-installer-input') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test') || contains(fromJSON(env.SUITES), 'pwa-site-csp')) }}
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.404'
       - name: Restore native Quality dependencies from main's product cache
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test') || contains(fromJSON(env.SUITES), 'pwa-site-csp')) }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
           key: nuget-product-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj', '**/Directory.*', '**/nuget.config', '.config/dotnet-tools.json', '**/global.json') }}
           restore-keys: nuget-product-${{ runner.os }}-${{ runner.arch }}-
       - name: dotnet build tools/AgentBridge.Quality -c Release
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'product-crash-diagnostics') || contains(fromJSON(env.SUITES), 'product-test-retry') || contains(fromJSON(env.SUITES), 'lab-nightly') || contains(fromJSON(env.SUITES), 'halts-upload-test') || contains(fromJSON(env.SUITES), 'pwa-site-csp')) }}
         env:
           NUGET_PACKAGES: ${{ runner.temp }}/nuget-packages
         run: dotnet build tools/AgentBridge.Quality -c Release
@@ -1806,21 +1833,44 @@ jobs:
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'app-installer-input')) }}
         shell: pwsh
         run: ./quality/run.ps1 -Suite app-installer-input
-      - name: The MCP server's packages
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'mcp-server')) }}
-        working-directory: mcp
-        run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: MCP server tests
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'mcp-server')) }}
-        run: node --test "mcp/test/*.test.mjs"
-      - name: Playwright's system packages leave a slow apt mirror only for Canonical's archive
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'playwright-apt')) }}
-        run: bash .github/actions/playwright-system-packages/test.sh
       - name: The lab release verification's gate refuses every run today, and its verdict passes only the release asked for
         # Offline: nothing reaches Azure or GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-release-verify')) }}
         shell: pwsh
         run: pwsh -NoProfile -File quality/lab/test-release-verify.ps1
+      - name: The Pages deploy waits for green main CI and checks the live site
+        # It runs the native Quality tool's pages gate, so it runs here, after the build. Never last in its job:
+        # test-pages-workflow.ps1 extracts this step's script up to the next step.
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' ||         contains(fromJSON(env.SUITES), 'pwa-site-csp')) }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File quality/test-pages-workflow.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Halt uploads validate before writing and verify the newest release
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
+        shell: pwsh
+        run: pwsh -NoProfile -File quality/test-halts-upload.ps1
+      - name: The lab nightly's verdict passes only a cut both roles pass, and its workflow keeps the lab fenced
+        # Offline: nothing reaches Azure or GitHub.
+        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
+        shell: pwsh
+        run: pwsh -NoProfile -File quality/lab/test-nightly.ps1
+
+  light-pwa:
+    needs: plan
+    if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-pwa == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SUITES: ${{ needs.plan.outputs.suites }}
+      WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
       - name: Epic dashboard renders safely from offline fixtures
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'epic-dashboard-unit')) }}
         run: python3 -m unittest discover -s tools/epic-dashboard -v
@@ -1897,21 +1947,6 @@ jobs:
             echo "::error::build-site.mjs accepted a blob origin that is not an Azure blob store"; exit 1
           fi
           grep -q -- '--blob-origin must be an origin' "$RUNNER_TEMP/bad-blobs.err" || { cat "$RUNNER_TEMP/bad-blobs.err"; echo "::error::build-site.mjs failed, but not by refusing the blob origin"; exit 1; }
-      - name: The Pages deploy waits for green main CI and checks the live site
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' ||         contains(fromJSON(env.SUITES), 'pwa-site-csp')) }}
-        shell: pwsh
-        run: |
-          pwsh -NoProfile -File quality/test-pages-workflow.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: Halt uploads validate before writing and verify the newest release
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'halts-upload-test')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-halts-upload.ps1
-      - name: The lab nightly's verdict passes only a cut both roles pass, and its workflow keeps the lab fenced
-        # Offline: nothing reaches Azure or GitHub.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'lab-nightly')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/lab/test-nightly.ps1
       # Relative links and their anchors (quality/catalog.yml, docs-links), so renaming a doc or a
       # heading can't strand the links to it. Offline: web links are not fetched, so a site being
       # down never fails a run. Advisory for now: a broken link is a warning on the run. lychee is
@@ -1971,7 +2006,7 @@ jobs:
     # new gate's check only once every job it needs is done; under the same name, the draft's
     # green gate would stand for the whole head until then, and a merge could go through on it.
     name: ${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}
-    needs: [plan, runner-pool, product, product-complete, ha-integration, light]
+    needs: [plan, runner-pool, product, product-complete, ha-integration, light-node, light-dotnet, light-pwa]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

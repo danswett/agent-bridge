@@ -174,7 +174,7 @@ public class PlanScriptTests
                     platforms: [linux-x64, win-x64, win-arm64]
                     runner: hosted
                     command: see ci.yml
-                    where: ci.yml product, ha-integration, light
+                    where: ci.yml product, ha-integration, light-node, light-dotnet, light-pwa
                     status: exists
                   - id: docs
                     validation_plan: native
@@ -184,8 +184,8 @@ public class PlanScriptTests
                     platforms: [linux-x64]
                     runner: hosted
                     triggers: [docs/**]
-                    command: see ci.yml light
-                    where: ci.yml light
+                    command: see ci.yml light-pwa
+                    where: ci.yml light-pwa
                     status: exists
                   - id: app
                     validation_plan: native
@@ -307,7 +307,7 @@ public class PlanScriptTests
                     : job == "product" && eventName == "push" && changed.StartsWith("tests/", StringComparison.Ordinal)
                     && !wholeRing && anotherFile is null && !unpaidApp && changed != "tests/Example.Tests/Shared.cs" ? "false"
                     : wholeRing || unpaidApp || changed != "docs/guide.md" ? "true" : "false", outputs[job]);
-            Assert.Equal("true", outputs["light"]);
+            Assert.Equal("true", outputs["light-pwa"]);
             // An unknown tier (app's post_merge) plans as blocking; only exact post-merge names are listed.
             Assert.Equal(new Dictionary<string, string> { ["app-pack"] = "blocking", ["app"] = "blocking", ["app-installer"] = "blocking", ["app-installer (win-arm64)"] = "post-merge" },
                 JsonSerializer.Deserialize<Dictionary<string, string>>(outputs["tiers"])!.Where(t => t.Key.StartsWith("app", StringComparison.Ordinal)).ToDictionary());
