@@ -15,6 +15,9 @@ public static class RegistryStreamProtocol
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;
     public const int MaxFrameBytes = 128 * 1024;
+    // One registry read's budget at the reader: frames, the terminal one included, and their UTF-8 bytes (#6394).
+    public const int MaxReadFrames = 256;
+    public const int MaxReadBytes = 8 * 1024 * 1024;
     // A legacy reader's read or stream is refused with this, never sent a trimmed or oversized reply.
     public const string UpdateNeeded = "too-large-for-client-update-needed";
 

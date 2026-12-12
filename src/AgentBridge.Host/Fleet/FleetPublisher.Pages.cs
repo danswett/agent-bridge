@@ -26,23 +26,27 @@ public sealed partial class FleetPublisher
             }, ProtocolJson.Options);
         static int Bytes(JsonElement record) => Encoding.UTF8.GetByteCount(record.GetRawText());
         var signatureReserve = sign is null ? 0 : 105;
-        if (!relaySupportsPages)
+        // The newest rows that fit, at most 64, with truncated/total: the legacy partial snapshot.
+        JsonElement Fitting(int cap, bool report)
         {
-            // Keep the legacy partial snapshot available while production paging is dark.
             var published = sessions.Take(64).ToList();
             truncated |= sessions.Length > 64;
             total = sessions.Length > 64 && !held ? sessions.Length : null;
-            JsonElement record;
             while (true)
             {
-                record = Record(published);
-                if (Bytes(record) + signatureReserve <= budget) { break; }
-                if (launch is not null) { log?.Invoke("fleet launch offers: record-limit"); launch = null; continue; }
-                if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {budget / 1024} KiB record limit"); }
+                var record = Record(published);
+                if (Bytes(record) + signatureReserve <= cap) { return record; }
+                if (launch is not null) { if (report) { log?.Invoke("fleet launch offers: record-limit"); } launch = null; continue; }
+                if (published.Count == 0) { throw new InvalidDataException($"registry publication exceeds the {cap / 1024} KiB record limit"); }
                 published.RemoveAt(published.Count - 1);
                 truncated = true;
                 total = held ? null : sessions.Length;
             }
+        }
+        if (!relaySupportsPages)
+        {
+            // Keep the legacy partial snapshot available while production paging is dark.
+            var record = Fitting(budget, report: true);
             record = sign?.Invoke(record) ?? record;
             if (Bytes(record) > budget) { throw new InvalidDataException("signed registry publication exceeds the record limit"); }
             return [record];
@@ -84,7 +88,18 @@ public sealed partial class FleetPublisher
                 if (launch is not null && Bytes(Record([])) + signatureReserve > budget) { log?.Invoke("fleet launch offers: record-limit"); launch = null; }
                 records = [Record([])];
             }
-            else { records = pages.Select((rows, page) => Record(rows, page, pages.Count)).ToList(); }
+            else
+            {
+                records = pages.Select((rows, page) => Record(rows, page, pages.Count)).ToList();
+                // Dual view (#6394): a set's signed legacy companion, sent after page 0 while the set is arriving. The relay
+                // serves it in place of the set to a reader whose read budget the set would pass; it never re-signs.
+                // A companion is always a partial view (it can omit launch offers alone), so it is always truncated.
+                if (records.Count > 1)
+                {
+                    truncated = true;
+                    records.Insert(1, Fitting(RegistryStreamProtocol.LegacyMaxRecordBytes, report: false));
+                }
+            }
         }
         // Validate every final signed page before any I/O. Failed puts never advance the caller's success cache.
         for (var i = 0; i < records.Count; i++)
