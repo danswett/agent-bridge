@@ -625,7 +625,10 @@ public sealed class AgentLiteKillTests : IDisposable
         Assert.Contains("new AgentBridge.Host.Lite.LiteKill(identity.Folder, Log);", program);
         Assert.Contains("LiteReceiver(liteKill, liteDeliver, log: Log)", program);
         Assert.Contains("LiteKill = liteKill,", program);
-        Assert.Contains("AgentLiteSender.ForHost(identity.Folder, liteKill, liteLink,", program);
+        // The sender gets the kill switch through the relay-messages seam (#5671), which is exactly ForHost while relayMessages is off.
+        Assert.Contains("RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteKill, liteLink,", program);
+        Assert.Contains("? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic)",
+            File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Lite", "RelayMessageComposition.cs")));
         Assert.Contains("await liteKill.PushAsync(relay, hub, current.Token);", program);
         // The kill op is a host role's under trusted-peer enforcement, like agent.lite.send, and judged by the same channel rule.
         Assert.Contains("Lite.LiteReceiver.Op, Lite.LiteKill.Op,",File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "RemoteAuthorization.cs")));
