@@ -1683,7 +1683,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(0, launcher.Launches);
     }
 
-    // G9c2 (review P1): the receiver must be constructed in production. Program calls FleetRemoteLaunch.Wire once, after grantPipe, with liteKill;
+    // G9c2 (review P1): the receiver must be constructed in production. Program calls FleetRemoteLaunch.Wire once, after grantPipe, with liteMode (the kill and the fleet flags);
     // this runs that same method on a real SessionService and a real pipeline, and reads Program.cs to prove the one call and its order.
     [Fact]
     public async Task The_host_wires_one_shared_receiver_into_the_session_service_gated_by_the_lite_kill()
@@ -1702,10 +1702,13 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal("kill-switch", (await wired.ReceiveAsync(channel, default)).Reason);
         mode.On = true;
         Assert.NotEqual("kill-switch", (await wired.ReceiveAsync(channel, default)).Reason); // past the kill gate (a fresh receiver then refuses on its own rules)
+        var flags = new FleetFlags(folder, new string('a', 32));
+        flags.Set(false, true, DateTimeOffset.UtcNow, new string('a', 32));
+        Assert.Equal("kill-switch", (await new FleetRemoteLaunch(pipe.Launch, store, new FleetMode(mode, flags)).ReceiveAsync(channel, default)).Reason);
         Assert.Equal(0, launcher.Launches);
 
         var program = File.ReadAllText(Path.Combine(RepositoryRoot(), "src", "AgentBridge.Host", "Program.cs"));
-        var call = System.Text.RegularExpressions.Regex.Matches(program, @"FleetRemoteLaunch\.Wire\(service, grantPipe, [^;]*\bliteKill\);");
+        var call = System.Text.RegularExpressions.Regex.Matches(program, @"FleetRemoteLaunch\.Wire\(service, grantPipe, [^;]*\bliteMode\);");
         Assert.Single(call);
         Assert.True(call[0].Index > program.IndexOf("grantPipe = new AgentPipeLaunch(", StringComparison.Ordinal), "the receiver is wired after grantPipe is built");
         Assert.Empty(System.Text.RegularExpressions.Regex.Matches(program, @"new FleetRemoteLaunch\(")); // only Wire constructs it
