@@ -13,6 +13,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
     string machine = "host-id";
     bool replaced;
     bool wrongImage;
+    bool statusClosed;
     int applies;
     string Journal => Path.Combine(host.Folder, "test", "host.update.json");
     string Marker => Path.Combine(host.Folder, "test", HostLauncherContract.StopMarker);
@@ -39,10 +40,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         InstallHostImage = _ => wrongImage ? Path.Combine(app + "-other", "agent-bridge-host.exe") : new InstallLayout(app, host.Folder, "test").HostExe,
         OtherProfiles = () => [],
         Elevated = () => false,
-        Poll = TimeSpan.FromMilliseconds(5),
-        StartTimeout = TimeSpan.FromSeconds(2),
-        StopTimeout = TimeSpan.FromSeconds(2),
-        ProbeWait = TimeSpan.FromSeconds(2),
+        Poll = TimeSpan.FromMilliseconds(5), StartTimeout = TimeSpan.FromSeconds(2), StopTimeout = TimeSpan.FromSeconds(2), ProbeWait = TimeSpan.FromSeconds(2),
     };
 
     void Replace(int pid)
@@ -53,13 +51,27 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         host.Start();
     }
 
+    // The replacement's first status read loses its pipe once, as a host still starting can.
+    void CloseStatusOnceAfterReplace(bool changeMachine = false) => host.OnAsync(HostOps.Status, async _ =>
+    {
+        if (replaced && !statusClosed)
+        {
+            statusClosed = true;
+            if (changeMachine) { machine = "unrelated-host"; }
+            foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct()) { await channel.DisposeAsync(); }
+        }
+        return host.Status;
+    });
+
     [Theory]
     [InlineData(4242, false)]
     [InlineData(5151, false)]
     [InlineData(4242, true)]
     [InlineData(5151, true)]
-    public async Task An_install_reconciles_its_own_replacement_instead_of_trusting_or_rejecting_a_stale_pid(int pid, bool duringScan)
+    [InlineData(5151, false, true)]
+    public async Task An_install_reconciles_its_own_replacement_instead_of_trusting_or_rejecting_a_stale_pid(int pid, bool duringScan, bool reconnect = false)
     {
+        if (reconnect) { CloseStatusOnceAfterReplace(); }
         IReadOnlyCollection<int> Package()
         {
             if (!duringScan && !replaced && host.Sent(HostOps.Stop).Count == 1) { Replace(pid); }
@@ -76,38 +88,7 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
 
         Assert.Equal(1, applies);
         Assert.Equal(2, host.Sent(HostOps.Stop).Count);
-        Assert.Empty(processes.Killed);
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Replacement_status_recovery_revalidates_the_reconnected_hosts_identity(bool changedIdentity)
-    {
-        var closed = false;
-        host.OnAsync(HostOps.Status, async _ =>
-        {
-            if (replaced && !closed)
-            {
-                closed = true;
-                if (changedIdentity) { machine = "unrelated-host"; }
-                foreach (var channel in host.Channels.OfType<LocalChannel>().Distinct()) { await channel.DisposeAsync(); }
-            }
-            return host.Status;
-        });
-        var manager = Manager(() =>
-        {
-            if (!replaced && host.Sent(HostOps.Stop).Count == 1) { Replace(5151); }
-            return host.Sent(HostOps.Stop).Count >= 2 ? [] : [host.Status.ProcessId];
-        });
-        Task Install() => manager.StopAndApplyAsync(() => { }, () => applies++, abandonUsageProbes: true);
-
-        if (changedIdentity) { await Assert.ThrowsAsync<HostBusyException>(Install); }
-        else { await Install(); }
-
-        Assert.True(closed);
-        Assert.Equal(changedIdentity ? 0 : 1, applies);
-        Assert.Equal(changedIdentity ? 1 : 2, host.Sent(HostOps.Stop).Count);
+        Assert.Equal(reconnect, statusClosed);
         Assert.Empty(processes.Started);
         Assert.Empty(processes.Killed);
     }
@@ -120,8 +101,11 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
     [InlineData("image")]
     [InlineData("generation")]
     [InlineData("peer")]
+    [InlineData("reconnect")]
     public async Task A_replacement_with_changed_authority_is_never_stopped_or_installed(string changed)
     {
+        // "reconnect": the replacement's identity changes across its status pipe's reconnect.
+        if (changed == "reconnect") { CloseStatusOnceAfterReplace(changeMachine: true); }
         var manager = Manager(() =>
         {
             if (!replaced && host.Sent(HostOps.Stop).Count == 1)
@@ -138,9 +122,11 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         }, ct => replaced && changed == "peer" ? throw new LocalRefusedException("another user")
             : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(100), ct));
 
-        await Assert.ThrowsAnyAsync<Exception>(() => manager.StopAndApplyAsync(
+        var error = await Record.ExceptionAsync(() => manager.StopAndApplyAsync(
             () => { }, () => applies++, abandonUsageProbes: true));
 
+        if (changed == "reconnect") { Assert.IsType<HostBusyException>(error); } else { Assert.NotNull(error); }
+        Assert.Equal(changed == "reconnect", statusClosed);
         Assert.Equal(0, applies);
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.Empty(processes.Started);
@@ -148,26 +134,37 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         Assert.False(File.Exists(Journal));
     }
 
-    [Fact]
-    public async Task Install_ownership_is_durable_before_stop_and_a_fresh_app_recovers_the_host_without_replaying_apply()
+    // Ownership is durable before the stop. A fresh app recovers the host without replaying apply,
+    // but never another account's or installation's transaction.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("User")]
+    [InlineData("Installation")]
+    public async Task A_fresh_app_recovers_only_its_own_durable_install_without_replaying_apply(string? foreign)
     {
         JsonElement recorded = default;
         host.StopsWhenAsked(_ => recorded = JsonDocument.Parse(File.ReadAllText(Journal)).RootElement.Clone());
-        var manager = Manager(() => host.Sent(HostOps.Stop).Count == 0 ? [4242] : []);
-        await manager.StopAndApplyAsync(() => { }, () => applies++, abandonUsageProbes: true);
+        await Manager(() => host.Sent(HostOps.Stop).Count == 0 ? [4242] : []).StopAndApplyAsync(() => { }, () => applies++, abandonUsageProbes: true);
 
         Assert.Contains("host-id", recorded.GetRawText(), StringComparison.Ordinal);
         Assert.True(File.Exists(Journal));
         var begins = 0;
         await Assert.ThrowsAsync<UpdateUnderWayException>(() => Manager(() => []).StopAndApplyAsync(() => begins++, () => applies++));
         Assert.Equal(0, begins);
+        if (foreign is not null)
+        {
+            var journal = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Journal))!;
+            journal[foreign] = "another-owner";
+            File.WriteAllText(Journal, journal.ToJsonString());
+        }
         processes.OnStart = () => host.Start();
-        await Manager(() => []).StartAsync();
+        if (foreign is null) { await Manager(() => []).StartAsync(); }
+        else { await Assert.ThrowsAsync<HostBusyException>(() => Manager(() => []).StartAsync()); }
 
         Assert.Equal(1, applies);
-        Assert.Single(processes.Started);
-        Assert.False(File.Exists(Journal));
-        Assert.False(File.Exists(Marker));
+        Assert.Equal(foreign is null ? 1 : 0, processes.Started.Count);
+        Assert.Equal(foreign is not null, File.Exists(Journal));
+        Assert.Equal(foreign is not null, File.Exists(Marker));
     }
 
     [Theory]
@@ -251,26 +248,6 @@ public sealed class InstallOwnershipTests : IAsyncLifetime
         Assert.Empty(processes.Started);
         Assert.Equal("a-later-stop", File.ReadAllText(Marker));
         Assert.False(File.Exists(Journal));
-    }
-
-    [Theory]
-    [InlineData("User")]
-    [InlineData("Installation")]
-    public async Task A_fresh_app_never_recovers_another_accounts_or_installations_transaction(string field)
-    {
-        await Manager(() => host.Sent(HostOps.Stop).Count == 0 ? [4242] : [])
-            .StopAndApplyAsync(() => { }, () => applies++, abandonUsageProbes: true);
-        var journal = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Journal))!;
-        journal[field] = "another-owner";
-        File.WriteAllText(Journal, journal.ToJsonString());
-        processes.OnStart = () => host.Start();
-
-        await Assert.ThrowsAsync<HostBusyException>(() => Manager(() => []).StartAsync());
-
-        Assert.Equal(1, applies);
-        Assert.Empty(processes.Started);
-        Assert.True(File.Exists(Marker));
-        Assert.True(File.Exists(Journal));
     }
 
     public async Task DisposeAsync()
