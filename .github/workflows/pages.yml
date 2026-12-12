@@ -197,7 +197,7 @@ jobs:
           node-version: '22'
       # The PWA's build bundles its scripts with esbuild (pwa/tools/build-site.mjs), as locked.
       # No install scripts: esbuild runs from its platform package without its own, and nothing
-      # else here needs one (ci.yml's light job builds the same way).
+      # else here needs one (ci.yml's light-pwa job builds the same way).
       - name: The PWA's packages
         run: npm ci --prefix pwa --ignore-scripts --no-audit --no-fund
       - name: Assemble site

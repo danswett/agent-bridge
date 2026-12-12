@@ -138,7 +138,7 @@ suites:
     runner: local
     triggers: [tools/connector-conformance/**, docs/protocol/connector-read*]
     command: node --test tools/connector-conformance/mock-host.test.mjs
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: mcp-server
@@ -150,7 +150,7 @@ suites:
     runner: local
     triggers: [mcp/**, docs/protocol/local-pipe*]
     command: node --test "mcp/test/*.test.mjs"
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: transport
@@ -418,7 +418,7 @@ suites:
     runner: local
     triggers: [.github/workflows/ci.yml, quality/run.ps1, tools/AgentBridge.Quality/DotnetTestCommand.cs, tests/AgentBridge.Quality.Tests/DotnetTestCommandTests.cs, quality/test-product-crash.ps1]
     command: pwsh -NoProfile -File quality/test-product-crash.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: product-test-retry
@@ -430,7 +430,7 @@ suites:
     runner: local
     triggers: [.github/workflows/ci.yml, quality/product-test-retry.ps1, quality/test-product-retry.ps1, quality/product-test-shards.ps1, quality/test-product-shards.ps1, quality/watchdog.ps1, quality/fixtures/watchdog-logs.ps1]
     command: pwsh -NoProfile -File quality/test-product-retry.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: catalog-check
@@ -608,7 +608,7 @@ suites:
     runner: local
     triggers: [build/app-installer-input.ps1, build/test-app-installer-input.ps1, build/app-notices.ps1, build/app-channels.ps1]
     command: pwsh -NoProfile -File build/test-app-installer-input.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: build-scripts
@@ -635,7 +635,7 @@ suites:
     runner: local
     triggers: [quality/lab/**]
     command: pwsh -NoProfile -File quality/lab/test-scripts.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: post-receipt
@@ -650,7 +650,7 @@ suites:
     project: tests/AgentBridge.Quality.Tests
     triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: red-minutes
@@ -664,7 +664,7 @@ suites:
     runner: local
     triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**, quality/red-minutes.ps1]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RedMinutesCommandTests"
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: full-red-script
@@ -678,7 +678,7 @@ suites:
     runner: local
     triggers: [tools/AgentBridge.Quality/FullRedCommand.cs, tests/AgentBridge.Quality.Tests/FullRedCommandTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~FullRedCommandTests"
-    where: ci.yml light, full-red.yml report
+    where: ci.yml light-dotnet, full-red.yml report
     status: exists
 
   - id: ring-drift-script
@@ -692,7 +692,7 @@ suites:
     runner: local
     triggers: [tools/AgentBridge.Quality/RingDriftCommand.cs, tests/AgentBridge.Quality.Tests/RingDriftCommandTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RingDriftCommandTests"
-    where: ci.yml light, ci.yml ring-drift
+    where: ci.yml light-dotnet, ci.yml ring-drift
     status: exists
 
   - id: stale-pwa
@@ -734,7 +734,7 @@ suites:
     runner: hosted
     triggers: [.github/workflows/ci.yml, tools/ci-gate/**]
     command: node --test tools/ci-gate/gate.test.mjs
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: rerun-known-flakes
@@ -774,7 +774,7 @@ suites:
     runner: local
     triggers: [quality/merge-rule-sweep.ps1, quality/test-merge-rule-sweep.ps1, .github/workflows/merge-rule-sweep.yml]
     command: pwsh -NoProfile -File quality/test-merge-rule-sweep.ps1
-    where: ci.yml light; merge-rule-sweep.yml sweep
+    where: ci.yml light-dotnet; merge-rule-sweep.yml sweep
     status: exists
 
   - id: revert-culprit
@@ -949,7 +949,7 @@ suites:
     runner: hosted
     triggers: ['**/*.md']
     command: lychee --offline --include-fragments --no-progress '**/*.md'
-    where: ci.yml light
+    where: ci.yml light-pwa
     status: exists
 
   # ---------------------------------------------------------------- PWA and design
@@ -968,7 +968,7 @@ suites:
     # and ui.md's motion section. So all of pwa/ and the app; the job takes under a minute.
     triggers: [design/**, tools/design-gen/**, pwa/**, src/AgentBridge.App/**, src/AgentBridge.App.Core/DesignLayout.cs, src/AgentBridge.App.Core/AppAssets.cs, build/pack-app.ps1, build/app-channels.ps1, docs/design/ui.md]
     command: node tools/design-gen/generate.mjs --check && node --test "tools/design-gen/test/*.test.mjs"
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: pwa-unit
@@ -981,10 +981,10 @@ suites:
     triggers: [pwa/**, docs/protocol/**]
     # CI runs it twice: as below, then with Node's coverage for the pwa-coverage artifact (#363).
     # The coverage run skips only the markdown pathological-input timing test, which coverage
-    # slows past its limit; the first run still enforces it. Both run in light, beside the
+    # slows past its limit; the first run still enforces it. Both run in light-pwa, beside the
     # Playwright jobs rather than before them (#457).
     command: cd pwa && node --test "test/unit/*.test.mjs"
-    where: ci.yml light
+    where: ci.yml light-pwa
     baseline: { files: 27 }
     status: exists
 
@@ -1031,8 +1031,8 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [pwa/tools/**, pwa/index.html, .github/workflows/pages.yml, quality/test-pages-workflow.ps1]
-    command: see ci.yml light "The Pages build accepts the live relay and its blob store, and refuses bad ones"
-    where: ci.yml light
+    command: see ci.yml light-pwa "The Pages build accepts the live relay and its blob store, and refuses bad ones"
+    where: ci.yml light-pwa, light-dotnet
     status: exists
 
   - id: playwright-apt
@@ -1048,7 +1048,7 @@ suites:
     # after matching live signed indexes, and package errors fail at once.
     triggers: [.github/actions/playwright-system-packages/**]
     command: bash .github/actions/playwright-system-packages/test.sh
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: playwright-browser-cache
@@ -1093,7 +1093,7 @@ suites:
     runner: local
     triggers: [.github/workflows/halts-upload.yml, quality/test-halts-upload.ps1, tools/AgentBridge.Quality/ValidateHaltListCommand.cs, tests/AgentBridge.Quality.Tests/HaltsUploadWorkflowTests.cs, ops/halts.json]
     command: pwsh -NoProfile -File quality/test-halts-upload.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: halts-upload
@@ -1263,7 +1263,7 @@ suites:
     runner: local
     triggers: [tools/epic-dashboard/**]
     command: python3 -m unittest discover -s tools/epic-dashboard -v
-    where: ci.yml light
+    where: ci.yml light-pwa
     status: exists
 
   - id: ops-probe
@@ -1323,7 +1323,7 @@ suites:
     runner: local
     triggers: [quality/lab/**, .github/workflows/lab-nightly.yml, tools/AgentBridge.Quality/LabNightlyGateCommand.cs, tools/AgentBridge.Quality/LabNightlyVerdict.cs]
     command: pwsh quality/lab/test-nightly.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: lab-e2e-simulated
@@ -1399,7 +1399,7 @@ suites:
     runner: local
     triggers: [quality/lab/release-*, quality/lab/test-release-verify.ps1, .github/workflows/lab-release-verify.yml]
     command: pwsh quality/lab/test-release-verify.ps1
-    where: ci.yml light
+    where: ci.yml light-dotnet
     status: exists
 
   - id: lab-release-verification
@@ -1570,7 +1570,7 @@ suites:
     runner: local
     triggers: [design/**, tools/design-gen/**]
     command: node --test tools/design-gen/test/contrast.test.mjs
-    where: ci.yml light
+    where: ci.yml light-node
     status: exists
 
   - id: a11y-winui

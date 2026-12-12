@@ -43,7 +43,7 @@ public sealed class LabNightlyGateCommandTests : IDisposable
         var repo = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var yaml = new YamlStream();
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(repo, ".github", "workflows", "ci.yml"))));
-        var steps = ((YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["light"]["steps"]).Children.Cast<YamlMappingNode>();
+        var steps = ((YamlSequenceNode)yaml.Documents[0].RootNode["jobs"]["light-dotnet"]["steps"]).Children.Cast<YamlMappingNode>();
         foreach (var name in new[] { ".NET for the native Quality command callers", "Restore native Quality dependencies from main's product cache", "dotnet build tools/AgentBridge.Quality -c Release" })
         {
             var step = Assert.Single(steps, s => s.Children.TryGetValue("name", out var label) && label.ToString() == name);
