@@ -14,6 +14,8 @@ namespace AgentBridge.Relay;
 // removes a holder (release, end, host revocation, kill, expiry) advances the seat's epoch, so an old epoch can never come
 // back. Expired bindings are committed as removals the first time an operation sees them, a bounded number per transaction,
 // and a removal already committed is a no-op. Phase 1: no grants, permission or succession (#6381). Not registered: dark.
+// A mutation's `authorized` check runs inside its fence-ordered decision, on every attempt including the retry after a lost
+// race, so a caller's admission or hosting that a concurrent revocation removed is seen before anything commits.
 internal sealed class TableRoleSeatStore(RoleSeatFence fence)
 {
     internal const int MaxSeats = 64;
@@ -26,11 +28,12 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
     // Outcome codes as RoleSeatRegistry, plus killed, too-many, and the fence's busy, unavailable and unknown.
     internal sealed record Result(string? Error, Seat? Seat = null, IReadOnlyList<Seat>? Seats = null);
 
-    public Task<Result> OpenAsync(string account, string roleId, string roleClass, CancellationToken ct = default)
+    public Task<Result> OpenAsync(string account, string roleId, string roleClass, Func<bool>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || Id(roleId) is not { } id || !LaunchProtocol.IsRole(roleClass)) { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes) =>
         {
+            if (authorized?.Invoke() == false) { return new("not-allowed"); }
             if (rows.TryGetValue(id, out var row))
             { return new(row.Seat.RoleClass != roleClass ? "conflict" : row.Seat.State == SeatState.Open ? null : "closed", row.Seat); }
             if (rows.Count >= MaxSeats) { return new("too-many"); }
@@ -40,12 +43,13 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
         }, ct);
     }
 
-    public Task<Result> ClaimAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, string hostDevice, CancellationToken ct = default)
+    public Task<Result> ClaimAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, string hostDevice, Func<bool>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || Id(roleId) is not { } id || Id(holderSessionId) is not { } holder || Id(activationId) is not { } activation
             || epoch < 0 || string.IsNullOrEmpty(hostDevice)) { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes) =>
         {
+            if (authorized?.Invoke() == false) { return new("not-allowed"); }
             if (s.Fence.Killed) { return new("killed"); }
             if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
             var seat = row.Seat;
@@ -60,12 +64,13 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
         }, ct);
     }
 
-    public Task<Result> RenewAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, CancellationToken ct = default)
+    public Task<Result> RenewAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, Func<bool>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || Id(roleId) is not { } id || Id(holderSessionId) is not { } holder || Id(activationId) is not { } activation)
         { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes) =>
         {
+            if (authorized?.Invoke() == false) { return new("not-allowed"); }
             if (s.Fence.Killed) { return new("killed"); }
             if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
             var seat = row.Seat;
@@ -80,12 +85,13 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
     }
 
     // The holder gives up its seat, or its host reports the session ended (seat-end): only the exact binding is removed.
-    public Task<Result> ReleaseAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, CancellationToken ct = default)
+    public Task<Result> ReleaseAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, Func<bool>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || Id(roleId) is not { } id || Id(holderSessionId) is not { } holder || Id(activationId) is not { } activation)
         { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes) =>
         {
+            if (authorized?.Invoke() == false) { return new("not-allowed"); }
             if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
             var seat = row.Seat;
             if (seat.Holder is not { } current || epoch != seat.HolderEpoch || current.HolderSessionId != holder || current.ActivationId != activation)
@@ -113,11 +119,12 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
 
     // The account kill with the host's kill epoch: applied once (killEpoch watermark), vacates every held seat and refuses
     // claims and renewals until a person unkills. An equal or older epoch, retried or delayed, is a no-op.
-    public Task<Result> KillAsync(string account, long killEpoch, CancellationToken ct = default)
+    public Task<Result> KillAsync(string account, long killEpoch, Func<bool>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || killEpoch <= 0) { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes, setFence) =>
         {
+            if (authorized?.Invoke() == false) { return new("not-allowed"); }
             if (killEpoch <= s.Fence.KillEpoch) { return new(null); }
             foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null))
             { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
@@ -127,22 +134,24 @@ internal sealed class TableRoleSeatStore(RoleSeatFence fence)
     }
 
     // A person clears the kill; the watermark stays, so an old kill cannot apply again.
-    public Task<Result> UnkillAsync(string account, CancellationToken ct = default)
+    public Task<Result> UnkillAsync(string account, Func<bool>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account)) { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes, setFence) =>
         {
+            if (authorized?.Invoke() == false) { return new("not-allowed"); }
             if (s.Fence.Killed) { setFence(s.Fence with { Killed = false }); }
             return new(null);
         }, ct);
     }
 
     // Open -> closing -> closed, never back. A closing or closed seat takes no claim and routes to no one.
-    public Task<Result> CloseAsync(string account, string roleId, bool final, CancellationToken ct = default)
+    public Task<Result> CloseAsync(string account, string roleId, bool final, Func<bool>? authorized = null, CancellationToken ct = default)
     {
         if (Bad(account) || Id(roleId) is not { } id) { return Refused("bad-request"); }
         return RunAsync(account, (s, rows, writes) =>
         {
+            if (authorized?.Invoke() == false) { return new("not-allowed"); }
             if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
             var seat = row.Seat;
             var target = final ? SeatState.Closed : SeatState.Closing;

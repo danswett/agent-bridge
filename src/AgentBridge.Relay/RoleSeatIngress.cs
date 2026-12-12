@@ -18,8 +18,13 @@ public sealed class RoleSeatIngress
     readonly TableRoleSeatStore store;
     // Whether this host device publishes the session (its registry rows), so a host acts only for its own sessions.
     readonly Func<string, string, string, bool> hosts;
+    // Whether the device is admitted on the account's current device roster (not pending or removed), asked fresh.
+    readonly Func<string, string, bool> admitted;
 
-    internal RoleSeatIngress(TableRoleSeatStore store, Func<string, string, string, bool> hosts) => (this.store, this.hosts) = (store, hosts);
+    // Both checks run inside every fence-ordered mutation attempt, not once before it (roster-seats-phase1.md: capture F, then
+    // verify admission, then commit; repeat after a conflict), so a revocation that commits first is always seen.
+    internal RoleSeatIngress(TableRoleSeatStore store, Func<string, string, string, bool> hosts, Func<string, string, bool> admitted) =>
+        (this.store, this.hosts, this.admitted) = (store, hosts, admitted);
 
     static readonly Dictionary<string, string[]> Members = new(StringComparer.Ordinal)
     {
@@ -48,37 +53,38 @@ public sealed class RoleSeatIngress
         string? roleId = Text(message, "roleId"), roleClass = Text(message, "roleClass");
         string? holder = Text(message, "holderSessionId"), activation = Text(message, "activationId");
         var epoch = Int(message, "epoch");
+        bool Admitted() => admitted(account, device);
         switch (op)
         {
             case "seat-read":
-                // A filter that is present must be valid; it never silently widens to the whole account.
-                if (message.TryGetProperty("roleId", out _) && roleId is null || message.TryGetProperty("roleClass", out _) && roleClass is null)
-                { return Reply(id, "bad-request"); }
+                // A filter that is present must be valid; it never silently widens to the whole account. One filter at a time.
+                if (message.TryGetProperty("roleId", out _) && roleId is null || message.TryGetProperty("roleClass", out _) && roleClass is null
+                    || roleId is not null && roleClass is not null) { return Reply(id, "bad-request"); }
                 return roleId is not null
                     ? await One(id, store.ReadAsync(account, null, ct), roleId)
                     : Reply(id, await store.ReadAsync(account, roleClass, ct));
             case "seat-claim" or "seat-renew" or "seat-release" or "seat-end":
                 if (!host) { return Reply(id, "not-allowed"); }
                 if (roleId is null || holder is null || activation is null || epoch is not { } e) { return Reply(id, "bad-request"); }
-                if (!hosts(account, device, holder)) { return Reply(id, "not-allowed"); }
+                bool Hosting() => admitted(account, device) && hosts(account, device, holder);
                 return Reply(id, op switch
                 {
-                    "seat-claim" => await store.ClaimAsync(account, roleId, e, holder, activation, device, ct),
-                    "seat-renew" => await store.RenewAsync(account, roleId, e, holder, activation, ct),
-                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, ct),
+                    "seat-claim" => await store.ClaimAsync(account, roleId, e, holder, activation, device, Hosting, ct),
+                    "seat-renew" => await store.RenewAsync(account, roleId, e, holder, activation, Hosting, ct),
+                    _ => await store.ReleaseAsync(account, roleId, e, holder, activation, Hosting, ct),
                 });
             case "seat-kill":
                 if (!host) { return Reply(id, "not-allowed"); }
-                return Long(message, "killEpoch") is { } kill ? Reply(id, await store.KillAsync(account, kill, ct)) : Reply(id, "bad-request");
+                return Long(message, "killEpoch") is { } kill ? Reply(id, await store.KillAsync(account, kill, Admitted, ct)) : Reply(id, "bad-request");
             case "seat-open":
                 if (!person) { return Reply(id, "not-allowed"); }
-                return roleId is null || roleClass is null ? Reply(id, "bad-request") : Reply(id, await store.OpenAsync(account, roleId, roleClass, ct));
+                return roleId is null || roleClass is null ? Reply(id, "bad-request") : Reply(id, await store.OpenAsync(account, roleId, roleClass, Admitted, ct));
             case "seat-close":
                 if (!person) { return Reply(id, "not-allowed"); }
                 return roleId is null || !message.TryGetProperty("final", out var final) || final.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
-                    ? Reply(id, "bad-request") : Reply(id, await store.CloseAsync(account, roleId, final.GetBoolean(), ct));
+                    ? Reply(id, "bad-request") : Reply(id, await store.CloseAsync(account, roleId, final.GetBoolean(), Admitted, ct));
             default:
-                return person ? Reply(id, await store.UnkillAsync(account, ct)) : Reply(id, "not-allowed");
+                return person ? Reply(id, await store.UnkillAsync(account, Admitted, ct)) : Reply(id, "not-allowed");
         }
     }
 

@@ -12,9 +12,15 @@ public sealed class RoleSeatIngressTests
     readonly RoleSeatTestTable table = new();
     readonly RoleSeatIngress ingress;
     readonly HashSet<(string Device, string Session)> published = [("host-a", A)];
+    readonly HashSet<string> removed = [];
+    readonly TableRoleSeatStore store;
 
-    public RoleSeatIngressTests() => ingress = new(new TableRoleSeatStore(new RoleSeatFence(table, new byte[32])),
-        (account, device, session) => account == Account && published.Contains((device, session)));
+    public RoleSeatIngressTests()
+    {
+        store = new(new RoleSeatFence(table, new byte[32]));
+        ingress = new(store, (account, device, session) => account == Account && published.Contains((device, session)),
+            (account, device) => account == Account && !removed.Contains(device));
+    }
 
     static long next;
     static JsonElement Message(string t, object? fields = null)
@@ -73,6 +79,7 @@ public sealed class RoleSeatIngressTests
     [InlineData("""{"t":"seat-read","id":1,"roleId":123}""")]
     [InlineData("""{"t":"seat-read","id":1,"roleClass":false}""")]
     [InlineData("""{"t":"seat-read","id":1,"\uD800":0}""")]
+    [InlineData("""{"t":"seat-read","id":1,"roleId":"11111111-1111-4111-8111-111111111111","roleClass":"builder"}""")]
     [InlineData("""{"t":"seat-kill","id":1,"killEpoch":"1"}""")]
     public async Task Unlisted_missing_duplicate_or_mistyped_members_are_bad_requests(string json)
     {
@@ -89,5 +96,23 @@ public sealed class RoleSeatIngressTests
         Assert.Equal("killed", Error(await Send("host", Claim(2))));
         Assert.Null(Error(await Send("phone", Message("seat-unkill"), device: "phone-1")));
         Assert.Null(Error(await Send("host", Claim(2))));
+    }
+
+    // Review P1 (#7015): admission and hosting are rechecked inside every fenced attempt. A revocation that commits between a
+    // claim's read and its commit makes the claim lose its race; its retry sees the revocation and refuses, leaving no holder.
+    [Theory]
+    [InlineData("revoked-host")]
+    [InlineData("removed-device")]
+    public async Task A_revocation_racing_a_claim_refuses_its_retry(string revocation)
+    {
+        Assert.Null(Error(await Send("pwa", Message("seat-open", new { roleId = Seat, roleClass = "builder" }), device: "phone-1")));
+        table.BeforeSubmit = async () =>
+        {
+            if (revocation == "revoked-host") { published.Remove(("host-a", A)); } else { removed.Add("host-a"); }
+            Assert.Null((await store.RevokeHostAsync(Account, "host-a")).Error);
+        };
+        Assert.Equal("not-allowed", Error(await Send("host", Claim(0))));
+        var read = await Send("app", Message("seat-read", new { roleId = Seat }), device: "laptop");
+        Assert.Equal("noHolder", read.GetProperty("seat").GetProperty("binding").GetProperty("state").GetString());
     }
 }
