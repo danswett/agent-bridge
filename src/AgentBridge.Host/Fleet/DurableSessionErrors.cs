@@ -13,8 +13,8 @@ public sealed record DurableErrorRecord(DurableSessionError? Error, long Revisio
 
 // Host-local durable errors keyed by activation (roster-contract.md:234-250). Each write is saved
 // before it is kept, at a revision above any it handed out and the clock (ms); only Clear (explicit
-// recovery) clears, and a new activation has no record, so inherits nothing. Dark: nothing
-// publishes or reads these yet.
+// recovery) clears, and a new activation has no record, so inherits nothing. The publisher fills
+// these under rosterDurableErrorV1, dark in production.
 public sealed class DurableSessionErrors
 {
     public const string FileName = "fleet-session-errors.json";

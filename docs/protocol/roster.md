@@ -207,6 +207,24 @@ is its stamp. Readers accept widened stamps (`RosterFieldObservedAt.Others`); sy
 from them is a later slice. **Production publishing of V2 stays dark** until reader hosts that accept
 widened stamps are deployed: an older reader rejects them.
 
+### Durable errors
+
+Relays advertise `rosterDurableErrorV1` (#6398, Decision 3; design/roster-contract.md "Closed state, error recovery")
+and admit session `activationId` (32 lowercase hex) with `errorSupport` (`durable-v1` or `unknown`), together or not
+at all. With `errorSupport`, `error` is no longer the lane shape: under `durable-v1` it is an explicit `null` (no error
+known) or `{kind, category, code, since, provider?, retryAt?}` from the contract's closed enums, `code` being the kind,
+or for kind `error` its category; under `unknown` it is absent. Anything else rejects the whole record. A publisher on
+such a relay mints the session's activation (`FleetActivations`) and commits its durable record
+(`DurableSessionErrors`) before publishing. Only a structured error or sign-in attention that began at or after the
+process's start records it (a repeat keeps `since`); older attention is the previous execution's and is never
+inherited. An explicit no-error-known is committed only when the activation has no record and one coherent source
+snapshot shows the same process, its transcript read and no attention at all; until then the row publishes `unknown`. Recovery is never
+inferred: attention that merely disappears leaves the error standing until an explicit recovery observation clears it
+(a later slice). Not-responding comes from inactivity and is not recorded. A row with no process carries no durable
+members; one with an unknown start, or whose store fails, publishes `unknown`.
+The record survives a host restart for the same live process; a new process inherits nothing. **Production stays
+dark** (`Program.cs`) until recovery observations exist, the stores are wired and their fence binds to a store generation.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add

@@ -25,6 +25,8 @@ public sealed partial class FleetListTests
         ["screenIdle"] = "delivery-time signal, read by the deliverer at send, not listed",
         ["mainInputReady"] = "delivery-time signal, read by the deliverer at send, not listed",
         ["screenObservedAt"] = "delivery-time signal, read by the deliverer at send, not listed",
+        ["activationId"] = "TODO #6398 slice 6: durable errors are dark; the reader synthesizes their decisions (roster.md Durable errors)",
+        ["errorSupport"] = "TODO #6398 slice 6: durable errors are dark; the reader synthesizes their decisions (roster.md Durable errors)",
     };
 
     static readonly Dictionary<string, string> NotListedRecord = new(StringComparer.Ordinal)

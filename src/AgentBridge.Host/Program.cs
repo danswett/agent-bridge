@@ -1342,6 +1342,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsModelContext: relay.Capabilities.Contains(RosterModelContext.RelayCapability),
                 relaySupportsDevBoxKeepAwake: relay.Capabilities.Contains(MachineHealth.DevBoxKeepAwakeCapability),
                 relaySupportsFieldObservedAtV2: false, // Dark until reader hosts accept widened stamps (#6397).
+                relaySupportsDurableErrors: false, // Dark until recovery observations exist, the stores are wired and their fence binds to a store generation (#6398).
                 relaySupportsPages: false, // Dark until old readers degrade per machine, the reader budget scales and >32 pages still heartbeats (#6394).
                 relaySupportsSessionHealth: relay.Capabilities.Contains(RosterSessionHealth.RelayCapability),
                 relaySupportsScreenProof: relay.Capabilities.Contains(RosterScreenProof.RelayCapability)));

@@ -11,7 +11,8 @@ namespace AgentBridge.Host.Fleet;
 public sealed partial class FleetPublisher(ISessionSource source, string machine, Func<string, string?>? name = null, TimeProvider? time = null,
     Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
     Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null,
-    Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null)
+    Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null,
+    FleetActivations? activations = null, DurableSessionErrors? errors = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -33,7 +34,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -79,6 +80,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             if (invalidSessionHealth && !invalidSessionHealthReported) { log?.Invoke("fleet session health: invalid metadata omitted"); }
             invalidSessionHealthReported = invalidSessionHealth;
             var captured = CaptureFields(ordered.Select(e => (e.Session, e.State, e.Form is not null, e.Since)), relaySupportsSessionRole, relaySupportsDisplayRole);
+            var durable = share && relaySupportsDurableErrors && activations is not null && errors is not null
+                ? DurableErrors(ordered.Select(e => (e.Session, captured[e.Session.Id].Process)), activations, errors) : null;
             // Read once, so the compared content and the sent record carry the same proof; an older relay refuses the members.
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
@@ -90,6 +93,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     var evidence = relaySupportsEvidence ? ((object Attention, int OpenAsks)?)Evidence(s) : null;
                     var proof = proofs[s.Id];
                     var counters = relaySupportsSessionHealth ? sessionHealth[s.Id].Known() : null;
+                    (string Activation, string Support, object? Error)? durableRow = durable is not null && durable.TryGetValue(s.Id, out var found) ? found : null;
                     var row = Admissible(JsonSerializer.SerializeToElement(new
                     {
                         id, node, name = fields.Name,
@@ -103,7 +107,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         fieldObservedAt = relaySupportsFieldObservedAt && !relaySupportsFieldObservedAtV2 ? fields.ObservedAt : null,
                         state,
                         since,
-                        error = relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
+                        activationId = durableRow?.Activation,
+                        errorSupport = durableRow?.Support,
+                        error = durable is not null ? durableRow?.Error
+                            : relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
