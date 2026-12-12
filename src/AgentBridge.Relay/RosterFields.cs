@@ -272,6 +272,24 @@ public sealed class SessionRegistry(TimeProvider time)
 
     public bool IsStale(string account, string machine) => held.TryGetValue((account, machine), out var h) && h.Stale;
 
+    // Whether the machine's fresh, host-confirmed record carries the session (roleSeatsV1: a host acts only for its own
+    // sessions). A legacy row names it as sessionId; a shard view as the group session-<SHA-256 of the session ID>. A session a
+    // truncated legacy record leaves out reads as not hosted, so a claim for it is refused rather than guessed.
+    public bool HostsSession(string account, string machine, string sessionId)
+    {
+        if (!held.TryGetValue((account, machine), out var h) || h.Erased || h.Stale || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow) { return false; }
+        var group = "session-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sessionId)));
+        foreach (var page in h.Pages)
+        {
+            using var doc = JsonDocument.Parse(page);
+            var r = doc.RootElement;
+            if (r.TryGetProperty("sessions", out var rows) && rows.ValueKind == JsonValueKind.Array && rows.EnumerateArray().Any(s =>
+                s.ValueKind == JsonValueKind.Object && s.TryGetProperty("sessionId", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == sessionId)) { return true; }
+            if (r.TryGetProperty("manifest", out var manifest) && manifest.ValueKind == JsonValueKind.Array && manifest.EnumerateArray().Any(d =>
+                d.ValueKind == JsonValueKind.Object && d.TryGetProperty("group", out var g) && g.ValueKind == JsonValueKind.String && g.GetString() == group)) { return true; }
+        }
+        return false;
+    }
     // The host-signed legacy companion of a machine's committed page set, while that set is fresh (#6394).
     public string? Legacy(string account, string machine) => held.TryGetValue((account, machine), out var h) && !h.Erased && !h.Stale
         && time.GetUtcNow() - h.ReceivedAt <= RosterFields.HeartbeatWindow ? h.Legacy : null;
