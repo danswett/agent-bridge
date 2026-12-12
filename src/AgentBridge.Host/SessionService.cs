@@ -677,7 +677,7 @@ public sealed class SessionService
             return new(1, machine with
             {
                 Sessions = source.Snapshot().Count, ReadOnly = ReadOnly?.Invoke(), Restore = Restore?.Invoke(),
-                DiagnosticsReason = DiagnosticsReason(offered),
+                DiagnosticsReason = DiagnosticsReason(offered), FleetFlags = FleetFlags?.Reading(),
             }, offered);
         }
     }
@@ -708,9 +708,9 @@ public sealed class SessionService
     }
 
     // Only what a client acts on; machine.sessions changes all the time and is not a change here.
-    // machine.restore is: a session judged after its agent's discovery was held is offered later.
-    static string Said(string? readOnly, RestoreNotice? restore, string? diagnosticsReason, IEnumerable<string> offered) =>
-        (readOnly ?? "") + "\n" + Said(restore) + "\n" + (diagnosticsReason ?? "") + "\n" + string.Join("\n", offered);
+    // machine.restore is: a session judged after its agent's discovery was held is offered later. So is machine.fleetFlags (#6873).
+    static string Said(string? readOnly, RestoreNotice? restore, string? diagnosticsReason, IEnumerable<string> offered, FleetFlagsRead? flags) =>
+        (readOnly ?? "") + "\n" + Said(restore) + "\n" + (diagnosticsReason ?? "") + "\n" + flags + "\n" + string.Join("\n", offered);
 
     // The whole notice as shaped for the channel: its cause, its time and what each offer says change
     // too, with the counts the same (an uncertain session found live, the rest rebuilt; Copilot on
@@ -726,7 +726,7 @@ public sealed class SessionService
         });
         lock (watch)
         {
-            watch.Said = Said(hello.Machine.ReadOnly, hello.Machine.Restore, hello.Machine.DiagnosticsReason, hello.Capabilities);
+            watch.Said = Said(hello.Machine.ReadOnly, hello.Machine.Restore, hello.Machine.DiagnosticsReason, hello.Capabilities, hello.Machine.FleetFlags);
             watch.Shape = shape;
         }
         lock (helloGate) { helloTimer ??= Time.CreateTimer(_ => CheckHellos(), null, HelloCheck, HelloCheck); }
@@ -740,6 +740,8 @@ public sealed class SessionService
         {
             // One G5 look for every channel at this tick, not one each.
             using var once = G5?.Hold();
+            // One fleet flags read for every channel at this tick, too.
+            var flags = helloWatches.IsEmpty ? null : FleetFlags?.Reading();
             foreach (var (channel, watch) in helloWatches)
             {
                 if (channel.Closed.IsCompleted)
@@ -760,14 +762,14 @@ public sealed class SessionService
                 var offered = Offered(channel);
                 var diagnosticsReason = DiagnosticsReason(offered);
                 string said;
-                if (shape is null) { said = Said(readOnly, restore, diagnosticsReason, offered); }
+                if (shape is null) { said = Said(readOnly, restore, diagnosticsReason, offered, flags); }
                 else
                 {
                     var shaped = shape(new HelloResult(1, machine with
                     {
-                        ReadOnly = readOnly, Restore = restore, DiagnosticsReason = diagnosticsReason,
+                        ReadOnly = readOnly, Restore = restore, DiagnosticsReason = diagnosticsReason, FleetFlags = flags,
                     }, offered));
-                    said = Said(shaped.Machine.ReadOnly, shaped.Machine.Restore, shaped.Machine.DiagnosticsReason, shaped.Capabilities);
+                    said = Said(shaped.Machine.ReadOnly, shaped.Machine.Restore, shaped.Machine.DiagnosticsReason, shaped.Capabilities, shaped.Machine.FleetFlags);
                 }
                 lock (watch)
                 {

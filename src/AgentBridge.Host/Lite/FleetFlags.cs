@@ -11,7 +11,7 @@ namespace AgentBridge.Host.Lite;
 // FleetMode puts it after LiteKill, so "on" never lifts a kill.
 public sealed class FleetFlags
 {
-    public const string FileName = "fleet-flags.json", SetOp = "fleet.flags.set", PeerOp = "agent.fleet.flags";
+    public const string FileName = "fleet-flags.json", SetOp = AgentBridge.Protocol.FleetFlagsRead.SetOp, PeerOp = "agent.fleet.flags";
     // The highest version a record may carry (2^53 - 1, exact in every JSON reader); a set past it fails, it never wraps.
     public const long MaxVersion = (1L << 53) - 1;
 
@@ -49,6 +49,14 @@ public sealed class FleetFlags
     public bool MessagingOn => Current()?.Messaging == true;
     public bool RelayOn => Current()?.Relay == true;
     public Record? Snapshot() => Current();
+
+    // What hello says this host reads and enforces now (machine.fleetFlags), from one fresh read: an unreadable record is off.
+    public AgentBridge.Protocol.FleetFlagsRead Reading() => Snapshot() switch
+    {
+        null => new("unreadable", 0, "off", "off"),
+        { Version: 0 } => new("unset", 0, "on", "on"),
+        var r => new("set", r.Version, r.Messaging ? "on" : "off", r.Relay ? "on" : "off", r.Origin),
+    };
 
     // The one-shot reading, with no state: Default when there is no file, null (off) for anything unclear.
     public static Record? Load(string folder) => Load(folder, Read);
