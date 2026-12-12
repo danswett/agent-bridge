@@ -93,9 +93,7 @@ internal sealed class OwnerReplyQueue
         var fence = Recovery(saved);
         var accepting = true;
         bool Current() => fence.Current() && (!accepting || ingress());
-        // #6805: a queue-mode reply stays normal, so a busy session takes it into its native queue, not as a steer.
-        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked,
-            priority: request.Mode == ReplyMode.Queue ? new() : null, durable: saved)));
+        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked, durable: saved)));
         try { return replier is ReplyService { History: { } history }
             ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit(); }
         finally { accepting = false; }

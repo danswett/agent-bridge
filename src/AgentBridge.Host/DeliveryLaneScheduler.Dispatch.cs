@@ -154,8 +154,7 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic,
-                queued: sender.Owner && priority?.Priority == "normal");
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic);
             if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
             return Query(request, target, sender);
         } }
