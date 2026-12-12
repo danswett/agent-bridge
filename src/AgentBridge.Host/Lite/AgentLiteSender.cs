@@ -64,6 +64,10 @@ public sealed class AgentLiteSender(
     }
 
     internal RelayMessageSender? Relay { get; init; }
+    // e-s: the target supervisor's availability answer (inbox-contract §7.2); null (production today) asks nothing.
+    public ILiteAvailability? Availability { get; init; }
+    // The contract's code for a send held while its target host updates; not acceptance (InboxHost.Updating).
+    public const string HostUpdating = "pending: host-updating";
 
     internal static bool ValidRequest(string? request) =>
         Guid.TryParseExact(request, "D", out var id) && id != Guid.Empty && id.ToString("D") == request;
@@ -105,6 +109,12 @@ public sealed class AgentLiteSender(
         // #6952: an agent's send to a host present lately but away now (restarting, updating) is held in custody, not refused; a retry of a
         // request custody already holds is answered from that custody (held or unconfirmed), however long ago the host was seen.
         Func<string, string, object, CancellationToken, Task<LiteAck>> send = link.SendAsync;
+        // e-s: an absent target whose supervisor answers updating (a matching open update generation) is held the same way, answered
+        // pending host-updating. Any other answer, or none, leaves the path below unchanged.
+        var heldText = HeldText;
+        if (ids.Count == 0 && !script && link is CustodialLiteLink updatingLink && !string.IsNullOrEmpty(account)
+            && await LiteAvailabilityQuery.AskAsync(Availability, account, input.Machine, time, ct).ConfigureAwait(false) == LiteAvailability.Updating)
+        { (ids, send, heldText) = ([input.Machine], updatingLink.HoldAbsentAsync, HostUpdating); }
         if (ids.Count == 0 && !script && link is CustodialLiteLink custodial && !string.IsNullOrEmpty(account)
             && (seen.ContainsKey(account + "/" + input.Machine) || input.Request is { } held && custodial.Holds(Guid.ParseExact(held, "D"))))
         { (ids, send) = ([input.Machine], custodial.HoldAbsentAsync); }
@@ -119,7 +129,7 @@ public sealed class AgentLiteSender(
         var from = new LiteSender(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
             Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
             script ? "script" : "agent", script ? caller.Principal : null);
-        return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct).ConfigureAwait(false);
+        return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText).ConfigureAwait(false);
     }
 
     // LiteSenderResend: a held item proven never to have left is sent again under its request id, re-sealed for the principal it was
@@ -137,7 +147,7 @@ public sealed class AgentLiteSender(
     }
 
     async Task<LiteOutcome> FlyAsync(LiteSender from, LiteSendInput input, string request, string peerId, string account, (IEnvelopeSigner Sign, byte[] Point) key,
-        Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct)
+        Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText)
     {
         LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
         var data = Encoding.UTF8.GetBytes(input.Text);
@@ -195,7 +205,7 @@ public sealed class AgentLiteSender(
             }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo };
         }
         catch (LitePeerOfflineException e)
-        { return switchedOff || !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : e.Fate switch { LiteCustodyFate.Held => Out(LiteKind.Pending, HeldText) with { ReplyTo = input.ReplyTo }, LiteCustodyFate.Kept => Out(LiteKind.Unconfirmed, OfflineKept), _ => Out(LiteKind.Undeliverable, OfflineText) }; }
+        { return switchedOff || !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : e.Fate switch { LiteCustodyFate.Held => Out(LiteKind.Pending, heldText) with { ReplyTo = input.ReplyTo }, LiteCustodyFate.Kept => Out(LiteKind.Unconfirmed, OfflineKept), _ => Out(LiteKind.Undeliverable, OfflineText) }; }
         // Not this person's present host (#5881): refused before anything was sent, with the same-person rule's own code.
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
         // The sender's own custody could not hold it (#6399): refused before anything left this host.
