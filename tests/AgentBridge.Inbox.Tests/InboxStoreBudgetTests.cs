@@ -46,7 +46,7 @@ public sealed partial class InboxStoreTests
     [Fact]
     public async Task A_blocked_reader_backpressures_admission_and_progress_waits_for_the_retried_checkpoint_without_loss()
     {
-        var limits = StoreLimits.Default with { Wal = 1088L << 10, WalBackpressure = 1L << 20, CheckpointAbove = 256L << 10 };
+        var limits = StoreLimits.Default with { Wal = (1L << 20) - InboxStore.AdmissionWal + (192L << 10), WalBackpressure = 1L << 20, CheckpointAbove = 256L << 10 };
         using var s = Open(limits: limits);
         s.Admit(E(1));
         using var reader = new SqliteConnection($"Data Source={Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()};Pooling=False");
@@ -127,6 +127,89 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    public void Db_admission_charges_wal_resident_pages_and_outstanding_reservations()
+    {
+        var limits = StoreLimits.Default with { Db = 5L << 18 };
+        using var s = Open(limits: limits);
+        var n = 0;
+        while (n < 40 && R(s, E(n + 1, Big(64))) == "ok") { n++; }
+        s.Pragma("wal_checkpoint(TRUNCATE)");
+        var u = s.Usage();
+        Assert.True(n > 0 && u.Db <= limits.Db && u.ReservedPayload + u.ReservedMetadata > 0, $"{n} {u}");
+    }
+
+    [Fact]
+    public void Db_admission_charges_page_rounded_bodies_and_split_pages()
+    {
+        var limits = StoreLimits.Default with { Db = 8_442_657 };
+        using var s = Open(limits: limits);
+        var (name, agent) = (new string('n', InboxStore.MaxNameBytes - 3), new Origin(OriginKind.Agent, new string('h', InboxStore.MaxNameBytes), null));
+        for (var i = 0; i < 12; i++)
+        {
+            var e = E(i + 1, Big(256), session: $"{i:D3}{name}", origin: agent);
+            for (var k = InboxStore.MaxEnvelopeBytes; R(s, e = Envelope.Create(e.Fields with { CorrelationId = new string('c', k) }, agent)) == "field-too-long"; k -= 8) { }
+        }
+        Assert.InRange(s.Usage().Db, 1, limits.Db);
+    }
+
+    [Fact]
+    public void Freed_body_pages_absorb_restored_reservations_in_the_db_check()
+    {
+        using var s = Open(limits: StoreLimits.Default with { Db = 5L << 18 });
+        var answer = E(2, Big(256), Verb.Answer);
+        Assert.Equal(["ok", "ok"], new[] { R(s, E(1, Big(64))), R(s, answer) });
+        Settle(s, answer);
+        Assert.Equal(["ok", "ok"], new[] { R(s, E(3, "", Verb.CancelTurn)), R(s, E(4, Big(256), Verb.Answer)) });
+    }
+
+    [Fact]
+    public void Acking_protected_progress_never_raises_the_charged_metadata_past_the_cap()
+    {
+        var limits = StoreLimits.Default with { Metadata = 9 * InboxStore.MetaPerOp };
+        using var s = Open(limits: limits);
+        var answer = E(2, "a", Verb.Answer);
+        Assert.Equal(["ok", "ok"], new[] { R(s, E(1)), R(s, answer) });
+        Settle(s, answer);
+        var u = s.Usage();
+        Assert.True(u.Metadata + u.ReservedMetadata <= limits.Metadata, u.ToString());
+        Assert.Equal(["backpressure: metadata", "ok"], new[] { R(s, E(3)), R(s, E(3, "b", Verb.Answer)) });
+    }
+
+    [Fact]
+    public void An_empty_cancel_stores_no_body_so_ordinary_work_cannot_strand_it()
+    {
+        using var s = Open(limits: StoreLimits.Default with { Payload = 2 * (InboxStore.MaxPayloadBytes + 28) + 30 });
+        var cancel = E(2, "", Verb.CancelTurn);
+        Assert.Equal(["ok", "ok"], new[] { R(s, E(1)), R(s, cancel) });
+        Assert.Equal(0, s.Load(cancel.Fields.OperationId)!.Fields.Payload.Length);
+    }
+
+    [Fact]
+    public void Worst_case_admissions_and_progress_stay_within_their_wal_reservations()
+    {
+        using var s = Open(limits: StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30 });
+        var wal = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single() + "-wal";
+        long Grow(Action write) { var before = File.Exists(wal) ? new FileInfo(wal).Length : 0; write(); return new FileInfo(wal).Length - before; }
+        var (name, reason) = (new string('n', InboxStore.MaxNameBytes - 3), new string('r', InboxStore.MaxReasonBytes));
+        var agent = new Origin(OriginKind.Agent, name + "nnn", name + "nnn");
+        for (var i = 0; i < 6; i++)
+        {
+            var e = E(i + 1, Big(256), session: $"{i:D3}{name}", origin: agent);
+            Assert.InRange(Grow(() =>
+            {
+                for (var k = InboxStore.MaxEnvelopeBytes; R(s, e = Envelope.Create(e.Fields with { CorrelationId = new string('c', k) }, agent)) != "ok"; k -= 8) { }
+            }), 1, InboxStore.AdmissionWal);
+            var id = e.Fields.OperationId;
+            for (var revision = 1; revision < InboxStore.MaxRevisions; revision++)
+            {
+                var next = revision + 1 < InboxStore.MaxRevisions ? new Receipt(S.Queued, true, reason) : new Receipt(S.Processed, false, reason);
+                Assert.InRange(Grow(() => Assert.Null(s.Transition(id, revision, next))), 1, InboxStore.ProgressWal);
+            }
+            Assert.InRange(Grow(() => Assert.True(s.AckOutcome(id, e.Fingerprint, InboxStore.MaxRevisions))), 1, InboxStore.ProgressWal);
+        }
+    }
+
+    [Fact]
     public void Opening_a_new_account_store_reserves_its_bootstrap_growth_under_the_host_gate_first()
     {
         using (var a = Open("A")) { a.Admit(E(1, account: "A")); }
@@ -135,9 +218,10 @@ public sealed partial class InboxStoreTests
         Assert.Equal("backpressure: db", Assert.Throws<StoreBackpressureException>(() => Open("B", tight)).Message);
         Assert.Equal("backpressure: shm", Assert.Throws<StoreBackpressureException>(() => Open("B", StoreLimits.Default with { Shm = 0 })).Message);
         Assert.Single(Directory.GetDirectories(root));
-        using (Open("A", tight)) { }
+        long baseline;
+        using (var a = Open("A", tight)) { baseline = a.Usage().Db; }
         using var c = Open("C");
         var u = c.Usage();
-        Assert.True(u.Db - db <= InboxStore.BootstrapDb && u.Wal <= InboxStore.BootstrapWal && u.Shm <= InboxStore.ShmPerStore, u.ToString());
+        Assert.True(u.Db - baseline <= InboxStore.BootstrapDb && u.Wal <= InboxStore.BootstrapWal && u.Shm <= InboxStore.ShmPerStore, u.ToString());
     }
 }

@@ -109,7 +109,7 @@ public sealed partial class InboxStore : IDisposable
             if (f.Payload.Length > MaxPayloadBytes) { return (null, "payload-too-large"); }
             if (f.Verb == Verb.CancelTurn && f.Payload.Length > 0) { return (null, "cancel-body"); }
             if (Sequence(env) is { } closed) { return (null, closed); }
-            var body = Crypt(id, f.Payload.Span, true, 0);
+            var body = f.Verb == Verb.CancelTurn ? [] : Crypt(id, f.Payload.Span, true, 0); // §4: a cancel is a metadata-only record
             if (Refusal(f, body.Length) is { } refused) { return (null, refused); }
             Exec("INSERT INTO operations VALUES($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", id, env.Fingerprint, f.Destination.LogicalSessionId, f.StreamId,
                 f.StreamEpoch, f.SenderSequence, (int)f.Verb, clock().UtcTicks, Crypt(id, meta, true, 1), body.Length, MetaPerOp);
@@ -217,7 +217,7 @@ public sealed partial class InboxStore : IDisposable
             if (Rows("SELECT o.envelope, o.fingerprint, o.accepted_at, b.data FROM operations o JOIN bodies b ON b.op = o.id WHERE o.id = $0",
                 r => ((byte[])r[0], r.GetString(1), r.GetInt64(2), (byte[])r[3]), operationId) is not [var (meta, fingerprint, accepted, body)]) { return null; }
             var stored = JsonSerializer.Deserialize(Crypt(operationId, meta, false, 1), StoreJson.Default.StoredEnvelope)!;
-            var env = Envelope.Create(stored.Fields with { Payload = Crypt(operationId, body, false, 0) }, stored.Origin);
+            var env = Envelope.Create(stored.Fields with { Payload = body.Length == 0 ? default : Crypt(operationId, body, false, 0) }, stored.Origin);
             return env.Fingerprint == fingerprint ? env with { AcceptedAt = new DateTimeOffset(accepted, TimeSpan.Zero) } : throw new InvalidDataException("stored envelope mismatch");
         }
     }

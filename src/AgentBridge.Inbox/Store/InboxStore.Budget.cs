@@ -11,6 +11,7 @@ public sealed record StoreLimits(long Payload, long Metadata, long Db, long Wal,
     public static readonly StoreLimits Default = new(64L << 20, 48L << 20, 128L << 20, 16L << 20, 8L << 20, 4L << 20, 1L << 20, 2L << 20, 128);
 }
 
+// Db is charged DB bytes: each store's logical size plus its reservations not covered by its own free pages.
 public sealed record StoreUsage(long Db, long Wal, long Shm, long Payload, long Metadata, long ReservedPayload, long ReservedMetadata);
 
 public sealed class StoreBackpressureException(string reason) : IOException(reason);
@@ -19,8 +20,10 @@ public sealed class StoreBackpressureException(string reason) : IOException(reas
 // holds both through measurement, reservation and commit; usage is always remeasured from disk and durable rows, so an abandoned mutex
 // needs no ledger repair. Admission refuses with named backpressure and never evicts; progress writers (transitions, acks) wait for WAL
 // headroom, retrying the checkpoint on a timer. Readings: each session with unacknowledged work holds its protected answer/cancel/gap
-// reserve against the host payload and metadata caps and its own 2 MiB; WAL completion headroom is the gap between the 8 MiB admission
-// threshold and the 16 MiB cap. Deferred: GC and 24 h retention, CloseGap use of the gap reserve, principal quotas, store-path-synced.
+// reserve against the host payload, metadata and DB caps and its own 2 MiB; a progress record stays charged to the metadata reserve after
+// its ack, as its retained tombstone, until GC (slots replenish at ack; beyond the reserve it draws general bytes). DB usage is the logical
+// size, WAL-resident pages included. WAL completion headroom is the gap between the 8 MiB admission threshold and the 16 MiB cap.
+// Deferred: GC and 24 h retention, CloseGap use of the gap reserve, principal quotas, store-path-synced.
 public sealed partial class InboxStore
 {
     internal const int MaxRevisions = 12;
@@ -34,17 +37,29 @@ public sealed partial class InboxStore
     internal const long MetaPerOp = OpRows + MaxRevisions * RevisionRows;
     const int Answers = 2, Cancels = 2, Gaps = 4;
     const long ReservePayload = Answers * (MaxBody + Sealing), ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
-    const long AdmissionWal = 320 << 10, ProgressWal = 64 << 10;
+    // WAL frames are 4120 bytes; a worst-case admission measured 84 (65 body overflow pages, envelope overflow, index/table pages and
+    // splits), so 448 KiB (111 frames) keeps margin; a worst-case transition or ack stays well under 64 KiB. Both are pinned by a test.
+    internal const long AdmissionWal = 448 << 10, ProgressWal = 64 << 10;
+    // DB growth is page-rounded: an overflow page holds Page - 4 body bytes, and an admission inserts one entry into each of 16 B-trees (8
+    // tables, 8 indexes), each able to split one leaf; with one interior split and one auto_vacuum pointer-map page that is 18 pages. Each
+    // session's DB reserve covers its protected answers' paged bodies and the split pages of every protected answer and cancel.
+    const long Page = 4096, Splits = 18 * Page;
+    const long ReserveDb = Answers * ((MaxBody + Sealing + Page - 5) / (Page - 4) * Page) + (Answers + Cancels) * Splits;
+    static long Paged(long bytes) => (bytes + Page - 5) / (Page - 4) * Page;
     internal const long BootstrapDb = 128 << 10, BootstrapWal = 256 << 10, ShmPerStore = 32 << 10;
     const string Reserved = """
         SELECT (SELECT coalesce(sum(payload_bytes), 0) FROM operations), (SELECT coalesce(sum(meta_bytes), 0) FROM operations),
-            coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0) FROM (SELECT
-            sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) AND r.acked = 0 THEN o.meta_bytes ELSE 0 END) m
+            coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0),
+            (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
+            (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()), coalesce(sum(max(0, $2 - d)), 0) FROM (SELECT
+            sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes ELSE 0 END) m,
+            sum(CASE WHEN o.verb IN (2, 3) AND r.acked = 0 THEN (o.payload_bytes + 4091) / 4092 * 4096 + $3 ELSE 0 END) d
             FROM operations o JOIN receipts r ON r.op = o.id GROUP BY o.session HAVING sum(r.acked = 0) > 0)
         """;
 
     internal int WalWaits, CheckpointBusy;
     internal long PeakWal;
+    (long Physical, long Free, long Reserved) own; // this store's share of the last Measure
 
     internal static string HostMutexName(string root) => @"Global\AgentBridge.Inbox." +
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root)))[..32];
@@ -75,9 +90,15 @@ public sealed partial class InboxStore
             (c.CommandText, c.Transaction) = (Reserved, other is null ? tx : null);
             c.Parameters.AddWithValue("$0", ReservePayload);
             c.Parameters.AddWithValue("$1", ReserveMetadata);
+            c.Parameters.AddWithValue("$2", ReserveDb);
+            c.Parameters.AddWithValue("$3", Splits);
             using var r = c.ExecuteReader();
             r.Read();
-            u = new(u.Db + size, u.Wal + wal, u.Shm + shm, u.Payload + r.GetInt64(0), u.Metadata + r.GetInt64(1), u.ReservedPayload + r.GetInt64(2), u.ReservedMetadata + r.GetInt64(3));
+            // Free pages are reusable by this store only: they absorb its own reservations, never another store's.
+            var store = (Physical: Math.Max(size, r.GetInt64(4)), Free: r.GetInt64(5), Reserved: r.GetInt64(6) + r.GetInt64(3));
+            if (other is null) { own = store; }
+            u = new(u.Db + store.Physical + Math.Max(0, store.Reserved - store.Free), u.Wal + wal, u.Shm + shm,
+                u.Payload + r.GetInt64(0), u.Metadata + r.GetInt64(1), u.ReservedPayload + r.GetInt64(2), u.ReservedMetadata + r.GetInt64(3));
         }
         return u;
     }
@@ -88,7 +109,8 @@ public sealed partial class InboxStore
     void Bootstrap()
     {
         var (u, fresh) = (Measure(), !File.Exists(path));
-        var refused = fresh && u.Db + BootstrapDb > limits.Db ? "backpressure: db" : fresh && u.Wal + BootstrapWal > limits.WalBackpressure ? "backpressure: wal"
+        var refused = fresh && u.Db + BootstrapDb > limits.Db ? "backpressure: db"
+            : fresh && u.Wal + BootstrapWal > limits.WalBackpressure ? "backpressure: wal"
             : !File.Exists(path + "-shm") && u.Shm + ShmPerStore > limits.Shm ? "backpressure: shm" : null;
         if (refused is not null) { throw new StoreBackpressureException(refused); }
     }
@@ -100,16 +122,19 @@ public sealed partial class InboxStore
         var u = Measure();
         if (u.Wal + AdmissionWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
-        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
+        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
             " AND o.verb = $1), 0), coalesce(sum(o.payload_bytes + o.meta_bytes), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
-            " coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0) FROM operations o JOIN receipts r" +
-            " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5)),
-            f.Destination.LogicalSessionId, (int)f.Verb)[0];
+            " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3)" +
+            " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0) FROM operations o JOIN receipts r" +
+            " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
+            r.GetInt64(6)), f.Destination.LogicalSessionId, (int)f.Verb, Splits)[0];
         var (beforeP, beforeM) = live == 0 ? (0L, 0L) : (Math.Max(0, ReservePayload - answerPayload), Math.Max(0, ReserveMetadata - progressMeta));
         var (afterP, afterM) = (Math.Max(0, ReservePayload - answerPayload - (answer ? payload : 0)), Math.Max(0, ReserveMetadata - progressMeta - (progress ? MetaPerOp : 0)));
+        var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + Splits : 0)));
+        var grow = Paged(payload) + Splits + MetaPerOp + afterD - beforeD + afterM - beforeM;
         var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
         return needP > limits.Payload ? "backpressure: payload" : needM > limits.Metadata ? "backpressure: metadata"
-            : u.Db + payload + MetaPerOp > limits.Db ? "backpressure: db"
+            : u.Db - Math.Max(0, own.Reserved - own.Free) + Math.Max(0, own.Reserved - own.Free + grow) > limits.Db ? "backpressure: db"
             : progress && sameVerb >= (answer ? Answers : Cancels) ? "backpressure: protected"
             : !progress && ordinary >= limits.SessionOps - Answers - Cancels - Gaps ? "backpressure: session"
             : bytes + payload + MetaPerOp + (progress ? 0 : afterP + afterM) > limits.SessionBytes ? "backpressure: session" : null;
