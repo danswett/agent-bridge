@@ -187,6 +187,7 @@ public partial class MergeRuleTests
           workflow: CodeQL
           check: CodeQL
         ignore_workflows: [Merge rule]
+        ignore_workflow_paths: [.github/workflows/auto-arm.yml]
         main_green:
           workflow: ci.yml
           jobs: [quality-gate]
@@ -1664,6 +1665,30 @@ public partial class MergeRuleTests
         Assert.Equal(("someone", "failure", "spoofed"), (second.Creator, second.State, second.Description));
     }
 
+    // Auto arm waits on merge-rule, so its own runs are left out, but only by file path and only
+    // under events that run main's copy: a name anyone can take, or a pull_request run of an edited
+    // auto-arm.yml, still blocks.
+    [Theory]
+    [InlineData(".github/workflows/other.yml", "pull_request_target", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "pull_request", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "push", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "workflow_dispatch", true)]
+    [InlineData(".github/workflows/auto-arm.yml", "pull_request_target", false)]
+    [InlineData(".github/workflows/auto-arm.yml", "workflow_run", false)]
+    public void Only_auto_arm_yml_run_from_main_is_left_out_of_the_checks(string path, string trigger, bool blocks)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+        [
+            Suite("github-actions", new { databaseId = 40L, @event = trigger, workflow = new { name = "Auto arm" }, file = new { path } },
+                "COMPLETED", "FAILURE", Job(400, "arm", "COMPLETED", "FAILURE")),
+        ]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(blocks, facts.Checks.Any(c => c.Name == "Auto arm" && c.State == "failure"));
+        Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml.Replace(".github/workflows/auto-arm.yml", "../auto-arm.yml", StringComparison.Ordinal)));
+    }
+
     // apple.yml (#260) sits outside quality-gate: a red native-clients must hold the merge on its own.
     [Fact]
     public void A_red_native_clients_job_fails_the_merge_rule_though_quality_gate_passed()
@@ -1740,9 +1765,11 @@ public partial class MergeRuleTests
     public void A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again()
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var config = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml"));
         var names = Directory.EnumerateFiles(Path.Combine(root, ".github", "workflows"), "*.yml")
+            .Where(f => !config.IgnoreWorkflowPaths.Contains(".github/workflows/" + Path.GetFileName(f)))
             .Select(f => LoadWorkflow(f).Children[new YamlScalarNode("name")].ToString())
-            .Where(n => n != "Merge rule" && !CannotReachAPullRequestHead.Contains(n) && !OnlyOnTheDefaultBranchOrByHand.Contains(n))
+            .Where(n => !config.IgnoreWorkflows.Contains(n) && !CannotReachAPullRequestHead.Contains(n) && !OnlyOnTheDefaultBranchOrByHand.Contains(n))
             .Order(StringComparer.Ordinal);
         var on = (YamlMappingNode)LoadWorkflow(Path.Combine(root, ".github", "workflows", "merge-rule.yml")).Children[new YamlScalarNode("on")];
         var listed = ((YamlSequenceNode)((YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")])

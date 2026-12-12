@@ -102,8 +102,12 @@ codeql:
 # Every check run and status on the head must pass too (success, skipped or neutral), not only
 # quality-gate: CodeQL's jobs, Dependencies, Workflow lint, Relay deploy, Perf and the native
 # clients sit outside it. A workflow counts by its latest run on the head. These workflows are
-# left out: the merge rule's own, which are running while it judges.
+# left out: the merge rule's own, which are running while it judges. ignore_workflow_paths leaves out
+# Auto arm, which waits on merge-rule, by its file and only under the events that run main's copy
+# (pull_request_target, workflow_run, schedule): a workflow merely named so, a dispatch (which can run a
+# branch's copy), or a pull_request run of an edited auto-arm.yml, still counts.
 ignore_workflows: [Merge rule]
+ignore_workflow_paths: [.github/workflows/auto-arm.yml]
 
 # Owner decision Nov 22 (#2454), applying the Nov 18 tiered gating: Arm64 jobs run and report but never gate.
 # Exact failures of these three job names only (no pattern): any other failed job, or a cancelled, skipped or
