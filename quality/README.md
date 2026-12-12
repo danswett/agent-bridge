@@ -1953,7 +1953,7 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
-### Mechanical arming: decision only; arming workflow pending App permissions
+### Mechanical arming: arm-check, and the dormant Auto arm workflow
 
 `agent-bridge-quality arm-check --pr-json FILE --repo DIR` decides, offline, whether a pull
 request may be armed for squash auto-merge (owner, Dec 11: only a clean mechanical gate arms).
@@ -1980,8 +1980,40 @@ both receipts are clean. Clean is matched positively (fail closed): state succes
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
 any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any case; Copilot never counts.
 A sensitive change over 400 still arms, with a warning. The
-native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing:
-the arming workflow follows once its App has contents and pull requests write.
+native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
+
+`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
+after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
+same-repository pull requests into main (first 50) that are armed or ready with merge-rule green. Per pull
+request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
+`previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
+for that head, pinned to it (SQUASH, `expectedHeadOid` the verdict's head). Under the owner's
+ruling (A), provisional until the owner confirms it when he sets `AUTO_ARM_ENABLED`: a pull request
+whose `mergeStateStatus` is `CLEAN` is merged at once (`mergePullRequest`), since GitHub refuses to
+arm a clean one; any other is armed (`enablePullRequestAutoMerge`) unless already armed, and a
+"clean status" refusal falls back to the merge, once. A moved head makes GitHub refuse: a warning.
+On anything else, an armed pull request is disarmed with
+`disablePullRequestAutoMerge`. Each merge, arm or disarm is logged with the number and head.
+It checks out and builds main only, never the pull request, refuses a fork's event before
+anything runs, and mints the automation App's (6005029) token after the build with contents and pull
+requests write and nothing else. merge-rule leaves out its runs by file, not name
+(`ignore_workflow_paths`), and only under pull_request_target, workflow_run or schedule, which run
+main's copy, since it waits on merge-rule. A workflow merely named Auto arm, a dispatch (which can
+run a branch's edited copy; a sweep dispatched on main never lands on a pull request's head), or a
+`pull_request` run of an edited auto-arm.yml, still counts. `AutoArmWorkflowTests`
+pins all of this.
+
+A sweep reads only the first 50 open pull requests (oldest first); any beyond wait for their own
+event or a later sweep once older ones close. Runs may overlap: each pull request's event runs in
+its own concurrency group (`auto-arm-<number>`, cancel-in-progress false, so a later event queues
+rather than cancels an arming), and a sweep is one job judging pull requests one at a time in its
+own group. An overlap is harmless: every run re-reads the snapshot and arms only an unarmed head.
+
+It ships dormant: every job needs the repository variable `AUTO_ARM_ENABLED` to be `true`. To turn
+it on, the owner grants App 6005029 **Contents: write** and **Pull requests: write** on this
+repository, then sets `AUTO_ARM_ENABLED=true`. Quality can still disarm any pull request by adding
+the `hold` label: the label event disarms it and arm-check refuses it until the label goes.
 
 ### Native wake watcher
 
@@ -2130,12 +2162,16 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
   Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
   `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
-- **Native Merge rule sweep, not yet wired** (#4956, slice 2 of 3): `agent-bridge-quality merge-rule-sweep
+- **Native Merge rule sweep, not yet wired** (#4956, slices 1 to 3 of 3): `agent-bridge-quality merge-rule-sweep
   [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15] [--ghost-file FILE] [--dry-run]`
   ports `quality/merge-rule-sweep.ps1` with the same listing, rate-limit stop, paging, run ages, newest-run rule, cancel and
   force-cancel (force only past twice a run's limit, by age, never after a refused cancel), HTTP 409 logged and skipped,
   the ghost file (a run GitHub says was never queued is remembered, never called again, and forgotten once
-  unlisted) and output lines, tested offline by `MergeRuleSweepTests`; `--dry-run` makes the same reads and no write.
+  unlisted), dead weight (a waiting run whose head's pull request is merged, closed or moved to a newer head, resolved
+  from its head_sha and head_branch in one GraphQL read, is plainly cancelled at any age, the newest too, never
+  forced; runs on main or a branch with no pull request never are, nor is a run live for an open pull request sharing
+  its branch; a failed query or unknown pull-request data skips only this rule) and output lines, tested offline by
+  `MergeRuleSweepTests`; `--dry-run` makes the same reads and no write.
   Deliberately narrower, never cancelling on missing data or a run that may be progressing: the listing only nominates
   runs; just before its write each is re-read (the run, then its attempt's jobs) and judged on that fresh data alone,
   so a run that started, began a new attempt or finished since it was listed, or cannot be re-read, is skipped. Jobs
@@ -2144,10 +2180,14 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
   wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
   or total_count, or short of its total_count, refuses before any write; an unwritable ghost file refuses before any
-  read, and a failed ghost save still prints every action and exits 1. Pending: slice 3 adds the merged, closed or
-  superseded pull-request rule; switching `merge-rule-sweep.yml` and retiring the script is a later pull request. An
-  argument or listing error exits 2 (the script exits 1); an unreadable rate-limit header or a run that could not be
-  stopped exits 1.
+  read, and a failed ghost save still prints every action and exits 1. Pull-request state comes from the sweep's single
+  GraphQL snapshot, so a pull request that changes after it is a bounded race: the only write it can lead to is a plain
+  cancel of a run the fresh re-read confirms still queued, waiting or pending (2 reads, as above), with that run's
+  head and branch dead weight in the snapshot. Its associations must be complete (no next page, totalCount matching)
+  and every one known (state OPEN, MERGED or CLOSED, an open one's head, branch, cross-repository flag); an open pull
+  request at the run's head on any branch or fork keeps it, and a fork on the run's branch is never judged. Next: switching
+  `merge-rule-sweep.yml` and retiring the script. An argument or listing error exits 2 (the script exits 1); an
+  unreadable rate-limit header or a run that could not be stopped exits 1.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):

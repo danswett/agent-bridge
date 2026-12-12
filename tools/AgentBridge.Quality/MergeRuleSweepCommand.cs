@@ -5,16 +5,16 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
 
-// Native port of quality/merge-rule-sweep.ps1 (#4956), slice 2: the same reads, limits, cancel and force-cancel, ghost
-// file and output lines, with every run re-read just before its write. Not yet: the pull-request rule (slice 3).
+// Native port of quality/merge-rule-sweep.ps1 (#4956): the same reads, limits, cancel and force-cancel, dead-weight rule,
+// ghost file and output lines, with every run re-read just before its write.
 static class MergeRuleSweepCommand
 {
     const string Usage = """
           merge-rule-sweep [--repository OWNER/REPO] [--waiting-max-minutes 30] [--running-max-minutes 15]
                            [--ghost-file FILE] [--dry-run]
-              Cancel Merge rule runs stuck past a limit, as quality/merge-rule-sweep.ps1 does, re-reading each
-              run just before cancelling it; dry run makes no writes. Also accepts
-              -Repository/-WaitingMaxMinutes/-RunningMaxMinutes/-GhostFile/-DryRun.
+              Cancel Merge rule runs stuck past a limit, or whose pull request merged, closed or moved on, as
+              quality/merge-rule-sweep.ps1 does, re-reading each run just before cancelling it; dry run makes
+              no writes. Also accepts -Repository/-WaitingMaxMinutes/-RunningMaxMinutes/-GhostFile/-DryRun.
         """;
     internal const string Workflow = ".github/workflows/merge-rule.yml";
     internal static readonly Regex Judge = new(@"^merge-rule-(scoped|sweep)-v\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -24,7 +24,7 @@ static class MergeRuleSweepCommand
     internal sealed record Result(int Acted, int Failed, List<string> Lines);
     sealed class Entry
     {
-        public long Id; public string Key = "";
+        public long Id; public string Key = "", Status = "", Head = "", Branch = "";
         public DateTimeOffset Since; public int Attempt;
     }
 
@@ -167,7 +167,8 @@ static class MergeRuleSweepCommand
                     var head = Text(Field(run, "head_sha"));
                     if (pr <= 0 && string.IsNullOrWhiteSpace(head))
                     { lines.Add($"skipped run {id} ({status}): no pull request or head_sha to group it by; never cancelled"); continue; }
-                    all.Add(new() { Id = id, Since = since, Attempt = attempt, Key = pr > 0 ? $"pr:{pr}" : $"head:{head}" });
+                    all.Add(new() { Id = id, Since = since, Attempt = attempt, Key = pr > 0 ? $"pr:{pr}" : $"head:{head}", Status = status, Head = head,
+                        Branch = Text(Field(run, "head_branch")) });
                 }
                 if (runs.Count < 100 && seen < total)
                     throw new InvalidOperationException($"the {status} Merge rule listing stopped short of its total_count; nothing was cancelled");
@@ -176,10 +177,59 @@ static class MergeRuleSweepCommand
             }
         }
         var newest = all.GroupBy(e => e.Key).ToDictionary(g => g.Key, g => g.OrderBy(e => e.Since).ThenBy(e => e.Id).Last().Id);
+        // Dead weight: a waiting run whose head's pull request is merged or closed, or has moved past that head, resolved
+        // from the run's head_sha and head_branch (never pull_requests) in one GraphQL read. Runs on main are never asked;
+        // an unreadable read, or unknown data, never makes a run dead weight.
+        JsonElement? repo = null;
+        var aliases = new Dictionary<string, string>(StringComparer.Ordinal);
+        bool Askable(string head, string branch) => Regex.IsMatch(head, "^[0-9a-f]{4,40}$", Ci) && branch.Length > 0 && !branch.Equals("main", StringComparison.OrdinalIgnoreCase);
+        var heads = all.Where(e => e.Status != "in_progress" && Askable(e.Head, e.Branch)).Select(e => e.Head).Distinct().Order(StringComparer.Ordinal).Take(50).ToList();
+        if (heads.Count > 0)
+        {
+            var fields = string.Join(' ', heads.Select((h, i) => (aliases[h] = $"c{i}") +
+                $$""": object(oid: "{{h}}") { ... on Commit { associatedPullRequests(first: 5) { totalCount pageInfo { hasNextPage } nodes { number state headRefOid headRefName isCrossRepository } } } }"""));
+            var parts = repository.Split('/');
+            var query = Call("api", "graphql", "-f", $$"""query=query { repository(owner: "{{parts[0]}}", name: "{{parts[1]}}") { {{fields}} } }""");
+            repo = query.Ok && Field(Field(Json(query.Out), "data"), "repository") is { ValueKind: JsonValueKind.Object } r ? r : null;
+            if (repo is null) lines.Add("warning: pull requests could not be read; the dead-weight rule is skipped this sweep");
+        }
+        // Narrower than the script, which weighs only the run's branch: the association list must be complete (no next page,
+        // totalCount matching) and every association known (number, branch, cross-repository flag, OPEN, MERGED or CLOSED,
+        // and an open one's head). An open one at the run's head, on any branch or fork, keeps it live; a fork on the
+        // run's branch is ambiguous. Otherwise, on its branch: an open one at another head, then merged, then closed.
+        string? Dead(string head, string branch)
+        {
+            if (repo is null || !Askable(head, branch) || !aliases.TryGetValue(head, out var alias)) return null;
+            var link = Field(Field(repo, alias), "associatedPullRequests");
+            if (Field(link, "nodes") is not { ValueKind: JsonValueKind.Array } nodes || Field(Field(link, "pageInfo"), "hasNextPage") is not { ValueKind: JsonValueKind.False } ||
+                Field(link, "totalCount") is not { ValueKind: JsonValueKind.Number } total || !total.TryGetInt32(out var count) || count != nodes.GetArrayLength()) return null;
+            var prs = nodes.EnumerateArray().ToList();
+            string State(JsonElement p) => Text(Field(p, "state"));
+            string Oid(JsonElement p) => Text(Field(p, "headRefOid"));
+            if (prs.Any(p => p.ValueKind != JsonValueKind.Object || !Truthy(Field(p, "number")) || Text(Field(p, "headRefName")).Length == 0 ||
+                Field(p, "isCrossRepository")?.ValueKind is not (JsonValueKind.True or JsonValueKind.False) ||
+                State(p) is not ("OPEN" or "MERGED" or "CLOSED") || State(p) == "OPEN" && Oid(p).Length == 0)) return null;
+            if (prs.Any(p => State(p) == "OPEN" && Oid(p).Equals(head, StringComparison.OrdinalIgnoreCase))) return null;
+            var mine = prs.Where(p => Text(Field(p, "headRefName")) == branch).ToList();
+            if (mine.Count == 0 || mine.Any(p => Field(p, "isCrossRepository")?.ValueKind != JsonValueKind.False)) return null;
+            string? First(string state, string why) => mine.Where(p => State(p) == state).Select(p => $"{why} (#{Text(Field(p, "number"))})").FirstOrDefault();
+            return First("OPEN", "head superseded") ?? First("MERGED", "pull request merged") ?? First("CLOSED", "pull request closed");
+        }
+        var dead = all.Where(e => e.Status != "in_progress" && Dead(e.Head, e.Branch) is not null).Select(e => e.Id).ToHashSet();
+        // One POST per run per sweep: a 409 is moot (logged, skipped), never forced.
+        void Post(long id, string action, string what)
+        {
+            var call = Call("api", "-X", "POST", $"repos/{repository}/actions/runs/{id}/{action}");
+            if (call.Ok) { acted++; lines.Add($"{(action == "cancel" ? "cancelled" : "force-cancelled")} {what}"); return; }
+            var moot = Moot(call.All);
+            if (moot.Contains("never queued", StringComparison.Ordinal)) newGhosts.Add(id);
+            if (moot.Length > 0) lines.Add($"warning: {what}: {moot}; skipped; {Diagnostic(call.All)}");
+            else { failed++; lines.Add($"FAILED to stop {what}: {Diagnostic(call.All)}"); }
+        }
         // Oldest first: the stuck ones are the old ones, so the read budget goes to them.
         foreach (var entry in all.OrderBy(e => e.Since).ThenBy(e => e.Id))
         {
-            if ((now - entry.Since).TotalMinutes <= Math.Min(waitingMax, runningMax)) continue;
+            if (!dead.Contains(entry.Id) && (now - entry.Since).TotalMinutes <= Math.Min(waitingMax, runningMax)) continue;
             // Verify before writing: 2 reads a run, at most MaxReads a sweep; past that it waits for the next sweep.
             if (reads + 2 > MaxReads) { deferred++; continue; }
             reads += 2;
@@ -190,6 +240,16 @@ static class MergeRuleSweepCommand
             if (attempt < 1 || AttemptStart(run, attempt) is not { } since || !Unfinished.Contains(status))
             { lines.Add($"skipped run {entry.Id}: it could not be re-read, or has finished; never cancelled blind"); continue; }
             if (attempt != entry.Attempt) { lines.Add($"skipped run {entry.Id}: attempt {attempt} began after it was listed; never cancelled"); continue; }
+            // Dead weight, only for a run still waiting on the fresh read, re-checked against the same GraphQL snapshot: a plain
+            // cancel at any age, the newest too. A run that started since goes to the jobs and age checks.
+            if (dead.Contains(entry.Id) && status is ("queued" or "waiting" or "pending") &&
+                Dead(Text(Field(run, "head_sha")), Text(Field(run, "head_branch"))) is { } reason)
+            {
+                var deadWhat = $"run {entry.Id} ({status}, {(int)Math.Round((now - since).TotalMinutes, MidpointRounding.ToEven)} min, dead weight: {reason})";
+                if (dryRun) lines.Add($"would cancel {deadWhat}");
+                else Post(entry.Id, "cancel", deadWhat);
+                continue;
+            }
             var jobsRead = Call("api", $"repos/{repository}/actions/runs/{entry.Id}/attempts/{attempt}/jobs?per_page=20");
             if (!jobsRead.Ok) { lines.Add($"skipped run {entry.Id} ({status}): its jobs could not be read; never cancelled blind"); continue; }
             // Narrower than the script: only complete jobs data (total_count matching the array) counts. The run waits if it
@@ -215,14 +275,8 @@ static class MergeRuleSweepCommand
             var why = isNewest ? $"newest: yes, stuck over {stuckLimit} min" : $"newest: no, over {limit} min {(running ? "running" : "waiting")}";
             var what = $"run {entry.Id} ({status}, {(int)Math.Round(age, MidpointRounding.ToEven)} min, {why})";
             if (dryRun) { lines.Add($"would cancel {what}"); continue; }
-            // One POST per run per sweep, and only age selects force-cancel: a 409 is moot (logged, skipped), never forced.
-            var action = age > 2 * limit ? "force-cancel" : "cancel";
-            var call = Call("api", "-X", "POST", $"repos/{repository}/actions/runs/{entry.Id}/{action}");
-            if (call.Ok) { acted++; lines.Add($"{(action == "cancel" ? "cancelled" : "force-cancelled")} {what}"); continue; }
-            var moot = Moot(call.All);
-            if (moot.Contains("never queued", StringComparison.Ordinal)) newGhosts.Add(entry.Id);
-            if (moot.Length > 0) lines.Add($"warning: {what}: {moot}; skipped; {Diagnostic(call.All)}");
-            else { failed++; lines.Add($"FAILED to stop {what}: {Diagnostic(call.All)}"); }
+            // Only age selects force-cancel.
+            Post(entry.Id, age > 2 * limit ? "force-cancel" : "cancel", what);
         }
         // Remember the ghosts still listed; a save that fails still prints every action above, and fails the sweep.
         if (ghostFile.Length > 0 && !dryRun)

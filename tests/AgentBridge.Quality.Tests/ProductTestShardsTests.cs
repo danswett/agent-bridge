@@ -41,6 +41,8 @@ public sealed class ProductTestShardsTests : IDisposable
                 Assert.True(windows);
                 var retryArgs = start.ArgumentList.ToList();
                 Assert.Equal("FullyQualifiedName=Example.Cases.Works", retryArgs[retryArgs.IndexOf("--filter") + 1]);
+                Assert.Contains("--blame-hang", retryArgs);
+                Assert.Equal("none", retryArgs[retryArgs.IndexOf("--blame-hang-dump-type") + 1]);
                 Trx(retryArgs[retryArgs.IndexOf("--results-directory") + 1], "Example.Tests", "");
                 return (0, "");
             }
@@ -57,6 +59,8 @@ public sealed class ProductTestShardsTests : IDisposable
             var command = Regex.Matches(args[^1], "\"([^\"]*)\"").Select(m => m.Groups[1].Value).ToArray();
             Assert.Contains("Release", command);
             Assert.Contains(windows && windowsArm64 ? "12m" : "5m", command);
+            Assert.Contains("--blame-hang", command);
+            Assert.Equal("none", command[Array.IndexOf(command, "--blame-hang-dump-type") + 1]);
             var directory = command[Array.IndexOf(command, "--results-directory") + 1];
             var selection = JsonDocument.Parse(File.ReadAllText(command[1]));
             using (selection)

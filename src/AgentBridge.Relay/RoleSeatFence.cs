@@ -14,8 +14,10 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
 {
     internal const string FenceRow = "F";
 
-    // F at the time of the read: its generation, kill state, highest applied kill epoch and ETag (null before the first write).
-    internal sealed record Fence(long Generation, bool Killed, long KillEpoch, ETag? ETag);
+    // F at the time of the read: its generation, kill state, highest applied kill epoch, ETag (null before the first write) and
+    // SeenAt, the latest store time any committed transaction decided at. Time never runs backwards past it, so a lease seen
+    // expired by a committed decision stays expired even if a later store response carries an earlier time.
+    internal sealed record Fence(long Generation, bool Killed, long KillEpoch, ETag? ETag, DateTimeOffset SeenAt = default);
 
     // What a decision reads: the fence, the store's time for leases, and the rows under the prefixes it asked for.
     internal sealed record Snapshot(Fence Fence, DateTimeOffset Now, IReadOnlyDictionary<string, TableEntity> Rows);
@@ -41,7 +43,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             catch (Exception e) when (e is RequestFailedException or TimeoutException) { return (Status.Unavailable, default); }
             var decision = decide(snapshot);
             if (decision.Writes.Count == 0 && decision.NextFence is null) { return (Status.ReadOnly, decision.Result); }
-            var fence = decision.NextFence ?? snapshot.Fence;
+            var fence = (decision.NextFence ?? snapshot.Fence) with { SeenAt = snapshot.Now };
             var row = FenceEntity(partition, fence);
             TableTransactionAction fenceWrite = snapshot.Fence.ETag is { } etag
                 ? new(TableTransactionActionType.UpdateReplace, row, etag) : new(TableTransactionActionType.Add, row);
@@ -64,18 +66,19 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
         // F first, with the store's own time; every row the decision writes is then bound to its own ETag as well.
         var (f, now) = await table.GetAsync(partition, FenceRow, ct);
         var fence = f is null ? new Fence(0, false, 0, null)
-            : new Fence(f.GetInt64("generation") ?? 0, f.GetBoolean("killed") ?? false, f.GetInt64("killEpoch") ?? 0, f.ETag);
+            : new Fence(f.GetInt64("generation") ?? 0, f.GetBoolean("killed") ?? false, f.GetInt64("killEpoch") ?? 0, f.ETag,
+                f.GetDateTimeOffset("seenAt") ?? default);
         var rows = new Dictionary<string, TableEntity>(StringComparer.Ordinal);
         foreach (var prefix in prefixes)
         {
             foreach (var row in await table.QueryAsync(partition, prefix, ct)) { rows[row.RowKey] = row; }
         }
-        return new(fence, now, rows);
+        return new(fence, now > fence.SeenAt ? now : fence.SeenAt, rows);
     }
 
     static TableEntity FenceEntity(string partition, Fence fence) => new(partition, FenceRow)
     {
-        ["generation"] = fence.Generation, ["killed"] = fence.Killed, ["killEpoch"] = fence.KillEpoch,
+        ["generation"] = fence.Generation, ["killed"] = fence.Killed, ["killEpoch"] = fence.KillEpoch, ["seenAt"] = fence.SeenAt,
     };
 
     // A decision names rows by RowKey only; the partition is always the account's.

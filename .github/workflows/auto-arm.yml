@@ -1,0 +1,142 @@
+name: Auto arm
+
+# Arms a pull request into main for squash auto-merge when, and only when, main's
+# `agent-bridge-quality arm-check` passes its exact head, and disarms it once that stops being
+# so (a hold label, a new head, back to draft, a receipt that isn't clean). A pull request already
+# CLEAN on that head is merged at once, pinned to it (owner ruling (A), provisional).
+# quality/README.md, "Mechanical arming", has the rule and the owner's steps to switch it on.
+#
+# Dormant: every job needs the repository variable AUTO_ARM_ENABLED set to true (unset by
+# default) until the automation App (6005029) holds contents and pull requests write.
+#
+# Safe as a pull_request_target and workflow_run workflow for merge-rule.yml's reasons: it checks
+# out and builds main only, and reads the pull request only through the API, as data. It arms with
+# the App's token so the squash's push to main starts main's CI (GITHUB_TOKEN's events don't).
+#  - pull_request_target: the pull request changed; arm or disarm it.
+#  - workflow_run of Merge rule: a verdict may have turned green; sweep.
+#  - schedule, and workflow_dispatch without a number: sweep every open pull request into main.
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    branches: [main]
+    types: [opened, reopened, ready_for_review, synchronize, labeled, unlabeled, converted_to_draft]
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [Merge rule]
+    types: [completed]
+  schedule:
+    - cron: '15,45 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: One pull request's number; empty sweeps every open one
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  arm:
+    # A fork's pull request is refused here, before anything mints a token.
+    if: >-
+      vars.AUTO_ARM_ENABLED == 'true'
+      && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read # check out main; every read and write after the build uses the App's token
+    concurrency:
+      group: auto-arm-${{ github.event.pull_request.number || inputs.pr || 'sweep' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Main's arm-check and rules, whatever the event; never the pull request's.
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build main's arm-check
+        run: |
+          set -euo pipefail
+          dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
+      # Minted after the build, so nothing the build runs holds it; arming needs exactly these two.
+      - name: Mint the automation App's token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '6005029'
+          private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Merge, arm or disarm on arm-check's verdict
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          owner=${GITHUB_REPOSITORY%/*} name=${GITHUB_REPOSITORY#*/}
+          # shellcheck disable=SC2016 # $id and $head are GraphQL variables, not shell expansions
+          enable='mutation($id: ID!, $head: GitObjectID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
+          merge='mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { clientMutationId } }' \
+          disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }'
+          # Acts on one verdict: merges or arms only on arm-check's yes, pinned to the head it names.
+          act() {
+            local pr=$1 id=$2 armed=$3 state=$4 rc=$5 out=$6 oid=$7 head err
+            head=$(sed -n 's/^arm: yes head=\([0-9a-f]\{40\}\)$/\1/p' <<< "$out")
+            if [ "$rc" -ne 0 ] || [ -z "$head" ]; then
+              [ "$armed" = true ] || return 0
+              gh api graphql -f id="$id" -f query="$disable" > /dev/null || return 1
+              echo "#$pr disarmed at $oid"; return 0
+            fi
+            # Owner ruling (A): all requirements met (CLEAN) merges at once, else arm; GitHub refuses to
+            # arm a clean pull request, so that refusal falls back to the merge, once.
+            if [ "$state" != CLEAN ]; then
+              [ "$armed" = true ] && return 0
+              if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$enable" 2>&1); then echo "#$pr armed at $head"; return 0; fi
+              case "$err" in
+                *"clean status"*) ;;
+                # GitHub never auto-merges a stacked pull request; a person lands the stack, so it is not a failure.
+                *"not supported for stacked pull requests"*) echo "#$pr not armed at $head: GitHub does not auto-merge a stacked pull request"; return 0 ;;
+                *) echo "::warning::#$pr could not be armed at $head: $err"; return 1 ;;
+              esac
+            fi
+            if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head"
+            else echo "::warning::#$pr not merged at $head: $err"; fi
+          }
+          arm_one() {
+            local pr=$1 out rc=0 id
+            gh api graphql -F owner="$owner" -F name="$name" -F number="$pr" -F query=@quality/auto-arm-snapshot.graphql > snap.json || return 1
+            if jq -e '[.data.repository.pullRequest.files.nodes[] | select(.changeType == "RENAMED" or .changeType == "COPIED")] | length > 0' snap.json > /dev/null; then
+              gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/files?per_page=100" --jq '.[] | select(.previous_filename) | {(.filename): .previous_filename}' | jq -s 'add // {}' > previous.json || return 1
+              jq --slurpfile p previous.json '.data.repository.pullRequest.files.nodes |= map(if $p[0][.path] then . + {previousPath: $p[0][.path]} else . end)' snap.json > renamed.json && mv renamed.json snap.json || return 1
+            fi
+            id=$(jq -er .data.repository.pullRequest.id snap.json) || return 1
+            out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check --pr-json snap.json --repo .) || rc=$?
+            printf '#%s %s\n' "$pr" "$out"
+            act "$pr" "$id" "$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' snap.json)" \
+              "$(jq -r '.data.repository.pullRequest.mergeStateStatus' snap.json)" "$rc" "$out" "$(jq -r .data.repository.pullRequest.headRefOid snap.json)"
+          }
+          prs=""
+          case "$EVENT" in
+            pull_request_target) prs=$PR_NUMBER ;;
+            workflow_dispatch) prs=$INPUT_PR ;;
+          esac
+          if [ -z "$prs" ]; then
+            # Same-repository pull requests that could arm (merge-rule green, ready) or must be checked to disarm (armed).
+            # shellcheck disable=SC2016 # $owner and $name are GraphQL variables, not shell expansions
+            prs=$(gh api graphql -F owner="$owner" -F name="$name" -f query='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
+              pullRequests(states: OPEN, baseRefName: "main", first: 50, orderBy: {field: CREATED_AT, direction: ASC}) { nodes {
+                number isDraft isCrossRepository autoMergeRequest { enabledAt }
+                commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state } } } } } } } } }' \
+              --jq '.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not)
+                | select(.autoMergeRequest != null or ((.isDraft | not) and .commits.nodes[0].commit.status.context.state == "SUCCESS")) | .number') || exit 1
+          fi
+          failed=0
+          for pr in $prs; do
+            [[ "$pr" =~ ^[0-9]+$ ]] || { echo "::error::not a pull request number: $pr"; exit 1; }
+            arm_one "$pr" || failed=1
+          done
+          exit "$failed"

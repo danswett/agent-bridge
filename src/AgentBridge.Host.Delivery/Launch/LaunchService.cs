@@ -24,6 +24,11 @@ public interface ISessionLauncher
     // dispatch is asked again just before the process starts; a launcher with no start queue can only ask it now.
     Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, Func<string?> dispatch, CancellationToken cancellationToken = default) =>
         dispatch() is { } denied ? Task.FromResult(new LaunchResult(LaunchOutcome.Refused, denied)) : LaunchAsync(request, peer, cancellationToken);
+    // S3 row 3 (native-launcher-remote-slot.md): a proof the launch with this request id must pass once at its start slot, after
+    // every awaited preparation and just before the process starts (a remote source's signed revalidation). False: this launcher
+    // cannot run one, and the caller refuses rather than launching without it.
+    bool RequireSlotProof(Guid request, Func<CancellationToken, Task<string?>> proof) => false;
+    void ForgetSlotProof(Guid request) { }
 
     Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         CancellationToken cancellationToken = default) =>
@@ -137,6 +142,11 @@ public sealed class LaunchServiceOptions
     // How long a session that registers before its window is ready (Copilot) is given to show
     // it ready, or ask a startup question, before its launch answers unconfirmed.
     public TimeSpan ReadyWait { get; init; } = TimeSpan.FromSeconds(20);
+
+    // A Copilot window first seen ready only after ReadyWait was still drawing its start: a reply typed the moment it showed
+    // ready was cut partway by the next redraw and left in the box, which then held every later message (session c77c98a8,
+    // Dec 12). Replies to such a launch wait this long after it is seen ready; the lane waits and retries, nothing typed.
+    public TimeSpan LateReadySettle { get; init; } = TimeSpan.FromSeconds(10);
 
     // How long a started process that exited is given for its session to show, for a launcher
     // that hands the session on to another process and exits.
@@ -256,6 +266,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // shows activity after its process started (Copilot), or,
     // for an agent that registers only once ready, its registration.
     readonly Dictionary<string, Unready> neverReady = new(StringComparer.OrdinalIgnoreCase);
+    // Sessions whose launch was seen ready late, and when: replies wait out options.LateReadySettle (HeldForReply).
+    readonly Dictionary<string, (DateTimeOffset At, string Label)> settling = new(StringComparer.OrdinalIgnoreCase);
 
     // Alive: the launcher's process, or, once that handed the session on and exited, the session's own
     // (AgentHeld). Transcript: only this session's Copilot events.jsonl.
@@ -915,6 +927,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public Task<LaunchResult> LaunchWorkerAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
         Func<string?> dispatch, CancellationToken cancellationToken = default) => LaunchOnceAsync(request, peer, prepare, dispatch: dispatch, worker: true);
 
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Func<CancellationToken, Task<string?>>> slotProofs = new();
+    public bool RequireSlotProof(Guid request, Func<CancellationToken, Task<string?>> proof) => slotProofs.TryAdd(request, proof);
+    public void ForgetSlotProof(Guid request) => slotProofs.TryRemove(request, out _);
+
     Task<LaunchResult> LaunchOnceAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?>? prepare, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
@@ -1260,10 +1276,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {
         log($"launch {Short(key)}: agent worktree refused: {reason}");
+        return RefuseAudited(key, principal, reason, "the agent worktree refusal");
+    }
+
+    // Recorded through the agent refusal audit before the start turn is let go; a refusal that cannot be recorded says so.
+    LaunchResult RefuseAudited(Guid key, string principal, string reason, string what)
+    {
         bool recorded = false;
         try { recorded = options.AgentWorktreeRefusalAudit?.Invoke(key, principal, reason) == true; }
         catch (Exception e) { log($"launch {Short(key)}: refusal audit failed: {e.GetType().Name}"); }
-        return Refused(recorded ? reason : $"{reason} auditUnwritable: the agent worktree refusal could not be recorded.");
+        return Refused(recorded ? reason : $"{reason} auditUnwritable: {what} could not be recorded.");
     }
 
     async Task<string?> DiscardWorktreeAsync(WorktreeResult made, Guid key)
@@ -1601,6 +1623,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
                 Transfer = fetched is null ? null : new LaunchedTransfer { From = fetched.From, Session = plan.Transfer!.Session, Bytes = fetched.About.Size },
             };
+            // S3 row 3: a slot proof runs here, once, after every awaited step above; only synchronous steps follow before the start,
+            // so no wait can outlive it, and the discovery hold below is checked after it. A refusal or a throw starts nothing; an agent's is audited.
+            if (slotProofs.TryRemove(key, out var proof))
+            {
+                string? unproven;
+                try { unproven = await proof(ct); }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    log($"launch {Short(key)}: the slot proof failed: {e.GetType().Name}");
+                    unproven = "unavailable";
+                }
+                if (unproven is not null) { return agentPrincipal is null ? Refused(unproven) : RefuseAudited(key, agentPrincipal, unproven, "the slot proof refusal"); }
+            }
             // And again last thing: preparing a worktree takes seconds, in which a hold can begin.
             // The reservation and any staged attachments are released below.
             if (HeldFor(plan) is { } heldNow) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(heldNow)); }
@@ -2063,7 +2098,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             p = pending.FirstOrDefault(x => !x.Closed && (x.LiveId == sessionId || x.SessionId == sessionId)
                 && !(x.Decided.Task.IsCompletedSuccessfully && x.Decided.Task.Result.Outcome == LaunchOutcome.Started));
             neverReady.TryGetValue(sessionId, out held);
-            if (p is null && held is null) { return null; }
+            if (p is null && held is null) { return Settling(sessionId); }
         }
         // Outside pendingGate: the source and the transcript are read with no lock of this one's held.
         if (p is not null)
@@ -2083,6 +2118,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 neverReady.Remove(sessionId);
             }
             Decide(p, new LaunchResult(LaunchOutcome.Started) { Session = sessionId, Launched = p.Launched });
+            // Its own transcript shows a turn since it started: past its start, so no settle.
+            lock (pendingGate) { settling.Remove(sessionId); }
             return null;
         }
         // session.resume alone is not activity, and an old resumed transcript is not this launch.
@@ -2097,6 +2134,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             neverReady.Remove(sessionId);
             return null;
         }
+    }
+
+    // Under pendingGate. A launch seen ready late holds replies for options.LateReadySettle after that, then lets them go.
+    string? Settling(string sessionId)
+    {
+        if (!settling.TryGetValue(sessionId, out var s)) { return null; }
+        if (options.Time.GetUtcNow() - s.At < options.LateReadySettle) { return FirstReplyWords.StillStarting(s.Label, false); }
+        settling.Remove(sessionId);
+        return null;
     }
 
     // Whether the session's own transcript shows it working since this launch AND a question or permission request open
@@ -2161,6 +2207,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Before the outcome is told, so the record has it by the time anyone hears of the session.
         if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
         {
+            if (p.ReadyMissed && p.Launcher.RegistersBeforeReady && options.LateReadySettle > TimeSpan.Zero)
+            {
+                var now = options.Time.GetUtcNow();
+                lock (pendingGate)
+                {
+                    foreach (var done in settling.Where(s => now - s.Value.At >= options.LateReadySettle).Select(s => s.Key).ToList()) { settling.Remove(done); }
+                    settling[id] = (now, p.Launcher.Label);
+                }
+            }
             Noted(p, id);
             Interlocked.Exchange(ref p.AuditRegistered, null)?.Invoke(id);
             WithRegistration(p, () => RequestRegistered?.Invoke(p.Key, id));

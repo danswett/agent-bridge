@@ -51,6 +51,24 @@ public sealed class RoleCatalogModelTests : IAsyncLifetime
         Assert.Equal(RoleCatalogModel.Saved, model.Notice);
     }
 
+    // #7004: an edit not yet saved keeps an update from quitting the app; reading or saving the catalog clears it.
+    [Fact]
+    public async Task An_unsaved_edit_is_a_draft_until_the_catalog_is_saved_or_read_again()
+    {
+        var model = new RoleCatalogModel(connection);
+        await model.RefreshAsync();
+        Assert.False(model.HasDraft);
+        model.Edit("chief", model.TextOf("chief"));
+        Assert.False(model.HasDraft);
+        model.Edit("chief", """{"kind":"lead","models":[{"model":"m9"}]}""");
+        Assert.True(model.HasDraft);
+        await model.SaveAsync();
+        Assert.False(model.HasDraft);
+        model.Remove("builder");
+        Assert.True(model.HasDraft);
+        await model.RefreshAsync();
+        Assert.False(model.HasDraft);
+    }
     [Fact]
     public async Task A_host_refusal_is_shown_and_the_draft_is_kept()
     {

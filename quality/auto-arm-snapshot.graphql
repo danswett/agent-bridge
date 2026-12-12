@@ -1,0 +1,28 @@
+# One pull request as `agent-bridge-quality arm-check` reads it (quality/README.md, "Mechanical
+# arming"), plus the node id, auto-merge and merge state auto-arm.yml acts on. Every list arm-check judges
+# carries its totalCount, so one cut short refuses. GitHub's GraphQL has no previousPath; the
+# workflow adds it from REST for a renamed or copied file, and arm-check refuses one without it.
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id number title state isDraft isCrossRepository baseRefName headRefOid mergeStateStatus
+      autoMergeRequest { enabledAt }
+      labels(first: 100) { totalCount nodes { name } }
+      closingIssuesReferences(first: 50) { totalCount nodes { number } }
+      reviews(last: 100) { nodes { author { __typename login } state body commit { oid } } }
+      reviewThreads(first: 100) { totalCount nodes { isResolved comments(first: 1) { nodes { body } } } }
+      files(first: 100) { totalCount nodes { path additions deletions changeType } }
+      commits(last: 1) { totalCount nodes { commit {
+        oid
+        status { contexts { context state description createdAt creator { login } } }
+        checkSuites(last: 80) { totalCount nodes {
+          app { slug databaseId }
+          workflowRun { databaseId event workflow { name } file { path } }
+          status conclusion
+          checkRuns(last: 60) { totalCount nodes { databaseId name status conclusion } }
+        } }
+      } } }
+      history: commits(first: 100) { totalCount nodes { commit { oid status { contexts { context creator { login } } } } } }
+    }
+  }
+}
