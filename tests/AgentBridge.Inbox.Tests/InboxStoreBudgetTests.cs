@@ -305,7 +305,7 @@ public sealed partial class InboxStoreTests
         } // the last connection closing checkpoints and removes the WAL
         Assert.False(File.Exists(file + "-wal") && new FileInfo(file + "-wal").Length > 0);
         using var migrated = Open(limits: loose);
-        Assert.Equal(((object)3L, InboxStore.MigrationBatch * InboxStore.MetaPerOp), (migrated.Pragma("user_version"), migrated.Usage().Metadata));
+        Assert.Equal(((object)4L, InboxStore.MigrationBatch * InboxStore.MetaPerOp), (migrated.Pragma("user_version"), migrated.Usage().Metadata));
         Assert.InRange(new FileInfo(file + "-wal").Length, 1, InboxStore.MaintenanceWal);
     }
 

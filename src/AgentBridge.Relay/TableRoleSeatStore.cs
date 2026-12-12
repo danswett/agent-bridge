@@ -1,0 +1,256 @@
+using Azure;
+using Azure.Data.Tables;
+using AgentBridge.Protocol;
+using AgentBridge.Roster;
+using Seat = AgentBridge.Relay.RoleSeatRegistry.Seat;
+using SeatState = AgentBridge.Relay.RoleSeatRegistry.SeatState;
+using Binding = AgentBridge.Relay.RoleSeatRegistry.Binding;
+using static AgentBridge.Relay.RoleSeatFence;
+
+namespace AgentBridge.Relay;
+
+// The durable Phase 1 seat store (docs/design/roster-seats-phase1.md, accepted by Eng; build step 2): RoleSeatRegistry's rules
+// on the account fence. Every transition is one F-ordered transaction, leases use the store's time, and each transition that
+// removes a holder (release, end, host revocation, kill, expiry) advances the seat's epoch, so an old epoch can never come
+// back. Expired bindings are committed as removals the first time an operation sees them, a bounded number per transaction,
+// and a removal already committed is a no-op. Phase 1: no grants, permission or succession (#6381). Not registered: dark.
+internal sealed class TableRoleSeatStore(RoleSeatFence fence)
+{
+    internal const int MaxSeats = 64;
+    // Expired bindings committed per transaction: bounded so a read stays one small write, whatever the account holds.
+    internal const int MaxExpiriesPerWrite = 8;
+    const string Prefix = "S~";
+
+    sealed record Row(Seat Seat, string? HostDevice, ETag ETag);
+
+    // Outcome codes as RoleSeatRegistry, plus killed, too-many, and the fence's busy, unavailable and unknown.
+    internal sealed record Result(string? Error, Seat? Seat = null, IReadOnlyList<Seat>? Seats = null);
+
+    public Task<Result> OpenAsync(string account, string roleId, string roleClass, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id || !LaunchProtocol.IsRole(roleClass)) { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes) =>
+        {
+            if (rows.TryGetValue(id, out var row))
+            { return new(row.Seat.RoleClass != roleClass ? "conflict" : row.Seat.State == SeatState.Open ? null : "closed", row.Seat); }
+            if (rows.Count >= MaxSeats) { return new("too-many"); }
+            var seat = new Seat(id, roleClass, SeatState.Open, 0, null);
+            writes.Add(new(TableTransactionActionType.Add, Entity(seat, null)));
+            return new(null, seat);
+        }, ct);
+    }
+
+    public Task<Result> ClaimAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, string hostDevice, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id || Id(holderSessionId) is not { } holder || Id(activationId) is not { } activation
+            || epoch < 0 || string.IsNullOrEmpty(hostDevice)) { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes) =>
+        {
+            if (s.Fence.Killed) { return new("killed"); }
+            if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
+            var seat = row.Seat;
+            if (seat.State != SeatState.Open) { return new("closed", seat); }
+            if (seat.Holder is { } current && (current.HolderSessionId != holder || current.ActivationId != activation)) { return new("held", seat); }
+            if (epoch != seat.HolderEpoch) { return new("stale", seat); }
+            // A held epoch always leaves room for its removal (+1), so no removal is ever blocked by overflow.
+            if (seat.HolderEpoch >= int.MaxValue - 1) { return new("closed", seat); }
+            var next = seat with { HolderEpoch = seat.HolderEpoch + 1, Holder = new(holder, activation, seat.HolderEpoch + 1, s.Now + RoleSeatRegistry.Lease) };
+            writes.Add(Update(next, hostDevice, row.ETag));
+            return new(null, next);
+        }, ct);
+    }
+
+    public Task<Result> RenewAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id || Id(holderSessionId) is not { } holder || Id(activationId) is not { } activation)
+        { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes) =>
+        {
+            if (s.Fence.Killed) { return new("killed"); }
+            if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
+            var seat = row.Seat;
+            if (seat.Holder is not { } current || epoch != seat.HolderEpoch || current.HolderSessionId != holder || current.ActivationId != activation
+                || seat.State != SeatState.Open) { return new("stale", seat); }
+            // Never earlier than the lease already written.
+            var until = s.Now + RoleSeatRegistry.Lease > current.ExpiresAt ? s.Now + RoleSeatRegistry.Lease : current.ExpiresAt;
+            var next = seat with { Holder = current with { ExpiresAt = until } };
+            writes.Add(Update(next, row.HostDevice, row.ETag));
+            return new(null, next);
+        }, ct);
+    }
+
+    // The holder gives up its seat, or its host reports the session ended (seat-end): only the exact binding is removed.
+    public Task<Result> ReleaseAsync(string account, string roleId, int epoch, string holderSessionId, string activationId, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id || Id(holderSessionId) is not { } holder || Id(activationId) is not { } activation)
+        { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes) =>
+        {
+            if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
+            var seat = row.Seat;
+            if (seat.Holder is not { } current || epoch != seat.HolderEpoch || current.HolderSessionId != holder || current.ActivationId != activation)
+            { return new("stale", seat); }
+            if (seat.HolderEpoch == int.MaxValue) { return new("closed", seat); }
+            var next = Vacated(seat);
+            writes.Add(Update(next, null, row.ETag));
+            return new(null, next);
+        }, ct);
+    }
+
+    // A host removed from the device roster: every seat its sessions hold is vacated, and the generation advances.
+    // Call only after the roster revocation is persisted (roster-seats-phase1.md, "Kill linearization").
+    public Task<Result> RevokeHostAsync(string account, string hostDevice, CancellationToken ct = default)
+    {
+        if (Bad(account) || string.IsNullOrEmpty(hostDevice)) { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes, setFence) =>
+        {
+            foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null && r.HostDevice == hostDevice))
+            { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
+            setFence(s.Fence with { Generation = s.Fence.Generation + 1 });
+            return new(null);
+        }, ct);
+    }
+
+    // The account kill with the host's kill epoch: applied once (killEpoch watermark), vacates every held seat and refuses
+    // claims and renewals until a person unkills. An equal or older epoch, retried or delayed, is a no-op.
+    public Task<Result> KillAsync(string account, long killEpoch, CancellationToken ct = default)
+    {
+        if (Bad(account) || killEpoch <= 0) { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes, setFence) =>
+        {
+            if (killEpoch <= s.Fence.KillEpoch) { return new(null); }
+            foreach (var row in rows.Values.Where(r => r.Seat.Holder is not null))
+            { writes.Add(Update(Vacated(row.Seat), null, row.ETag)); }
+            setFence(s.Fence with { Generation = s.Fence.Generation + 1, Killed = true, KillEpoch = killEpoch });
+            return new(null);
+        }, ct);
+    }
+
+    // A person clears the kill; the watermark stays, so an old kill cannot apply again.
+    public Task<Result> UnkillAsync(string account, CancellationToken ct = default)
+    {
+        if (Bad(account)) { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes, setFence) =>
+        {
+            if (s.Fence.Killed) { setFence(s.Fence with { Killed = false }); }
+            return new(null);
+        }, ct);
+    }
+
+    // Open -> closing -> closed, never back. A closing or closed seat takes no claim and routes to no one.
+    public Task<Result> CloseAsync(string account, string roleId, bool final, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id) { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes) =>
+        {
+            if (!rows.TryGetValue(id, out var row)) { return new("bad-request"); }
+            var seat = row.Seat;
+            var target = final ? SeatState.Closed : SeatState.Closing;
+            if (seat.State == SeatState.Closed || seat.State == SeatState.Closing && !final) { return new(seat.State == target ? null : "closed", seat); }
+            var next = seat with { State = target };
+            writes.Add(Update(next, row.HostDevice, row.ETag));
+            return new(null, next);
+        }, ct);
+    }
+
+    // One account's seats, optionally one class; never another account's. Holders are shown only while they route.
+    public Task<Result> ReadAsync(string account, string? roleClass = null, CancellationToken ct = default)
+    {
+        if (Bad(account) || roleClass is not null && !LaunchProtocol.IsRole(roleClass)) { return Refused("bad-request"); }
+        return RunAsync(account, (s, rows, writes) => new(null, Seats: [.. rows.Values.Select(r => Routing(r.Seat, s.Now, s.Fence))
+            .Where(seat => roleClass is null || seat.RoleClass == roleClass).OrderBy(seat => seat.RoleId, StringComparer.Ordinal)]), ct);
+    }
+
+    // The binding that routes now, by store time, or null.
+    public async Task<(string? Error, Binding? Holder)> ActiveHolderAsync(string account, string roleId, CancellationToken ct = default)
+    {
+        if (Bad(account) || Id(roleId) is not { } id) { return ("bad-request", null); }
+        var result = await RunAsync(account, (s, rows, writes) => rows.TryGetValue(id, out var row) ? new(null, Routing(row.Seat, s.Now, s.Fence)) : new("bad-request"), ct);
+        return (result.Error, result.Seat?.Holder);
+    }
+
+    static Seat Vacated(Seat seat) => seat with { HolderEpoch = seat.HolderEpoch + 1, Holder = null };
+
+    // A reader sees a holder only while it can route: open seat, unexpired by store time, account not killed.
+    static Seat Routing(Seat seat, DateTimeOffset now, Fence f) =>
+        !f.Killed && seat.State == SeatState.Open && seat.Holder is { } h && now < h.ExpiresAt ? seat : seat with { Holder = null };
+
+    Task<Result> RunAsync(string account, Func<Snapshot, IReadOnlyDictionary<string, Row>, List<TableTransactionAction>, Result> decide, CancellationToken ct) =>
+        RunAsync(account, (s, rows, writes, _) => decide(s, rows, writes), ct);
+
+    // Each decision first commits up to MaxExpiriesPerWrite expired bindings it sees as removals (epoch + 1), then decides on
+    // the seats as they are after those removals. Re-running after a committed expiry finds no expired binding: idempotent.
+    async Task<Result> RunAsync(string account, Func<Snapshot, IReadOnlyDictionary<string, Row>, List<TableTransactionAction>, Action<Fence>, Result> decide,
+        CancellationToken ct)
+    {
+        var (status, result) = await fence.RunAsync(account, [Prefix], s =>
+        {
+            var rows = new Dictionary<string, Row>(StringComparer.Ordinal);
+            var expiries = new List<TableTransactionAction>();
+            foreach (var entity in s.Rows.Values.OrderBy(e => e.RowKey, StringComparer.Ordinal))
+            {
+                var row = Read(entity);
+                // Every expired binding is seen as vacated, deterministically; at most MaxExpiriesPerWrite are written now, the
+                // rest by later operations. A seat the decision writes carries the advance in its own write.
+                if (row.Seat.Holder is { } h && s.Now >= h.ExpiresAt)
+                {
+                    var vacated = Vacated(row.Seat);
+                    if (expiries.Count < MaxExpiriesPerWrite) { expiries.Add(Update(vacated, null, row.ETag)); }
+                    row = row with { Seat = vacated, HostDevice = null };
+                }
+                rows[row.Seat.RoleId] = row;
+            }
+            var writes = new List<TableTransactionAction>();
+            Fence? next = null;
+            var answer = decide(s, rows, writes, f => next = f);
+            // A row the decision writes already carries the expiry's epoch advance; keep one action per row.
+            var written = writes.Select(w => ((TableEntity)w.Entity).RowKey).ToHashSet(StringComparer.Ordinal);
+            writes.AddRange(expiries.Where(e => !written.Contains(((TableEntity)e.Entity).RowKey)));
+            return new Decision<Result>(answer, writes, next);
+        }, ct);
+        return status switch
+        {
+            Status.Committed or Status.ReadOnly => result!,
+            Status.Busy => new("busy"),
+            Status.Unknown => new("unknown"),
+            _ => new("unavailable"),
+        };
+    }
+
+    static Task<Result> Refused(string error) => Task.FromResult(new Result(error));
+
+    static TableTransactionAction Update(Seat seat, string? hostDevice, ETag etag) =>
+        new(TableTransactionActionType.UpdateReplace, Entity(seat, hostDevice), etag);
+
+    static TableEntity Entity(Seat seat, string? hostDevice)
+    {
+        var entity = new TableEntity("", Prefix + seat.RoleId)
+        {
+            ["roleClass"] = seat.RoleClass, ["state"] = seat.State.ToString(), ["holderEpoch"] = seat.HolderEpoch,
+        };
+        if (seat.Holder is { } h)
+        {
+            entity["holderSessionId"] = h.HolderSessionId; entity["activationId"] = h.ActivationId;
+            entity["expiresAt"] = h.ExpiresAt; entity["hostDevice"] = hostDevice;
+        }
+        return entity;
+    }
+
+    static Row Read(TableEntity e)
+    {
+        var epoch = e.GetInt32("holderEpoch") ?? 0;
+        var holder = e.GetString("holderSessionId") is { } session && e.GetString("activationId") is { } activation && e.GetDateTimeOffset("expiresAt") is { } until
+            ? new Binding(session, activation, epoch, until) : null;
+        var state = Enum.TryParse<SeatState>(e.GetString("state"), out var parsed) ? parsed : SeatState.Closed;
+        return new(new(e.RowKey[Prefix.Length..], e.GetString("roleClass") ?? "", state, epoch, holder), e.GetString("hostDevice"), e.ETag);
+    }
+
+    static bool Bad(string? account) => string.IsNullOrEmpty(account);
+
+    static string? Id(string? text)
+    {
+        if (text is null) { return null; }
+        try { return RoleId.Parse(text, "roleId").Value; }
+        catch (RosterFormatException) { return null; }
+    }
+}
