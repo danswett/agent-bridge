@@ -1429,7 +1429,7 @@ public sealed class AutoUpdater
                     throw new StatusReadDeferredException();
                 }
                 if (retry) { return StatusReadFailed(e.Message); }
-                if (asked && RetainsAccepted(request) && e is IOException or TimeoutException or HostNotRunningException or HostRestartedException)
+                if (asked && RetainsAccepted(request) && e is IOException or TimeoutException or HostNotRunningException or HostRestartedException or HostBusyException { StatusUnreadable: true })
                 { DeferAccepted("the host's status could not be read"); }
                 if (!local) { return ($"the host's status could not be read: {e.Message}", ManageReason.Unavailable); }
                 log($"local update recovery: the host's status could not be refreshed: {e.Message}");

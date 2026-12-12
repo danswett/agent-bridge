@@ -20,6 +20,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     FakeTimeProvider clock = new(Make.T0);
     AppPreferences prefs = new();
     bool saveFails;
+    Exception? freshStatusFailure;
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -31,7 +32,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         File.WriteAllText(layout.HostExe, "");
         File.WriteAllText(layout.LauncherExe, "");
         processes.OnStart = () => throw new IOException("unexpected fake host start");
-        manager = new(layout, tasks, processes, _ => throw new HostNotRunningException("fake absent host"), "test", "test")
+        manager = new(layout, tasks, processes, _ => throw freshStatusFailure ?? new HostNotRunningException("fake absent host"), "test", "test")
         { Time = clock, Elevated = () => false, OtherProfiles = () => [], PackageHosts = () => [] };
         connection = new(_ => Task.FromResult<IClientChannel>(channel), new LockedDispatcher(), log.Add) { Subscribes = false, Time = clock };
         connection.Start();
@@ -91,6 +92,31 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.True(package.Applied, string.Join("\n", log));
         Assert.Equal(plain ? 0 : 1, channel.Departures);
         Assert.Equal(Request, prefs.UpdateRequest);
+        Assert.Empty(processes.Started);
+    }
+
+    // Status reconciliation exhausted (its reconnects or its deadline) is status loss and keeps
+    // the press; any other HostBusyException (probe, ownership, foreign host) still refuses it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Exhausted_status_reconciliation_keeps_the_press_but_other_busy_hosts_refuse_it(bool statusUnreadable)
+    {
+        freshStatusFailure = new HostBusyException("fake host busy", new IOException("fake pipe closed")) { StatusUnreadable = statusUnreadable };
+        channel.FailAt = 1;
+        await Press();
+        if (!statusUnreadable)
+        {
+            Assert.Null(auto.State.Request);
+            Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate?.Outcome);
+            return;
+        }
+        Retained();
+        channel.FailAt = null;
+        freshStatusFailure = null;
+        await auto.TickAsync();
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Equal(1, channel.Departures);
         Assert.Empty(processes.Started);
     }
 

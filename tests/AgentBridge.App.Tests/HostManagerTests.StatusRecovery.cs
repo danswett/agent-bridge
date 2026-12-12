@@ -75,7 +75,7 @@ public sealed partial class HostManagerTests
         host.Start();
 
         if (refuse) { await Assert.ThrowsAsync<HostRefusedException>(() => m.StopAsync()); }
-        else { await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync()); }
+        else { Assert.True((await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync())).StatusUnreadable); }
 
         Assert.Equal(refuse ? 2 : 3, connects);
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -168,7 +168,7 @@ public sealed partial class HostManagerTests
         host.Start();
 
         if (callerCancels) { await Assert.ThrowsAnyAsync<OperationCanceledException>(() => m.StopAsync(cancellation.Token)); }
-        else { await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync()); }
+        else { Assert.True((await Assert.ThrowsAsync<HostBusyException>(() => m.StopAsync())).StatusUnreadable); }
 
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.False(File.Exists(StopMarker));

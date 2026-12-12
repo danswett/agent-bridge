@@ -1144,12 +1144,12 @@ public sealed class HostManager
             }
             catch (Exception e) when (connected && e is (IOException and not LocalRefusedException or TimeoutException))
             {
-                if (attempt >= 2) { throw new HostBusyException("the host's status remained unreadable after reconnecting; nothing was stopped", e); }
+                if (attempt >= 2) { throw new HostBusyException("the host's status remained unreadable after reconnecting; nothing was stopped", e) { StatusUnreadable = true }; }
                 Log($"update status: {e.GetType().Name}; reconnecting for read {attempt + 2}/3");
             }
             catch (OperationCanceledException e) when (!ct.IsCancellationRequested)
             {
-                throw new HostBusyException("the host's status could not be reconciled before the read deadline; nothing was stopped", e);
+                throw new HostBusyException("the host's status could not be reconciled before the read deadline; nothing was stopped", e) { StatusUnreadable = true };
             }
             finally
             {
@@ -1453,7 +1453,12 @@ public sealed class WindowsLogonTasks : ILogonTasks
 public sealed class HostRefusedException(string reason) : InvalidOperationException(reason);
 
 // The host was not stopped: a usage probe tied to it is still finishing, or it could not say (#238).
-public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner);
+public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner)
+{
+    // Only the read-only status reconciliation ran out of reads or time: transient status loss,
+    // unlike a probe, ownership or foreign-host refusal.
+    public bool StatusUnreadable { get; init; }
+}
 
 // Another update (Settings', or the automatic one) is stopping the host or being applied.
 public sealed class UpdateUnderWayException() : InvalidOperationException("an update is already being installed");
