@@ -142,9 +142,9 @@ public sealed class KeeperJournalTests : IDisposable
             Claim(h.Store, a.Fields.OperationId, S.Queued); // a: a v1 claim, maybe sent; d: v1 admitted progress
             Assert.Null(h.Store.Transition(d.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted, "n")));
         }
-        Sql("DROP TABLE keeper_submissions; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
+        Sql("DROP TABLE keeper_submissions; DROP TABLE launches; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
         using var host = Start().Host;
-        Assert.Equal(((KeeperSubmission?)null, (object)2L, 3 * InboxStore.MetaPerOp), (host.Store.Submission(b.Fields.OperationId), host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
+        Assert.Equal(((KeeperSubmission?)null, (object)3L, 3 * InboxStore.MetaPerOp), (host.Store.Submission(b.Fields.OperationId), host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
         await host.StartAsync();
         Assert.Equal((KeeperState.Submitting, true, 0, 1, KeeperState.Admitted), (host.Store.Submission(a.Fields.OperationId)!.State, host.Query(a.Fields.OperationId).Receipt!.Reconciling,
             runtime.Sends(a.Fields.OperationId), runtime.Sends(b.Fields.OperationId), host.Store.Submission(d.Fields.OperationId)!.State));
@@ -156,13 +156,13 @@ public sealed class KeeperJournalTests : IDisposable
     {
         var (h, _) = Start();
         using (h) { await h.StartAsync(); h.Admit(E(1)); }
-        Sql("DROP TABLE keeper_submissions; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
+        Sql("DROP TABLE keeper_submissions; DROP TABLE launches; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
         var tight = StoreLimits.Default with { Metadata = 1 + 8 * InboxStore.MetaPerOp }; // the v1 row plus its session's protected reserve
         Assert.Equal("backpressure: migration", Assert.Throws<StoreBackpressureException>(() => OperatingSystem.IsWindows()
             ? InboxStore.Open(root, "acct", () => now, tight) : InboxStore.Open(root, "acct", () => now, (key, _) => key, tight)).Message);
         Assert.Equal(1L, Sql("PRAGMA user_version"));
         using var host = Start().Host; // with room, the same store migrates
-        Assert.Equal((object)2L, host.Store.Pragma("user_version"));
+        Assert.Equal((object)3L, host.Store.Pragma("user_version"));
     }
 
     // F1: a send whose admission waits in the runtime (ACP holds a prompt during a turn) never blocks a control of another operation.
@@ -210,7 +210,7 @@ public sealed class KeeperJournalTests : IDisposable
                 (long)Sql("SELECT max(meta_bytes) FROM operations")!));
         }
         using var store = Open();
-        Assert.Equal(((object)2L, InboxStore.MetaPerOp), (store.Pragma("user_version"), store.Usage().Metadata));
+        Assert.Equal(((object)3L, InboxStore.MetaPerOp), (store.Pragma("user_version"), store.Usage().Metadata));
     }
 
     // A crash between batches leaves some rows repriced and the journal table present at version 1: the next open finishes the rest.
@@ -221,7 +221,7 @@ public sealed class KeeperJournalTests : IDisposable
         using (h) { await h.StartAsync(); h.Admit(E(1)); h.Admit(E(2)); h.Admit(E(3)); }
         Sql("UPDATE operations SET meta_bytes = 1 WHERE rowid IN (SELECT rowid FROM operations LIMIT 2); PRAGMA user_version=1;");
         using var host = Start().Host;
-        Assert.Equal(((object)2L, 3 * InboxStore.MetaPerOp), (host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
+        Assert.Equal(((object)3L, 3 * InboxStore.MetaPerOp), (host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
     }
 
     object? Sql(string text)

@@ -10,7 +10,7 @@ using static AgentBridge.Inbox.Contract.ReceiptState;
 namespace AgentBridge.Inbox.Store;
 
 // a2a store core (§3, §4); capacity enforcement (a2b) lives in InboxStore.Budget.cs. INERT: nothing references it yet. Narrowest readings, open until decided: one DB per account at
-// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 2 (a version 1 store gains the keeper journal in place), any other version refused (no migration policy yet); the AES-GCM
+// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 3 (a version 1 store gains the keeper journal, a version 2 one the launch rows, in place), any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
 // every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
@@ -87,8 +87,18 @@ public sealed partial class InboxStore : IDisposable
             Commit();
             version = 1;
         }
-        if (version == 1) { Migrate(fresh); }
-        else if (version != 2) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        if (version == 1) { Migrate(fresh); version = 2; }
+        if (version == 2)
+        {
+            // 3: the f2 launch-once rows (InboxStore.Launch.cs): the larger BootstrapDb must fit, and the one small transaction takes the
+            // maintenance reservation like a migration batch.
+            if (Measure().Db > limits.Db) { throw new StoreBackpressureException("backpressure: migration"); }
+            MaintenanceGate(fresh);
+            using var t = Begin();
+            Exec("CREATE TABLE IF NOT EXISTS launches(request BLOB PRIMARY KEY, nonce BLOB NOT NULL, keeper TEXT, started INTEGER NOT NULL); PRAGMA user_version=3;");
+            Commit();
+        }
+        else if (version != 3) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
     }
@@ -107,9 +117,7 @@ public sealed partial class InboxStore : IDisposable
         const string Batch = "SELECT id FROM operations WHERE meta_bytes < $0 ORDER BY id LIMIT $5";
         while (true)
         {
-            // A store created in this open has no rows; its schema growth is inside the bootstrap WAL reserved before it was created.
-            if (!fresh && Measure().Wal + MaintenanceWal > limits.WalBackpressure && (!Checkpoint() || Measure().Wal + MaintenanceWal > limits.WalBackpressure))
-            { throw new StoreBackpressureException("backpressure: migration"); }
+            MaintenanceGate(fresh);
             using var t = Begin();
             Exec("CREATE TABLE IF NOT EXISTS keeper_submissions(op BLOB PRIMARY KEY, attempt INTEGER NOT NULL, state INTEGER NOT NULL, outcome INTEGER, native TEXT, reason TEXT);" +
                 $" INSERT OR IGNORE INTO keeper_submissions(op, attempt, state, outcome) SELECT op, 1, 1 - reconciling, CASE WHEN reconciling = 0 THEN $1 END FROM receipts" +
@@ -120,6 +128,15 @@ public sealed partial class InboxStore : IDisposable
             Commit();
             if (repriced < MigrationBatch) { return; }
         }
+    }
+
+    // A migration transaction starts only with the maintenance WAL reservation free below the admission threshold, after one checkpoint;
+    // otherwise the open is refused with the store unchanged. A store created in this open has no rows: its schema growth is inside the
+    // bootstrap WAL reserved before it was created.
+    void MaintenanceGate(bool fresh)
+    {
+        if (!fresh && Measure().Wal + MaintenanceWal > limits.WalBackpressure && (!Checkpoint() || Measure().Wal + MaintenanceWal > limits.WalBackpressure))
+        { throw new StoreBackpressureException("backpressure: migration"); }
     }
 
     // §2 admission: dedup first, then bounds and the a1 sequence rules, then the §4 reservations (InboxStore.Budget.cs), in one transaction
