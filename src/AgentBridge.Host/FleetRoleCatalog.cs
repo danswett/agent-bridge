@@ -13,6 +13,8 @@ public sealed record FleetRoleHandover(int? TranscriptMB, int? Compactions, int?
 public sealed record FleetRole(string Name, string Kind, string? Agent, IReadOnlyList<FleetRoleModel> Models,
     FleetRoleHandover? Handover, string? Brief);
 
+public sealed record FleetRoleLaunch(string Model, string? Effort, string? Context, string Kind);
+
 // fleet.roles in config.json (#6862, docs/host-config.md "Role catalog"): what each role class launches with and the
 // brief it is given. Keys are role-class names, the same names launch `role` takes (LaunchProtocol.IsRole); seats,
 // roleId and routing are the roster's (design/roster-contract.md). Read afresh by each caller. One bad entry leaves
@@ -120,6 +122,26 @@ public static class FleetRoleCatalog
 
     static Dictionary<string, JsonElement> Named(JsonElement value, string[] known, string problem) =>
         Fields(value, known, problem).ToDictionary(p => p.Name, p => p.Value, StringComparer.Ordinal);
+
+    // #6862 N8c: the settings `fleet launch --role` and MCP launch `role` take from the catalog, read afresh. A stated value must
+    // agree with the class's (a model must be one of its options, whose effort and context then apply) or fill one it leaves unset.
+    // Kind becomes the display role. The class records no role and grants nothing; an unreadable catalog refuses (fail closed).
+    public static (FleetRoleLaunch? Launch, string? Problem) ForLaunch(string folder, string role, string? agent, string? model,
+        string? effort, string? context, string? kind)
+    {
+        if (folder.Length == 0) { return (null, "role catalog unavailable: no host profile folder"); }
+        var (roles, problem) = Current(folder);
+        if (problem is not null) { return (null, "role catalog unavailable: " + problem); }
+        if (roles.FirstOrDefault(r => r.Name == role) is not { } found) { return (null, $"role {role} is not in the role catalog (fleet.roles)"); }
+        var option = model is null ? found.Models[0] : found.Models.FirstOrDefault(m => m.Model == model);
+        var conflict = Differs("agent", agent, found.Agent)
+            ?? (option is null ? $"model {string.Join(" or ", found.Models.Select(m => m.Model))}, not {model}" : null)
+            ?? Differs("effort", effort, option!.Effort) ?? Differs("context", context, option.Context) ?? Differs("display role", kind, found.Kind);
+        return conflict is not null ? (null, $"role {role} launches with {conflict}")
+            : (new(option!.Model, effort ?? option.Effort, context ?? option.Context, found.Kind), null);
+        static string? Differs(string field, string? given, string? set) =>
+            given is not null && set is not null && given != set ? $"{field} {set}, not {given}" : null;
+    }
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error)
     {

@@ -24,11 +24,11 @@ public sealed class FleetLaunchCommandsTests
         new([.. bom ? Encoding.UTF8.GetPreamble() : [], .. Encoding.UTF8.GetBytes(prompt)]);
     internal static async Task<(int Exit, JsonElement Json, string Error)> Run(string[] args,
         Func<string, object?, Task<JsonElement>> call, string? token = "fixture", string input = "",
-        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null)
+        Func<string, Stream>? openPromptFile = null, Func<Stream>? standardInput = null, TimeProvider? time = null, string root = "unused")
     {
         using var output = new StringWriter();
         using var error = new StringWriter();
-        var exit = await FleetLaunchCommands.RunAsync(args, "unused", output, error, token, call, new StringReader(input),
+        var exit = await FleetLaunchCommands.RunAsync(args, root, output, error, token, call, new StringReader(input),
             openPromptFile, standardInput, time: time);
         using var parsed = JsonDocument.Parse(output.ToString());
         return (exit, parsed.RootElement.Clone(), error.ToString());
@@ -414,6 +414,42 @@ public sealed class FleetLaunchCommandsTests
             openPromptFile: _ => throw new Exception("must not open"));
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+    }
+
+    // #6862 N8c: --role takes the class's launch settings from fleet.roles; any refusal is before a host call.
+    [Theory]
+    [InlineData(new string[0], 0, "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData(new[] { "--model", "claude-opus-5.5", "--display-role", "builder" }, 0, "claude-opus-5.5/medium/long_context/builder")]
+    [InlineData(new[] { "--effort", "high" }, 2, "role builder launches with effort medium, not high")]
+    [InlineData(new[] { "--role", "tester" }, 2, "role tester is not in the role catalog (fleet.roles)")]
+    [InlineData(new[] { "--role", "broken" }, 2, "role catalog unavailable: fleet.roles")]
+    [InlineData(new[] { "--json", "-" }, 2, "stage=arguments reason=bad-argument")]
+    public async Task Role_takes_the_catalogs_launch_settings_or_refuses_before_any_host_call(string[] extra, int exit, string expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName), extra.Contains("broken")
+                ? """{ "fleet": { "roles": { "broken": {} } } }"""
+                : """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "claude-opus-5.5", "effort": "medium", "context": "long_context" } ] } } } }""");
+            JsonElement? sent = null;
+            string[] args = extra.Contains("--json") ? ["fleet", "launch", "--role", "builder", .. extra]
+                : [.. Flags, .. extra.Contains("--role") ? extra : ["--role", "builder", .. extra]];
+            var result = await Run(args, (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root);
+            Assert.Equal(exit, result.Exit);
+            if (exit == 0)
+            {
+                Assert.Equal(expected, string.Join('/', new[] { "model", "effort", "context", "displayRole" }.Select(f => sent!.Value.GetProperty(f).GetString())));
+                Assert.False(sent!.Value.TryGetProperty("role", out _));
+            }
+            else { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected, result.Error); }
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Theory]
