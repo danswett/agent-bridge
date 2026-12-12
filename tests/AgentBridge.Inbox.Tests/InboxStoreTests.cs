@@ -29,7 +29,7 @@ public sealed class InboxStoreTests : IDisposable
             bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "corr", null, null), origin ?? Person);
     }
 
-    static string Text(byte[]? body) => Encoding.UTF8.GetString(body!);
+    static string Text(InboxStore s, Guid id) => Encoding.UTF8.GetString(s.Load(id)!.Fields.Payload.Span);
     static string R(InboxStore s, Envelope e) => s.Admit(e).Refused ?? "ok";
 
     [Fact]
@@ -48,7 +48,7 @@ public sealed class InboxStoreTests : IDisposable
             Assert.Equal(S.IdentityConflict, s.Admit(E(1, "other", op: a.Fields.OperationId)).Receipt!.State);
             Assert.Equal(["sequence-closed", "sequence-closed", "ok"], new[] { R(s, E(2)), R(s, E(4)), R(s, E(3)) });
             Assert.Equal(4, s.Watermark(stream, 1));
-            Assert.Equal("hi", Text(s.Body(a.Fields.OperationId)));
+            Assert.Equal("hi", Text(s, a.Fields.OperationId));
             Assert.Equal(4, s.Outbox(0).Count);
         }
     }
@@ -61,11 +61,11 @@ public sealed class InboxStoreTests : IDisposable
         s.Admit(a);
         var id = a.Fields.OperationId;
         s.Fault = point => { if (point == "after-receipt") { throw new IOException("crash between receipt and outbox"); } };
-        Assert.Throws<IOException>(() => s.Transition(id, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+        Assert.Throws<IOException>(() => s.Transition(id, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
         Assert.Equal((S.Queued, 1L), (s.Outcome(id)!.Value.Receipt.State, s.Outcome(id)!.Value.Revision));
         Assert.Equal((1, 1), (s.History(id).Count, s.Outbox(0).Count));
         s.Fault = null;
-        Assert.Equal(2, s.Transition(id, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+        Assert.Null(s.Transition(id, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
         Assert.Equal([S.Queued, S.ProviderAdmitted], s.History(id));
         Assert.Equal((2L, S.ProviderAdmitted), (s.Outbox(1).Single().Revision, s.Outbox(1).Single().State));
     }
@@ -79,10 +79,10 @@ public sealed class InboxStoreTests : IDisposable
         {
             s.Admit(a);
             var early = s.AckOutcome(id, a.Fingerprint, 1);
-            Assert.Equal(2, s.Transition(id, new Receipt(S.Queued).Move(S.Withdrawn)));
+            Assert.Null(s.Transition(id, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
             Assert.Equal([false, false, false, true, true], new[] { early, s.AckOutcome(id, a.Fingerprint, 1), s.AckOutcome(id, new string('0', 64), 2),
                 s.AckOutcome(id, a.Fingerprint, 2), s.AckOutcome(id, a.Fingerprint, 2) });
-            Assert.Null(s.Body(id));
+            Assert.Null(s.Load(id));
         }
         using (var s = Open())
         {
@@ -102,8 +102,8 @@ public sealed class InboxStoreTests : IDisposable
             R(s, E(1, session: over)), R(s, E(1, origin: new(OriginKind.Agent, over, "s1"))), R(s, E(1, origin: new(OriginKind.Agent, "pc", over))),
             R(s, E(1, session: max, origin: new(OriginKind.Agent, max, max))) });
         var id = s.Outbox(0).Single().Op;
-        Assert.Throws<ArgumentException>(() => s.Transition(id, new Receipt(S.Queued).Uncertain(new string('r', InboxStore.MaxReasonBytes + 1))));
-        Assert.Equal(2, s.Transition(id, new Receipt(S.Queued).Uncertain(new string('r', InboxStore.MaxReasonBytes))));
+        Assert.Equal("field-too-long", s.Transition(id, 1, new Receipt(S.Queued).Uncertain(new string('r', InboxStore.MaxReasonBytes + 1))));
+        Assert.Null(s.Transition(id, 1, new Receipt(S.Queued).Uncertain(new string('r', InboxStore.MaxReasonBytes))));
     }
 
     [Fact]
@@ -119,9 +119,58 @@ public sealed class InboxStoreTests : IDisposable
         using (var s = Open()) { s.Admit(e); }
         var disk = Directory.GetFiles(root, "*", SearchOption.AllDirectories).SelectMany(File.ReadAllBytes).ToArray();
         Assert.Equal(-1, disk.AsSpan().IndexOf(Encoding.UTF8.GetBytes(marker)));
-        using (var s = Open()) { Assert.Equal(marker, Text(s.Body(e.Fields.OperationId))); }
+        using (var s = Open()) { Assert.Equal(marker, Text(s, e.Fields.OperationId)); }
     }
 
+    [Fact]
+    public void The_complete_envelope_round_trips_through_reopen()
+    {
+        var e = Envelope.Create(E(1, "  [x] y\r\n", Verb.Answer).Fields with { Destination = new("ls", AddressMode.SuccessorAllowed, E1), Schedule = Schedule.NextTurn,
+            Class = MessageClass.Urgent, ReplyTo = "r", Supersedes = Guid.NewGuid(), ExpectedOwnerRevision = 7, CreatedAt = now.ToOffset(TimeSpan.FromHours(-8)) },
+            new(OriginKind.Person, "pc", "s9"));
+        using (var s = Open()) { Assert.Equal("ok", R(s, e)); }
+        using (var s = Open())
+        {
+            var back = s.Load(e.Fields.OperationId)!;
+            Assert.Equal(e.Fields with { Payload = default }, back.Fields with { Payload = default });
+            Assert.Equal(e.Fields.Payload.ToArray(), back.Fields.Payload.ToArray());
+            Assert.Equal((e.Origin, e.Fingerprint, (DateTimeOffset?)now), (back.Origin, back.Fingerprint, back.AcceptedAt));
+        }
+    }
+
+    [Fact]
+    public void Stream_ownership_and_epoch_rollover_follow_the_a1_sequence_rules_across_reopen()
+    {
+        static Envelope Epoch2(Envelope e) => Envelope.Create(e.Fields with { StreamEpoch = 2 }, e.Origin);
+        var (one, three, two) = (E(1), E(3), E(2));
+        using (var s = Open()) { Assert.Equal(["ok", "ok"], new[] { R(s, one), R(s, three) }); }
+        using var store = Open();
+        Assert.Equal(["foreign-or-stale-stream", "stream-epoch-open", "ok", "stream-epoch-open"],
+            new[] { R(store, E(2, origin: new(OriginKind.Agent, "pc", "s1"))), R(store, Epoch2(E(1))), R(store, two), R(store, Epoch2(E(1))) });
+        Assert.All(new[] { one, two, three }, e => Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn))));
+        Assert.Equal(["ok", "foreign-or-stale-stream", "sequence-closed"], new[] { R(store, Epoch2(E(1))), R(store, E(4)), R(store, Epoch2(E(1))) });
+    }
+
+    [Fact]
+    public void A_stale_transition_never_overwrites_a_committed_reconciling_receipt_or_deletes_its_body()
+    {
+        using var s = Open();
+        var (a, b) = (E(1), E(2));
+        var (id, claim) = (a.Fields.OperationId, new Receipt(S.Queued).Uncertain("dispatching"));
+        Assert.Equal(["ok", "ok"], new[] { R(s, a), R(s, b) });
+        Assert.Null(s.Transition(id, 1, claim));
+        Assert.Equal(["stale-revision", "illegal-transition", "illegal-transition"], new[] { s.Transition(id, 1, new Receipt(S.Queued).Move(S.Withdrawn)),
+            s.Transition(id, 2, new Receipt(S.Queued).Move(S.Withdrawn)), s.Transition(id, 2, new Receipt(S.Queued, false, "cleared")) });
+        Assert.Equal((claim, 2L), (s.Outcome(id)!.Value.Receipt, s.Outcome(id)!.Value.Revision));
+        Assert.Equal("hi", Text(s, id));
+        Assert.Null(s.Transition(id, 2, claim.Move(S.ProviderAdmitted)));
+        Assert.Equal("illegal-transition", s.Transition(id, 3, new Receipt(S.Withdrawn)));
+        Assert.Null(s.Transition(id, 3, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        Assert.Equal("illegal-transition", s.Transition(id, 4, new Receipt(S.Processed, false, "again")));
+        Assert.Null(s.Transition(b.Fields.OperationId, 1, claim));
+        Assert.Null(s.Transition(b.Fields.OperationId, 2, new Receipt(S.Queued).Move(S.RejectedStale, "proven"), provenNoEffect: true));
+        Assert.Null(s.Load(b.Fields.OperationId));
+    }
     [Fact]
     public void The_key_wrap_seam_and_fault_hook_are_not_reachable_from_production_code()
     {

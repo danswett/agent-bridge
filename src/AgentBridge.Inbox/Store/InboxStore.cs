@@ -1,6 +1,8 @@
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Inbox.Contract;
 using Microsoft.Data.Sqlite;
 using static AgentBridge.Inbox.Contract.ReceiptState;
@@ -11,10 +13,11 @@ namespace AgentBridge.Inbox.Store;
 // ceiling or protected progress) until cut a2b. Narrowest readings, open until decided: one DB per account at
 // <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 1, any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
-// DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. Only routing, dedup and sequence metadata are persisted.
+// DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
+// every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move).
 public sealed class InboxStore : IDisposable
 {
-    public const int MaxNameBytes = 256, MaxReasonBytes = 512;
+    public const int MaxNameBytes = 256, MaxReasonBytes = 512, MaxEnvelopeBytes = 4096;
     const int Sealing = 28;
     static readonly byte[] Entropy = "agent-bridge inbox body key v1"u8.ToArray();
     readonly object gate = new();
@@ -51,9 +54,9 @@ public sealed class InboxStore : IDisposable
             using var t = Begin();
             Exec("""
                 CREATE TABLE meta(name TEXT PRIMARY KEY, value BLOB NOT NULL);
-                CREATE TABLE operations(id BLOB PRIMARY KEY, fingerprint TEXT NOT NULL, origin_kind INTEGER NOT NULL, origin_host TEXT NOT NULL, origin_session TEXT,
-                    session TEXT NOT NULL, runtime_epoch BLOB, stream BLOB NOT NULL, stream_epoch INTEGER NOT NULL, seq INTEGER NOT NULL, verb INTEGER NOT NULL,
-                    class INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, accepted_at INTEGER NOT NULL);
+                CREATE TABLE operations(id BLOB PRIMARY KEY, fingerprint TEXT NOT NULL, session TEXT NOT NULL, stream BLOB NOT NULL, stream_epoch INTEGER NOT NULL,
+                    seq INTEGER NOT NULL, verb INTEGER NOT NULL, accepted_at INTEGER NOT NULL, envelope BLOB NOT NULL);
+                CREATE TABLE streams(stream BLOB PRIMARY KEY, kind INTEGER NOT NULL, host TEXT NOT NULL, session TEXT, epoch INTEGER NOT NULL);
                 CREATE TABLE bodies(op BLOB PRIMARY KEY, data BLOB NOT NULL);
                 CREATE TABLE receipts(op BLOB PRIMARY KEY, state INTEGER NOT NULL, reconciling INTEGER NOT NULL, reason TEXT, revision INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE receipt_history(op BLOB NOT NULL, revision INTEGER NOT NULL, state INTEGER NOT NULL, reconciling INTEGER NOT NULL, reason TEXT, at INTEGER NOT NULL,
@@ -70,7 +73,7 @@ public sealed class InboxStore : IDisposable
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
     }
 
-    // §2 admission: dedup first, then bounds and the sequence window. No capacity check until a2b.
+    // §2 admission: dedup first, then bounds and the a1 sequence rules, all inside one transaction. No capacity check until a2b.
     public (Receipt? Receipt, string? Refused) Admit(Envelope env)
     {
         var (f, id) = (env.Fields, env.Fields.OperationId);
@@ -82,13 +85,15 @@ public sealed class InboxStore : IDisposable
             if (f.Account != account) { return (null, "account-mismatch"); }
             if (!Fits(f.Destination.LogicalSessionId, MaxNameBytes) || !Fits(env.Origin.Host, MaxNameBytes) || !Fits(env.Origin.Session, MaxNameBytes))
             { return (null, "field-too-long"); }
+            var meta = JsonSerializer.SerializeToUtf8Bytes(new StoredEnvelope(f with { Payload = default }, env.Origin), StoreJson.Default.StoredEnvelope);
+            if (meta.Length > MaxEnvelopeBytes) { return (null, "field-too-long"); }
+            if (Sequence(env) is { } closed) { return (null, closed); }
+            Exec("INSERT INTO operations VALUES($0, $1, $2, $3, $4, $5, $6, $7, $8)", id, env.Fingerprint, f.Destination.LogicalSessionId, f.StreamId,
+                f.StreamEpoch, f.SenderSequence, (int)f.Verb, clock().UtcTicks, Crypt(id, meta, true, 1));
+            Exec("INSERT INTO bodies VALUES($0, $1)", id, Crypt(id, f.Payload.Span, true, 0));
+            Exec("INSERT INTO streams VALUES($0, $1, $2, $3, $4) ON CONFLICT DO UPDATE SET epoch = excluded.epoch", f.StreamId, (int)env.Origin.Kind,
+                env.Origin.Host, env.Origin.Session, f.StreamEpoch);
             var mark = Watermark(f.StreamId, f.StreamEpoch);
-            if (f.SenderSequence <= mark || Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1 AND seq = $2",
-                f.StreamId, f.StreamEpoch, f.SenderSequence) > 0) { return (null, "sequence-closed"); }
-            Exec("INSERT INTO operations VALUES($0, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)", id, env.Fingerprint, (int)env.Origin.Kind,
-                env.Origin.Host, env.Origin.Session, f.Destination.LogicalSessionId, f.Destination.RuntimeEpoch, f.StreamId, f.StreamEpoch, f.SenderSequence,
-                (int)f.Verb, (int)f.Class, f.CreatedAt.UtcTicks, f.ExpiresAt?.UtcTicks, clock().UtcTicks);
-            Exec("INSERT INTO bodies VALUES($0, $1)", id, Crypt(id, f.Payload.Span, true));
             Exec("INSERT INTO ahead VALUES($0, $1, $2)", f.StreamId, f.StreamEpoch, f.SenderSequence);
             while (Exec("DELETE FROM ahead WHERE stream = $0 AND epoch = $1 AND seq = $2", f.StreamId, f.StreamEpoch, mark + 1) == 1) { mark++; }
             Exec("INSERT INTO windows VALUES($0, $1, $2) ON CONFLICT DO UPDATE SET mark = excluded.mark", f.StreamId, f.StreamEpoch, mark);
@@ -101,19 +106,57 @@ public sealed class InboxStore : IDisposable
 
     static bool Fits(string? text, int bytes) => text is null || Encoding.UTF8.GetByteCount(text) <= bytes;
 
-    // §3: the receipt, its history and its outbox row commit in one transaction; a terminal move deletes the body.
-    public long Transition(Guid operationId, Receipt next)
+    // a1 ReferenceInbox.Sequence over durable rows: the first origin owns a stream; a lower epoch is stale; a new epoch needs the previous one
+    // gap-free with no non-terminal work; a sequence at or under the watermark, or already accepted above it, is closed.
+    string? Sequence(Envelope e)
     {
-        if (!Fits(next.Reason, MaxReasonBytes)) { throw new ArgumentException("The receipt reason is too long.", nameof(next)); }
+        var f = e.Fields;
+        var owner = Rows("SELECT kind, host, session, epoch FROM streams WHERE stream = $0",
+            r => (new Origin((OriginKind)r.GetInt32(0), r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2)), r.GetInt64(3)), f.StreamId);
+        if (owner is [var (origin, epoch)])
+        {
+            if (origin != e.Origin || epoch > f.StreamEpoch) { return "foreign-or-stale-stream"; }
+            if (epoch < f.StreamEpoch && (Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1", f.StreamId, epoch) > 0
+                || Scalar<long>("SELECT count(*) FROM operations o JOIN receipts r ON r.op = o.id WHERE o.stream = $0 AND r.state IN (" + Live + ")", f.StreamId) > 0))
+            { return "stream-epoch-open"; }
+        }
+        return f.SenderSequence <= Watermark(f.StreamId, f.StreamEpoch) || Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1 AND seq = $2",
+            f.StreamId, f.StreamEpoch, f.SenderSequence) > 0 ? "sequence-closed" : null;
+    }
+
+    static readonly string Live = string.Join(", ", Enum.GetValues<ReceiptState>().Where(s => !new Receipt(s).IsTerminal).Select(s => (int)s));
+
+    // §3 compare-and-set: the expected revision and the move's legality are checked against the persisted receipt inside the transaction,
+    // so a stale writer can neither overwrite a newer (e.g. reconciling) receipt nor delete its body. Only a keeper's proof that every
+    // attempt had no effect (provenNoEffect) lets a reconciling receipt take a no-effect outcome.
+    public string? Transition(Guid operationId, long expectedRevision, Receipt next, bool provenNoEffect = false)
+    {
+        if (!Fits(next.Reason, MaxReasonBytes)) { return "field-too-long"; }
         lock (gate)
         {
             using var t = Begin();
-            var revision = (Scalar<long?>("SELECT revision FROM receipts WHERE op = $0", operationId) ?? throw new KeyNotFoundException("unknown operation")) + 1;
-            Record(operationId, next, revision);
+            if (Outcome(operationId) is not { } current) { return "unknown-operation"; }
+            if (current.Revision != expectedRevision) { return "stale-revision"; }
+            if (!Legal(provenNoEffect ? current.Receipt with { Reconciling = false } : current.Receipt, next)) { return "illegal-transition"; }
+            Record(operationId, next, expectedRevision + 1);
             if (next.IsTerminal) { Exec("DELETE FROM bodies WHERE op = $0", operationId); }
             Commit();
-            return revision;
+            return null;
         }
+    }
+
+    // A same-state update may change the reason or add reconciling, never clear it; otherwise only Receipt.Move or a cancel becoming unknown.
+    static bool Legal(Receipt from, Receipt to)
+    {
+        if (from.IsTerminal) { return false; }
+        if (to.State == from.State) { return to.Reconciling || !from.Reconciling; }
+        if (from.State == CancelRequested) { return to is { State: CancelUnknown, Reconciling: true } || !to.Reconciling && Moves(from, to.State); }
+        return !to.Reconciling && Moves(from, to.State);
+    }
+
+    static bool Moves(Receipt from, ReceiptState to)
+    {
+        try { from.Move(to); return true; } catch (InvalidOperationException) { return false; }
     }
 
     void Record(Guid id, Receipt receipt, long revision)
@@ -142,7 +185,18 @@ public sealed class InboxStore : IDisposable
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),
         r.GetInt64(3), r.GetBoolean(4)), operationId).SingleOrDefault();
 
-    public byte[]? Body(Guid operationId) { lock (gate) { return Scalar<byte[]>("SELECT data FROM bodies WHERE op = $0", operationId) is { } data ? Crypt(operationId, data, false) : null; } }
+    // The complete immutable envelope as admitted, while its body is retained; it must reproduce the stored fingerprint.
+    public Envelope? Load(Guid operationId)
+    {
+        lock (gate)
+        {
+            if (Rows("SELECT o.envelope, o.fingerprint, o.accepted_at, b.data FROM operations o JOIN bodies b ON b.op = o.id WHERE o.id = $0",
+                r => ((byte[])r[0], r.GetString(1), r.GetInt64(2), (byte[])r[3]), operationId) is not [var (meta, fingerprint, accepted, body)]) { return null; }
+            var stored = JsonSerializer.Deserialize(Crypt(operationId, meta, false, 1), StoreJson.Default.StoredEnvelope)!;
+            var env = Envelope.Create(stored.Fields with { Payload = Crypt(operationId, body, false, 0) }, stored.Origin);
+            return env.Fingerprint == fingerprint ? env with { AcceptedAt = new DateTimeOffset(accepted, TimeSpan.Zero) } : throw new InvalidDataException("stored envelope mismatch");
+        }
+    }
 
     public long Watermark(Guid stream, long epoch) { lock (gate) { return Scalar<long?>("SELECT mark FROM windows WHERE stream = $0 AND epoch = $1", stream, epoch) ?? 0; } }
 
@@ -152,13 +206,13 @@ public sealed class InboxStore : IDisposable
     public IReadOnlyList<ReceiptState> History(Guid operationId) =>
         Rows("SELECT state FROM receipt_history WHERE op = $0 ORDER BY revision", r => (ReceiptState)r.GetInt32(0), operationId);
 
-    // AES-GCM: nonce | tag | ciphertext, a fresh nonce per row, the operation ID as associated data.
-    byte[] Crypt(Guid id, ReadOnlySpan<byte> input, bool seal)
+    // AES-GCM: nonce | tag | ciphertext, a fresh nonce per row; the operation ID and purpose (0 payload, 1 envelope) as associated data.
+    byte[] Crypt(Guid id, ReadOnlySpan<byte> input, bool seal, byte purpose)
     {
-        var output = new byte[seal ? Sealing + input.Length : input.Length - Sealing];
+        var (output, aad) = (new byte[seal ? Sealing + input.Length : input.Length - Sealing], (byte[])[.. id.ToByteArray(), purpose]);
         using var gcm = new AesGcm(key, 16);
-        if (seal) { RandomNumberGenerator.Fill(output.AsSpan(0, 12)); gcm.Encrypt(output.AsSpan(0, 12), input, output.AsSpan(Sealing), output.AsSpan(12, 16), id.ToByteArray()); }
-        else { gcm.Decrypt(input[..12], input[Sealing..], input[12..Sealing], output, id.ToByteArray()); }
+        if (seal) { RandomNumberGenerator.Fill(output.AsSpan(0, 12)); gcm.Encrypt(output.AsSpan(0, 12), input, output.AsSpan(Sealing), output.AsSpan(12, 16), aad); }
+        else { gcm.Decrypt(input[..12], input[Sealing..], input[12..Sealing], output, aad); }
         return output;
     }
 
@@ -203,3 +257,8 @@ public sealed class InboxStore : IDisposable
 
     public void Dispose() { lock (gate) { tx?.Dispose(); db.Dispose(); } }
 }
+
+internal sealed record StoredEnvelope(EnvelopeFields Fields, Origin Origin);
+
+[JsonSerializable(typeof(StoredEnvelope))]
+internal sealed partial class StoreJson : JsonSerializerContext;
