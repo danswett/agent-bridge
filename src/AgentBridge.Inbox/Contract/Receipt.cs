@@ -21,7 +21,6 @@ public sealed record Receipt(ReceiptState State, bool Reconciling = false, strin
         [CancelUnknown] = [Cancelled, AlreadyCompleted],
     };
     static readonly ReceiptState[] NoEffect = [Expired, Superseded, RejectedStale, Withdrawn, TargetEnded];
-
     public bool IsTerminal => !Next.ContainsKey(State);
     public Receipt Move(ReceiptState to, string? reason = null) =>
         Next.TryGetValue(State, out var allowed) && allowed.Contains(to) && !(Reconciling && NoEffect.Contains(to))

@@ -40,11 +40,12 @@ public sealed record Envelope
         return new(f, o, Digest(Encoding.UTF8.GetBytes(text)));
     }
 
-    // §2 intake checks for a new operation ID; null means admissible.
+
     public static string? Validate(Envelope e, string receivingAccount, DateTimeOffset now)
     {
         var (f, expiring) = (e.Fields, e.Fields.Class == MessageClass.Expiring);
         return f.Version != 1 ? "unsupported-version"
+            : !(Enum.IsDefined(e.Origin.Kind) && Enum.IsDefined(f.Destination.Mode) && Enum.IsDefined(f.Verb) && Enum.IsDefined(f.Class) && Enum.IsDefined(f.Schedule)) ? "undefined-enum"
             : f.OperationId == Guid.Empty || f.SenderSequence < 1 ? "invalid-identity"
             : f.Account != receivingAccount ? "account-mismatch"
             : f.Verb == Verb.Answer && e.Origin.Kind != OriginKind.Person ? "answer-requires-person"
@@ -60,6 +61,5 @@ public sealed record Envelope
             : now - f.CreatedAt > TimeSpan.FromHours(21) ? "submission-window-ended"
             : f.CreatedAt - now > TimeSpan.FromHours(1) ? "clock-skew" : null;
     }
-
     static string Digest(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
 }

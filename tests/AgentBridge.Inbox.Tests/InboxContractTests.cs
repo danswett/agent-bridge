@@ -11,7 +11,6 @@ public sealed class InboxContractTests
     DateTimeOffset now = new(2026, 12, 11, 12, 0, 0, TimeSpan.Zero);
     readonly FakeAdapter fake = new();
     ReferenceInbox Inbox() => new("acct", fake, () => now);
-
     EnvelopeFields F(Verb verb = Verb.Append, string text = "  [person] hi\r\n\t", long seq = 1, Guid? op = null, MessageClass cls = MessageClass.Normal,
         DateTimeOffset? expires = null, long rev = 0, Guid? question = null, AddressMode mode = AddressMode.Exact)
     {
@@ -34,14 +33,15 @@ public sealed class InboxContractTests
         Assert.Equal<string>(["ok", "unsupported-version", "account-mismatch", "payload-mismatch", "payload-mismatch", "answer-requires-person",
             "answer-requires-person", "fence-required", "fence-required", "question-id", "expiry-notice-only", "expiry-notice-only",
             "submission-window-ended", "clock-skew", "launch-request-id", "ok", "runtime-epoch-required", "runtime-epoch-required",
-            "runtime-epoch-required", "runtime-epoch-required", "ok"], [
+            "runtime-epoch-required", "runtime-epoch-required", "ok", "undefined-enum", "undefined-enum"], [
             Check(f), Check(f with { Version = 2 }), Check(f with { Account = "other" }), Check(f with { PayloadDigest = new('0', 64) }),
             Check(f with { OriginalUtf8Length = 3 }), Check(F(Verb.Answer, "[person] yes"), Agent), Check(F(Verb.Answer), new(OriginKind.Script, "pc", null)),
             Check(F(Verb.Steer) with { ExpectedTurnId = null }), Check(F(Verb.CancelTurn) with { ExpectedOwnerRevision = null }),
             Check(f with { QuestionId = Q1 }), Check(F(expires: now)), Check(F(Verb.Steer, cls: MessageClass.Expiring, expires: now)),
             Check(f, hours: 22), Check(f, hours: -2), Check(launch), Check(launch with { RequestId = Guid.NewGuid() }),
             Check(f with { Destination = noEpoch with { Mode = AddressMode.Exact } }), Check(F(Verb.Steer) with { Destination = noEpoch }),
-            Check(F(Verb.CancelTurn) with { Destination = noEpoch }), Check(F(Verb.Answer) with { Destination = noEpoch }), Check(f with { Destination = noEpoch })]);
+            Check(F(Verb.CancelTurn) with { Destination = noEpoch }), Check(F(Verb.Answer) with { Destination = noEpoch }), Check(f with { Destination = noEpoch }),
+            Check(f with { Destination = f.Destination with { Mode = (AddressMode)7 } }), Check(f, new((OriginKind)9, "pc", null))]);
     }
 
     [Fact]
@@ -49,8 +49,8 @@ public sealed class InboxContractTests
     {
         var done = new Receipt(S.Queued).Move(S.ProviderAdmitted).Move(S.RuntimeIngested).Move(S.Applied).Move(S.Processed);
         var unknown = new Receipt(S.Queued).Uncertain("timeout");
-        Assert.True(done.IsTerminal && !unknown.IsTerminal && !unknown.Move(S.RuntimeIngested).Reconciling);
-        Assert.Equal(S.Cancelled, new Receipt(S.CancelRequested).Uncertain("timeout").Move(S.Cancelled).State);
+        Assert.True(done.IsTerminal && !unknown.IsTerminal && !unknown.Move(S.RuntimeIngested).Reconciling
+            && new Receipt(S.CancelRequested).Uncertain("timeout") is { State: S.CancelUnknown, Reconciling: true } c && c.Move(S.Cancelled).IsTerminal);
         Assert.All(new Func<Receipt>[] { () => done.Move(S.Queued), () => new Receipt(S.RuntimeIngested).Move(S.ProviderAdmitted),
             () => new Receipt(S.ProviderAdmitted).Move(S.Expired), () => new Receipt(S.IdentityConflict).Uncertain("x"), () => unknown.Move(S.Expired),
             () => unknown.Move(S.Superseded), () => unknown.Move(S.RejectedStale), () => unknown.Move(S.Withdrawn), () => unknown.Move(S.TargetEnded) },
@@ -59,7 +59,6 @@ public sealed class InboxContractTests
 
     [Theory]
     [InlineData(Verb.Append, AddressMode.Exact, true, "t2", 5, "stale:runtime-epoch")]
-    [InlineData(Verb.Append, AddressMode.SuccessorAllowed, true, "t2", 5, null)]
     [InlineData(Verb.Steer, AddressMode.SuccessorAllowed, true, "t1", 0, "stale:runtime-epoch")]
     [InlineData(Verb.Steer, AddressMode.Exact, false, "t2", 0, "stale:turn")]
     [InlineData(Verb.Answer, AddressMode.Exact, false, "t1", 0, "stale:question", true)]
@@ -71,10 +70,9 @@ public sealed class InboxContractTests
     public async Task Identical_retry_is_idempotent_and_conflicting_reuse_is_identity_conflict()
     {
         var (inbox, f) = (Inbox(), F());
-        Assert.Equal(S.Queued, (await inbox.AdmitAsync(f, Person)).Receipt!.State);
-        Assert.Equal(S.ProviderAdmitted, (await inbox.DispatchAsync(f.OperationId)).State);
-        Assert.Equal(S.ProviderAdmitted, (await inbox.AdmitAsync(f, Person)).Receipt!.State);
-        Assert.Equal(S.IdentityConflict, (await inbox.AdmitAsync(F(text: "other", op: f.OperationId), Person)).Receipt!.State);
+        Assert.Equal((S.Queued, S.ProviderAdmitted), ((await inbox.AdmitAsync(f, Person)).Receipt!.State, (await inbox.DispatchAsync(f.OperationId)).State));
+        Assert.Equal((S.ProviderAdmitted, S.IdentityConflict), ((await inbox.AdmitAsync(f, Person)).Receipt!.State,
+            (await inbox.AdmitAsync(F(text: "other", op: f.OperationId), Person)).Receipt!.State));
         Assert.Equal((S.ProviderAdmitted, 1), ((await inbox.DispatchAsync(f.OperationId)).State, fake.Calls.Count));
     }
 
@@ -104,8 +102,7 @@ public sealed class InboxContractTests
             (await inbox.DispatchAsync(s1.OperationId)).State, (await inbox.DispatchAsync(s2.OperationId)).State]);
         fake.Epoch = E2;
         Assert.Equal("stale:runtime-epoch", (await inbox.AdmitAsync(F(seq: 6), Person)).Refused);
-        Assert.Equal((S.RejectedStale, 4L), ((await inbox.DispatchAsync(append.OperationId)).State, inbox.OwnerRevision));
-        Assert.Equal<string>(["steer", "steer"], fake.Calls);
+        Assert.Equal((S.RejectedStale, 4L, "steer,steer"), ((await inbox.DispatchAsync(append.OperationId)).State, inbox.OwnerRevision, string.Join(",", fake.Calls)));
     }
 
     [Fact]
@@ -120,6 +117,11 @@ public sealed class InboxContractTests
         Assert.Equal(new Receipt(S.TargetEnded), (await inbox.AdmitAsync(F(seq: 3), Person)).Receipt);
         Assert.Equal(new Receipt(S.Queued, true, "outcome-unknown:TimeoutException"), await inbox.DispatchAsync(notice.OperationId));
         Assert.Equal((S.TargetEnded, 1), ((await inbox.DispatchAsync(queued.OperationId)).State, fake.Calls.Count));
+        var successor = F(seq: 3) with { Destination = new("ls", AddressMode.SuccessorAllowed, null) };
+        await inbox.AdmitAsync(successor, Person);
+        Assert.Equal("held:target-ended", (await inbox.DispatchAsync(successor.OperationId)).Reason);
+        (fake.Epoch, fake.Next) = (E2, () => new(Outcome.Admitted, "native-2"));
+        Assert.Equal(S.ProviderAdmitted, (await inbox.DispatchAsync(successor.OperationId)).State);
     }
 
     [Fact]
@@ -127,8 +129,9 @@ public sealed class InboxContractTests
     {
         var (inbox, notice, next) = (Inbox(), F(cls: MessageClass.Expiring, expires: now.AddMinutes(5)), F(seq: 2));
         var (gapped, closed) = (notice with { OperationId = Guid.NewGuid(), SenderSequence = 2, StreamId = Guid.NewGuid() }, notice with { OperationId = Guid.NewGuid(), StreamId = Guid.NewGuid() });
-        foreach (var f in new[] { next, gapped, closed }) { await inbox.AdmitAsync(f, Person); }
-        Assert.Equal("held:sequence-gap", (await inbox.DispatchAsync(next.OperationId)).Reason);
+        var huge = new[] { F(seq: 4294967297), F(seq: 2147483649), next }; // never narrowed to int
+        foreach (var f in huge.Concat([gapped, closed])) { await inbox.AdmitAsync(f, Person); }
+        foreach (var f in huge) { Assert.Equal("held:sequence-gap", (await inbox.DispatchAsync(f.OperationId)).Reason); }
         Assert.Equal("foreign-or-stale-stream", (await inbox.AdmitAsync(notice, Agent)).Refused);
         await inbox.AdmitAsync(notice, Person);
         Assert.Equal("sequence-closed", (await inbox.AdmitAsync(F(), Person)).Refused);

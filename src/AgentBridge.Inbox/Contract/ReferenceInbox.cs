@@ -2,21 +2,20 @@ using static AgentBridge.Inbox.Contract.ReceiptState;
 
 namespace AgentBridge.Inbox.Contract;
 
-// The a1 conformance model (§2, §3, §5): in memory, single-threaded, one adapter runtime; not the store. Readings: sequences start
-// at 1 per (stream, epoch); qualified capabilities are selectable; owner revisions count accepted person append/steer/answer only.
-// Deferred, so unsupported here: answers (binding, resolution: cut g), cancel dispatch (adapter cuts), launches (cut f), CloseGap and
-// QueryOutcome. EndTarget ends one (session, epoch); epoch-less successor-allowed work waits for a successor.
+// a1 conformance model (§2, §3, §5), in memory, not the store. Readings: sequences start at 1 per (stream, epoch); qualified capabilities are
+// selectable; only accepted person append/steer/answer advance the owner revision; EndTarget ends one (session, epoch). Deferred, so unsupported
+// here: answers (binding, resolution: cut g), cancel dispatch (adapter cuts), launches (cut f), CloseGap and QueryOutcome.
 public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<DateTimeOffset> clock)
 {
     sealed class Op(Envelope env, Receipt receipt) { public Envelope Env = env; public Receipt Receipt = receipt; }
+    sealed class Window { public long Mark; public readonly HashSet<long> Ahead = []; } // contiguous watermark, accepted sequences above it
     readonly Dictionary<Guid, Op> ops = [];
     readonly Dictionary<Guid, (Origin Owner, long Epoch)> streams = [];
-    readonly Dictionary<(Guid, long), HashSet<long>> settled = [];
+    readonly Dictionary<(Guid, long), Window> windows = [];
     readonly HashSet<(string, Guid?)> ended = [];
     readonly List<Origin> revisions = []; // revisions[i] is the person whose accepted input produced owner revision i + 1
 
     public long OwnerRevision => revisions.Count;
-
     public async Task<(Receipt? Receipt, string? Refused)> AdmitAsync(EnvelopeFields body, Origin authenticatedOrigin)
     {
         var env = Envelope.Create(body, authenticatedOrigin);
@@ -33,8 +32,9 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
         var (f, r) = (op.Env.Fields, op.Receipt);
         if (r.Reconciling || r.State is not (Queued or CancelRequested)) { return r; }
         if (f.ExpiresAt <= clock()) { return op.Receipt = r.Move(Expired); }
-        if (Enumerable.Range(1, (int)f.SenderSequence - 1).Any(i => !Settled(f).Contains(i))) { return op.Receipt = r with { Reason = "held:sequence-gap" }; }
+        if (f.SenderSequence - 1 > WindowOf(f).Mark) { return op.Receipt = r with { Reason = "held:sequence-gap" }; }
         var n = await Negotiate();
+        if (ended.Contains((f.Destination.LogicalSessionId, n.RuntimeEpoch))) { return op.Receipt = r with { Reason = "held:target-ended" }; }
         if (Fence.Check(op.Env, State(n), Effective(op.Env)) is { } stale) { return op.Receipt = r.Move(RejectedStale, stale); }
         var unsupported = f.Verb is Verb.Append or Verb.Steer ? n.Capabilities.Missing(op.Env) : Capabilities.Unsupported((Cap)(int)f.Verb);
         if (unsupported is not null) { return op.Receipt = r with { Reason = unsupported }; }
@@ -65,18 +65,18 @@ public sealed class ReferenceInbox(string account, IInboxAdapter adapter, Func<D
     (Receipt? Receipt, string? Refused) Accept(Envelope env, Receipt receipt)
     {
         (streams[env.Fields.StreamId], ops[env.Fields.OperationId]) = ((env.Origin, env.Fields.StreamEpoch), new Op(env, receipt));
-        Settled(env.Fields).Add(env.Fields.SenderSequence);
+        var w = WindowOf(env.Fields);
+        for (w.Ahead.Add(env.Fields.SenderSequence); w.Ahead.Remove(w.Mark + 1); w.Mark++) { }
         return (receipt, null);
     }
 
-    // §2: a new stream epoch needs the previous one gap-free with no non-terminal work.
-    string? Sequence(Envelope e) => !streams.TryGetValue(e.Fields.StreamId, out var s) ? null
+    string? Sequence(Envelope e) => !streams.TryGetValue(e.Fields.StreamId, out var s) ? null // §2: rollover needs a closed, gap-free epoch
         : s.Owner != e.Origin || s.Epoch > e.Fields.StreamEpoch ? "foreign-or-stale-stream"
-        : s.Epoch < e.Fields.StreamEpoch && (settled[(e.Fields.StreamId, s.Epoch)] is var old && old.Count != old.Max()
+        : s.Epoch < e.Fields.StreamEpoch && (windows[(e.Fields.StreamId, s.Epoch)].Ahead.Count > 0
             || ops.Values.Any(o => o.Env.Fields.StreamId == e.Fields.StreamId && !o.Receipt.IsTerminal)) ? "stream-epoch-open"
-        : Settled(e.Fields).Contains(e.Fields.SenderSequence) ? "sequence-closed" : null;
+        : e.Fields.SenderSequence <= WindowOf(e.Fields).Mark || WindowOf(e.Fields).Ahead.Contains(e.Fields.SenderSequence) ? "sequence-closed" : null;
 
-    HashSet<long> Settled(EnvelopeFields f) => settled.TryGetValue((f.StreamId, f.StreamEpoch), out var set) ? set : settled[(f.StreamId, f.StreamEpoch)] = [];
+    Window WindowOf(EnvelopeFields f) => windows.TryGetValue((f.StreamId, f.StreamEpoch), out var w) ? w : windows[(f.StreamId, f.StreamEpoch)] = new();
 
     // §2 person rule: a person's input may pass revisions produced only by that same person's accepted input; cancel never rebases.
     long? Effective(Envelope e) => e.Origin.Kind == OriginKind.Person && e.Fields.Verb != Verb.CancelTurn && e.Fields.ExpectedOwnerRevision is { } x
