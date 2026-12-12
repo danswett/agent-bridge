@@ -16,7 +16,13 @@ public sealed class CopilotAcpAdapterTests
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
         public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
-        public ValueTask WriteLineAsync(string line, CancellationToken ct) => fromClient.Writer.WriteAsync(line, ct);
+        public string? DuringPrompt; // turn content delivered and handled while the prompt write is still in progress
+        public async ValueTask WriteLineAsync(string line, CancellationToken ct)
+        {
+            if (DuringPrompt is { } kind && line.Contains("\"session/prompt\"")) { Update(kind); Say("""{"jsonrpc":"2.0","method":"_ping"}"""); DuringPrompt = null; }
+            while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were handled
+            await fromClient.Writer.WriteAsync(line, ct);
+        }
         public async Task<JsonElement> Next() => JsonDocument.Parse(await fromClient.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5))).RootElement;
         public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
         public void Say(string json) => toClient.Writer.TryWrite(json);
@@ -27,13 +33,9 @@ public sealed class CopilotAcpAdapterTests
     readonly FakeAgent agent = new();
     CopilotAcpAdapter adapter;
     public CopilotAcpAdapterTests() => adapter = new(new AcpClient(agent), @"C:\work");
-    static Envelope Env(string text, Guid? op = null, int pad = 0)
-    {
-        var bytes = Encoding.UTF8.GetBytes(text + new string('x', pad));
-        return Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct", new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append,
-            MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes,
-            DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null));
-    }
+    static Envelope Env(string text, Guid? op = null, int pad = 0) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
+        new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
+        Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
     async Task<Negotiation> Ready()
     {
         var negotiate = adapter.NegotiateAsync(default);
@@ -73,6 +75,7 @@ public sealed class CopilotAcpAdapterTests
     public async Task Send_while_idle_prompts_once_per_operation_and_tracks_admission_ingestion_and_turn_end()
     {
         await Ready();
+        agent.DuringPrompt = "agent_message_chunk";
         var env = Env("hello");
         var admitted = await adapter.SendAsync(env, default).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), (admitted.Outcome, admitted.State));
@@ -80,7 +83,6 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Refused, true, S.IdentityConflict), await adapter.SendAsync(Env("other", env.Fields.OperationId), default) is var c ? (c.Outcome, c.ProvenNoEffect, c.State) : default);
         var prompt = await Prompted("hello");
         Assert.Equal(admitted.NativeId, (await adapter.NegotiateAsync(default)).Snapshot.TurnId);
-        agent.Update("agent_message_chunk");
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
         Assert.Equal<string>(["turn-start", "ingested", "turn-end:end_turn"], await Events(3));
         Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
@@ -97,29 +99,29 @@ public sealed class CopilotAcpAdapterTests
         agent.Update("available_commands_update");
         agent.Update("current_mode_update");
         var (second, third) = (adapter.SendAsync(Env("second"), default), adapter.SendAsync(Env("third"), default));
-        Assert.True(await agent.Silent());
-        Assert.False(second.IsCompleted || third.IsCompleted);
+        Assert.True(await agent.Silent() && !second.IsCompleted && !third.IsCompleted);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         var next = await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await second.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
-        Assert.True(await agent.Silent());
-        Assert.False(third.IsCompleted);
+        Assert.True(await agent.Silent() && !third.IsCompleted);
         agent.Reply(next, """{"stopReason":"max_tokens"}""");
         await Prompted("third");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(TimeSpan.FromSeconds(5)) is var r ? (r.Outcome, r.State) : default);
         Assert.Equal<string>(["turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(5));
     }
     [Fact]
-    public async Task Transport_close_mid_turn_is_reconciling_and_unknown_never_idle_or_ended()
+    public async Task Malformed_prompt_response_blocks_dispatch_then_transport_close_stays_reconciling_and_unknown()
     {
         await Ready();
         var env = Env("working");
         await adapter.SendAsync(env, default);
-        await Prompted("working");
+        var prompt = await Prompted("working");
         var held = adapter.SendAsync(Env("held"), default);
+        agent.Reply(prompt, "{}");
+        Assert.Equal<string>(["turn-start", "unknown"], await Events(2));
+        Assert.True(await agent.Silent() && !held.IsCompleted);
         agent.Close();
         Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(TimeSpan.FromSeconds(5)) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
-        Assert.Equal<string>(["turn-start", "unknown"], await Events(2));
         Assert.Equal((Outcome.Unknown, S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
     }
     [Fact]
@@ -128,8 +130,9 @@ public sealed class CopilotAcpAdapterTests
         await Ready();
         var turn = (await adapter.SendAsync(Env("long"), default)).NativeId!;
         var prompt = await Prompted("long");
-        Assert.Equal(Outcome.Stale, (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-9", 0, CancelScope.Session, default)).Outcome);
-        Assert.Equal(Outcome.Unsupported, (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Turn, default)).Outcome);
+        agent.Update("tool_call");
+        Assert.Equal((Outcome.Stale, Outcome.Unsupported), ((await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-turn-9", 0, CancelScope.Session, default)).Outcome,
+            (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Turn, default)).Outcome));
         var cancel = adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default);
         var note = await agent.Next();
         Assert.Equal(("session/cancel", "sess_1", false), (note.GetProperty("method").GetString(), note.GetProperty("params").GetProperty("sessionId").GetString(), note.TryGetProperty("id", out _)));
@@ -138,7 +141,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.CancelUnknown, S.CancelUnknown, "cancel-unknown-only:no-ownership-proof"), (c.Outcome, c.State, c.Reason));
         Assert.Same(c, await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Session, default));
         Assert.True(await agent.Silent());
-        Assert.Equal<string>(["turn-start", "turn-end:cancelled"], await Events(2));
+        Assert.Equal<string>(["turn-start", "ingested", "turn-end:cancelled"], await Events(3));
     }
     [MethodImpl(MethodImplOptions.NoInlining)]
     (WeakReference, Guid, Task<AdapterResult>) Start(Envelope env) =>

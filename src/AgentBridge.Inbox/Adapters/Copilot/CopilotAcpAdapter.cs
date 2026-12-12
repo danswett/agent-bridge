@@ -36,14 +36,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
-    readonly Dictionary<string, string?> ended = []; // turn id -> stopReason, null when the prompt failed
+    readonly Dictionary<string, string> ended = []; // turn id -> stopReason
     readonly Dictionary<string, AdapterResult> cancels = [];
     readonly List<RuntimeEvent> log = [];
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
     string? sessionId;
-    Turn? current;
-    bool submitting, quiesced, lost;
+    Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
+    bool early, quiesced, lost; // early: turn content arrived for `writing` before its write completed
     long cursor, turns;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
@@ -56,8 +56,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // https://agentclientprotocol.com/protocol/v1/initialization (version 1) then /session-setup (session/new; cwd is required).
     async Task<Negotiation> NegotiateOnceAsync()
     {
-        acp.Notified += OnNotified;
-        acp.Closed += OnClosed;
+        acp.Notified += OnNotified; acp.Closed += OnClosed;
         _ = acp.RunAsync();
         var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
@@ -89,12 +88,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Answer));
     async Task PumpAsync()
     {
-        Turn turn;
-        AcpPrompt prompt;
+        Turn turn; AcpPrompt prompt;
         lock (gate)
         {
-            if (submitting || current is not null || quiesced || lost || held.Count == 0) { return; }
-            (turn, submitting) = (new($"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), true);
+            if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
+            (writing, early) = (turn = new($"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held.RemoveAt(0);
             (turn.Op.Now.Turn, prompt, turn.Op.Payload) = (turn.Id, new(sessionId!, [new("text", Encoding.UTF8.GetString(turn.Op.Payload!.Value.Span))]), null);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
@@ -102,25 +100,25 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         Task<JsonElement> response;
         try { response = await acp.SendRequestAsync("session/prompt", prompt, AcpJson.Default.AcpPrompt, default); }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        // A partial write may have reached the agent: the op reconciles, `writing` stays set so dispatch stays blocked, and early content is discarded.
+        catch (Exception e) when (e is not OutOfMemoryException) { Lose(turn); turn.Op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:" + e.GetType().Name)); return; }
+        // Turn content counts only from the start of this prompt's write, and only once the write succeeded.
+        lock (gate)
         {
-            lock (gate) { turn.Op.Now.Reconciling = true; Emit("unknown", turn, null); } // a partial write may have reached the agent; stay submitting
-            turn.Op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:" + e.GetType().Name));
-            return;
+            (current, writing, turn.Op.Now.State) = (turn, null, early ? RuntimeIngested : ProviderAdmitted);
+            Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); }
         }
-        // The turn is current only once its prompt is written, so earlier session/update traffic cannot count as its evidence.
-        lock (gate) { (current, submitting, turn.Op.Now.State) = (turn, false, ProviderAdmitted); Emit("turn-start", turn, ProviderAdmitted); }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
-        string? stop;
-        try { stop = (await response).GetProperty("stopReason").GetString(); }
-        catch (IOException) { lock (gate) { turn.Op.Now.Reconciling = true; } turn.End.TrySetResult(null); return; } // OnClosed reports unknown
-        catch (Exception e) when (e is AcpException or KeyNotFoundException or InvalidOperationException) { stop = null; }
+        string stop;
+        try { stop = (await response).GetProperty("stopReason").GetString() ?? throw new KeyNotFoundException(); }
+        // No definitive turn end: the op reconciles and `current` stays set, so one-prompt-per-turn keeps dispatch blocked until exit or close.
+        catch (Exception e) when (e is IOException or AcpException or KeyNotFoundException or InvalidOperationException) { Lose(turn); turn.End.TrySetResult(null); return; }
         lock (gate)
         {
             // The prompt response is correlated turn evidence; "cancelled" ends the turn without proving the input was processed.
-            turn.Op.Now = stop is null ? turn.Op.Now with { Reconciling = true } : turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed, Settled = true };
+            turn.Op.Now = turn.Op.Now with { State = stop == "cancelled" ? RuntimeIngested : Processed, Settled = true };
             (ended[turn.Id], current) = (stop, null);
-            Emit("turn-end:" + (stop ?? "error"), turn, stop is null or "cancelled" ? null : Processed);
+            Emit("turn-end:" + stop, turn, stop == "cancelled" ? null : Processed);
         }
         turn.End.TrySetResult(stop);
         _ = PumpAsync();
@@ -158,11 +156,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var e in batch) { yield return e; afterCursor = e.Cursor; }
         }
     }
-    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct)
-    {
-        lock (gate) { return Task.FromResult(!ops.TryGetValue(operationId, out var op) ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")
-            : new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)); }
-    }
+    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(!ops.TryGetValue(operationId, out var op)
+        ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)); } }
     // Quiesce stops new prompts; held work keeps custody. Resume only for this runtime incarnation.
     public Task QuiesceAsync(CancellationToken ct) { lock (gate) { quiesced = true; } return Task.CompletedTask; }
     public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
@@ -174,12 +169,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         lock (gate)
         {
-            if (method != "session/update" || current is not { Op.Now.State: < RuntimeIngested } t || Text(p, "sessionId") != sessionId
+            if (method != "session/update" || (current ?? writing) is not { Op.Now.State: < RuntimeIngested } t || Text(p, "sessionId") != sessionId
                 || !TurnContent.Contains(Text(p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var u) ? u : default, "sessionUpdate") ?? "")) { return; }
-            t.Op.Now.State = RuntimeIngested; Emit("ingested", t, RuntimeIngested);
+            if (t == writing) { early = true; } else { t.Op.Now.State = RuntimeIngested; Emit("ingested", t, RuntimeIngested); }
         }
     }
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    void Lose(Turn t) { lock (gate) { (t.Op.Now.Reconciling, early) = (true, false); Emit("unknown", t, null); } }
     void OnClosed()
     {
         Op[] dropped;
