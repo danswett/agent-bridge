@@ -140,6 +140,26 @@ public sealed class FleetEndCommandsTests
         Assert.Contains("standing", output.ToString());
     }
 
+    // #6860: --chief-override is sent as chiefOverride (the host decides who is the Chief); only with the all-zero grant, and only once.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_chief_override_is_sent_once_with_the_all_zero_grant_only(bool batch)
+    {
+        string[] selector = batch ? ["--session-id", Ids[0]] : ["--session", Ids[0]];
+        Assert.Equal(2, (await Run([.. selector, "--chief-override", "--json"])).Exit);
+        Assert.Empty(calls);
+        string[] zero = ["fleet", "end", "--request", request.ToString(), "--grant", Guid.Empty.ToString(), .. selector];
+        Assert.Equal(2, await FleetEndCommands.RunAsync([.. zero, "--chief-override", "--chief-override"], "unused", new StringWriter(), new StringWriter(), "fixture-token", null));
+        await FleetEndCommands.RunAsync([.. zero, "--chief-override", "--json"], "unused", new StringWriter(), new StringWriter(), "fixture-token", (op, data) =>
+        {
+            calls.Add((op, data));
+            return Task.FromResult(op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
+                : JsonSerializer.SerializeToElement(new FleetStopReceipt(request, Guid.Empty, 0, "refused", "person-required"), ProtocolJson.Options));
+        });
+        Assert.True(batch ? Assert.IsType<BatchRequest>(calls[^1].Data).ChiefOverride : Assert.IsType<FleetStopInput>(calls[^1].Data).ChiefOverride);
+    }
+
     // The host ends by record only by exact canonical id, so a 16-hex alias with the all-zero grant refuses before authentication.
     [Theory]
     [InlineData("--session", "0000000112344567")]
