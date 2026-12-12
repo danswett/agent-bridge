@@ -21,6 +21,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     AppPreferences prefs = new();
     bool saveFails;
     Exception? freshStatusFailure;
+    readonly List<AppPreferences> saves = [];
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -41,7 +42,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     }
 
     void Create() => auto = new(package, connection, manager, () => prefs,
-        p => prefs = saveFails && p.UpdateTaken?.Contains(Other) == true ? throw new IOException("fake preferences write failure") : p,
+        p => saves.Add(prefs = saveFails && p.UpdateTaken?.Contains(Other) == true ? throw new IOException("fake preferences write failure") : p),
         log.Add, _ => null, clock, new LockedDispatcher());
     Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0, new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
     void Retained()
@@ -219,6 +220,28 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Null(auto.State.Request);
         prefs.Save(path);
         Assert.DoesNotContain("updateInstallAsked", File.ReadAllText(path));
+    }
+
+    // A failed install consumes its press with its failure's first save: no state saved once the
+    // install began replays it after a restart (D2).
+    [Fact]
+    public async Task A_failed_install_is_never_replayed_from_any_state_saved_after_it_began()
+    {
+        freshStatusFailure = new HostBusyException("fake host busy");
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.EndSnapshot();
+        saves.Clear();
+        await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
+        Assert.Equal(UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
+        var begun = saves.FindIndex(p => p.UpdateRequest == Request);
+        Assert.True(begun >= 0);
+        freshStatusFailure = null;
+        foreach (var saved in saves.Skip(begun).ToList())
+        {
+            prefs = saved;
+            Restart();
+            Assert.Null(auto.State.Request);
+        }
     }
 
     // Completed work (handed over, applying, answered) is never replayed after a restart.

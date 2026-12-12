@@ -2084,7 +2084,10 @@ public sealed class AutoUpdater
             // Still this version: nothing to announce. Still offered while the updater has it
             // downloaded, for the person to try again when they choose; never tried again by itself.
             var step = prefs().UpdateHandedOver ? "restarting" : "installing";
-            save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
+            // The failed press's journal goes in this same save: a restart before End must not replay it (D2).
+            var failed = prefs();
+            save(failed with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false,
+                UpdateInstallPress = request is not null && failed.UpdateInstallPress?.Request == request ? null : failed.UpdateInstallPress });
             if (updater.Ready != to) { Pending = null; }
             checkedAt = time.GetUtcNow();
             save(UpdateBackoff.Failed(prefs(), checkedAt.Value, to, out var retryAt));
