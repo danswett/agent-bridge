@@ -717,6 +717,7 @@ public sealed partial class SessionView : UserControl
     async void OnPaste(object sender, TextControlPasteEventArgs e)
     {
         if (Card?.Reply is not { ShowAttach: true } reply) { return; }
+        using var ingesting = reply.Ingesting();
         try
         {
             var clip = Clipboard.GetContent();
@@ -742,6 +743,7 @@ public sealed partial class SessionView : UserControl
     async void OnAttach(object sender, RoutedEventArgs e)
     {
         if (Card?.Reply is not { } reply) { return; }
+        using var ingesting = reply.Ingesting();
         try
         {
             var picker = new FileOpenPicker();

@@ -134,6 +134,8 @@ public sealed class Deliveries
     public event Action<Delivery>? Changed;
 
     public Delivery? Get(string key) { lock (gate) { return entries.GetValueOrDefault(key); } }
+    // Whether any answer, reply or stop is still on its way (#7004), sending or waiting to.
+    public bool AnyOnItsWay { get { lock (gate) { return entries.Values.Any(e => e.State is DeliveryState.Sending or DeliveryState.Waiting); } } }
 
     // op: the request to send. data(request uuid): its data. final(outcome): whether an outcome
     // stands, so doing it again sends nothing. before: work on the connection ahead of the op
