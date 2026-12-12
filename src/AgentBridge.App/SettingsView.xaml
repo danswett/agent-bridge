@@ -344,6 +344,7 @@
                 <local:SendHistoryView x:Name="SendHistorySection" />
                 <local:ScriptCredentialsView x:Name="ScriptsSection" />
                 <local:RoleCatalogView x:Name="RoleCatalogSection" />
+                <local:FleetFlagsView x:Name="FleetFlagsSection" />
                 <ToggleSwitch
                     Header="Let this app and my devices approve Copilot permission prompts"
                     AutomationProperties.AutomationId="RemoteApproval"
