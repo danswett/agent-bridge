@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
@@ -134,6 +135,10 @@ public enum UpdateWhenReady { RestartToUpdate, InstallBetweenTurns }
 
 public sealed record UpdateDeliveryRetry(string Release, string Source, int Attempts, DateTimeOffset RetryAt);
 public sealed record UpdateJournal(UpdatePhase Phase, string? From, string? To, string? Request);
+// An accepted install press (AutoUpdater.Ask): when it was pressed, its signed Update now terms
+// (null for a plain Install), the device that pressed it, and the host it was accepted on.
+public sealed record UpdatePress(string Request, DateTimeOffset? At = null, UpdateNowAsk? Now = null, string? By = null, UpdateAcceptedOn? On = null);
+public sealed record UpdateAcceptedOn(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
 
 // The app's own preferences, beside the host's data: what the app shows and does, never what
 // the host may do (that is the host's config.json, changed through host.settings).
@@ -195,9 +200,17 @@ public sealed record AppPreferences
     // The presses from other devices this app has taken on, the latest last: one the host still
     // lists after the app restarts (its report that it took them lost) is not carried out twice.
     public IReadOnlyList<string>? UpdateTaken { get; init; }
-    // The presses from other devices being carried out (AutoUpdater): one the app had not finished
-    // when it last stopped is reported as such by its next start.
-    public string? UpdateInstallAsked { get; init; }
+    // The install press from another device being carried out (AutoUpdater), the one record of it:
+    // saved with its acceptance, and carried out by the next start if the app stops first (D2).
+    public UpdatePress? UpdateInstallPress { get; init; }
+    [JsonIgnore]
+    public string? UpdateInstallAsked => UpdateInstallPress?.Request;
+    // What an older app saved for its install press, its request only: the next start ends it as
+    // that app did (AutoUpdater.Resume), never carries it out.
+    [JsonPropertyName("updateInstallAsked")]
+    public string? LegacyInstallAsked { get; init; }
+    // A check pressed on another device: one the app had not finished when it last stopped is
+    // reported as such by its next start.
     public string? UpdateCheckAsked { get; init; }
     public string? Relay { get; init; }
     // Send feedback (#738): a staging override of the compiled-in recipient (key id and base64url

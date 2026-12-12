@@ -369,7 +369,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_a_press_already_gone_refused_changed()
+    public async Task The_apps_departure_op_answers_committed_with_the_departure_and_again_for_the_same_press()
     {
         var (phone, ch) = await OpenAsync();
         var press = Press(phone);
@@ -379,7 +379,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Equal(UpdateDepartOutcome.Committed, left.Outcome);
         Assert.False(string.IsNullOrEmpty(left.Transition));
-        Assert.Equal(new UpdateDepartResult(UpdateDepartOutcome.Refused, ManageReason.Changed), await updates.DepartForAppAsync(RequestOf(press)));
+        Assert.Equal(left, await updates.DepartForAppAsync(RequestOf(press)));
         // The app's host.stop, which follows, still takes the host's stop fence: the departure's
         // own fence doesn't keep the host from stopping.
         using var stop = await gate.PrepareStopAsync(TimeSpan.FromSeconds(5));
@@ -841,7 +841,8 @@ public sealed class UpdateNowTests : IAsyncLifetime
         Compose();
         Assert.Empty(updates.Asks);
         Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
-        Assert.Equal(UpdateDepartureOutcome.Refused, (await updates.DepartAsync(request)).Outcome);
+        Assert.Equal(UpdateDepartureOutcome.Committed, (await updates.DepartAsync(request)).Outcome);
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -983,8 +984,9 @@ public sealed class UpdateNowTests : IAsyncLifetime
         updates.Report(app, new UpdateReport(Reported, null, true));
 
         Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
-        // Replayed, it does no work twice.
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(RequestOf(press))));
+        // Replayed, it is answered the same and does no work twice.
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(await updates.DepartAsync(RequestOf(press))));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -1033,9 +1035,26 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
         Assert.Null(gate.TryEnterDelivery());
         await Assert.ThrowsAsync<InvalidOperationException>(gate.WaitToTypeAsync);
-        // Nor does the same press leave twice.
+        // The same press asked again (its answer lost) is answered committed again, never leaving twice.
         var again = await updates.DepartAsync(request);
-        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(again));
+        Assert.Equal((UpdateDepartureOutcome.Committed, null), Outcome(again));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+    }
+
+    // The re-answer holds only while this host's departure is in progress: a host restarted since
+    // (its departure fence gone) answers the same press changed, so a fresh press is needed.
+    [Fact]
+    public async Task A_committed_answer_is_not_repeated_by_a_restarted_host()
+    {
+        var (phone, ch) = await OpenAsync();
+        var request = await UpdateNowAsync(phone, ch);
+
+        Compose();
+        updates.Report(app, new UpdateReport(Reported, null, true));
+
+        Assert.Equal((UpdateDepartureOutcome.Refused, ManageReason.Changed), Outcome(await updates.DepartAsync(request)));
+        Assert.Single(log, l => l.StartsWith("restart for update", StringComparison.Ordinal));
+        AssertServing();
     }
 
     [Fact]

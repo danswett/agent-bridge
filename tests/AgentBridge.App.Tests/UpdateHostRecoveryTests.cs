@@ -21,6 +21,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     AppPreferences prefs = new();
     bool saveFails;
     Exception? freshStatusFailure;
+    readonly List<AppPreferences> saves = [];
     HostConnection connection = null!;
     HostManager manager = null!;
     AutoUpdater auto = null!;
@@ -41,7 +42,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     }
 
     void Create() => auto = new(package, connection, manager, () => prefs,
-        p => prefs = saveFails && p.UpdateTaken?.Contains(Other) == true ? throw new IOException("fake preferences write failure") : p,
+        p => saves.Add(prefs = saveFails && p.UpdateTaken?.Contains(Other) == true ? throw new IOException("fake preferences write failure") : p),
         log.Add, _ => null, clock, new LockedDispatcher());
     Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0, new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
     void Retained()
@@ -151,14 +152,114 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    // A retained press ends with the app: recorded as interrupted, never carried out after a
-    // restart, nor is completed work (handed over, applying, answered) replayed.
+    // An accepted press survives an app restart (D2), however old: replayed from its one saved
+    // record, through the normal path, the signed one departing once (the host's checks decide).
     [Theory]
-    [InlineData("retained")]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task An_accepted_press_survives_an_app_restart_and_installs(bool signed, bool old)
+    {
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.EndSnapshot();
+        channel.FailAt = 1;
+        if (signed) { await Press(); } else { await auto.Ask(UpdateAskKind.Install, Request, Make.T0, by: "test device"); }
+        Retained();
+        if (old) { clock.Advance(UpdateProtocol.NowLife + TimeSpan.FromHours(1)); }
+        Restart();
+        Assert.Equal(Request, auto.State.Request);
+        Assert.Null(prefs.LastUpdate);
+        channel.FailAt = null;
+        await auto.TickAsync();
+        if (!signed) { clock.Advance(TimeSpan.FromMinutes(3)); await auto.TickAsync(); }
+        Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Equal(signed ? 1 : 0, channel.Departures);
+        Assert.Equal(Request, prefs.UpdateRequest);
+    }
+
+    // A saved press missing what its replay is checked by is never replayed: it ends as an older
+    // app's press does, reported, and is cleared.
+    [Theory]
+    [InlineData("no-on")]
+    [InlineData("no-release")]
+    [InlineData("no-request")]
+    public async Task An_incomplete_saved_press_is_ended_as_restarted_not_replayed(string row)
+    {
+        channel.FailAt = 1;
+        await Press();
+        var p = prefs.UpdateInstallPress!;
+        prefs = prefs with
+        {
+            UpdateInstallPress = row switch
+            {
+                "no-on" => p with { On = null },
+                "no-release" => p with { Now = p.Now! with { Release = null! } },
+                _ => p with { Request = null! },
+            },
+        };
+        Restart();
+        Assert.Null(auto.State.Request);
+        Assert.Null(prefs.UpdateInstallPress);
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Request),
+            (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Reason, prefs.LastUpdate?.Request));
+        channel.FailAt = null;
+        await auto.TickAsync();
+        NothingCarriedOut(0);
+    }
+
+    // A press an older app saved only by its request is ended as that app ended it, not dropped.
+    [Fact]
+    public void A_legacy_saved_install_press_is_ended_as_restarted()
+    {
+        var path = Path.Combine(folder, "preferences.json");
+        File.WriteAllText(path, $$"""{"updateInstallAsked":"{{Request}}"}""");
+        prefs = AppPreferences.Load(path);
+        Create();
+        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Reason, prefs.LastUpdate?.Request));
+        Assert.Null(auto.State.Request);
+        prefs.Save(path);
+        Assert.DoesNotContain("updateInstallAsked", File.ReadAllText(path));
+    }
+
+    // An install that ended (failed, or a departed Update now whose package was replaced) consumes
+    // its press in its first save: no state saved once the install began replays it (D2).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_ended_install_is_never_replayed_from_any_state_saved_after_it_began(bool replacedAfterDeparture)
+    {
+        connection.Sessions.BeginSnapshot();
+        connection.Sessions.EndSnapshot();
+        saves.Clear();
+        if (replacedAfterDeparture)
+        {
+            package.ReadyNow = () => saves.Any(p => p.UpdateRequest == Request) ? "0.3.0" : "0.2.0";
+            await Press();
+        }
+        else
+        {
+            freshStatusFailure = new HostBusyException("fake host busy");
+            await auto.Ask(UpdateAskKind.Install, Request, Make.T0);
+        }
+        Assert.Equal(replacedAfterDeparture ? UpdateOutcome.Refused : UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
+        var begun = saves.FindIndex(p => p.UpdateRequest == Request);
+        Assert.True(begun >= 0);
+        freshStatusFailure = null;
+        foreach (var saved in saves.Skip(begun).ToList())
+        {
+            prefs = saved;
+            Restart();
+            Assert.Null(auto.State.Request);
+        }
+    }
+
+    // Completed work (handed over, applying, answered) is never replayed after a restart.
+    [Theory]
     [InlineData("handed-over")]
     [InlineData("applying")]
     [InlineData("answered")]
-    public async Task A_restart_ends_a_retained_press_and_never_replays_it(string state)
+    public async Task A_restart_never_replays_completed_work(string state)
     {
         channel.FailAt = 1;
         await Press();
@@ -167,12 +268,10 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         {
             "handed-over" => prefs with { UpdateHandedOver = true },
             "applying" => prefs with { UpdatedFrom = "0.1.0" },
-            "answered" => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
-            _ => prefs,
+            _ => prefs with { LastUpdate = new() { Request = Request, Outcome = UpdateOutcome.Failed, At = Make.T0 } },
         };
         Restart();
         Assert.Null(auto.State.Request);
-        if (state == "retained") { Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request)); }
         channel.FailAt = null;
         await auto.TickAsync();
         Assert.Null(auto.State.Request);
@@ -199,26 +298,29 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         Assert.Empty(processes.Started);
     }
 
-    // A departure is never replayed after a restart: one answered Waiting (whether or not the
-    // waiting result was saved before the app ended), or one whose answer was lost (terminal).
+    // A press sent back to waiting, or one whose app ended while it was asked to depart (its
+    // answer lost with the app), asks again after a restart for the same request, the host
+    // answering a committed one committed again. One whose answer was lost while the app ran has
+    // ended there, and its request is never carried out again.
     [Theory]
     [InlineData("waiting")]
-    [InlineData("waiting-interrupted")]
+    [InlineData("in-flight")]
     [InlineData("lost")]
-    public async Task A_restart_never_replays_a_departure(string mode)
+    public async Task A_restart_asks_again_for_an_unanswered_departure_but_not_one_already_ended(string mode)
     {
         AppPreferences? inFlight = null;
         channel.OnDeparture = () => inFlight = prefs;
-        channel.Departure = new(UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown);
-        channel.LoseDeparture = mode == "lost";
+        channel.Departure = new(mode == "in-flight" ? UpdateDepartOutcome.Committed : UpdateDepartOutcome.Waiting, UpdateWaitingCode.Unknown);
+        channel.LoseDeparture = mode != "waiting";
         await Press();
-        if (mode == "lost") { Assert.Null(auto.State.Request); } else { Retained(); }
-        if (mode == "waiting-interrupted") { prefs = inFlight!; }
+        if (mode == "waiting") { Retained(); } else { Assert.Null(auto.State.Request); }
+        if (mode == "in-flight") { prefs = inFlight!; }
         Restart();
-        Assert.Null(auto.State.Request);
+        Assert.Equal(mode == "lost" ? null : Request, auto.State.Request);
         (channel.Departure, channel.LoseDeparture) = (new(UpdateDepartOutcome.Committed), false);
         if (mode == "lost") { await Press(); } else { await auto.TickAsync(); }
-        NothingCarriedOut(1);
+        Assert.Equal(mode != "lost", package.Applied);
+        Assert.Equal(mode == "lost" ? 1 : 2, channel.Departures);
     }
 
     [Fact]
@@ -266,7 +368,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         var before = new AppPreferences { UpdateTaken = [Request] };
         before.Save(path);
         using var original = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | (blocked ? FileShare.None : FileShare.Delete));
-        var after = before with { UpdateInstallAsked = Other, UpdateTaken = [Request, Other] };
+        var after = before with { UpdateInstallPress = new(Other), UpdateTaken = [Request, Other] };
         if (blocked) { Assert.Throws<IOException>(() => after.Save(path)); } else { after.Save(path); }
         using var reader = new StreamReader(original);
         Assert.DoesNotContain(Other, reader.ReadToEnd());
@@ -332,7 +434,8 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     sealed class Package : IUpdater
     {
         public string? InstalledVersion => "0.1.0";
-        public string? Ready => "0.2.0";
+        public string? Ready => ReadyNow();
+        public Func<string?> ReadyNow = () => "0.2.0";
         public string? PendingNotes => null;
         public bool Applied;
         public Task<string?> CheckAsync() => Task.FromResult<string?>("0.2.0");

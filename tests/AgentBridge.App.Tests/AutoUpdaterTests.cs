@@ -6708,7 +6708,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await StartAsync();
         prefs = prefs with
         {
-            UpdateInstallAsked = Press,
+            UpdateInstallPress = new(Press),
             UpdateCheckAsked = "5d0c1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
             LastUpdate = new UpdateResult { Outcome = UpdateOutcome.Updated, Request = Press, At = time.GetUtcNow() },
         };
@@ -7136,7 +7136,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task An_install_pressed_and_not_carried_out_when_the_app_restarts_is_reported_as_such_and_not_installed()
+    public async Task An_install_pressed_and_not_carried_out_when_the_app_restarts_is_carried_out_by_the_next_start()
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync(null, Make.Session("s1", SessionStatus.Working));
@@ -7152,16 +7152,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         time.Advance(TimeSpan.FromMinutes(2));
         await restarted.TickAsync();
 
-        var last = restarted.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Press), (last.Outcome, last.Reason, last.Request));
-        Assert.Null(restarted.State.Request);
-        Assert.False(updater.Applied);
-        Assert.Null(prefs.UpdateInstallAsked);
+        Assert.True(updater.Applied);
+        Assert.Equal(Press, prefs.UpdateRequest);
     }
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_waiting_press_keeps_its_phase_and_release_across_process_loss_without_installing()
+    public async Task A_waiting_press_survives_process_loss_without_installing_over_the_turn()
     {
         prefs = prefs with { AutoUpdate = false };
         var file = Path.Combine(app, "settings.json");
@@ -7173,15 +7170,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         prefs = AppPreferences.Load(file);
         var restarted = new AutoUpdater(updater, connection, manager, () => prefs, p => { p.Save(file); prefs = p; }, log.Add, _ => null, time);
 
-        var last = restarted.State.Last!;
-        Assert.Equal((UpdateOutcome.Refused, AutoUpdater.Restarted, Press, "0.2.0", "waiting"),
-            (last.Outcome, last.Reason, last.Request, last.To, last.Step));
-        Assert.Null(restarted.State.Request);
+        await restarted.TickAsync();
+        Assert.Equal(Press, restarted.State.Request);
+        Assert.Null(prefs.LastUpdate);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
         prefs = AppPreferences.Load(file);
-        var again = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
-        Assert.Equal(last, again.State.Last);
+        Assert.Equal(Press, new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time).State.Request);
     }
 
     [Theory]
