@@ -871,6 +871,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var updates = new UpdateService(HostVersion(), Log)
     {
         ReadHaltPolicy = haltSource.ReadSnapshotAsync,
+        Stopping = stop.Token,
         ReadOnly = ServeReadOnly,
         OfferedReadOnly = OfferedReadOnly,
         Now = composed.UpdateNow(source, identity.Folder),

@@ -670,6 +670,21 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    `changed` (a lease that ran out), `restart-cap` or the eligibility's reason, and the host
    serves on.
 
+   **Bad-release protection at departure (#6516).** The host reads the halt policy again before
+   the lease and before the commit; a known halt refuses `halted` at once, and nothing departs
+   on stale or unreadable protection without `unchecked` (never for a batch). When the first read finds
+   a renewal that failed for now (a timeout, say) with its retry due within 2 minutes, inside the
+   app's 3 minutes for `host.update.depart`, the departure waits for the retry, up to three times,
+   and goes on once the policy is fresh, so the accepted press needs no second one; past that it
+   refuses `policy-unreadable` as before. The renewal is the host's, under its own lifetime: a
+   caller that stops waiting (a request or window gone) neither cancels it nor spends the
+   accepted press, and a renewal cut off by its caller keeps the last good policy with a bounded
+   retry rather than the hourly reservation. Everything before the commit (policy wait, renewal,
+   lease, announcement) is bounded at 150 s, inside the app's 3 minutes: past it the host never
+   commits but answers `waiting` (`unknown`), the press kept, and the app goes again at the next
+   quiet moment. Any cancellation before the commit, thrown or answered by the lease, keeps the
+   press. No code or field is added.
+
    **Built (slice 1):** the host's half is `UpdateService.DepartAsync(request)`, answering
    committed, waiting past the consent window, or refused (with the code); older hosts may also wait within the window.
    It acts only on a press this host, or one before it, recorded
