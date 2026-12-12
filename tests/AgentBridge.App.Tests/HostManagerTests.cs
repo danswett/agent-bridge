@@ -429,20 +429,22 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     [InlineData("running")]
     [InlineData("probe-failure")]
     [InlineData("launcher")]
+    [InlineData("crashed")]
     [Trait("Category", "Network")]
     public async Task An_update_that_fails_to_apply_starts_the_host_again_once_its_task_run_has_ended(string state)
     {
-        var first = true;
-        manager = new(manager.Layout, tasks, processes, ct =>
+        var connects = 0;
+        manager = new(manager.Layout, tasks, processes, async ct =>
         {
-            if (first && state == "probe-failure") { first = false; throw new IOException("fake initial probe failure"); }
-            return LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            if (++connects == 1 && state == "probe-failure") { throw new IOException("fake initial probe failure"); }
+            if (connects == 2 && state == "crashed") { await host.StopAsync(); throw new IOException("fake crash after the host was seen"); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
         }, "test", "test") { OtherProfiles = () => [], PackageHosts = () => [], Elevated = () => false };
         manager.SetStartAtSignIn(true);
         host.StopsWhenAsked();
         if (state != "launcher") { host.Start(); }
         tasks.OnRun = () => host.Start();
-        tasks.StillRunningLooks = state == "probe-failure" ? 0 : 3;
+        tasks.StillRunningLooks = state is "probe-failure" or "crashed" ? 0 : 3;
 
         var failed = await Assert.ThrowsAsync<IOException>(() => manager.StopAndApplyAsync(() => { }, () => throw new IOException("the package is damaged")));
 

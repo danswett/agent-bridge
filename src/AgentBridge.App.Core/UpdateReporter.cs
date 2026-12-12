@@ -69,10 +69,7 @@ public sealed class UpdateReporter : IDisposable
         {
             try { _ = updater!.Ask(ask.Kind, ask.Request, ask.At, ask.Now, ask.By); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                lock (taken) { taken.Remove(ask.Request); }
-                log($"update: acceptance not saved; will retry: {e.Message}");
-            }
+            { lock (taken) { taken.Remove(ask.Request); } log($"update: acceptance not saved; will retry: {e.Message}"); }
         }
         if (fresh.Count > 0 || listed || Connection() != Volatile.Read(ref triedTo)) { Report(); }
     }

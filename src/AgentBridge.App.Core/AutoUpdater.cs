@@ -155,8 +155,9 @@ public sealed class AutoUpdater
     readonly HostManager manager;
     readonly Func<AppPreferences> prefs;
     // The app's save throws when the disk refuses: only taking a press on fails closed (SaveAsks).
-    // Other bookkeeping is logged, so a full disk cannot stop the updater starting or strand an install.
+    // Other bookkeeping is logged and kept in memory over the app's preferences until it changes them.
     readonly Action<AppPreferences> save, mustSave;
+    Tuple<AppPreferences, AppPreferences>? unsaved;
     readonly Action<string> log;
     readonly Func<int?, string?> othersInPackage;
     readonly TimeProvider time;
@@ -238,6 +239,7 @@ public sealed class AutoUpdater
     // app runs, as a restart ends the press (Resume).
     sealed record AcceptedUpdate(string Request, string? Account, string? Relay, string Profile, string Folder, string Machine, string AppProfile);
     AcceptedUpdate? accepted;
+    AcceptedUpdate? Identity(string request, HostStatus? s) => s is null ? null : new(request, s.Account?.AccountId, s.Relay.Url, s.Profile, s.Folder, s.Machine.Id, manager.Layout.ProfileFolder);
     string? acceptedHostFailure;
     // Resume's cleanup until a save takes it: the next save of the presses applies it first.
     Func<AppPreferences, AppPreferences>? resumed;
@@ -287,10 +289,10 @@ public sealed class AutoUpdater
         seenSource = this.updater.Source;
         this.host = host;
         this.manager = manager;
-        this.prefs = prefs;
+        this.prefs = () => unsaved is { } u && ReferenceEquals(prefs(), u.Item1) ? u.Item2 : prefs();
         knownCurrent = prefs().LastUpdate?.Outcome == UpdateOutcome.Current;
         mustSave = save;
-        this.save = next => { try { save(next); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"update: preferences not saved: {e.Message}"); } };
+        this.save = next => { try { save(next); unsaved = null; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { unsaved = Tuple.Create(prefs(), next); log($"update: preferences not saved: {e.Message}"); } };
         this.log = log;
         this.othersInPackage = othersInPackage;
         this.time = time ?? TimeProvider.System;
@@ -611,8 +613,7 @@ public sealed class AutoUpdater
                 var hold = now is not null && installNow is not null ? usageHoldSince : null;
                 // Only a press taken on a connected link is bound: one taken while it reconnects
                 // (a TPM retry, #6586) is refused as before.
-                var incoming = host.State == LinkState.Connected && host.Status is { } original ? new AcceptedUpdate(request, original.Account?.AccountId, original.Relay.Url,
-                    original.Profile, original.Folder, original.Machine.Id, manager.Layout.ProfileFolder) : null;
+                var incoming = host.State == LinkState.Connected ? Identity(request, host.Status) : null;
                 SaveAsks(request, checkRequest, request);
                 installRequest = request;
                 accepted = incoming;
@@ -622,11 +623,7 @@ public sealed class AutoUpdater
                 (installNow, installBy, usageHoldSince, nowWaitsForQuiet, quietCode) = (now, now is null ? null : by, hold, false, null);
                 nowWaiting = hold is not null ? UpdateWaitingCode.UsageCheck : null;
             }
-            else
-            {
-                SaveAsks(installRequest, request, request);
-                checkRequest = request;
-            }
+            else { SaveAsks(installRequest, request, request); checkRequest = request; }
         }
         Keep();
         log($"update: {(now is not null ? "update now" : kind == UpdateAskKind.Install ? "install" : "check")} asked for");
@@ -804,11 +801,8 @@ public sealed class AutoUpdater
         var p = prefs();
         var capped = UpdateBackoff.Capped(p, now);
         if (!ReferenceEquals(capped, p)) { save(capped); }
-        return UpdateBackoff.RetryAt(capped, now, Pending) ?? (unsavedBackoff is { } b ? UpdateBackoff.RetryAt(b, now, Pending) : null);
+        return UpdateBackoff.RetryAt(capped, now, Pending);
     }
-
-    // A failed install's retry time the disk refused still holds off retries while the app runs.
-    AppPreferences? unsavedBackoff;
 
     // A session went idle, or the snapshot was read again: set to Install between turns with a
     // release ready, or with an Update now waiting for a quiet moment, a gap starts, and the tick
@@ -1458,9 +1452,7 @@ public sealed class AutoUpdater
                 if (!local) { return ($"the host's status could not be read: {e.Message}", ManageReason.Unavailable); }
                 log($"local update recovery: the host's status could not be refreshed: {e.Message}");
             }
-            if (asked && accepted is { } a && (fresh is null || fresh.Account?.AccountId != a.Account || fresh.Relay.Url != a.Relay
-                || fresh.Profile != a.Profile || fresh.Folder != a.Folder || fresh.Machine.Id != a.Machine
-                || manager.Layout.ProfileFolder != a.AppProfile))
+            if (asked && accepted is { } a && Identity(a.Request, fresh) != a)
             { return ("the original account, relay, profile or machine changed after the update was accepted", ManageReason.Changed); }
             acceptedHostFailure = null;
             if (retry) { ResetStatusReadRetry(); }
@@ -2092,9 +2084,7 @@ public sealed class AutoUpdater
             save(prefs() with { UpdatedFrom = null, UpdateNotes = null, UpdateRequest = null, UpdateWindowOpen = false, UpdateHandedOver = false });
             if (updater.Ready != to) { Pending = null; }
             checkedAt = time.GetUtcNow();
-            var failed = UpdateBackoff.Failed(prefs(), checkedAt.Value, to, out var retryAt);
-            save(failed);
-            unsavedBackoff = prefs().UpdateRetryAt == retryAt ? null : failed;
+            save(UpdateBackoff.Failed(prefs(), checkedAt.Value, to, out var retryAt));
             log($"auto-update: installing {to} failed: {e.Message}; update failed, retrying at {retryAt.ToLocalTime():t}");
             installing = false;
             Changed();

@@ -873,6 +873,7 @@ public sealed class HostManager
             stoppedMarker = null;
             stopPossiblyAccepted = false;
             stoppingHost = null;
+            if (installing && (host is not null || LauncherRunning())) { restoreUpdateHost = true; }
             // A host that answered when the update began but not now (its pipe hung, say) was never
             // held, nor asked to stop: still running, the update would end it, and a standalone Codex
             // probe with it, part-way through refreshing its sign-in (#197 E4). Refused, as a host

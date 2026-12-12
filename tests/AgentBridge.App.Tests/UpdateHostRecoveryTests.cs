@@ -301,8 +301,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
         channel.FailAt = null;
         await auto.TickAsync();
         Assert.Null(auto.State.Request);
-        Assert.Equal(UpdateOutcome.Refused, prefs.LastUpdate?.Outcome);
-        Assert.Equal(Request, prefs.LastUpdate?.Request);
+        Assert.Equal((UpdateOutcome.Refused, Request), (prefs.LastUpdate?.Outcome, prefs.LastUpdate?.Request));
         Assert.False(package.Applied);
         Assert.Equal(0, channel.Departures);
         Assert.Empty(processes.Started);
@@ -321,9 +320,8 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
                 { manager.Quit(TimeSpan.FromSeconds(10), log.Add); quitDone.SetResult(); }
                 return null;
             });
-        if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(Apply); }
+        if (quitting) { await Assert.ThrowsAnyAsync<OperationCanceledException>(Apply); await quitDone.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
         else { Assert.Equal("fake failed apply", (await Assert.ThrowsAsync<IOException>(Apply)).Message); }
-        if (quitting) { await quitDone.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
         Assert.Empty(processes.Started);
         Assert.Empty(tasks.Ran);
     }
@@ -350,11 +348,7 @@ public sealed class UpdateHostRecoveryTests : IAsyncLifetime
     {
         readonly Channel<ChannelEvent> events = Channel.CreateUnbounded<ChannelEvent>();
         readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public HostStatus Status = FakeHost.StatusOf() with
-        {
-            Account = new("test", "test-account"),
-            Relay = new(RelayState.Connected, "https://relay.invalid"),
-        };
+        public HostStatus Status = FakeHost.StatusOf() with { Account = new("test", "test-account"), Relay = new(RelayState.Connected, "https://relay.invalid") };
         public int? FailAt;
         public bool StatusUnavailable;
         int reads;
