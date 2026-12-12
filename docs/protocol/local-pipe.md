@@ -140,6 +140,17 @@ unknown callers and remote channels are refused. Changes preserve other settings
 and log the local-app action. No UI, remote setting route or launch/end ingress
 is added; reading or setting this foundation grants no launch authority.
 
+`host.fleet.roles` (#6862 N8b) reads the [role catalog](../host-config.md#role-catalog-fleetroles) with exactly
+`{}` or replaces it whole with exactly `{ "roles": { "<class>": { "kind", "agent", "models", "handover", "brief" } } }`.
+The result is `{ "roles": <fleet.roles as config.json holds it, {} when absent>, "problem": <why it would not load, or null> }`.
+A set is checked by the rules the host loads the catalog with; an invalid catalog is refused with that
+reason (`refused: fleet.roles: ...`) and nothing is written. A valid one is written under the
+`config.json.lock` lease, beside and moved over, keeping every other setting, and one host-log line
+records the change. Only a freshly classified local App connection without any agent or script
+credential may read or set it, and that is checked again just before writing; agents, the host CLI and
+other callers are refused with `person-only`, and script credentials and remote channels are refused too. The Windows app's
+Settings > Role catalog uses it.
+
 `launches.status`: exactly `{ "request": "<guid>" }`; `launches.list`: optional
 `{ "since": <minutes> }` (default 15; integer 0-43200). Pipe-only reads, agents included;
 script-credential restrictions are unchanged. Result: one row or at most 128 rows with
