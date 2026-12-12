@@ -26,14 +26,16 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
     // No writes means a read-only answer, committed nothing.
     internal sealed record Decision<T>(T Result, IReadOnlyList<TableTransactionAction> Writes, Fence? NextFence = null);
 
-    internal enum Status { Committed, ReadOnly, Busy, Unavailable, Unknown }
+    internal enum Status { Committed, ReadOnly, Busy, Unavailable, Unknown, NotAllowed }
 
     // The partition is an HMAC of the account, never the account itself (as TableSessionLogStore).
     internal string Partition(string account) =>
         Convert.ToHexString(HMACSHA256.HashData(partitionKey, Encoding.UTF8.GetBytes(account)));
 
+    // admitted, when given, is asked after F is captured and before each decision, the retry included (roster-seats-phase1.md:
+    // capture F, verify admission, decide and commit; repeat both after a conflict). A refusal commits nothing.
     internal async Task<(Status Status, T? Result)> RunAsync<T>(string account, IReadOnlyList<string> prefixes,
-        Func<Snapshot, Decision<T>> decide, CancellationToken ct = default)
+        Func<Snapshot, Decision<T>> decide, CancellationToken ct = default, Func<CancellationToken, Task<bool>>? admitted = null)
     {
         var partition = Partition(account);
         for (var attempt = 0; attempt < 2; attempt++)
@@ -41,6 +43,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             Snapshot snapshot;
             try { snapshot = await ReadAsync(partition, prefixes, ct); }
             catch (Exception e) when (e is RequestFailedException or TimeoutException) { return (Status.Unavailable, default); }
+            if (admitted is not null && !await admitted(ct)) { return (Status.NotAllowed, default); }
             var decision = decide(snapshot);
             if (decision.Writes.Count == 0 && decision.NextFence is null) { return (Status.ReadOnly, decision.Result); }
             var fence = (decision.NextFence ?? snapshot.Fence) with { SeenAt = snapshot.Now };
