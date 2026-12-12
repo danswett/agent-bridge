@@ -34,7 +34,7 @@ The offline upload suite needs a Release Quality build and exercises that native
 
 `agent-bridge-quality powershell-ratchet [--base REF] [--repo DIR]` counts indexed
 `.ps1` paths case-insensitively, not untracked files or `.psm1` modules.
-`quality/powershell-ceiling.txt` is one integer line, currently 68. Stage script deletions and the lowered
+`quality/powershell-ceiling.txt` is one integer line, currently 67. Stage script deletions and the lowered
 ceiling together: both the script count and ceiling come from the Git index, so
 unstaged ceiling edits or deletion do not affect the result. Counts above or below
 the ceiling fail; raising both count and ceiling also fails against the merge base with `--base`
