@@ -11,7 +11,7 @@ public sealed record StoreLimits(long Payload, long Metadata, long Db, long Wal,
     public static readonly StoreLimits Default = new(64L << 20, 48L << 20, 128L << 20, 16L << 20, 8L << 20, 4L << 20, 1L << 20, 2L << 20, 128);
 }
 
-// Db is charged DB bytes: each store's logical size plus its reservations not covered by its own free pages.
+// Db is charged DB bytes: per store, max(physical, max(used pages, worst-case model) + reservations) (see InboxStore.Charge).
 public sealed record StoreUsage(long Db, long Wal, long Shm, long Payload, long Metadata, long ReservedPayload, long ReservedMetadata);
 
 public sealed class StoreBackpressureException(string reason) : IOException(reason);
@@ -40,26 +40,36 @@ public sealed partial class InboxStore
     // WAL frames are 4120 bytes; a worst-case admission measured 84 (65 body overflow pages, envelope overflow, index/table pages and
     // splits), so 448 KiB (111 frames) keeps margin; a worst-case transition or ack stays well under 64 KiB. Both are pinned by a test.
     internal const long AdmissionWal = 448 << 10, ProgressWal = 64 << 10;
-    // DB growth is page-rounded: an overflow page holds Page - 4 body bytes, and an admission inserts one entry into each of 16 B-trees (8
-    // tables, 8 indexes), each able to split one leaf; with one interior split and one auto_vacuum pointer-map page that is 18 pages. Each
-    // session's DB reserve covers its protected answers' paged bodies and the split pages of every protected answer and cancel.
-    const long Page = 4096, Splits = 18 * Page;
-    const long ReserveDb = Answers * ((MaxBody + Sealing + Page - 5) / (Page - 4) * Page) + (Answers + Cancels) * Splits;
+    // DB charge per store is max(physical, max(used pages, model) + reservations), so a page split inside the model charges nothing. The
+    // model is BootstrapDb plus, per operation, its paged body, MetaPerOp and an envelope-overflow page, and Future (twice a revision's row
+    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 19 B-trees (17
+    // schema objects, sqlite_schema, sqlite_sequence) each with up to 4 levels of one partly filled page, and the auto_vacuum pointer-map
+    // pages (one per 819, at most 41 under max_page_count): 117 of 128 pages. A live receipt reserves Future per unwritten revision, so a
+    // transition only moves bytes from reservation to model; transitions never refuse. Each session's DB reserve covers its protected
+    // answers' paged bodies and every protected answer's and cancel's rows and revisions (OpDb); a retained row keeps its share, acked or
+    // not, until GC, and only a body (freed at settle) returns early.
+    const long Page = 4096, Future = 2 * RevisionRows, OpModel = MetaPerOp + Page, OpDb = Page + MaxRevisions * Future;
+    const long ReserveDb = Answers * ((MaxBody + Sealing + Page - 5) / (Page - 4) * Page) + (Answers + Cancels) * OpDb;
+    // Free pages hold no model bytes, so they only cap the charge from below (physical size); reservations stack on the model.
+    static long Charge(long used, long model, long free, long reserved) => Math.Max(used + free, Math.Max(used, model) + reserved);
     static long Paged(long bytes) => (bytes + Page - 5) / (Page - 4) * Page;
-    internal const long BootstrapDb = 128 << 10, BootstrapWal = 256 << 10, ShmPerStore = 32 << 10;
-    const string Reserved = """
+    internal const long BootstrapDb = 512 << 10, BootstrapWal = 256 << 10, ShmPerStore = 32 << 10;
+    static string Reserved => $"""
         SELECT (SELECT coalesce(sum(payload_bytes), 0) FROM operations), (SELECT coalesce(sum(meta_bytes), 0) FROM operations),
             coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0),
             (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
-            (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()), coalesce(sum(max(0, $2 - d)), 0) FROM (SELECT
+            (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()), coalesce(sum(max(0, $2 - d)), 0),
+            (SELECT coalesce(sum(($4 - revision) * $5), 0) FROM receipts WHERE state IN ({Live})),
+            $6 + (SELECT coalesce(sum((o.payload_bytes + 4091) / 4092 * 4096 + $7 + r.revision * $5), 0) FROM operations o JOIN receipts r ON r.op = o.id)
+            FROM (SELECT
             sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes ELSE 0 END) m,
-            sum(CASE WHEN o.verb IN (2, 3) AND r.acked = 0 THEN (o.payload_bytes + 4091) / 4092 * 4096 + $3 ELSE 0 END) d
+            sum(CASE WHEN o.verb IN (2, 3) THEN (o.payload_bytes + 4091) / 4092 * 4096 + $3 ELSE 0 END) d
             FROM operations o JOIN receipts r ON r.op = o.id GROUP BY o.session HAVING sum(r.acked = 0) > 0)
         """;
 
     internal int WalWaits, CheckpointBusy;
     internal long PeakWal;
-    (long Physical, long Free, long Reserved) own; // this store's share of the last Measure
+    (long Used, long Model, long Free, long Reserved) own; // this store's share of the last Measure
 
     internal static string HostMutexName(string root) => @"Global\AgentBridge.Inbox." +
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root)))[..32];
@@ -91,13 +101,18 @@ public sealed partial class InboxStore
             c.Parameters.AddWithValue("$0", ReservePayload);
             c.Parameters.AddWithValue("$1", ReserveMetadata);
             c.Parameters.AddWithValue("$2", ReserveDb);
-            c.Parameters.AddWithValue("$3", Splits);
+            c.Parameters.AddWithValue("$3", OpDb);
+            c.Parameters.AddWithValue("$4", MaxRevisions);
+            c.Parameters.AddWithValue("$5", Future);
+            c.Parameters.AddWithValue("$6", BootstrapDb);
+            c.Parameters.AddWithValue("$7", OpModel);
             using var r = c.ExecuteReader();
             r.Read();
             // Free pages are reusable by this store only: they absorb its own reservations, never another store's.
-            var store = (Physical: Math.Max(size, r.GetInt64(4)), Free: r.GetInt64(5), Reserved: r.GetInt64(6) + r.GetInt64(3));
+            var physical = Math.Max(size, r.GetInt64(4));
+            var store = (Used: physical - r.GetInt64(5), Model: r.GetInt64(8), Free: r.GetInt64(5), Reserved: r.GetInt64(6) + r.GetInt64(3) + r.GetInt64(7));
             if (other is null) { own = store; }
-            u = new(u.Db + store.Physical + Math.Max(0, store.Reserved - store.Free), u.Wal + wal, u.Shm + shm,
+            u = new(u.Db + Charge(store.Used, store.Model, store.Free, store.Reserved), u.Wal + wal, u.Shm + shm,
                 u.Payload + r.GetInt64(0), u.Metadata + r.GetInt64(1), u.ReservedPayload + r.GetInt64(2), u.ReservedMetadata + r.GetInt64(3));
         }
         return u;
@@ -124,17 +139,18 @@ public sealed partial class InboxStore
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
         var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
             " AND o.verb = $1), 0), coalesce(sum(o.payload_bytes + o.meta_bytes), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
-            " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3)" +
+            " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3)" +
             " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0) FROM operations o JOIN receipts r" +
             " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
-            r.GetInt64(6)), f.Destination.LogicalSessionId, (int)f.Verb, Splits)[0];
+            r.GetInt64(6)), f.Destination.LogicalSessionId, (int)f.Verb, OpDb)[0];
         var (beforeP, beforeM) = live == 0 ? (0L, 0L) : (Math.Max(0, ReservePayload - answerPayload), Math.Max(0, ReserveMetadata - progressMeta));
         var (afterP, afterM) = (Math.Max(0, ReservePayload - answerPayload - (answer ? payload : 0)), Math.Max(0, ReserveMetadata - progressMeta - (progress ? MetaPerOp : 0)));
-        var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + Splits : 0)));
-        var grow = Paged(payload) + Splits + MetaPerOp + afterD - beforeD + afterM - beforeM;
+        var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + OpDb : 0)));
+        var reserve = (MaxRevisions - 1) * Future + afterD - beforeD + afterM - beforeM;
         var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
         return needP > limits.Payload ? "backpressure: payload" : needM > limits.Metadata ? "backpressure: metadata"
-            : u.Db - Math.Max(0, own.Reserved - own.Free) + Math.Max(0, own.Reserved - own.Free + grow) > limits.Db ? "backpressure: db"
+            : u.Db - Charge(own.Used, own.Model, own.Free, own.Reserved) + Charge(own.Used, own.Model + Paged(payload) + OpModel + Future, own.Free,
+                own.Reserved + reserve) > limits.Db ? "backpressure: db"
             : progress && sameVerb >= (answer ? Answers : Cancels) ? "backpressure: protected"
             : !progress && ordinary >= limits.SessionOps - Answers - Cancels - Gaps ? "backpressure: session"
             : bytes + payload + MetaPerOp + (progress ? 0 : afterP + afterM) > limits.SessionBytes ? "backpressure: session" : null;

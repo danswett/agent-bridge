@@ -34,10 +34,14 @@ public sealed partial class InboxStoreTests
         holder.Start();
         held.Wait();
         var id = a.Fields.OperationId;
-        var writers = new Task[] { Task.Run(() => s.Admit(E(2))), Task.Run(() => s.Transition(id, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted))),
-            Task.Run(() => s.AckOutcome(id, a.Fingerprint, 2)) };
+        using var started = new CountdownEvent(3);
+        Task Start(Action write) => Task.Factory.StartNew(() => { started.Signal(); write(); }, TaskCreationOptions.LongRunning);
+        var writers = new[] { Start(() => s.Admit(E(2))), Start(() => s.Transition(id, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted))),
+            Start(() => s.AckOutcome(id, a.Fingerprint, 2)) };
         var all = Task.WhenAll(writers);
-        Assert.NotSame(all, await Task.WhenAny(all, Task.Delay(300)));
+        Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+        await Task.Delay(300);
+        Assert.All(writers, w => Assert.False(w.IsCompleted));
         release.Set();
         await all.WaitAsync(TimeSpan.FromSeconds(10));
         holder.Join();
@@ -129,7 +133,7 @@ public sealed partial class InboxStoreTests
     [Fact]
     public void Db_admission_charges_wal_resident_pages_and_outstanding_reservations()
     {
-        var limits = StoreLimits.Default with { Db = 5L << 18 };
+        var limits = StoreLimits.Default with { Db = 1_703_936 };
         using var s = Open(limits: limits);
         var n = 0;
         while (n < 40 && R(s, E(n + 1, Big(64))) == "ok") { n++; }
@@ -153,13 +157,80 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    public void Receipt_history_growth_stays_reserved_so_it_cannot_take_promised_answer_capacity()
+    {
+        var limits = StoreLimits.Default with { Db = 1_703_936 };
+        using var s = Open(limits: limits);
+        var (name, reason) = (new string('n', InboxStore.MaxNameBytes), new string('r', InboxStore.MaxReasonBytes));
+        var agent = new Origin(OriginKind.Agent, name, name);
+        var ops = Enumerable.Range(1, 24).Select(i => E(i, session: name, origin: agent)).TakeWhile(e => R(s, e) == "ok").ToList();
+        Assert.NotEmpty(ops);
+        foreach (var id in ops.Select(e => e.Fields.OperationId))
+        {
+            for (var revision = 1; revision < InboxStore.MaxRevisions; revision++)
+            {
+                Assert.Null(s.Transition(id, revision, revision + 1 < InboxStore.MaxRevisions ? new Receipt(S.Queued, true, reason) : new Receipt(S.Processed, false, reason)));
+            }
+        }
+        var answer = E(1, Big(256), Verb.Answer, session: name);
+        Assert.Equal("ok", R(s, Envelope.Create(answer.Fields with { StreamId = Guid.NewGuid() }, Person)));
+        Assert.InRange(s.Usage().Db, 1, limits.Db);
+    }
+
+    [Fact]
+    public void Acking_a_cancel_leaves_the_charged_db_unchanged_so_answers_stay_admissible()
+    {
+        var limits = StoreLimits.Default with { Db = 1_703_936 };
+        using var s = Open(limits: limits);
+        var cancels = new[] { E(1, "", Verb.CancelTurn), E(2, "", Verb.CancelTurn) };
+        Assert.All(cancels, c => Assert.Equal("ok", R(s, c)));
+        var seq = 3;
+        while (R(s, E(seq)) == "ok") { seq++; }
+        Assert.InRange(seq, 4, 120);
+        var before = s.Usage().Db;
+        foreach (var c in cancels)
+        {
+            Assert.Null(s.Transition(c.Fields.OperationId, 1, new Receipt(S.CancelRequested).Move(S.Cancelled)));
+            Assert.True(s.AckOutcome(c.Fields.OperationId, c.Fingerprint, 2));
+        }
+        Assert.InRange(s.Usage().Db, 1, before);
+        Assert.Equal("ok", R(s, E(seq, "a", Verb.Answer)));
+    }
+
+    [Fact]
+    public void Transitions_never_raise_the_charged_db_even_when_receipt_pages_split_in_many_stores()
+    {
+        var reason = new string('r', InboxStore.MaxReasonBytes);
+        var stores = Enumerable.Range(0, 32).Select(i => Open($"a{i}")).ToList();
+        try
+        {
+            var first = stores.Select((s, i) => { var e = E(1, account: $"a{i}"); Assert.Equal("ok", R(s, e)); return e.Fields.OperationId; }).ToList();
+            for (var to = 2; to < InboxStore.MaxRevisions; to++)
+            {
+                var before = stores[0].Usage().Db;
+                for (var i = 0; i < stores.Count; i++) { Assert.Null(stores[i].Transition(first[i], to - 1, new Receipt(S.Queued, true, reason))); }
+                Assert.InRange(stores[0].Usage().Db, 1, before);
+            }
+        }
+        finally { stores.ForEach(s => s.Dispose()); }
+    }
+
+    [Fact]
     public void Freed_body_pages_absorb_restored_reservations_in_the_db_check()
     {
-        using var s = Open(limits: StoreLimits.Default with { Db = 5L << 18 });
-        var answer = E(2, Big(256), Verb.Answer);
-        Assert.Equal(["ok", "ok"], new[] { R(s, E(1, Big(64))), R(s, answer) });
-        Settle(s, answer);
-        Assert.Equal(["ok", "ok"], new[] { R(s, E(3, "", Verb.CancelTurn)), R(s, E(4, Big(256), Verb.Answer)) });
+        using var s = Open();
+        var appends = Enumerable.Range(1, 4).Select(i => E(i, Big(256))).ToList();
+        Assert.All(appends, e => Assert.Equal("ok", R(s, e)));
+        appends.ForEach(e => Settle(s, e));
+        var (append, small, answer) = (E(5), E(6, new string('a', 4064), Verb.Answer), E(7, Big(256), Verb.Answer));
+        Assert.Equal(["ok", "ok", "ok"], new[] { R(s, append), R(s, small), R(s, answer) });
+        foreach (var (e, next) in new[] { (append, new Receipt(S.Queued, true, "r")), (small, new(S.Withdrawn)), (answer, new(S.Withdrawn)) })
+        {
+            var before = s.Usage().Db;
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, next));
+            Assert.InRange(s.Usage().Db, 1, before);
+        }
+        Assert.Equal("ok", R(s, E(8, "", Verb.CancelTurn)));
     }
 
     [Fact]
