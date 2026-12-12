@@ -46,7 +46,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         outbox = new RelayMessageOutbox(parts.Folder, parts.Log);
         var relay = new Adapter(this);
         Sender = new RelayMessageSender(outbox, parts.ResolveKey, relay, parts.Time);
-        Lane = new RelayMessageLane(relay, parts.Handoff ?? new NoLane(), relay, parts.Log);
+        Lane = new RelayMessageLane(relay, new Releasing(this, parts.Handoff ?? new NoLane()), relay, parts.Log);
     }
 
     // Read once at start, like the other start-time settings: off composes nothing.
@@ -145,6 +145,8 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public Task<IReadOnlyList<RelayLaneMessage>> PullAsync(CancellationToken cancellation)
         {
             var opened = new List<RelayLaneMessage>();
+            // Ticks run one at a time, so routing left by an earlier batch (canceled before its offer or ACK) is stale.
+            owner.sessions.Clear();
             foreach (var request in owner.pending.Keys)
             {
                 if (owner.pending.TryRemove(request, out var delivery) && owner.Open(delivery) is { } message) { opened.Add(message); }
@@ -165,6 +167,21 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public DeliveryOfferStatus Offer(RelayLaneMessage message) =>
             new(DeliveryOfferState.Refused, $"Target {message.Target}: lane delivery is off");
     }
+
+    // An offer the lane does not hold durably is never acknowledged, so its routing is released now; a relay retry reopens it.
+    sealed class Releasing(RelayMessageComposition owner, IRelayLaneHandoff inner) : IRelayLaneHandoff
+    {
+        public DeliveryOfferStatus Offer(RelayLaneMessage message)
+        {
+            DeliveryOfferStatus status;
+            try { status = inner.Offer(message); }
+            catch { owner.sessions.TryRemove(message.Request, out _); throw; }
+            if (status.State is not (DeliveryOfferState.Queued or DeliveryOfferState.Delivered)) { owner.sessions.TryRemove(message.Request, out _); }
+            return status;
+        }
+    }
+
+    internal int RoutingHeld => sessions.Count;
 
     // The relay loop's socket, lent to the connection: disposing the connection never closes it.
     sealed class Borrowed(IRelayMessageSocket socket) : IRelayMessageSocket

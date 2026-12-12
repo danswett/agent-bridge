@@ -35,7 +35,8 @@ public sealed class RelayMessageCompositionTests : IDisposable
     sealed class Handoff : IRelayLaneHandoff
     {
         public readonly List<RelayLaneMessage> Offers = [];
-        public DeliveryOfferStatus Offer(RelayLaneMessage message) { lock (Offers) { Offers.Add(message); } return new(DeliveryOfferState.Queued); }
+        public DeliveryOfferState Answer = DeliveryOfferState.Queued;
+        public DeliveryOfferStatus Offer(RelayLaneMessage message) { lock (Offers) { Offers.Add(message); } return new(Answer); }
     }
     // A signed-in relay socket that answers every message control as the relay would.
     sealed class Socket(string device) : IRelayMessageSocket
@@ -125,5 +126,28 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.NotNull(offer.Durable);
         Assert.Contains("message-ack", socket.Types());
         Assert.False(socket.Disposed);
+        Assert.Equal(0, composed.RoutingHeld);
+    }
+
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_refused_offer_leaves_no_routing_behind_and_is_not_acknowledged()
+    {
+        handoff.Answer = DeliveryOfferState.Refused;
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts());
+        Assert.NotNull(composed);
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+
+        var request = Guid.NewGuid();
+        var senderHost = Wire.DeviceId(sender.Public);
+        var principal = $"agent:{senderHost}/{SenderSession}";
+        var capsule = DurableMessageCapsule.Seal(Encoding.UTF8.GetBytes("in"),
+            new(Account, senderHost, principal, Self, TargetSession, RelayMessageSender.AnyInstance, request), key.Public);
+        socket.Raise(new { t = "message-deliver", request, host = Self, session = TargetSession, senderHost, principal, capsule = Convert.ToBase64String(capsule) });
+        for (var i = 0; i < 200 && (handoff.Offers.Count == 0 || composed.RoutingHeld != 0); i++) { await Task.Delay(25); }
+        Assert.Single(handoff.Offers);
+        Assert.Equal(0, composed.RoutingHeld);
+        Assert.DoesNotContain("message-ack", socket.Types());
     }
 }
