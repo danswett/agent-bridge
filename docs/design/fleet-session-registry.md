@@ -365,8 +365,9 @@ do not fetch, wait for a single flight or take the writer's parse/cache lock.
   checks and named-launch availability checks also request local freshness, not
   a separate relay read or an account-wide uniqueness transaction.
 * **Unchanged safety boundaries.** Record liveness is the 60 s `at` rule; accepted
-  history is bounded to 24 h on a monotonic clock. Reconnect clears local history,
-  and unavailable reads refuse instead of fetching on demand. Authorization,
+  history is bounded to 24 h on a monotonic clock. Same-account reconnect retains
+  display-only history as described below; unavailable action/fresh reads refuse
+  instead of fetching on demand. Authorization,
   own-account messaging restrictions and target expected-node/discovery fences
   remain separate. Names remain display text, not `fleet.find` selectors.
 
@@ -473,7 +474,27 @@ publisher is disabled or replaced operationally by this preparatory change.
 
 ## Offline machines and the cache
 
-The host's fleet reader keeps this cache in memory only (#2643), cleared on each new relay connection.
+The host's reader retains a separately labelled, same-account last-accepted display
+projection through reconnect and resync (#6395). Transport still stages a bounded
+baseline plus at most 256 changes / sixteen negotiated maximum frames; only complete,
+validated replay replaces the accepted projection. Subscription failure reports registry
+unavailability without aborting the shared messaging socket; one delayed same-socket restart is attempted, then unavailability lasts until reconnect. No unbounded replay is added.
+
+The messaging reader checkpoints the typed display projection and per-machine accepted
+order/deadline beside the profile's other state, atomically flushed/replaced, capped at
+256 machines / 8 MiB, via one off-callback writer coalesced at 75 ms and drained on host shutdown. This intentionally replaces the memory-only reader design.
+The file is profile-local, account-bound, not relay authority or replicated state: when
+that node leaves, another reader needs its own accepted checkpoint or a full baseline.
+Restore never resumes a wire cursor or skips baseline validation. It preserves original
+24-hour deadlines, rejects future checkpoints, and uses monotonic aging after restore.
+Read/write failures log content-free diagnostics; no payloads, paths or names are logged.
+
+Only ordinary listing opts into this display fallback. Retained sessions keep their
+last process state and are `stale: true`, `machineOnline: false`; machines separately
+report `connectionUnavailable: true` and `complete: false`. They prove neither process
+termination nor absence. Fresh reads, lookup, launch and sends never consume the fallback.
+Current account and membership are checked again at reply completion; sign-out or a
+different account cannot read it. Completed baselines, including empty ones, replace it.
 
 An offline machine appears in the list (name, `online: false`, last seen) so a reader can say
 "machine is off". Its sessions are not served as live: the relay drops them from memory when the

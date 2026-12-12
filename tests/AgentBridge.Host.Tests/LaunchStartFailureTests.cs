@@ -13,6 +13,9 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
     const string PrivateDetail = @"PRIVATE C:\secret\agent.exe prompt-text credential-value";
+    // A launch here makes and removes a real git worktree: seconds of git on an idle machine and more on a loaded runner, which
+    // no fake-time budget governs, so Patience timed it out under CI load (#6835). Bounded still, so a hang fails this test alone.
+    static readonly TimeSpan GitPatience = TimeSpan.FromSeconds(90);
 
     [Theory]
     [InlineData(false, false, false)]
@@ -46,7 +49,7 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
         else { starter.Throws = new IOException(PrivateDetail); }
         using (var adapter = Adapter())
         {
-            var result = await adapter.LaunchAsync(request).WaitAsync(Patience);
+            var result = await adapter.LaunchAsync(request).WaitAsync(GitPatience);
             if (followed)
             {
                 await failed.Task.WaitAsync(Patience);
@@ -68,7 +71,7 @@ public sealed class LaunchStartFailureTests : LaunchFlowFixture
         }
         Assert.Equal((LaunchOutcome.Refused, "no-start"), (replay.Outcome, replay.Reason));
         starter.Throws = null;
-        var next = await restarted.LaunchAsync(request with { Request = Guid.NewGuid().ToString("D") }).WaitAsync(Patience);
+        var next = await restarted.LaunchAsync(request with { Request = Guid.NewGuid().ToString("D") }).WaitAsync(GitPatience);
         Assert.Equal((LaunchOutcome.Started, (string?)null), (next.Outcome, next.Reason));
         Assert.Single(starter.Specs);
     }

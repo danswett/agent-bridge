@@ -3635,11 +3635,15 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData(0, "TPM not ready (0x80090031)")]
     [InlineData(0, "TPM not ready (0x80090030) extra")]
     [InlineData(0, "tpm not ready (0x80090030)")]
+    [InlineData(0, "TPM not ready (0x80090030); PATHX overflow")]
+    [InlineData(0, null, true)]
+    [InlineData(1, null, true)]
+    [InlineData(2, null, true)]
     [InlineData(1, null)]
     [InlineData(1, "the host refused this account")]
     [InlineData(2, null)]
     [InlineData(2, "the host refused this account")]
-    public async Task Accepted_installs_retain_TPM_intent_at_each_async_boundary_without_replaying_departure(int boundary, string? permanentRefusal)
+    public async Task Accepted_installs_retain_TPM_intent_at_each_async_boundary_without_replaying_departure(int boundary, string? permanentRefusal, bool pathWarning = false)
     {
         var permanent = permanentRefusal is not null;
         string? refusal = null;
@@ -3667,7 +3671,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             if (boundary != 0) { await entered.Task.WaitAsync(FakeHost.Patience); }
             else { await press; }
-            refusal = permanent && boundary != 0 ? permanentRefusal : DeviceKeyNotReadyException.StatusDetail;
+            refusal = permanent && boundary != 0 ? permanentRefusal : DeviceKeyNotReadyException.StatusDetail
+                + (pathWarning ? "; PATH overflow: process length 33000" : "");
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.State == LinkState.Refused, "the fake trusted link refused");
         }

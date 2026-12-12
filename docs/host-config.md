@@ -205,6 +205,25 @@ The [native projection lifecycle](design/fleet-session-registry.md#native-local-
 writes `<profile-folder>\roster-snapshot.json`. This adds no live configuration,
 scheduled-task retirement, public publisher identity or rollout permission.
 
+### Role catalog (`fleet.roles`)
+
+`fleet.roles` holds the definition of each role class ([#6862](https://github.com/danswett/agent-bridge/issues/6862)):
+what a session of the role launches with and the brief it is given. It is the native home for
+Fleet's `tools/role-settings.json` and `briefs/`. Keys are role-class names (letters, digits and
+hyphens, at most 64; at most 64 roles), the same names launch `role` takes. Each value has:
+
+- `kind` (required): `lead`, `builder`, `reviewer` or `helper`.
+- `agent`: `agency`, `copilot`, `claude` or `codex`.
+- `models` (required): 1 to 4 `{ "model", "effort", "context" }` options, in preference order;
+  a reviewer class lists one option per model family. A model is named once.
+- `handover`: `{ "transcriptMB": 1-1024, "compactions": 1-1000, "tokens": 1-10000000 }`, at least one.
+- `brief`: text of at most 16 KB; no control characters but line breaks and tabs.
+
+Unknown and repeated fields are refused. One bad entry makes the whole catalog unavailable (never a
+partial catalog) and leaves every other setting as it is. `agent-bridge-host fleet roles
+[--json] [--profile <name>]` prints the catalog, or the problem with exit 1. Role IDs, seats
+and routing to the current holder belong to the [roster contract](design/roster-contract.md).
+
 ### Session reaper
 
 The host's compiled reaper uses Fleet's lifecycle policy, with one idle reviewer
@@ -988,6 +1007,13 @@ instead of as a task of its own:
   asks `az account get-access-token --tenant <owning tenant> --resource https://devcenter.azure.com`
   and accepts it only when its `tid` and `oid` match that identity (one CLI call); the default
   account may belong to another directory, so it is not asked.
+  An encrypted token (five parts, as az 2.94 can print) has no readable `tid` or `oid`; the same
+  selection's `--resource https://management.azure.com/` token is checked instead, before and after
+  a fresh Dev Center token, so a single switch of az's account between calls fails the pass; logged
+  as `owner check` (#6836). Dev Center itself binds the token: every call is under `users/me`, so a
+  token that is not the owner's cannot act on this Dev Box.
+  A `parse-error` (output that is no readable token) stops the pass at once without trying other
+  subscriptions, and says it is not a login problem, so `az login` will not fix it.
   Otherwise it reads `az account list --all` and tries at most five distinct non-default cached
   subscriptions in the owning tenant with explicit `--subscription`, checking each token again.
   Failures name the step, the CLI's exit code and a class (`az-error`, `no-token`, `parse-error`,

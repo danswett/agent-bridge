@@ -54,6 +54,7 @@ public sealed class DevBoxException(string message) : Exception(message);
 public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : IDevCenterToken
 {
     public const string Resource = "https://devcenter.azure.com";
+    public const string OwnerCheckResource = "https://management.azure.com/";
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(90);
     public const int SubscriptionCap = 5;
 
@@ -70,7 +71,7 @@ public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : ID
         // One call by the owning tenant: the default account's token can come from another directory.
         var token = await Run(["account", "get-access-token", "--tenant", identity.TenantId,
             "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
-        if (Matches("tenant token", token)) { return token; }
+        if (await Owned("tenant token", token, ["--tenant", identity.TenantId]) is { } owned) { return owned; }
         var accounts = await Run(["account", "list", "--all", "-o", "json"]);
         if (accounts.Length == 0) { throw Failure("account list failed"); }
         try
@@ -88,35 +89,52 @@ public sealed class AzCliToken(ICommandRunner runner, Func<string?> findAz) : ID
                 // both account and tenant; az refuses --subscription together with --tenant.
                 token = await Run(["account", "get-access-token", "--subscription", subscription,
                     "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
-                if (Matches("subscription token", token)) { return token; }
+                if (await Owned("subscription token", token, ["--subscription", subscription]) is { } bySubscription) { return bySubscription; }
             }
         }
         catch (JsonException) { throw Failure("account list could not be read; no Dev Center call was made"); }
         throw Failure("no matching tenant or subscription token");
 
-        DevBoxException Failure(string reason) => new($"{reason}; expected tenant={Id(identity.TenantId)} oid={Id(identity.UserObjectId)}; " +
+        DevBoxException Failure(string reason, bool login = true) => new($"{reason}; expected tenant={Id(identity.TenantId)} oid={Id(identity.UserObjectId)}; " +
             $"found {Found()}. A different user's or directory's oid cannot match the owner" +
             (mismatch ? "; the signed-in oid can never match the owner, so no token was sent" : "") +
-            ". Run 'az login' as this user in the owning tenant.");
+            (login ? ". Run 'az login' as this user in the owning tenant." : ". This is not a login problem: 'az login' will not fix it; this host must be updated to read it."));
 
         // Ids, exit codes and classes only: never token bytes or az's own text.
         string Found() => found.Count == 0 ? "no Azure CLI answer yet" : string.Join("; ", found);
 
-        bool Matches(string stage, string candidate)
+        // The owner's Dev Center token, or null. az 2.94 can print an encrypted token (JWE: five parts) whose claims only Dev
+        // Center reads (#6836). A Resource Manager token for the same --tenant or --subscription then names the account, read
+        // before and after a fresh Dev Center token, so one account switch between calls fails; users/me binds the rest.
+        async Task<string?> Owned(string stage, string candidate, string[] selection)
+        {
+            if (candidate.Split('.').Length != 5) { return Proves(stage, candidate) ? candidate : null; }
+            string[] check = ["account", "get-access-token", .. selection, "--resource", OwnerCheckResource, "--query", "accessToken", "-o", "tsv"];
+            if (!Proves(stage + " owner check", await Run(check))) { return null; }
+            var fresh = await Run(["account", "get-access-token", .. selection, "--resource", Resource, "--query", "accessToken", "-o", "tsv"]);
+            if (fresh.Split('.').Length != 5) { return Proves(stage, fresh) ? fresh : null; }
+            return Proves(stage + " owner check", await Run(check)) ? fresh : null;
+        }
+
+        bool Proves(string stage, string candidate)
         {
             if (candidate.Length == 0) { return false; }
-            var owns = Owns(candidate, identity, out var tenant, out var user);
-            if (owns) { return true; }
-            mismatch |= tenant is not null || user is not null;
-            found.Add(tenant is null && user is null ? $"{stage} exit=0 class=parse-error"
-                : $"{stage} exit=0 class=tenant-mismatch tenant={Id(tenant)} oid={Id(user)}");
+            if (Owns(candidate, identity, out var tenant, out var user)) { return true; }
+            // Output this host cannot read is no account's: another subscription prints the same shape, so stop and say so.
+            if (tenant is null && user is null)
+            {
+                found.Add($"{stage} exit=0 class=parse-error");
+                throw Failure($"Azure CLI {stage} printed a token this host cannot read", login: false);
+            }
+            mismatch = true;
+            found.Add($"{stage} exit=0 class=tenant-mismatch tenant={Id(tenant)} oid={Id(user)}");
             return false;
         }
 
         async Task<string> Run(IReadOnlyList<string> args)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var stage = args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "tenant token";
+            var stage = (args[1] == "list" ? "account list" : args.Contains("--subscription") ? "subscription token" : "tenant token") + (args.Contains(OwnerCheckResource) ? " owner check" : "");
             step($"Azure CLI {stage}; expected tenant={Id(identity.TenantId)} oid={Id(identity.UserObjectId)}; found {Found()}");
             var result = await runner.RunAsync(az, args, Timeout, cancellationToken).WaitAsync(cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();

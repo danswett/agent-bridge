@@ -404,6 +404,203 @@ activation. If none qualifies, deploy recovery leaves durable admission unavaila
 with a named reason rather than starting volatile-only code or deleting records.
 This plan changes no workflow or production automatic-deploy authority in this PR.
 
+## Backend record: Azure Table Storage (Dec 11 2026)
+
+The feasibility record section 2 requires before adapter slice 3. **Engineering ruling (Dec 11):** Azure Table Storage in the EXISTING roster StorageV2
+account (`infra/modules/roster-store.bicep`, Standard_LRS, shared key off, blob only
+today). Cosmos DB is not chosen: a new resource, RU cost and another identity surface.
+No provisioning and no relay wiring happen before the cutover slices. Enabling the
+table service, its encryption setting and a table-scoped data role for the relay's
+managed identity is a separate, later infra PR through normal resource admission.
+LRS writes return only after all three synchronous replicas are written, which meets
+section 2's replicated-commit contract within one datacenter; whether zone loss must
+also be survived (ZRS) is decided in that infra PR, not here.
+
+Sources (Microsoft Learn, read Dec 11 2026): [Scalability and performance targets for Table storage](https://learn.microsoft.com/en-us/azure/storage/tables/scalability-targets), [Performing entity group transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions), [Understanding the Table service data model](https://learn.microsoft.com/en-us/rest/api/storageservices/understanding-the-table-service-data-model),
+[Common REST API error codes](https://learn.microsoft.com/en-us/rest/api/storageservices/common-rest-api-error-codes), [Table Storage error codes](https://learn.microsoft.com/en-us/rest/api/storageservices/table-service-error-codes), [Data redundancy](https://learn.microsoft.com/en-us/azure/storage/common/storage-redundancy), [Design for query](https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-for-query).
+
+| Table Storage limit (Learn) | Value |
+|---|---|
+| Entity group transaction | At most 100 entities, payload under 4 MiB, one PartitionKey, each entity once, one change set, atomic |
+| Entity size | 1 MiB, all property values included |
+| Properties per entity | 255 including PartitionKey, RowKey, Timestamp: 252 custom |
+| String / binary property | 64 KiB (strings are UTF-16, about 32 K characters) |
+| PartitionKey / RowKey | Strings up to 1,024 characters; no `/`, `\`, `#`, `?` or control characters |
+| Per-partition target | Up to 2,000 entities/s (1 KiB entities) |
+| Per-account target | 20,000 transactions/s (1 KiB entities). The blob page now states no architectural account limit, but the table page still lists 20,000; we plan against 20,000 |
+| Throttling | 503 `ServerBusy` or 500 `OperationTimedOut`; Learn: a timed-out operation "may or may not have succeeded", query state before retrying |
+
+### Layout: one logical partition is one table partition
+
+PartitionKey is a hex HMAC, under a relay-held key, of the logical partition
+`(residency, account, machine)`, so every transaction for one log stays in one table
+partition and a key reveals no identity. Rows (RowKey; sequences and offsets zero-padded
+to 19 digits):
+
+| Row | Contents | Size |
+|---|---|---|
+| `S` (state) | Fence, lease holder and expiry, producer scope, last offset, per-class high-water, `rejectedThroughSequence`, retained result count/bytes, log start, checkpoint pointer (offset, chunk count, SHA-256, version) | Under 1 KiB, about 20 properties |
+| `E~{offset}` (entry) | The serialized `CommittedEntry` as binary: at most `RosterFields.MaxRecordBytes` (96 KiB, 98,304 bytes), split 64 KiB + 32 KiB over two properties | At most about 97 KiB |
+| `R~{class}~{membership}~{incarnation}~{sequence}` (result) | Self-contained copy of the same `CommittedEntry`, so lookup never depends on an uncompacted entry row. The key carries the producer scope that `FencedSessionLog.Id` binds, so incarnations never collide; it is 76 characters (19-digit numbers, 32-hex GUID), far under the 1,024 limit | Same as `E` |
+| `C~{offset}~{n}` (checkpoint chunk) | Up to 15 binary properties of 64 KiB: 960 KiB of checkpoint bytes, 64 KiB left for keys and metadata | Under 1 MiB |
+
+Every write transaction updates `S` with `If-Match` on its ETag. Lease acquisition is
+the same conditional update with `Fence + 1`; the first row is an insert that fails
+`EntityAlreadyExists` if present. Single-entity reads and writes on the primary are
+strongly consistent, which gives the linearizable compare-and-swap section 2 needs.
+
+### 1. One append in one transaction
+
+| Operation in one batch | Entities | Payload (worst case) |
+|---|---|---|
+| Update `S` (fence/producer checked against the read state, `If-Match` ETag) | 1 | About 1 KiB |
+| Insert `E~{offset}` and the scoped `R` row | 2 | 2 x 131,072 bytes (96 KiB base64-encoded) = 256 KiB |
+| Delete retired results, floor advanced in `S` | At most 64 (the core's default retirement budget) | About 0.5 KiB each, about 32 KiB |
+| **Total** | **67 of 100** | **About 290 KiB of 4 MiB (14x headroom)** |
+
+The adapter must refuse a retirement budget above 97 (100 minus the three append
+entities) and check both limits before sending. A `pending` result commits only `S`
+plus its deletes (at most 65 entities). Deletes use `If-Match: *`, so a missing result row
+fails the whole batch: unavailable, never an unproved floor.
+Checkpoints (`SessionLogProjection` bound: 4,096 rows, 4 MiB) do not fit one batch:
+4 MiB is 5 chunk entities of 960 KiB, and base64 makes each about 1.25 MiB on the wire.
+Stage chunks two entities per batch (2.5 MiB) under a new checkpoint offset; they are
+invisible until one publish transaction updates the `S` pointer (offset, chunk count,
+SHA-256) under the fence and deletes the previous checkpoint's chunks (at most 6
+entities). A crash between staging and publish leaves unreferenced chunks to delete
+later, never a partial checkpoint. A typical checkpoint (73,417 bytes for 64 fully
+enriched rows, about 1.15 KiB a row; 500 rows is about 560 KiB) is one chunk. Slice 5b's
+legacy baseline manifest (32 pages of 96 KiB) uses the same stage-then-pointer pattern.
+
+### 2. Throughput and headroom
+
+Planning workload (no heartbeat-only appends, section 2), on the roster fixtures of
+1,500 and 5,000 sessions over ten machines (ten partitions): one coalesced field change
+per session every 30 s, and a **mean execution lifetime of 1 hour**, so executions start
+at N / 3,600 per second and each adds 2 lifecycle appends (start, end). Total appends/s
+= N / 30 + 2N / 3,600. Entity operations per append: 3 at commit, 1 inline result
+eviction once a pool is full, about 1.01 for compaction (one entry delete plus `S` per
+99) and about 0.003 for checkpoints: about 5; one extra replica tailing each append: 6.
+
+| Load (2 replicas) | Field + lifecycle appends/s, account | Per partition | Entity ops/s per partition | vs 2,000 | Account ops/s | vs 20,000 |
+|---|---|---|---|---|---|---|
+| 1,500 sessions | 50 + 0.83 = 50.8 | 5.1 | 30.5 | 66x | 305 | 66x |
+| 5,000 sessions | 166.7 + 2.8 = 169.4 | 16.9 | 102 | 20x | 1,016 | 20x |
+| Recorded cap | n/a | 120 (100 field + 20 lifecycle) | 720 | 2.8x | n/a | n/a |
+
+The account target allows 20,000 / 6 = 3,333 appends/s; at 1/30 + 2/3,600 = 0.0339
+appends/s per session that is about 98,000 sessions, or nineteen 5,000-session accounts.
+A 10-minute mean lifetime would add 16.7 lifecycle appends/s per 5,000 sessions (18x).
+Background tailing (one query per partition per replica per 30 s) is under 1 op/s; replicas forward, not multiply, writes.
+**Recorded per-partition budget:** at most 100 field appends/s (unacknowledged field
+changes coalesce above it), a separate 20 lifecycle appends/s reserve that field churn
+cannot consume, 256 KiB/s of entry content, and at most one checkpoint per 60 s. Over
+budget returns `pending` with a fixed reason; nothing is dropped.
+
+Learn states targets in entities and transactions, assuming 1 KiB entities. The byte
+rows below are OUR conversion (KiB moved / 1 KiB), not a Learn target; measure them.
+
+| Per partition | Entry writes (`E` + `R` + 1.1 KiB rows) | Checkpoint writes | Tail reads, 1 extra replica | KiB-equivalents/s | vs 2,000 |
+|---|---|---|---|---|---|
+| 5,000 sessions | 58 | 9 (560 KiB per 60 s) | 20 | 87 | 23x |
+| Cap, checkpoint at most per 60 s | 644 | 68 (4 MiB / 60 s) | 256 | 968 | 2.1x |
+| Cap, checkpoint per 1,024 entries only (rejected) | 644 | 480 (4 MiB per 8.5 s) | 256 | 1,380 | 1.4x |
+
+### 3. Write amplification
+
+| Logical write | Entities written | Bytes stored per logical byte |
+|---|---|---|
+| Append, 1 KiB entry | 3 (`S`, `E`, `R`), later 1 result delete and 1 entry delete | 2L + about 1.1 KiB: 3.1x at 1 KiB, 2.0x at 96 KiB |
+| Checkpoint, C bytes | ceil(C / 960 KiB) chunk inserts + 1 `S` update + old-chunk deletes | About 1.0x (C), every 1,024 entries or 15 changed minutes, at most once per 60 s |
+| Checkpoint amortized per append | | +0.55x typical (560 KiB / 1,024), +4x worst (4 MiB / 1,024) at 1 KiB entries |
+| Compaction | 1 `S` update per 99 entry deletes | No payload bytes |
+
+Base64 adds a third to binary bytes on the wire, not at rest. Indexing results by
+offset instead of copying the entry would cut appends to about 2.1x; that coupling of
+result and log retention is a measured-later optimization, not slice 3.
+
+### 4. Floor and eviction chunks
+
+Each eviction chunk is one batch: update `S` (advance `rejectedThroughSequence` to the
+last deleted sequence and decrement the retained count/bytes) plus at most 64 deletes
+of the contiguous `R` rows above the old floor. Cost: one request, at most 65 entity
+operations, about 33 KiB of payload. Steady state needs no separate chunk: a full pool
+retires one result inside each append. The worst case, both 2,048-result pools expiring
+together after 24 idle hours, needs 4,096 / 64 = 64 chunks, each returned as `pending`
+and committed before the requested append. Log compaction after a published checkpoint
+deletes contiguous `E` rows below it in chunks of 1 `S` (log start, under the fence) plus
+99 deletes: 1,024 entries need 11 chunks; 60 s at the cap (7,200 entries) needs 73.
+
+### 5. Ambiguous commit: read back, never retry blind
+
+A timeout, transport failure, 500 `OperationTimedOut`, or `EntityAlreadyExists` on an
+insert after send is resolved by POINT reads only (PartitionKey and RowKey; Design for
+query: `or` over RowKeys is a partition scan): read `S` (ETag e1), the scoped `R` row, `S` again (e2). Independent reads share no snapshot, so the observation is
+valid only if e1 = e2: every write transaction rewrites `S`, so no commit, retirement or
+fence change happened between them. Otherwise repeat, at most 3 times (9 point reads),
+then `unknown`. Store time `now` is the response time of the second `S` read. Batches are
+atomic, so the `R` row exists exactly when that append committed and is unretired.
+
+| Read-back observation (e1 = e2) | Decision |
+|---|---|
+| `R` matches operation ID, scope and content; `now` < its time + 24 h; sequence above the floor; retained count/bytes within pool limits | Committed: return its stored offset |
+| `R` matches but expired by store time, or its pool is over limit (retirement owed) | `pending`: re-run the same transition, which retires first; never success |
+| `R` present, different content | `operation-conflict` |
+| `R` absent, `S` fence differs from the writer's | Fenced out: `stale-fence`; forward the same operation ID to the new holder; no lease takeover |
+| `R` absent, sequence at or below `rejectedThroughSequence` | `retry-expired` |
+| `R` absent, sequence at or below high-water | `unknown`: hold for reconciliation |
+| `R` absent, sequence is high-water + 1, same fence | Not committed: re-evaluate the SAME transition with `If-Match: e2` |
+| e1 never equals e2, or a read fails | `unknown`; the caller keeps the original operation ID |
+| Any other combination, e.g. `R` at or below the floor | `unavailable`: inconsistent state, never initialized or guessed |
+
+A 412 `UpdateConditionNotSatisfied` on `S` proves the whole batch failed: re-read and
+re-evaluate, at most 3 times, then `pending`.
+
+### 6. Throttled or unavailable backend
+
+503 `ServerBusy` and 500 `OperationTimedOut` back off exponentially with jitter (100 ms
+doubling, 2 s cap, at most 4 attempts, 5 s per operation); every post-send failure goes
+through read-back first. Then the append returns `pending` or `unavailable` with a fixed
+reason and the partition enters an explicit degraded state (metric and status, probed
+every 30 s): no silent loss and no fabricated success. The holder keeps its lease while
+degraded: the lease (30 s, renewed every 10 s) outlives the backoff, and throttling or
+`unavailable` never triggers a takeover, so there is no lease thrash. Until activation the
+relay keeps serving its in-memory `SessionRegistry` and `RegistrySnapshot` view; after it,
+readers keep the last committed checkpoint and label the view stale/incomplete.
+
+### 7. Rollback
+
+Until activation the adapter is dark: not registered, no table, no role. Production
+stays on the in-memory `SessionRegistry` plus the best-effort `RegistrySnapshot` blob.
+Shadow writes (section 6 step 2) can be stopped and their rows deleted. Slice 5c's
+cutover marker is a conditional (ETag) row read before serving. While no durable
+acceptance follows the marker's cutover offset, a compatible binary can conditionally
+set it back to legacy-authoritative. After any durable acceptance, reversal means a
+compatible durable reader/writer pinned to one replica, keeping log and checkpoints;
+clearing the marker to return to volatile acknowledgement is not allowed.
+
+### 8. Slice 3 feasibility tests (fake SDK, no network)
+
+| Test | Proves |
+|---|---|
+| `Append_FenceEntryResultAndFloor_OneBatch` | `S`, `E`, `R` and retirement deletes in one change set, one PartitionKey |
+| `Append_StaleFence_CommitsNothing` | A higher fence in `S` refuses with no row written |
+| `Eviction_FloorAndDeletes_AllOrNothing` | A fault inside a chunk leaves floor and rows unchanged; a missing `R` row fails the chunk |
+| `AmbiguousCommit_ReadBack_DecisionTable` | Every row above via point reads only: moving `S` ETag, expired or retirement-owed result answers `pending`, another incarnation's key never matches, fenced out |
+| `EtagConflict_ReevaluatesBounded_ThenPending` | 412 re-reads and re-evaluates at most 3 times |
+| `Throttled_BoundedBackoff_DegradedNoLeaseChange` | 503 and 500 vectors, 5 s cap, degraded status, lease untouched |
+| `Batch_Boundary_100Entities_4MiB` | 100 entities and just under 4 MiB send; 101 or 4 MiB refuse before send |
+| `Entity_Boundary_64KiBProperty_1MiB_252Properties` | Entry and checkpoint chunk splits at each limit |
+
+### 9. Measured later on a real account, not now
+
+After the infra PR is admitted, staging measures: batch latency p50/p99, actual wire
+bytes with base64 and MIME framing, sustained per-partition rate at the 720 ops/s cap,
+503 rate and recovery, ambiguous-commit frequency and checkpoint publish time. Results
+update this record before slice 13c activation. The infra change (table service, table
+encryption, Storage Table Data Contributor on the table only, redundancy choice) is
+admitted by the infra owner through normal resource admission, not by this design.
+
 ## 7. Numbered implementation slices
 
 WHOLE estimates include tests, docs and carries; each PR targets below 400 and
@@ -416,7 +613,7 @@ no network, real host or console keys.
 |---|---|---|---|
 | 1 | **First code slice: fenced partition append core** in `AgentBridge.Relay`, a new store interface and fake-store xUnit tests | 280-380 | This design; commit-before-ack, stale-fence refusal, retained identical-ID replay, conflicting-ID refusal, bounded results/rejection-floor expiry and crash before/after commit |
 | 2 | Pure lifecycle/field reducer and checkpoint contract | 260-380 | 1; disconnected-host recovery, omission/finished never end, gaps/corruption, retained offline rows, high-water/rejection-floor and signed-end/generation vectors |
-| 3 | Durable backend adapter: conditional append/result and bounded floor/eviction transactions | 260-390 | 1; recorded backend feasibility/rate/byte/transaction-chunk budgets; replicated commit/CAS, atomic floor-plus-delete chunks, fake SDK faults and ambiguous commit, no provisioning |
+| 3 | Durable backend adapter: conditional append/result and bounded floor/eviction transactions | 260-390 | 1; backend feasibility/rate/byte/transaction-chunk budgets: satisfied by the Azure Table Storage backend record above; replicated commit/CAS, atomic floor-plus-delete chunks, fake SDK faults and ambiguous commit, no provisioning |
 | 4 | Durable checkpoint, suffix replay and safe compaction adapter | 260-390 | 2-3; crash at checkpoint publication/deletion, rejection-floor/high-water and dedupe/terminal fences survive result eviction, compaction and restart |
 | 5a | Host lifecycle publisher operation identity and signed-end integration | 240-380 | 2, session-set D2/D3 signed-end contract/verifier; durable identity/sequence; lost-ack end expiry reconciles signed proof after field bursts; superseded-field reconciliation/new-value vectors; unknown holds original outbox; startup signs ends only with exact-process-ended proof, otherwise retains quota-bound rows; no PID/omission inference |
 | 5b | Paged publication staging and atomic manifest admission, dark | 260-390 | 3-4,5a; all/missing/reordered legacy pages, independent producer classes, lifecycle reserve, no heartbeat-only appends |

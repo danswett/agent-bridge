@@ -58,10 +58,15 @@ public sealed class CiMainPathTests
         Assert.Equal("true", shards["continue-on-error"].ToString());
         var matrix = (YamlMappingNode)shards["strategy"]["matrix"];
         Assert.Equal(["1", "2", "3"], ((YamlSequenceNode)matrix["shard"]).Children.Select(s => s.ToString()));
+        Assert.Equal(["win-x64"], ((YamlSequenceNode)matrix["runtime"]).Children.Select(s => s.ToString()));
+        var leg = Assert.IsType<YamlMappingNode>(Assert.Single(((YamlSequenceNode)matrix["include"]).Children));
+        Assert.Equal("windows-latest", leg["runner"].ToString());
+        Assert.Equal(["win-x64"], ((YamlSequenceNode)jobs["app-shards-join"]["strategy"]["matrix"]["runtime"]).Children.Select(s => s.ToString()));
+        Assert.DoesNotContain(shards.AllNodes.OfType<YamlScalarNode>(), n => n.Value!.Contains("arm64", StringComparison.OrdinalIgnoreCase));
         Assert.Equal("${{ matrix.runner }}", shards["runs-on"].ToString());
         var steps = ((YamlSequenceNode)shards["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         Assert.All(steps, s => Assert.Equal("true", s["continue-on-error"].ToString()));
-        Assert.All(steps.Take(5), s => Assert.True(s.Children.ContainsKey("id")));
+        Assert.All(steps.Take(4), s => Assert.True(s.Children.ContainsKey("id")));
         var source = Assert.Single(steps, s => s.Children.TryGetValue("uses", out var uses) &&
             uses.ToString().StartsWith("actions/download-artifact@", StringComparison.Ordinal));
         Assert.Equal("${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}", source["with"]["name"].ToString());
@@ -69,11 +74,9 @@ public sealed class CiMainPathTests
         var test = Assert.Single(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest");
         Assert.Equal("steps.prepared.outputs.ready == 'true'", test["if"].ToString());
         Assert.Contains("-Shard '${{ matrix.shard }}/3'", test["run"].ToString());
-        var retry = Assert.Single(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest-retry");
-        Assert.Contains("-Shard '${{ matrix.shard }}/3'", retry["run"].ToString());
-        Assert.Contains("steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'", retry["if"].ToString());
+        Assert.DoesNotContain(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "selftest-retry");
         var stage = Assert.Single(steps, s => s.Children.TryGetValue("id", out var id) && id.ToString() == "stage-shard");
-        Assert.Contains("steps.selftest-retry.outcome", stage["run"].ToString());
+        Assert.Equal("!cancelled() && steps.selftest.outcome == 'success'", stage["if"].ToString());
         Assert.Contains("--stage-out", stage["run"].ToString());
         var upload = Assert.Single(steps, s => s.Children.TryGetValue("with", out var value) &&
             value is YamlMappingNode options && options.Children.TryGetValue("name", out var name) &&

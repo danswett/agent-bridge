@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
@@ -23,11 +22,14 @@ public static class RosterFields
     // The largest registry frame this reader takes; one that does not say keeps the legacy frame bound.
     public static int ReaderFrameMax(JsonElement hello) =>
         RegistryStreamProtocol.ReadCap(hello, "maxFrameBytes", AgentBridge.Transport.Wire.MaxFrame, MaxFrameBytes);
-    public static bool ReaderHandlesStale(JsonElement hello) => hello.ValueKind == JsonValueKind.Object
+    public static bool ReaderHandlesStale(JsonElement hello) => ReaderFlag(hello, "stale");
+    // A reader that assembles page sets (#6394) is sent one frame per page instead of update-needed.
+    public static bool ReaderHandlesPages(JsonElement hello) => ReaderFlag(hello, "pages");
+    static bool ReaderFlag(JsonElement hello, string flag) => hello.ValueKind == JsonValueKind.Object
         && hello.EnumerateObject().Count(p => p.NameEquals("registry")) == 1
         && hello.TryGetProperty("registry", out var caps) && caps.ValueKind == JsonValueKind.Object
-        && caps.EnumerateObject().Count(p => p.NameEquals("stale")) == 1
-        && caps.TryGetProperty("stale", out var flag) && flag.ValueKind == JsonValueKind.True;
+        && caps.EnumerateObject().Count(p => p.NameEquals(flag)) == 1
+        && caps.TryGetProperty(flag, out var value) && value.ValueKind == JsonValueKind.True;
     // Envelope room around a record in a registry or registry-changed frame: ids, a 64-character
     // device name and the watermark.
     public const int FrameReserve = 1024;
@@ -35,13 +37,14 @@ public static class RosterFields
     public const int MaxPages = 32;
     // The same memory bound charged by bytes as pages arrive, so a shard set's page count is never a fixed ceiling.
     public const long MaxMachineBytes = (long)MaxPages * MaxRecordBytes;
-    public const int MaxNameLength = 64;
+    public const int MaxNameLength = RosterFieldCatalog.MaxNameLength;
     // A host that has not published for this long is shown offline, whatever its socket says:
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
     static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages", "view", "groups", "manifest", "shards"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "claim", "metadata", "fieldObservedAt", "model", "contextUse", .. SessionEvidence.Members, .. RosterScreenProof.Members, .. RosterSessionHealth.Members];
+    // Every session member is a field catalog entry (RosterFieldCatalog); a new field is one entry there.
+    internal static readonly HashSet<string> SessionMembers = [.. RosterFieldCatalog.Fields.Select(f => f.Name)];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)
@@ -97,34 +100,9 @@ public static class RosterFields
             if (p.NameEquals("metadata") && !p.ToString().StartsWith("\"metadata\"", StringComparison.Ordinal)) { return false; }
         }
         if (!seen.IsSupersetOf(["id", "node", "state", "since"])) { return false; }
-        if (!Is(s.GetProperty("id"), JsonValueKind.String) || !IsHex16(s.GetProperty("id").GetString()!)) { return false; }
-        if (!Is(s.GetProperty("node"), JsonValueKind.String) || s.GetProperty("node").GetString() is not { } node
-            || !node.StartsWith("agent_bridge_", StringComparison.Ordinal) || !IsHex16(node["agent_bridge_".Length..])) { return false; }
-        if (seen.Contains("sessionId") && (s.GetProperty("sessionId").ValueKind != JsonValueKind.String
-            || !FleetSessionId.IsCanonical(s.GetProperty("sessionId").GetString()))) { return false; }
-        if (seen.Contains("sessionRole") && (s.GetProperty("sessionRole").ValueKind != JsonValueKind.String
-            || SessionRoles.Known(s.GetProperty("sessionRole").GetString()) is null)) { return false; }
-        if (seen.Contains("displayRole") && (s.GetProperty("displayRole").ValueKind != JsonValueKind.String
-            || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
-        if (!Is(s.GetProperty("state"), JsonValueKind.String) || !RegistrySessionStates.IsKnown(s.GetProperty("state").GetString())) { return false; }
-        if (!TryTime(s.GetProperty("since"), out _)) { return false; }
-        try
-        {
-            if (!RosterModelContext.Valid(s)) { return false; }
-            _ = RosterSessionHealth.Read(s);
-            _ = SessionEvidence.Read(s);
-            _ = RosterFieldObservedAt.Read(s);
-            _ = RosterScreenProof.Read(s);
-            if (seen.Contains("metadata")) { _ = RosterRoleMetadata.Read(s.GetProperty("metadata")); }
-            // Inside the guard: GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
-            if (s.TryGetProperty("claim", out var claim) && (claim.ValueKind != JsonValueKind.String
-                || !LaunchClaims.Valid(claim.GetString()))) { return false; }
-        }
-        catch (InvalidDataException) { return false; }
-        catch (InvalidOperationException) { return false; }
-        // Printable ASCII only: a name is display text from an untrusted source.
-        return !seen.Contains("name") || (Is(s.GetProperty("name"), JsonValueKind.String)
-            && s.GetProperty("name").GetString() is { Length: > 0 and <= MaxNameLength } name && name.All(c => c is >= ' ' and <= '~'));
+        var checks = RosterFieldCatalog.Checks;
+        for (var i = 0; i < checks.Count; i++) { if (!checks[i](s)) { return false; } }
+        return true;
     }
 
     // A record without page members is a whole one-page set, as every record was before page sets.
@@ -133,15 +111,10 @@ public static class RosterFields
 
     static bool Int(JsonElement e, out int n) { n = 0; return e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out n); }
     static bool Is(JsonElement e, JsonValueKind kind) => e.ValueKind == kind;
-    static bool IsHex16(string s) => s.Length == 16 && s.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+    static bool IsHex16(string s) => RosterFieldCatalog.Hex16(s);
     static bool IsBase64Url(char c) => char.IsAsciiLetterOrDigit(c) || c is '-' or '_';
 
-    static bool TryTime(JsonElement e, out DateTimeOffset t)
-    {
-        t = default;
-        return e.ValueKind == JsonValueKind.String && e.GetString() is { Length: <= 40 } s
-            && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out t);
-    }
+    static bool TryTime(JsonElement e, out DateTimeOffset t) => RosterFieldCatalog.Time(e, out t);
 }
 
 // The newest accepted record per machine, in memory. Gone when the host's socket is, and rebuilt

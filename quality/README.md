@@ -535,7 +535,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    step's `JOBS`, the jobs gated on the plan and the plan's outputs, bound to the steps that
    compute them, agree; every check job in ci.yml is in `quality-gate`'s needs except `app-pack`, `app` and
    `app-installer`, which `app-gate` checks with the same fail-closed steps and Arm64 waiver.
-   The delivery jobs (`publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`) are each
+   The delivery jobs (`publish-gate`, `publish`, `attest`, `relay-image-sarif`, `sign`) and the schedule's report job
+   (`ring-drift`, after both gates) are each
    pinned to the jobs they follow. Both gates run `if: always()`; `publish-gate` needs both and requires both successes and
    `app-gate.outputs.app == 'success'` as top-level conditions. A run that skipped packaging cannot publish.
    The existing `merge-rule` still requires every PR check, including `app-gate`, not only `quality-gate`;
@@ -613,15 +614,19 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      the approval, shows there, not in a merge); then `app` stops running the whole self-test and joins the shards instead.
      The names `app (win-x64)` and `app (win-arm64)`, the one `needs.app.result` that `app-gate` reads and the arm64
      waiver names do not change at either step. Live resize stays last of its shard and measures only what its shard drew (#765).
-     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners per selected
-     architecture consume the same run's publish folder, each on its own desktop, with the existing Arm64 retry.
+     CI now implements the first, **nonblocking shadow** step for #6369: three `app-shards` runners consume the same
+     run's publish folder, each on its own desktop, on win-x64 only.
      `app-shards-join` requires all canonical stages across three successful shard results and in the unchanged whole `app` result from that run.
      `app-self-test-join --stage-out FILE` validates the exact shared stage plan before exporting only canonical stage IDs
      and anonymous check counts; raw results, check names and logs are never uploaded for this comparison.
      Missing/failed evidence cannot record agreement. The whole self-test still decides releases; shadow jobs do not join
      either required gate. Shadow errors remain visible in step outcomes, with step-level continuation so failed experiments
      do not create failed check runs. Artifacts are attempt-scoped; partial reruns cannot reuse earlier comparison evidence.
-     Quality must record three main-run comparisons for both architectures before a separate promotion.
+     Quality must record three main-run comparisons for both architectures before a separate promotion. Arm64 has met
+     it: the win-arm64 compare step passed on six consecutive main commits (8d0749f2f, a320792cc, 16337cb96, d6b4a5462,
+     c8ff97b9b, c8227e7bc; read Dec 11, 2026), so its three shard legs and its comparison were removed to free Arm64
+     runners for `app-installer (win-arm64)`, which they starved. The gating `app (win-arm64)` job still runs the whole Arm64
+     self-test whenever the plan selects the app (and in every whole-ring run); the x64 shadow and comparison continue unchanged.
      Count successful comparison steps, not green shadow jobs; incomplete comparisons emit a warning and summary.
      Before promotion, #6369 must also retain per-stage timings and compare shard-sum check counts against the whole;
      this first-stage join validates both complete stage sets independently, not check-count equality.
@@ -715,7 +720,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      timeout, on any run, is the one above (#817 first proposed failing
      that one on an Azure fetch too, and dropped it). A run by hand runs every
      job (the whole ring), but is never a release (the one exception: `critical-release` on main, with a reason,
-     docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved.
+     docs/app-windows.md "Spacing"); only the archives-only apt cache above may be saved. The daily `schedule`
+     (12:17 UTC, #2567) is the same whole ring on main, both Arm64 legs included, to catch runner image and SDK
+     drift; it never releases, signs or saves a cache, never counts toward `main_green` (push runs only), and a
+     red one is a single comment on the standing ring-drift issue #6020 (`ring-drift` job, native `ring-drift`).
    - `spikes-linux` is S2's and S4's checks, on one runner since both install the same browsers;
      `spikes` is the Windows build. Both are in `full.yml`, the FULL lane, since S2 piece 4 (#4104): they never gate a merge.
    - Caches (#468): `ci.yml` saves NuGet packages for `product` and `ha-integration`, keyed by job,
@@ -1360,7 +1368,7 @@ unlisted class lands there and is never dropped. Small projects are listed whole
 `agent-bridge-quality shard-filter --plan FILE --project P --shard I` prints `none`, `all` or the filter, and `--check` reads the plan alone. **An empty shard prints
 `none` and is skipped, never run:** `dotnet test` reads an empty `--filter` as no filter at all, so it would run every test. **What the plan must keep true, refused
 when it is read:** no class in two lists, no two classes in different shards whose terms match each other's tests, case aside (they would run twice), no class name the
-filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. First plan, from run 45303208572: 2,836 s of serial Windows test time becomes 707, 707, 709 and 713 s per shard. **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
+filter language would misread, and every filter under 24,000 characters (Windows' command line is 32 K). **The plan is generated offline, never in CI:** `agent-bridge-quality shard-plan --results DIR --shards 4 --out quality/test-shards.json` reads the TRX files of a run (download all four `coverage-windows-latest-N` artifacts, N=1..4, into separate shard directories under DIR), sums seconds per class, bin-packs each project's classes (collision units together) and gives each project's heaviest bin to the lightest shard so far, so the shards' totals even out. A project under 60 s total (`--whole-under`) is listed whole in a shard. The last bin is **not** written down: it is the remainder, so it has tests on the day and takes whatever is new. **Why grouping stays (exact matching cannot work here):** a filter term is a containment match, and it cannot be anchored at the start of a name. About 320 of the 547 test classes are in the global namespace, so their full name is the bare name and `AnswerFlowTests.` is inside `AgentAnswerFlowTests.` (the real pairs include `ReplyFlowTests`/`AgentReplyFlowTests` and `GrowthTests`/`TurnBuilderGrowthTests`). So colliding classes form one unit and land in one shard, and `shard-plan` simulates every known class against the finished plan and writes nothing unless each runs in exactly one shard. A new unlisted class that contains a listed term is not dropped: the same term that keeps it out of the remainder includes it in its own shard, once. Current plan, regenerated Dec 11 from main run 48884344756: 10,277 s of serial Windows test time becomes 2,489, 2,481, 2,489 and 2,819 s per shard; that run did not test HomeAssistant, Host.Core, Roster or Hooks, so their entries are kept from the first plan (run 45303208572). **`shard-filter --of M` fails unless M is the plan's shard count**, so a CI matrix built with fewer jobs than the plan has shards fails instead of silently skipping the remainder, when it passes `--of` (it is optional: without it nothing checks). **The verify-only gate (R8c ruling, Nov 23).** `agent-bridge-quality shard-verify` runs after the build, in `product`'s first Linux shard (unprivileged: no secrets, no write token; never a `workflow_run` job; `--max-seconds`, default 120, and the step's own timeout). For each built test assembly it reads the test methods from metadata alone (`System.Reflection.MetadataLoadContext`: no type is loaded, no static initializer or test code runs; references resolve from the assembly's folder, then the .NET and ASP.NET Core shared frameworks, one file per name). A test method is a method, public or not, instance or static, of a concrete or static class, declared there or inherited from a base (an inherited one is counted under the inheriting class, as xunit reports it; a base's private method is not counted), carrying an attribute that derives from `Xunit.FactAttribute`: Fact, Theory and any custom subclass, found by base chain, not by name. The name is VSTest's `FullyQualifiedName`: the type's full name with nested types joined by `+` (`Ns.Outer+Inner.Method`), then the method name, with no generic arity and no theory arguments; the match is VSTest's `~`, a case-insensitive contains. A test compares this matcher with a real `dotnet test --list-tests --filter` over look-alike fixtures (a term inside another class's name, a different case, nested, generic and inherited methods, static and private ones, a static class, a custom Fact, an abstract class). Each method must run in exactly one shard; a new unlisted look-alike that holds terms of two shards, or any method no shard runs, fails the pull request that adds it, naming the method. It fails closed: an unreadable plan, a missing or unloadable assembly, an assembly with no tests, a plan project whose assembly was not given, no assemblies at all, or the time box running out. Automatic plan refresh remains a later piece; the shard legs and missing/skipped-shard rejection through `product-complete` and `quality-gate` are active.
 
 **Product shards (hosted activation).** `agent-bridge-quality product-test-shards --target FILE --shard I --of N` uses the existing
 `shard-filter --of` contract per selected test assembly, intersects the ring filter, and never starts a `none` choice. It runs one-project filters in
@@ -1408,7 +1416,10 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
 `full-gate` that, like `quality-gate`, fails when a job it selected was skipped (so a FULL run whose WebKit lane did not run is not a pass).
 * **When FULL is to run.** After each push to `main` whose FAST run passed (a `workflow_run` of `CI`, so it packs as
   `0.1.<that run's number>` and the version stays above every release: a workflow of its own would count from 1, below them all); FULL's concurrency group `full-main` cancels by **arrival, not by commit**: a FULL run that starts later cancels the one in progress, so a slow older commit's FULL
-  can cancel the newest commit's, and then **the newest commit has no FULL run and Pages does not deploy it until the next push**. To re-run it, dispatch FULL by hand on `main` while that commit is still
+  can cancel the newest commit's, and then **the newest commit has no FULL run and Pages does not deploy it until the next push**. Only a CI push run joins `full-main`: any other CI completion (the daily whole
+  ring, #2567) tests nothing here and has a group of its own, and its `trigger` and `full-gate` skip, so the run ends `skipped`; `release-full-run` passes over
+  a skipped run, so it never shadows the commit's real FULL run (the catalog check requires the two guards together; a skipped run still fills the lookup's 20-run page, so only 20 such
+  completions with no push to `main` between them, about 20 days, would hide it). To re-run it, dispatch FULL by hand on `main` while that commit is still
   main's tip: `gh workflow run full.yml --ref main` (no input: it tests the tip of `main`). A by-hand FULL run on `main` at the exact commit counts for Pages and the train (`release-full-run`: `head_branch` is `main`,
   `head_sha` is that commit), and one on any branch never counts; only people who can run workflows here (write access) can dispatch it. There is no scheduled sweep for a commit without a FULL run and the release train
   does not dispatch FULL (neither exists yet); cancelling by commit in the workflow is a later follow-up, only if this shows in practice.
@@ -1419,7 +1430,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   conclusion is `success`, whose event is `push`, and whose branch is `main` (the trigger reads the run through this repository's API, so a fork's run never resolves; a pull request's or another
   branch's run never starts a job); and every checkout is `ref: ${{ needs.trigger.outputs.tested }}` (the trigger reads the CI run's commit through the API and refuses anything but 40 lowercase hex; no other job reads the event's commit) with `persist-credentials: false`.
   The trigger also exports `ci-run-id` and `ci-run-number` from that completed successful FAST push, for app artifacts and `0.1.<FAST run number>` versions.
-  An unsuccessful upstream FAST completion selects no work: the trigger skips FAST evidence validation,
+  An unsuccessful upstream FAST push completion selects no work: the trigger skips FAST evidence validation,
   the FULL jobs stay skipped, and `full-gate` succeeds with a "nothing to test" summary, avoiding a false FULL incident.
   Selected FAST metadata rejects empty TSV fields before Bash can collapse them into apparently valid evidence.
   A by-hand run refuses to start its work without a successful FAST push to `main` for its exact commit; it never substitutes a different commit or FULL's own run number.
@@ -1453,7 +1464,7 @@ Linux), `ha-integration`, `light`, and `app (win-x64)` as a **build only** (it c
   PWA jobs passed in that commit's FULL run**; the rest of FULL being green is the app release's gate, the train's, not Pages'). `pwa-ui` (six legs) and
   `pwa-e2e` are in `full.yml` (piece 5), and native `pages-candidate` takes them from either lane: a main commit deploys when `plan`,
   all four `product (ubuntu-latest, N/4)` shards and every job in `pages-jobs.json` passed (historical runs may instead have the exact unsharded Linux job), each in the FAST run or in the same commit's FULL run, found by `head_sha`
-  with the native shared `release-full-run` command (a push, a `workflow_run` or a run by hand, on `main` exactly, at that head_sha; the repository scoping comes from the API path, which lists this repository's `full.yml` runs, so no caller passes a repository column). A `workflow_run` run reports main's tip as its head_sha, so an older commit's FULL run is a **by-hand run of `full.yml` on `main`**: `gh workflow run full.yml --ref main` (it tests main's tip, so run it while that is the commit to deploy). Only people who can run workflows on this repository (write access: Quality, Engineering, the owner) can dispatch it, and a dispatch on a **branch never counts** for Pages or the train (a test proves it): no one deploys a branch's PWA by dispatching FULL on it. A FAST run that lacks the PWA jobs, with no FULL run yet,
+  with the native shared `release-full-run` command (a push, a `workflow_run` or a run by hand, on `main` exactly, at that head_sha, and not `skipped`; the repository scoping comes from the API path, which lists this repository's `full.yml` runs, so no caller passes a repository column). A `workflow_run` run reports main's tip as its head_sha, so an older commit's FULL run is a **by-hand run of `full.yml` on `main`**: `gh workflow run full.yml --ref main` (it tests main's tip, so run it while that is the commit to deploy). Only people who can run workflows on this repository (write access: Quality, Engineering, the owner) can dispatch it, and a dispatch on a **branch never counts** for Pages or the train (a test proves it): no one deploys a branch's PWA by dispatching FULL on it. A FAST run that lacks the PWA jobs, with no FULL run yet,
   **never deploys**; a job in both lanes, a missing or extra shard, a running or wrong-commit job are refused; only the named jobs count, so a FULL run red
   elsewhere (spikes, Arm64) does not hold Pages. `pages.yml` gathers only requested FULL evidence and watches `Full` as well as `CI`.
   Pages builds `tools/AgentBridge.Quality` in Release with a NuGet cache before calling its DLL.
@@ -2059,7 +2070,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   - The `--blame-hang` setting stays in place.
 - **Known flakes on `main` are re-run once, automatically**
   ([rerun-known-flakes.yml](../.github/workflows/rerun-known-flakes.yml), owner decision
-  2026-11-08). When a push run of CI on `main` ends red, `quality/rerun-known-flakes.ps1` reads
+  2026-11-08). When a push run of CI on `main` ends red, the native `rerun-known-flakes` command reads
   each failed job's log (except gates explained by a failed own dependency, and `product-complete` when a product leg failed or timed out) and re-runs the failed jobs once only if there is at least one failed
   job, every failed job shows a failed test, and every failed test is named in an open `flaky`
   issue by `danswett` or the hunt's bot. It leaves the run red when any failed test has no issue,
@@ -2067,7 +2078,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   is already a re-run (attempt 2 or later), or a newer push run exists on `main`. Each re-run is
   a comment on every flake issue it concerned, one line per test
   (`rerun-known-flakes: test=<name> run=<id> attempt=1 job=<job>`), so the flips of a test can be
-  counted against the quarantine thresholds. The workflow runs main's copy of the script with a
+  counted against the quarantine thresholds. The workflow builds and runs main's copy of the command with a
   token that can re-run workflows and comment on issues, and never runs the failed run's code.
   #2018 adds a Windows timeout path beside the existing recognized-flake rule on any OS.
   A timed-out job labelled `windows-latest` or `windows-11-arm` may be re-run once without
@@ -2076,8 +2087,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   Each retry records the source run, original job ids, names, attempt and per-job reasons
   in the retry run's summary, before posting issue comments. GitHub retains the next attempt
   on the source run. Attempt 2 is never re-run, so repeated timeouts or failures remain red.
-  Offline test: `quality/test-rerun-known-flakes.ps1` (catalog suite `rerun-known-flakes`).
-  Additive native port: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline `RerunKnownFlakesTests`; the workflow, PowerShell script/test and dot-sourcing callers remain unchanged until their separate cutover.
+  Command: `agent-bridge-quality rerun-known-flakes --run-id N --repository OWNER/REPO [--dry-run]`, with offline
+  `RerunKnownFlakesTests` (catalog suite `rerun-known-flakes`). The legacy `quality/rerun-known-flakes.ps1` and its test are retired.
 - **A red Windows test leg** is triaged
   [killed or crashed first](#triage-a-failed-windows-test-run-killed-or-crashed).
 - **Main-red detection** ([issue 3074](https://github.com/danswett/agent-bridge/issues/3074)):
@@ -2090,8 +2101,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   attempt, so every delivery order converges. The completed event preserves its attempt and verdict
   if a retry has already started; job evidence comes from that exact attempt. Duplicate evidence,
   including a recovered incident, is not reposted; a recovery whose close failed is closed on redelivery.
-  An intervening successful attempt resets consecutive failures and quarantine-request state even when its
-  event is delayed; retained evidence from a recovered attempt cannot generate a quarantine request.
+  An intervening successful attempt resets consecutive failures even when its event is delayed.
   Historical entries remain, and a newer red verdict keeps the incident open.
   Older-run red evidence is not backfilled across a newer decisive run; output explains this explicitly.
   A missing old-run entry still leaves automatic revert fail-safe, with no change to its evidence requirements.
@@ -2111,29 +2121,13 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   a pull request's merge verdict. The issue stays open until main's CI is green. Missing or unreadable tier data
   means blocking (an unreadable catalog warns; it never loses the alert). If a later entry has a blocking
   failure, a post-merge-only issue title is promoted to the ordinary main-red title before that entry is posted.
-  B3b: when two entries in a row (no green between) name the same single test, and every failed job in
-  each, excluding only explained gate echoes, is post-merge tier, the second entry adds one `quarantine-request: test=<name>`
-  line, once per unrecovered streak, with the [S3b generator](https://github.com/danswett/agent-bridge/pull/3078)
-  command. The native detector then calls `quarantine-pr.ps1` by path (24 h expiry, draft `fixes-main` PR), but
-  only while `MAIN_RED_QUARANTINE` is exactly `on` in its environment and the script exists (until PR 3078
-  lands, the request is only recorded). The generator keeps its own fences: the repository variable rechecked
-  before each write, and only attempt 2 of one failed run; a refusal is a warning, never a failed detection.
-  The first request reserves the one opportunity for that test across the unrecovered streak, not one
-  per distinct test. The intent line is written to the alert before the generator runs, so a failed write
-  runs nothing. A successful generator invocation then adds `quarantine-completed: test=<name> run=<id>
-  attempt=<n>` in its own comment, naming the attempt that requested it; a refusal, nonzero exit, missing
-  script, disabled switch or failed completion write leaves the intent pending. Later eligible entries for
-  the requested test may try again until completion; duplicate events still do nothing. A completion is
-  bound to its streak: it suppresses that unrecovered streak only (a change of the latest failing test alone
-  is not a new streak), never a fresh streak after a recovery. A legacy completion without `run=` applies
-  only to the streak open when GitHub recorded the comment (`createdAt`), which ends at the next recovery. If
-  a completion comment is malformed, lacks a timestamp, or shares its second with entries on both sides of a
-  recovery, that entry's evaluation fails before its own write or any generator call rather than guess (a
-  retained earlier entry published by the same detection is independent evidence and may already be recorded).
+  Main-red never quarantines or skips a test, however often it repeats (owner ruling A,
+  [issue 3073](https://github.com/danswett/agent-bridge/issues/3073)): its entries are evidence for the flake rule
+  above, under which Quality proposes and the owner approves.
   Nothing here posts a status, check or label, so no merge verdict reads it.
-  Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests` and
-  `MainRedWorkflowTests`. The legacy `quality/main-red.ps1` and `quality/test-main-red.ps1`
-  (catalog suite `main-red`) remain for separate removal.
+  Offline native tests: `MainRedTests`, `MainRedEvidenceTests`, `MainRedCommandTests`, `MainRedWorkflowTests` and
+  `MainRedParityTests`, which pins the retired legacy script's behaviour on
+  `quality/fixtures/main-red-2026-11-23.json`. The legacy `quality/main-red.ps1` and its test are retired.
 - **Culprit auto-revert** ([issue 3211](https://github.com/danswett/agent-bridge/issues/3211)):
   `agent-bridge-quality revert-culprit --repository <owner/repo>` acts once main has been red for 15 minutes
   (`RedMinutesCommand`'s rule) and the `main-red` issue's entry for the newest run names a failed test with no

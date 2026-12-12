@@ -220,6 +220,17 @@ capsules, hosts and frames are bounded; a reconnect clears the binding and waiti
 requests. It has no production caller or advertisement. Outcome/lookup dispatch and the
 capability binding remain with X0's dependencies above.
 
+**X1 status ([5660](https://github.com/danswett/agent-bridge/issues/5660)):** issue 5660
+scopes X1 as hub routing. `RelayHub` now attaches every signed-in connection to
+`RelayMessageSockets` after `ready` and hands it the `message-*` controls, so puts still
+pass only `RelayMessageIngress` admission. The socket's worker offers a connection only
+its own device's queued messages. Subscribe, every offer and ACK re-read the shared roster's
+enforce-mode host approval, as put admission does, so a removal made on another replica
+stops an open socket, and an unreadable roster refuses as `unavailable` while custody
+stays queued; nothing is broadcast. A put for a target that is not connected is
+`queued` and stays held until that target subscribes. Disconnect cancels and awaits the
+worker. No capability is advertised; S11 settings remain open.
+
 **X3 status ([5680](https://github.com/danswett/agent-bridge/issues/5680)):** issue
 5680 scopes X3 as binding a relay message target to its trusted roster key, not the
 backlog fields in the X3 row above; those fields stay open there. An inert,

@@ -125,7 +125,41 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(wait ? "pending" : "unconfirmed", json.RootElement.GetProperty("outcome").GetString());
     }
 
-    sealed class SlowLaunchChannel(FakeTimeProvider time) : IClientChannel
+    // #6839: without --wait a remote launch is held past the sender's warm-up retries, not the 15-second pipe default.
+    [Fact]
+    public async Task A_remote_submission_without_wait_outlasts_the_senders_warm_up_retries()
+    {
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync([.. Flags, "--target", new string('b', 32)], "unused", output, error,
+            "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(AgentBridge.Host.Lite.FleetRemoteLaunchSender.WarmUpRetryBudget + TimeSpan.FromSeconds(60));
+        channel.Response.SetResult(JsonSerializer.SerializeToElement(new { ok = true, result = Receipt(true) }, ProtocolJson.Options));
+        Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+        using var json = JsonDocument.Parse(output.ToString());
+        Assert.Equal("started", json.RootElement.GetProperty("outcome").GetString());
+    }
+
+    // A target naming the connected host itself (device id or node id) is a local launch: it keeps the 15-second pipe default.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_launch_naming_this_host_keeps_the_ordinary_call_timeout(bool node)
+    {
+        var self = new string('c', 32);
+        var time = new FakeTimeProvider();
+        await using var channel = new SlowLaunchChannel(time, self);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var running = FleetLaunchCommands.RunAsync([.. Flags, "--target", node ? "agent_bridge_" + self[..16] : self], "unused", output, error,
+            "fixture", null, new StringReader(""), connect: _ => Task.FromResult<IClientChannel>(channel));
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(7, await running.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    sealed class SlowLaunchChannel(FakeTimeProvider time, string id = "fixture") : IClientChannel
     {
         public readonly TaskCompletionSource<JsonElement> Response = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int Watches { get; private set; }
@@ -140,7 +174,7 @@ public sealed class FleetLaunchCommandsTests
         {
             if (op == LaunchProtocol.Launch) { return Response.Task.WaitAsync(timeout ?? TimeSpan.FromSeconds(15), time, ct); }
             if (op == LaunchWatch.Op) { Watches++; }
-            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), [])
+            object result = op == Ops.Hello ? new HelloResult(1, new MachineInfo(id, "Fixture", "windows", "0.1.0"), [])
                 : op == LaunchWatch.Op ? new AgentLaunchStatus(Request.ToString("D"), "launched", Session.ToString("D"), null,
                     time.GetUtcNow(), time.GetUtcNow(), null) : new { };
             return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options));

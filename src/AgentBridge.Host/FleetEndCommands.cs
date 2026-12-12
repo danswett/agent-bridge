@@ -151,7 +151,9 @@ public static class FleetEndCommands
         }
         IReadOnlyList<string>? targets = batch ? AgentBridge.Protocol.FleetEndBatchRequest.Create(sessions).Sessions : null;
         if (!Identity.IsValidProfile(profile) || !Guid.TryParseExact(request, "D", out var requestId) || requestId == Guid.Empty
-            || !Guid.TryParseExact(grant, "D", out var grantId) || grantId == Guid.Empty
+            || !Guid.TryParseExact(grant, "D", out var grantId)
+            // The all-zero grant ends by the host's launch record, which names exact canonical ids only (host-launch.md, Stopping).
+            || grantId == Guid.Empty && !(batch ? targets!.All(FleetSessionId.IsCanonical) : FleetSessionId.IsCanonical(session))
             || !batch && !(FleetSessionId.IsCanonical(session) || session is { Length: 16 } && session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
             || target is not null && !(target.Length == 32 && target.All(char.IsAsciiHexDigit)
                 || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)

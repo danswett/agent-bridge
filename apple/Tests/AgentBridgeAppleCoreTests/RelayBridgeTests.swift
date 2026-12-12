@@ -250,7 +250,7 @@ private actor MockRelaySocket: RelaySocket {
     #expect(await socket.isClosed)
 }
 
-@Test(.timeLimit(.minutes(1))) func relayRejectsChallengeForAnotherAccountAndReadyForAnotherDevice() async throws {
+@Test(.timeLimit(.minutes(1))) func relayRejectsChallengeForAnotherAccountAndReadyForAnotherDevice() async {
     for socket in [MockRelaySocket(wrongAccount: true), MockRelaySocket(wrongReadyDevice: true)] {
         let bridge = await socket.makeBridge()
         await #expect(throws: RelayError.invalidMessage) { try await bridge.connect(timeout: .seconds(1)) }
@@ -258,7 +258,7 @@ private actor MockRelaySocket: RelaySocket {
     }
 }
 
-@Test(.timeLimit(.minutes(1))) func relayHandshakeTimeoutClosesTheSocket() async throws {
+@Test(.timeLimit(.minutes(1))) func relayHandshakeTimeoutClosesTheSocket() async {
     let socket = MockRelaySocket(ready: false)
     let bridge = await socket.makeBridge()
     await #expect(throws: RelayError.timeout) { try await bridge.connect(timeout: .milliseconds(100)) }

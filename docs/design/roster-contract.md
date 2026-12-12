@@ -237,6 +237,13 @@ Commit error and derived state coherently before publication. Preserve the recor
 across host restart and registry replay; a surviving process must retain its
 durably proven activation. A new/uncertain activation cannot inherit that error
 or a prior no-error observation. Consumers still read only the roster.
+The host-local mint/persist store exists, dark (nothing publishes it yet):
+`src/AgentBridge.Host/Fleet/FleetActivations.cs` keys by pid and exact start.
+The host-local durable error store exists, dark too: `DurableSessionErrors.cs` beside
+it keys `{kind,category,code,since}` and revision by `activationId`; only Clear clears.
+Its revisions never fall below Unix ms x 1000, but once its file is lost the fence is only
+as good as the clock (a reopen within the same millisecond, or a clock moved backwards, can
+regress it); a later slice binds the fence to a store generation before anything publishes it.
 
 Clear an existing error only on an explicit structured recovery observation for
 that same activation, durably committing a later recovery revision before
@@ -552,6 +559,7 @@ Each row is a separately reviewable planned cut, **at most 360 WHOLE changed lin
 measured diffs or implementation admission. Split an oversized cut before coding.
 Coordinate existing [anchor implementation owners][anchor]; do not create a
 parallel engine or claim the rest of the epic is delivered by this document.
+Rows 1, 3-6, 10 and 14a follow the [enrichment decisions](roster-enrichment-decisions.md), ruled by the owner on Dec 11 2026.
 
 | Order | Bounded cut (dependencies) | Required proof / deleted gap |
 |---|---|---|
@@ -567,7 +575,7 @@ parallel engine or claim the rest of the epic is delivered by this document.
 | 10 | Bounded list pages and aggregate cache (6-8) | Split a large single machine; Get-FleetList pages preserve projection; M.sessionsByState from complete discovery. |
 | 11 | Friendly name/source producer (1,5,7) | Explicit capture/person override, no workspace/title routing; anchor R3a and durable R3b prerequisites. |
 | 12 | Name index and send re-fence (9,11) | Authorized names, duplicate/incomplete key HOLD; zero full scans. |
-| 13 | Health counters/model/context projection (1,5,7) | 13a: compactions/transcriptBytes/unavailable and model/effort/contextTier reach fleet list JSON; contextUse still G (no structured measurement producer), observation envelopes pending; no byte-to-token inference. |
+| 13 | Health counters/model/context projection (1,5,7) | 13a: compactions/transcriptBytes/unavailable, model/effort/contextTier and a measured contextUse reach fleet list JSON; contextUse still G (no structured measurement producer), observation envelopes pending; no byte-to-token inference. |
 | 14 | Activity/tool/turn/wait/error producer (13) | lastActivityAt/lastReplyAt/lastProgressAt, attention/openAsks/error/lastTool/turn/wait; original event times. |
 | 14a | Host closed-state/durable-error rollout (1,5,7,14; schema/relay capability admission) | Implement errorSupport, six-state normalization, bounded kind/category/code and activation-keyed persistence; prove error overrides working/idle/ending, restart/replay retains error/since, explicit recovery fences old replay, expiry preserves error but yields unknown, new activation isolation and legacy/unknown fail-closed mapping. Update state aggregates coherently; no Reaper, Chief/watcher or messaging state cutover before these proofs. This docs-only amendment implements none of it. |
 | 15 | Background/permission producer (7,14) | background unaged counts and permissionMode, 3-second safety expiry. |

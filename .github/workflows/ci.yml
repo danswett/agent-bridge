@@ -22,6 +22,11 @@ on:
         description: Why this critical fix may not wait; required with critical-release, checked before the build and logged in the run and the release notes
         type: string
         default: ''
+  # Daily, off peak (04:17 PST / 05:17 PDT), on main only: the whole ring with both Arm64 legs, to catch runner image and
+  # SDK drift a main push that touches no app path would miss (#2567). Never a release, never a cache write, never main_green
+  # (which reads push runs); a red run is one comment on the standing ring-drift issue (ring-drift job, #6020).
+  schedule:
+    - cron: '17 12 * * *'
 
 permissions:
   contents: read
@@ -49,12 +54,12 @@ env:
   # which also needs the app built here): only then is the host a release build, whose Home
   # Assistant connector may write to a real Home Assistant (design G6). Every pull request and
   # fork builds a dev host.
-  APP_RELEASE: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
+  APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
   # 'true' when this run's package is to be signed with Azure Artifact Signing (#734): the publish
   # path, once the owner has set the repository variable APP_SIGNING to 'true' (docs/app-windows.md,
   # Signing). Then a package that is not signed by the pinned publisher fails the run rather than
   # going out unsigned. Until then, and on every pull request and fork, packages are unsigned.
-  APP_SIGNING: ${{ github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
+  APP_SIGNING: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true' }}
 
 jobs:
   plan:
@@ -644,8 +649,8 @@ jobs:
           exit $LASTEXITCODE
         # Run 47587453357/job 145914666824: Host.Tests passed 3407 tests in 16m56s;
         # the 20m step cap stopped Quality.Tests/Roster.Tests before they started.
-        # Windows shards 1/2/3 took 3.3/2.3/9.3m; Ubuntu shard 4 took 5.0m.
-        # Follow up by rebalancing Host.Tests; keep the per-test 5m hang timeout.
+        # Plan regenerated Dec 11 from main run 48884344756: 2489/2481/2489/2819 s serial per Windows shard.
+        # Keep the per-test 5m hang timeout.
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 4 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
@@ -1066,15 +1071,19 @@ jobs:
     if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true'"
     # Shadow proof only: the unchanged whole app job still decides every release.
     continue-on-error: true
+    # x64 only: Arm64 met the three-main-comparison parity criterion (quality/README.md) and its three
+    # legs starved app-installer (win-arm64) of Arm64 runners. The gating app (win-arm64) job still runs
+    # the whole Arm64 self-test whenever the plan selects the app, and in every whole-ring run.
     strategy:
       fail-fast: false
       matrix:
-        runtime: ${{ fromJSON(github.event_name == 'pull_request' && '["win-x64"]' || '["win-x64","win-arm64"]') }}
+        runtime: [win-x64]
         shard: [1, 2, 3]
-        include: >-
-          ${{ fromJSON(format('[{0}{1}]',
-          '{"runtime":"win-x64","runner":"windows-latest","out":"out/app","artifact":"agent-bridge-windows"}',
-          github.event_name != 'pull_request' && ',{"runtime":"win-arm64","runner":"windows-11-arm","out":"out/app-arm64","artifact":"agent-bridge-windows-arm64"}' || '')) }}
+        include:
+          - runtime: win-x64
+            runner: windows-latest
+            out: out/app
+            artifact: agent-bridge-windows
     runs-on: ${{ matrix.runner }}
     steps:
       - &shadow-checkout
@@ -1083,10 +1092,6 @@ jobs:
         continue-on-error: true
         with:
           persist-credentials: false
-      - uses: ./.github/actions/arm64-foreground
-        id: foreground
-        continue-on-error: true
-        if: matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
       - &shadow-sdk
         id: sdk
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -1103,6 +1108,7 @@ jobs:
         with:
           name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}
           path: ${{ matrix.out }}/publish
+      - *app-sdk-diagnostics
       - name: Only prepared inputs may produce shadow evidence
         id: prepared
         if: "!cancelled() && !contains(steps.*.outcome, 'failure')"
@@ -1115,38 +1121,12 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: ./build/app-self-test.ps1 -Exe '${{ matrix.out }}/publish/AgentBridge.exe' -Result "$env:RUNNER_TEMP/selftest/result.json" -TimeoutSeconds 720 -Shard '${{ matrix.shard }}/3'
-      - uses: ./.github/actions/arm64-foreground
-        id: retry-foreground
-        continue-on-error: true
-        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && matrix.runner == 'windows-11-arm'
-      - name: The published app draws the demo's cards and answers one (win-arm64 retry, #2026)
-        id: selftest-retry
-        if: steps.selftest.outcome == 'failure' && matrix.runtime == 'win-arm64' && steps.retry-foreground.outcome == 'success'
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          Write-Output "::warning title=app (win-arm64)::the self-test failed once; retrying it once (#2026)"
-          ./build/app-self-test.ps1 -Exe '${{ matrix.out }}/publish/AgentBridge.exe' -Result "$env:RUNNER_TEMP/selftest-retry/result.json" -TimeoutSeconds 720 -Shard '${{ matrix.shard }}/3'
-      - name: The win-arm64 self-test passed on retry (flake notice, #2026)
-        continue-on-error: true
-        if: steps.selftest.outcome == 'failure' && steps.selftest-retry.outcome == 'success'
-        shell: pwsh
-        run: Write-Output "::warning title=app (win-arm64) flake::the self-test failed once and passed on retry; flake record https://github.com/danswett/agent-bridge/issues/2026"
-      - name: The win-arm64 self-test failed twice (recorded after the package and SBOM are uploaded)
-        continue-on-error: true
-        if: steps.selftest-retry.outcome == 'failure'
-        shell: pwsh
-        run: |
-          Write-Output "::error title=app (win-arm64)::the self-test failed on both attempts (#2026); app-pack uploaded the package, installer input and SBOM"
-          exit 1
       - name: Stage only validated shard coverage, never raw self-test fields
         id: stage-shard
         continue-on-error: true
-        if: "!cancelled() && (steps.selftest.outcome == 'success' || steps.selftest-retry.outcome == 'success')"
+        if: "!cancelled() && steps.selftest.outcome == 'success'"
         shell: pwsh
-        run: |
-          $result = if ('${{ steps.selftest-retry.outcome }}' -eq 'success') { "$env:RUNNER_TEMP/selftest-retry/result.json" } else { "$env:RUNNER_TEMP/selftest/result.json" }
-          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results $result --stage-out "$env:RUNNER_TEMP/shard-${{ matrix.shard }}.json"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll app-self-test-join --count 3 --results "$env:RUNNER_TEMP/selftest/result.json" --stage-out "$env:RUNNER_TEMP/shard-${{ matrix.shard }}.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         if: steps.stage-shard.outcome == 'success'
@@ -1241,7 +1221,11 @@ jobs:
     needs: [app, app-shards]
     if: "!cancelled() && needs.app.result != 'skipped' && needs.app-shards.result != 'skipped'"
     continue-on-error: true
-    strategy: *app-strategy
+    # x64 only, like app-shards: an Arm64 join would always find no shards and warn.
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [win-x64]
     runs-on: ubuntu-latest
     steps:
       - *shadow-checkout
@@ -1412,7 +1396,7 @@ jobs:
     # The catalog check pins both links; !cancelled() replaces the implicit success().
     needs: [quality-gate, app-gate]
     if: >-
-      !cancelled() && github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
+      !cancelled() && github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge'
       && needs.quality-gate.result == 'success' && needs.app-gate.result == 'success' && needs.app-gate.outputs.app == 'success'
     runs-on: ubuntu-latest
     permissions:
@@ -1450,8 +1434,8 @@ jobs:
     # Only a signing run enters the `signing` environment, the one subject the signing identity's
     # federated credential trusts (repo:danswett/agent-bridge:environment:signing), deployable from
     # main only. Without it this job's OIDC token signs in nowhere.
-    environment: ${{ (github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
-    runs-on: ${{ (github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
+    environment: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'signing' || '' }}
+    runs-on: ${{ (github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release) && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' && vars.APP_SIGNING == 'true') && 'windows-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
       id-token: write # azure/login's OIDC sign-in, used only when APP_SIGNING is 'true'
@@ -1789,15 +1773,6 @@ jobs:
         # A fixed run list: nothing reaches GitHub.
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'red-minutes')) }}
         run: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter FullyQualifiedName~RedMinutesCommandTests
-      - name: Known-flake re-runs refuse real failures
-        # Against a stand-in for gh: nothing reaches GitHub.
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'rerun-known-flakes')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-rerun-known-flakes.ps1
-      - name: Main-red detection uses offline GitHub fixtures
-        if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'main-red')) }}
-        shell: pwsh
-        run: pwsh -NoProfile -File quality/test-main-red.ps1
       - name: The Merge rule sweep cancels only stuck Merge rule runs, offline
         if: ${{ !cancelled() && (env.WHOLE_RING == 'true' || contains(fromJSON(env.SUITES), 'merge-rule-sweep')) }}
         shell: pwsh
@@ -2117,3 +2092,35 @@ jobs:
     outputs:
       app: ${{ steps.app.outputs.result }}
     steps: *check-gate-steps
+
+  # A red scheduled run (the daily whole ring, #2567) is one comment on the standing ring-drift issue #6020: the run, each failed
+  # job (the Arm64 legs the gates waive included) and its runner image. A green run writes nothing; no other event runs this.
+  ring-drift:
+    needs: [quality-gate, app-gate]
+    if: github.event_name == 'schedule' && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            quality
+            tools/AgentBridge.Quality
+            src/AgentBridge.Transport
+            src/AgentBridge.App.Core
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - run: dotnet build tools/AgentBridge.Quality -c Release
+      - name: Comment on the ring-drift issue when a job failed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll ring-drift --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT" --repository "$REPOSITORY" --issue 6020

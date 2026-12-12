@@ -6,6 +6,7 @@ using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using AgentBridge.Roster;
+using AgentBridge.Transport;
 using Xunit;
 
 public sealed partial class FleetPublisherTests
@@ -99,6 +100,24 @@ public sealed partial class FleetPublisherTests
         });
         Assert.Contains(sessions, s => s.GetProperty("since").GetDateTimeOffset() == NewSession(1).StatusSince);
         Assert.Empty(registry.Read("other-account"));
+
+        // #6394: a page-aware read gets one frame per page; the host reader assembles each set into one machine.
+        var held = registry.Read("account");
+        var cache = new RelayRegistryCache();
+        Assert.True(cache.CompleteBaseline(cache.BeginBaseline(), [.. held.Select((r, i) => JsonSerializer.SerializeToElement(new
+        {
+            t = "registry", generation = "0123456789abcdef", revision = 0, part = i + 1, of = held.Count,
+            machine = r.Machine, online = true, lastSeen = r.LastSeen, record = JsonSerializer.Deserialize<JsonElement>(r.Json),
+        })), JsonSerializer.SerializeToElement(new { t = "registry", generation = "0123456789abcdef", revision = 0, known = Array.Empty<object>() })]));
+        var reader = new RelayFleetRoster(time: time);
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection { RegistrySnapshot = cache.Snapshot,
+            Snapshot = new([.. Enumerable.Range(0, 8).Select(h => new PresenceEntry($"machine-{h}", "host", "host", time.GetUtcNow()))], []) });
+        var machines = await reader.ReadAsync(default);
+        Assert.Equal(8, machines.Count);
+        Assert.All(machines, m => { Assert.True(m.Online); Assert.False(m.Truncated); Assert.Equal(125, m.Sessions.Count); Assert.NotNull(m.Launch); });
+        Assert.Equal(1000, machines.SelectMany(m => m.Sessions).Select(s => s.Node).Distinct().Count());
+        var absent = FleetList.Find(await reader.ReadForIdAsync("agent_bridge_ffffffffffffffff", null, default), "agent_bridge_ffffffffffffffff", null);
+        Assert.DoesNotContain("incomplete", JsonSerializer.Serialize(absent));
     }
 
     [Fact]

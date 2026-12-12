@@ -44,8 +44,18 @@ public sealed partial class RelayFleetRoster
         Volatile.Write(ref published, null);
     }
 
+    // Completes after the next publication attempt, so an opted-in fleet.find wait (#6877) wakes on a registry or presence change.
+    TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task Changed => Volatile.Read(ref changed).Task;
+
     void PresenceUpdated(IReadOnlyList<PresenceEntry> _) => Refresh();
     internal void Refresh()
+    {
+        try { Publish(); }
+        finally { Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult(); }
+    }
+
+    void Publish()
     {
         lock (cache)
         {
@@ -82,6 +92,7 @@ public sealed partial class RelayFleetRoster
                 var seen = cache.ToImmutableDictionary(p => p.Key, p => p.Value.Seen, StringComparer.Ordinal);
                 publicationError = null;
                 Volatile.Write(ref published, new(connection, registry, presence, machines, new(machines, published?.Index), seen, Volatile.Read(ref invalidationEpoch)));
+                Retain(connection.AccountId, registry, machines, seen);
             }
             catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or InvalidDataException or ArgumentException)
             {

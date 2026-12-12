@@ -55,6 +55,12 @@ A replacement session snapshot must still be read in full. Current owner policy,
 read-only/other-profile refusals, probe holds and package integrity/source checks remain gates.
 This does not change signed Update now's host departure checks or startup replay.
 
+Supporting hosts transfer their hook-intake cursor on the app's planned replacement stop.
+The replacement claims it once, before renewing the unchanged heartbeat, within its existing
+60-second lifetime. Session/question identities and answer attempts stay unchanged; queued
+terminal events still retire approvals. Expired, unplanned or unverified gaps remain
+fail-closed: their Codex approvals must be answered at the machine.
+
 An app from before #516 still installs by itself, and goes ahead six hours after it found the
 release whatever the sessions are doing. Its update state can't be told from a newer app's (it
 sends `automatic` too, and nothing in the state carries the app's behaviour), so a device's Install
@@ -225,7 +231,8 @@ host, and an app that comes to it later (from a status it was slow to read) refu
 `last` saying so, rather than carrying it out late. A signed Update now accepted by the host
 does not lapse in this dispatch path (#6507); its durable identity is retried without a new press.
 
-An accepted Install stays pending through `TPM not ready (0x80090030)` and its trusted retry only.
+An accepted Install stays pending through `TPM not ready (0x80090030)`, optionally followed by
+the startup `; PATH ` diagnostic, and its trusted retry only.
 Deferral is request-scoped; recovery or any other refusal ends it. All normal checks still gate
 installation, with rechecks while sessions are busy. Update now keeps its host departure checks; after an app
 restart, the interrupted press is refused, never replayed or reported successful.

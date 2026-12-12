@@ -26,7 +26,7 @@ public static class FleetLaunchCommands
     }
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
-        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow"];
+        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up"];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
@@ -54,9 +54,20 @@ public static class FleetLaunchCommands
                 await using var channel = exchange is not null ? null : connect is not null
                     ? await connect(LocalEndpoint.For(Path.Combine(root, profile)))
                     : await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile)));
-                exchange ??= async (op, data) => op == Ops.Hello
-                    ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan : null);
+                // The connected host's device id (hello's machine id): a target naming this host is local and keeps the ordinary call timeout.
+                var self = "";
+                exchange ??= async (op, data) =>
+                {
+                    if (op == Ops.Hello)
+                    {
+                        var hello = await channel!.HelloAsync();
+                        self = hello.Machine?.Id ?? "";
+                        return JsonSerializer.SerializeToElement(hello, ProtocolJson.Options);
+                    }
+                    return await channel!.CallAsync(op, data, timeout: wait is not null && op is LaunchProtocol.Launch or WatchOp ? Timeout.InfiniteTimeSpan
+                        : op == LaunchProtocol.Launch && launch.Target is not "auto" && AgentBridge.Host.Lite.FleetRemoteLaunchSender.IsRemote(self, launch.Target)
+                        ? AgentBridge.Host.Lite.FleetRemoteLaunchSender.CallerWait : null);
+                };
                 stage = Ops.Hello;
                 await exchange(Ops.Hello, null);
                 stage = AgentProtocol.Hello;

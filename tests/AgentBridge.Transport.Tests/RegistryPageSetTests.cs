@@ -185,22 +185,25 @@ public sealed class RegistryPageSetTests
         List<Dictionary<string, object?>> parts = [
             new() { ["machine"] = "m", ["record"] = (Action)(() => throw new InvalidOperationException("must not serialize")) },
             new() { ["machine"] = "m" }];
-        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes]));
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false]));
+        parts[0]["record"] = "page";
+        // #6394: a reader that assembles sets gets one frame per page.
+        Assert.Equal(2, Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, true])).Count);
         parts.RemoveAt(1);
         parts[0]["record"] = "kept";
-        var bytes = Assert.Single(Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes])));
+        var bytes = Assert.Single(Assert.IsType<List<byte[]>>(frames.Invoke(null, [parts, ("generation", 1L), RosterFields.MaxFrameBytes, false])));
         using var record = JsonDocument.Parse(bytes);
         Assert.Equal("kept", record.RootElement.GetProperty("record").GetString());
         Assert.Equal(1, record.RootElement.GetProperty("part").GetInt32());
         Assert.Equal(1, record.RootElement.GetProperty("of").GetInt32());
         Assert.Equal("generation", record.RootElement.GetProperty("generation").GetString());
         Assert.Equal(1, record.RootElement.GetProperty("revision").GetInt64());
-        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), bytes.Length - 1]));
+        Assert.Null(frames.Invoke(null, [parts, ("generation", 1L), bytes.Length - 1, false]));
     }
 
     [Fact]
     [Trait("Category", "Network")]
-    public async Task The_relay_advertises_page_sets_and_refuses_reads_and_streams_rather_than_show_one_page()
+    public async Task The_relay_advertises_page_sets_and_streams_and_reads_them_whole_to_assembling_readers()
     {
         await using var relay = await TestRelay.StartAsync();
         var token = relay.TokenFor(1, "octo");
@@ -212,12 +215,12 @@ public sealed class RegistryPageSetTests
 
         await host.Relay.RegistryPutAsync(Page(1, 0, 2, machine: host.Id));
         await host.Relay.RegistryPutAsync(Page(1, 1, 2, machine: host.Id, first: 1));
-        await watcher.Relay.Completion.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(RegistryStreamProtocol.UpdateNeeded, watcher.Relay.CloseReason);
+        // #6394: the reader advertises registry.pages, so it assembles the set rather than being refused.
+        await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot?.Frames.FirstOrDefault(f => f.GetProperty("machine").GetString() == host.Id)
+            is { ValueKind: JsonValueKind.Object } f && f.TryGetProperty("record", out var r) && r.ValueKind == JsonValueKind.Object && r.GetProperty("sessions").GetArrayLength() == 2, "assembled set");
+        Assert.Null(watcher.Relay.RegistryStreamError);
 
         await using var reader = await relay.ConnectAsync(token, "reader", "app");
-        Assert.DoesNotContain(RegistryStreamProtocol.RelayCapability, reader.Relay.Capabilities);
-        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.Relay.RegistryGetAsync());
-        Assert.Equal("refused: " + RegistryStreamProtocol.UpdateNeeded, refused.Message);
+        Assert.Equal([0, 1], (await reader.Relay.RegistryGetAsync()).Select(f => f.GetProperty("record").GetProperty("page").GetInt32()));
     }
 }
