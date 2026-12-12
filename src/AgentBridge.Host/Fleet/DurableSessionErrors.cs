@@ -25,7 +25,7 @@ public sealed class DurableSessionErrors
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     sealed record Entry(string? Kind, string? Category, string? Code, string? Since, long Revision, string WrittenAt);
-    sealed record Saved(string? Schema, long HighWater, Dictionary<string, Entry>? Entries);
+    sealed record Saved(string? Schema, long HighWater, Dictionary<string, Entry>? Entries, string? Generation = null);
 
     readonly string path;
     readonly TimeProvider time;
@@ -33,6 +33,11 @@ public sealed class DurableSessionErrors
     readonly object gate = new();
     Dictionary<string, Entry> entries;
     long highWater;
+    bool generationSaved;
+
+    // Fresh whenever the file is missing, unusable or has none (#6398): an activation minted under another generation may have
+    // had a record this store lost, so its no-error-known is never committed (the publisher checks), and it stays unknown.
+    public string Generation { get; }
 
     public DurableSessionErrors(string folder, TimeProvider time, Action<string>? log = null, int bound = MaxEntries)
     {
@@ -41,7 +46,9 @@ public sealed class DurableSessionErrors
         this.bound = bound;
         var loaded = Load(path, time.GetUtcNow());
         if (loaded is null) { log?.Invoke(FileName + " was not usable; every activation's error is unknown"); }
-        (entries, highWater) = loaded ?? (new(StringComparer.Ordinal), 0);
+        (entries, highWater, var generation) = loaded ?? (new(StringComparer.Ordinal), 0, null);
+        generationSaved = generation is not null;
+        Generation = generation ?? Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
     }
 
     public int Count { get { lock (gate) { return entries.Count; } } }
@@ -74,6 +81,16 @@ public sealed class DurableSessionErrors
         {
             entries.TryGetValue(activationId, out var known);
             return Write(activationId, new Entry(null, null, null, null, Next(known), Stamp(time.GetUtcNow())));
+        }
+    }
+
+    // Saves the generation before any activation is minted under it, so one that a restart cannot find again is never relied on.
+    public void EnsureGeneration()
+    {
+        lock (gate)
+        {
+            if (generationSaved) { return; }
+            Save(entries, highWater);
         }
     }
 
@@ -111,8 +128,11 @@ public sealed class DurableSessionErrors
         return ToRecord(entry);
     }
 
-    void Save(Dictionary<string, Entry> next, long water) =>
-        DurableFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(new Saved(Schema, water, next), Json));
+    void Save(Dictionary<string, Entry> next, long water)
+    {
+        DurableFile.Write(path, JsonSerializer.SerializeToUtf8Bytes(new Saved(Schema, water, next, Generation), Json));
+        generationSaved = true;
+    }
 
     static DurableErrorRecord ToRecord(Entry e) => new(
         e.Kind is null ? null : new DurableSessionError(e.Kind, e.Category!, e.Code!, Parse(e.Since)), e.Revision);
@@ -138,11 +158,11 @@ public sealed class DurableSessionErrors
         DateTimeOffset.TryParseExact(text, "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out at);
 
     // Null when the file is malformed, another schema, or written in the future: unknown, never no error.
-    static (Dictionary<string, Entry>, long)? Load(string path, DateTimeOffset now)
+    static (Dictionary<string, Entry>, long, string?)? Load(string path, DateTimeOffset now)
     {
         Saved? saved;
         try { saved = JsonSerializer.Deserialize<Saved>(File.ReadAllBytes(path), Json); }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (new(StringComparer.Ordinal), 0); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (new(StringComparer.Ordinal), 0, null); }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { return null; }
         if (saved is not { Schema: Schema, HighWater: >= 0 and <= MaxRevision, Entries: { } loaded }) { return null; }
         foreach (var (key, e) in loaded)
@@ -151,6 +171,7 @@ public sealed class DurableSessionErrors
             var cleared = e is { Kind: null, Category: null, Code: null, Since: null };
             if (!cleared && (!Valid(e.Kind, e.Category, e.Code) || !Parses(e.Since, out var since) || since > written)) { return null; }
         }
-        return (new(loaded, StringComparer.Ordinal), Math.Max(saved.HighWater, loaded.Values.Select(e => e.Revision).DefaultIfEmpty(0).Max()));
+        var generation = saved.Generation is { Length: 32 } g && g.All(char.IsAsciiHexDigitLower) ? g : null;
+        return (new(loaded, StringComparer.Ordinal), Math.Max(saved.HighWater, loaded.Values.Select(e => e.Revision).DefaultIfEmpty(0).Max()), generation);
     }
 }

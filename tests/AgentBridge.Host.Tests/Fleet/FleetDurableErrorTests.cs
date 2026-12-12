@@ -105,6 +105,30 @@ public sealed class FleetDurableErrorTests : IDisposable
         Assert.Equal(JsonValueKind.Null, Row.GetProperty("error").ValueKind);
     }
 
+    // #6398 store generation: a lost error file must not let an activation minted before it publish a fresh no-error-known,
+    // since its record may be what was lost; a new process binds to the new generation and reads as usual.
+    [Fact]
+    public async Task A_lost_error_store_never_clears_an_activation_minted_before_it()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        source.Binding = _ => new SessionProcess(10, time.GetUtcNow().AddMinutes(-5));
+        source.TranscriptRead = _ => true;
+        Assert.True(await Publish(Publisher()));
+        var activation = Row.GetProperty("activationId").GetString();
+        Assert.Equal(JsonValueKind.Null, Row.GetProperty("error").ValueKind);
+
+        File.Delete(Path.Combine(folder, DurableSessionErrors.FileName));
+        var restarted = Publisher();
+        Assert.True(await Publish(restarted));
+        Assert.Equal(activation, Row.GetProperty("activationId").GetString());
+        Assert.Equal("unknown", Row.GetProperty("errorSupport").GetString());
+
+        source.Binding = _ => new SessionProcess(11, time.GetUtcNow());
+        Assert.True(await Publish(restarted));
+        Assert.Equal("durable-v1", Row.GetProperty("errorSupport").GetString());
+        Assert.Equal(JsonValueKind.Null, Row.GetProperty("error").ValueKind);
+    }
+
     [Fact]
     public void Production_keeps_durable_errors_dark()
     {
@@ -122,6 +146,8 @@ public sealed class FleetDurableErrorTests : IDisposable
         Assert.True(await Publisher().PublishAsync(Put, relaySupportsEvidence: true, relaySupportsLaneErrors: true));
         Assert.False(Row.TryGetProperty("activationId", out _));
         Assert.False(Row.TryGetProperty("errorSupport", out _));
+        // Wired but dark, the stores write nothing (Program.cs constructs them on every host).
+        Assert.Empty(Directory.GetFiles(folder));
         Assert.True(await new FleetPublisher(source, "machine", time: time).PublishAsync(Put, force: true, relaySupportsDurableErrors: true));
         Assert.False(Row.TryGetProperty("errorSupport", out _));
     }
