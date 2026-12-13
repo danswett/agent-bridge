@@ -110,12 +110,13 @@ into it, and a person retries or ends it. It never falls back to legacy input.
 - **Leads, including the Chief:** adopt at idle, preserving the session id and history. A lead cannot adopt itself while it runs.
   A person's press does it, or the next relaunch is headless. Leads go last.
 - **Order:** r-t activates headless for new launches first, then each existing session is adopted or relaunched. Legacy routing
-  is deleted (section 5) only when no session has `inputOwner = legacy` (the gate says so) or the remaining legacy sessions have
-  ended.
+  is deleted (section 5) only after the owner's reliability gate (section 8) **and** when no session has `inputOwner = legacy`
+  (the gate says so) or the remaining legacy sessions have ended. Until then it is dead-weight code, never a fallback.
 
 ## 5. End of legacy routing: deletion list
 
-Deleted after migration, not kept as a fallback. Inventory: console-input-retirement.md.
+Never a fallback for an inbox-owned session; deleted only after the owner's reliability gate (section 8) and the migration.
+Inventory: console-input-retirement.md.
 
 - **Typing core:** `Contracts.cs` (`IConsoleInjector` typing members), `GateTrackedInjector.cs`, `Windows/WorkerInjector.cs`,
   `SubmitGuard.cs`, `WorkingIntakeSelector.cs`, `DeafSessionWatch.cs`.
@@ -174,7 +175,7 @@ Accepted. Answers:
 
 Conditions:
 
-- **(a)** A8 deletion is per runtime. Typing core shared with Claude or Codex (injector, `SubmitGuard`, doorbell, reply typing)
+- **(a)** A8 deletion is per runtime, and only after the owner's reliability gate (below). Typing core shared with Claude or Codex (injector, `SubmitGuard`, doorbell, reply typing)
   stays until the **last** runtime's sessions have no legacy owner. Only Copilot-specific parts are deleted earlier, and each A8
   PR states which. (The Chief tells the owner that Claude and Codex keep typing until their adapters qualify.)
 - **(b)** Failure after step 3 shows a visible adopting-failed state, and a person retries or ends it; never a fallback to typing.
