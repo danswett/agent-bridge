@@ -3523,29 +3523,36 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.DoesNotContain("at the machine", settings.WhenReadyNote, StringComparison.Ordinal);
     }
 
-    // #4468 slice 2: when this machine installs by itself, per machine and profile: the update window (02:00-05:00 Pacific
-    // Time unless set), any time, or a hold. A person's own Restart to update is never limited, and each choice says so.
+    // #4468 slice 2: when this machine installs by itself, per machine and profile: any time (the default; owner, Dec 13
+    // 10:27 PT), the update window (02:00-05:00 Pacific Time as offered), or a hold. A person's own Restart to update is
+    // never limited, and each choice says so.
     [Fact]
-    public async Task The_update_window_starts_at_02_to_05_Pacific_Time_and_says_what_it_does()
+    public async Task The_default_installs_at_any_time_and_choosing_the_window_offers_02_to_05_Pacific_Time()
     {
         await Connected();
 
-        Assert.Equal(0, settings.InstallWhenIndex);
+        Assert.Equal(1, settings.InstallWhenIndex);
+        Assert.False(settings.InstallWindowEditable);
+        Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+
+        settings.InstallWhenIndex = 0;
+
         Assert.True(settings.InstallWindowEditable);
+        Assert.Equal(("02:00", "05:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
         Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
         Assert.Equal(new TimeSpan(5, 0, 0), settings.InstallWindowEndTime);
         Assert.Equal("Installs by itself only from 02:00 to 05:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
-        Assert.False(prefs.InstallHold);
-        Assert.Null(prefs.InstallWindowStart);
     }
 
     [Fact]
     public async Task Each_install_choice_is_kept_for_the_machine_and_a_new_page_shows_it()
     {
         await Connected();
+        settings.InstallWhenIndex = 0;
 
         settings.InstallWhenIndex = 1;
-        Assert.Equal(("00:00", "00:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
         Assert.True(InstallWindow.Of(prefs).IsOpen(Make.T0));
         Assert.False(settings.InstallWindowEditable);
         Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
@@ -3558,9 +3565,9 @@ public sealed partial class SettingsTests : IAsyncLifetime
         var again = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
         Assert.Equal(2, again.InstallWhenIndex);
 
-        // Back to the window: the default hours return, not the all day it was.
+        // Back to the window: the offered hours, not the all day it was.
         settings.InstallWhenIndex = 0;
-        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.Equal(("02:00", "05:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
         Assert.Equal(0, settings.InstallWhenIndex);
         Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
     }
@@ -3660,6 +3667,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task A_hold_keeps_the_hours_the_person_set_for_when_it_is_turned_off()
     {
         await Connected();
+        settings.InstallWhenIndex = 0;
         settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
         settings.InstallWindowEndTime = new TimeSpan(4, 0, 0);
         Assert.Equal(("01:30", "04:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
@@ -3680,11 +3688,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task A_window_time_that_is_the_other_end_or_not_a_time_of_day_is_refused_and_the_picker_told(int hours, int minutes)
     {
         await Connected();
+        settings.InstallWhenIndex = 0;
         var told = new List<string?>();
         settings.PropertyChanged += (_, e) => told.Add(e.PropertyName);
         var before = prefs;
 
-        // Start 02:00 is the default, so an end of 02:00 would make it all day, and 05:00 as a start the same.
+        // The chosen window starts 02:00, so an end of 02:00 would make it all day, and 05:00 as a start the same.
         if (hours == 5) { settings.InstallWindowStartTime = new TimeSpan(hours, minutes, 0); } else { settings.InstallWindowEndTime = new TimeSpan(hours, minutes, 0); }
 
         Assert.Equal(before, prefs);
@@ -3701,6 +3710,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
         var clock = new FakeTimeProvider(Make.T0);
         var page = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default", time: clock);
         Assert.False(page.HasInstallWaitNote);
+
+        // The default, any time: a ready update waits for nothing.
+        updater.Ready = "0.2.0";
+        Assert.Equal("", page.InstallWaitNote);
+        updater.Ready = null;
+        prefs = prefs with { InstallWindowStart = "02:00", InstallWindowEnd = "05:00" };
 
         // 21:00 Pacific, outside 02:00-05:00.
         updater.Ready = "0.2.0";

@@ -41,9 +41,9 @@ questions retain their full session/question identities and previous answerabili
 Existing hook-only answer-at-machine restrictions (the #954 caveat below) are unchanged.
 Unread snapshots still hold initial admission. Its state says so (`automatic` true, phase
 `waiting`); after six hours, a held update's reminder reads "Needs you: …".
-Automatic installs go only inside the update window, 02:00-05:00 Pacific Time by default (#4468):
-outside it `waiting` reads "it waits for the update window 02:00-05:00 Pacific Time". A press (Restart to update,
-Install, Update now) is never held by the window.
+Automatic installs go at any time by default (#4468; owner, Dec 13 10:27 PT). Where a person chose the update
+window (02:00-05:00 Pacific Time as offered), outside it `waiting` reads "it waits for the update window
+02:00-05:00 Pacific Time". A press (Restart to update, Install, Update now) is never held by the window.
 Being asked stands in for that switch, for that release: an asked install goes ahead with the
 switch off. It goes at once, over turns running and questions waiting, which are re-attached after
 the update (owner, Dec 9, #6362; #6504, #6496); only a snapshot of its sessions still being read holds it.

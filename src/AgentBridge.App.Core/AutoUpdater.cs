@@ -18,7 +18,7 @@ namespace AgentBridge.App.Core;
 //   two minutes idle, which a machine of busy agents never reaches). A running turn does
 //   not hold the update (#6500), nor does a pending question (#6530): with a complete snapshot,
 //   it selects the install immediately. Once selected, new activity does not revoke the install (#6485).
-//   It says "Needs you" instead. All of it only inside the update window, 02:00-05:00 Pacific Time by default (#4468),
+//   It says "Needs you" instead. All of it at any time by default, or only inside the update window a person chose (#4468),
 //   as the host's heal (HealHostAsync); a person's press is never held by the window.
 // "Download updates automatically", on by default, per profile beside "Include pre-releases",
 // checks on start and every half hour; a release it finds is downloaded at once. A download that fails is tried again in the background, more rarely each time
@@ -515,8 +515,8 @@ public sealed class AutoUpdater
     // Set to Install between turns (Settings' "When an update is ready").
     bool BetweenTurns => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns;
 
-    // The update window (#4468; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): what installs unasked, Install between
-    // turns and the host's heal, goes only inside it; outside it a ready release waits and the
+    // The update window (#4468): what installs unasked, Install between turns and the host's heal, goes at any time by
+    // default (owner, Dec 13 10:27 PT), or only inside the window a person chose; outside it a ready release waits and the
     // state says so. A person's press (Restart to update, a device's Install, Update now) never waits for it.
     InstallWindow Window => InstallWindow.Of(prefs());
     bool InUpdateWindow(DateTimeOffset now) => Window.IsOpen(now);
