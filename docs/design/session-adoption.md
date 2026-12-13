@@ -17,8 +17,8 @@ adoption of `agent-bridge-host agents adopt` (an agent credential for a running 
 2. **Adoption.** A session started outside Slipgates (a person's terminal, a legacy launch) can be adopted: Slipgates takes it over
    headless under a keeper through ACP `session/load` of the **same session id**, with its history, and from then on all input is
    inbox-only (`inputOwner = inbox`).
-3. **Migration.** Every fleet session moves the same way: adopt at idle, or end and relaunch headless at idle when it cannot be
-   adopted (section 4).
+3. **Migration.** Every fleet session moves in the owner's rollout order (section 4): new readers launch headless, builders are
+   ended and relaunched headless at idle, and leads and person-started sessions are adopted at idle.
 
 ## 2. What `session/load` does (live, MESSAGING, CLI 1.0.125, Dec 13)
 
@@ -102,16 +102,41 @@ into it, and a person retries or ends it. It never falls back to legacy input.
 - **Scope: qualified runtimes only.** r-t and this migration are runtime-specific (inbox-contract §6): Copilot first. Claude and
   Codex sessions keep their current owner until their headless adapters qualify. They are not ended with a promise of a
   headless successor, and their legacy routes are deleted only after their own migration.
-- **Workers and readers:** adopt at idle. Only when adoption is refused as `not-copilot` after its runtime's replacement has
-  qualified, or as `scope`, may a worker instead be ended (`fleet end`) and relaunched headless, and only with the same proofs:
-  quiet, handoffs settled or reconciled, no accepted exact or control work (inbox-contract §6), identity rechecked, and every
-  holder proven exited. `pending-delivery`, `exit-unproven`, `holder-present`, `busy` and `question-open` wait and are retried;
-  they are never a reason to end.
+- **Readers:** new readers launch headless (rollout step 2); a legacy reader finishes its read and ends as today, and is never
+  migrated.
+- **Builders and other workers:** relaunched headless at idle, one lane at a time (rollout step 3), by `fleet end` and then
+  `fleet launch --headless`, and only with these proofs: quiet, handoffs settled or reconciled, no accepted exact or control
+  work (inbox-contract §6), identity rechecked, and every holder proven exited. `pending-delivery`, `exit-unproven`,
+  `holder-present`, `busy` and `question-open` wait and are retried; they are never a reason to end.
 - **Leads, including the Chief:** adopt at idle, preserving the session id and history. A lead cannot adopt itself while it runs.
   A person's press does it, or the next relaunch is headless. Leads go last.
-- **Order:** r-t activates headless for new launches first, then each existing session is adopted or relaunched. Legacy routing
+- **Order:** see the rollout below. Legacy routing
   is deleted (section 5) only after the owner's reliability gate (section 9) **and** when no session has `inputOwner = legacy`
   (the gate says so) or the remaining legacy sessions have ended. Until then it is dead-weight code, never a fallback.
+
+**Rollout (owner approved, Dec 13 14:40 PT).** Copilot moves to headless in pieces, per session: each session is all-inbox or
+all-legacy, never mixed. Machine by machine is fine.
+
+1. One pilot headless Copilot session from the launch form, Allow all.
+2. Reviewers: the readers loop launches them headless.
+3. Builders, relaunched at idle, one lane at a time.
+4. Leads and the Chief, adopted last.
+5. Person-started sessions, adopted when the owner chooses.
+
+The 7-day gate clock (section 9) covers the whole Copilot fleet, so it completes after step 4.
+
+**Activation as a per-session choice** (LANE-NATIVE and MESSAGING plan; proposed). r-t activates Copilot's headless capability,
+meaning launch plus every inbox route together (inbox-contract §6), but it does not flip every new launch. Each launch or adoption
+chooses its launch mode, and `inputOwner` is persisted from that choice before the session is published:
+
+- the launch form gains a **Headless** mode (step 1);
+- `fleet launch --headless` serves the readers loop and builder relaunches (steps 2 and 3);
+- adoption always produces an inbox-owned session (steps 4 and 5).
+
+A launch that names no mode stays legacy until the owner rules that new Copilot launches default to headless. A host setting
+`agents.headless.copilot` (person-only, default off until the pilot) admits the headless mode on that host, and turning it
+off refuses new headless launches without touching sessions that are already inbox-owned. Claude and Codex have no headless mode
+until their adapters qualify (section 9).
 
 ## 5. End of legacy routing: deletion list
 
