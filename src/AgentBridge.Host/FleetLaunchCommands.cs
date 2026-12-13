@@ -166,6 +166,7 @@ public static class FleetLaunchCommands
         }
         if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
             || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
+        FleetRoleLaunch? roleLaunch = null;
         if (role is not null)
         {
             string? Given(string key) => values.GetValueOrDefault(key) as string;
@@ -173,6 +174,7 @@ public static class FleetLaunchCommands
                 Given("effort"), Given("context"), Given("displayRole"));
             if (settings is null) { throw new RoleRefused(problem!); }
             (values["model"], values["effort"], values["context"], values["displayRole"]) = (settings.Model, settings.Effort, settings.Context, settings.Kind);
+            roleLaunch = settings;
         }
         if (promptFile is not null)
         {
@@ -189,6 +191,12 @@ public static class FleetLaunchCommands
             var prompt = new string(buffer, start, count - start);
             if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { Invalid(); }
             values.Add("prompt", prompt);
+        }
+        if (roleLaunch?.Brief is { Length: > 0 })
+        {
+            var (composed, tooLong) = FleetRoleCatalog.WithBrief(roleLaunch, values.GetValueOrDefault("prompt") as string);
+            if (tooLong is not null) { throw new RoleRefused(tooLong); }
+            values["prompt"] = composed!;
         }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }

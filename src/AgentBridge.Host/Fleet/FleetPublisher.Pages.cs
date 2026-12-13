@@ -13,9 +13,11 @@ public sealed partial class FleetPublisher
     bool overPagesReported;
 
     IReadOnlyList<JsonElement> PublicationPages(object[] sessions, JsonElement? launch, MachineHealth? health,
-        long seq, DateTimeOffset at, bool truncated, int budget, bool relaySupportsPages)
+        long seq, DateTimeOffset at, bool truncated, int budget, bool relaySupportsPages, bool companion = false)
     {
         var held = truncated;
+        // A shard set's companion is always a partial view, so it is always truncated (the relay pairs only those).
+        truncated |= companion;
         var wasOver = overPagesReported;
         overPagesReported = false;
         int? total = null;
@@ -46,7 +48,7 @@ public sealed partial class FleetPublisher
         if (!relaySupportsPages)
         {
             // A relay without page sets and dual view keeps the legacy partial snapshot.
-            var record = Fitting(budget, report: true);
+            var record = Fitting(budget, report: !companion);
             record = sign?.Invoke(record) ?? record;
             if (Bytes(record) > budget) { throw new InvalidDataException("signed registry publication exceeds the record limit"); }
             return [record];

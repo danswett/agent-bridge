@@ -77,6 +77,8 @@ public sealed class RelayOptions
     public StatsOptions Stats { get; set; } = new();
     public PublicFleetOptions PublicFleet { get; set; } = new();
     public RelayMessageOptions Messages { get; set; } = new();
+    // Role seats (roleSeatsV1, docs/design/roster-seats-phase1.md): off unless enabled; then advertised and served.
+    public RoleSeatOptions RoleSeats { get; set; } = new();
 
     // Test hooks. Tap observes every forwarded payload; Route lets a test play a hostile
     // relay that redirects or forges routing.
@@ -92,4 +94,16 @@ public sealed class RelayMessageOptions
     public string? ManagedIdentityClientId { get; set; }
     // Test only: shared conditional storage without Azure or a listening relay.
     public IRosterStore? Store { get; set; }
+}
+
+public sealed class RoleSeatOptions
+{
+    public bool Enabled { get; set; }
+    // https://<account>.table.core.windows.net, and the table, for the Azure Table backend.
+    public string? TableEndpoint { get; set; }
+    public string TableName { get; set; } = "roleseats";
+    // The user-assigned identity to sign in as. Unset: DefaultAzureCredential (a dev machine).
+    public string? ManagedIdentityClientId { get; set; }
+    // Test only: an in-memory table in place of Azure.
+    internal ISessionLogTable? Table { get; set; }
 }

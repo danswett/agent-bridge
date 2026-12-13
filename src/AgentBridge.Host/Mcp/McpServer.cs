@@ -218,6 +218,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
         if ((string?)a["role"] is not { } role) { return null; }
         var (launch, problem) = FleetRoleCatalog.ForLaunch(ingest ?? "", role, (string?)a["agent"], (string?)a["model"],
             (string?)a["effort"], (string?)a["context"], null);
+        if (launch is not null && FleetRoleCatalog.WithBrief(launch, (string?)a["prompt"]).Problem is { } tooLong) { problem = tooLong; launch = null; }
         return launch ?? throw new McpToolException(problem!, McpFailure.Refused);
     }
 

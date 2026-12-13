@@ -205,6 +205,12 @@ public sealed record LaunchRequest
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? FollowingDeadline { get; init; }
+    // The catalog role whose seat this launch opens once its session registers (a fleet launch's seatRole), and its catalog kind.
+    // In process only: never read from or written to any wire, so no client can name a seat through session.launch.
+    [JsonIgnore]
+    public string? SeatRole { get; init; }
+    [JsonIgnore]
+    public string? SeatClass { get; init; }
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started

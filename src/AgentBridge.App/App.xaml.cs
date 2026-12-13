@@ -45,6 +45,8 @@ public partial class App : Application
         UnhandledException += (_, e) =>
         {
             CrashLog.Write(e.Exception);
+            // A layout cycle is raised by the XAML layout pass with no managed frames, so record where the UI was instead.
+            if (LayoutReset.IsLayoutCycle(e.Exception)) { LogLayoutCycleState(); }
             if (options.SelfTest is not null) { ExitCode = 2; }
             else if (uiGuard.Allow())
             {
@@ -54,6 +56,17 @@ public partial class App : Application
             }
         };
         InitializeComponent();
+    }
+
+    void LogLayoutCycleState()
+    {
+        try
+        {
+            var size = window?.AppWindow.Size;
+            AppLog.Write($"layout cycle at window {size?.Width}x{size?.Height}, scale {window?.Content?.XamlRoot?.RasterizationScale:R}: "
+                + UiStateReader.Read(window?.Content?.XamlRoot));
+        }
+        catch (Exception error) { AppLog.Write($"layout cycle state not read: {error.GetType().Name}"); }
     }
 
     internal static HostManager ManagerFor(string profile, string? dataRoot = null, ILogonTasks? tasks = null, IProcesses? processes = null) =>
@@ -183,6 +196,7 @@ public partial class App : Application
         main = self = new MainViewModel(localMachine, new UsageViewModel(cache: new UsageCache(Path.Combine(appData, $"{options.Profile}-usage.json"))), settings, new SessionOrder(Path.Combine(appData, $"{options.Profile}-order.json")),
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
+        settings.FleetFlags.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Host.Hello?.Machine, !m.Offline && m.Host.State == LinkState.Connected));
         responder = new ToastResponder(key => main.MachineOf(key)?.Deliveries, sink, (machine, id) => ShowWindow(machine, id))
         {
             SessionOf = (key, id) => main.MachineOf(key)?.Host.Sessions.Get(id),

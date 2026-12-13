@@ -115,7 +115,7 @@ Automation group:
 
 Execution/evidence group: `efficiency-active-session.ps1`,
 `nuget-mirror.ps1`, `plan.ps1`,
-`product-test-retry.ps1`, `run.ps1`,
+`run.ps1`,
 `stage-test-results.ps1`, `watchdog.ps1`.
 
 Native `stage-ci-diagnostics` rebuilds coverage/TRX and self-test evidence for

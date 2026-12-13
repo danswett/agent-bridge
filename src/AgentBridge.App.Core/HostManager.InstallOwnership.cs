@@ -186,7 +186,7 @@ public sealed partial class HostManager
     string? ReadParticipants() => File.Exists(InstallOwnershipPath) ? ReadInstallOwnership().Participants : null;
 
     // The bound of one participant's stop call, as this profile's (StopHostAsync).
-    static readonly TimeSpan ParticipantStopCall = TimeSpan.FromSeconds(25);
+    static readonly TimeSpan ParticipantStopCall = HostStopRequest.ReplacementCall;
 
     // Just before the hand-over each participant's host leaves through its own planned stop, which
     // waits for its deliveries and typing and prepares its hook intake, as this profile's does: a

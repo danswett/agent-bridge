@@ -3,7 +3,7 @@ name: Auto arm
 # Arms a pull request into main for squash auto-merge when, and only when, main's
 # `agent-bridge-quality arm-check` passes its exact head, and disarms it once that stops being
 # so (a hold label, a new head, back to draft, a receipt that isn't clean). A pull request already
-# CLEAN on that head is merged at once, pinned to it (owner ruling (A), provisional).
+# CLEAN or UNSTABLE on that head is merged at once, pinned to it (owner ruling (A)).
 # quality/README.md, "Mechanical arming", has the rule and the owner's steps to switch it on.
 #
 # Dormant: every job needs the repository variable AUTO_ARM_ENABLED set to true (unset by
@@ -91,12 +91,17 @@ jobs:
               gh api graphql -f id="$id" -f query="$disable" > /dev/null || return 1
               echo "#$pr disarmed at $oid"; return 0
             fi
-            # Owner ruling (A): all requirements met (CLEAN) merges at once, else arm; GitHub refuses to
-            # arm a clean pull request, so that refusal falls back to the merge, once.
-            if [ "$state" != CLEAN ]; then
+            # Owner ruling (A): all requirements met (CLEAN, or UNSTABLE: only checks that are not required
+            # fail) merges at once, else arm; GitHub refuses to arm either, so that refusal falls back to the merge, once.
+            if [ "$state" != CLEAN ] && [ "$state" != UNSTABLE ]; then
               [ "$armed" = true ] && return 0
               if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$enable" 2>&1); then echo "#$pr armed at $head"; return 0; fi
-              case "$err" in *"clean status"*) ;; *) echo "::warning::#$pr could not be armed at $head: $err"; return 1 ;; esac
+              case "$err" in
+                *"clean status"*|*"unstable status"*) ;;
+                # GitHub never auto-merges a stacked pull request; a person lands the stack, so it is not a failure.
+                *"not supported for stacked pull requests"*) echo "#$pr not armed at $head: GitHub does not auto-merge a stacked pull request"; return 0 ;;
+                *) echo "::warning::#$pr could not be armed at $head: $err"; return 1 ;;
+              esac
             fi
             if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head"
             else echo "::warning::#$pr not merged at $head: $err"; fi

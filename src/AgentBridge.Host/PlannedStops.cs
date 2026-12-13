@@ -47,7 +47,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
-    public async Task<IDisposable?> PrepareStopAsync()
+    public async Task<IDisposable?> PrepareStopAsync(TimeSpan? wait = null, CancellationToken cancellation = default)
     {
         CancellationTokenSource interrupt;
         lock (state)
@@ -62,7 +62,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
             // refused (a delivery outlasting the timeout) must leave a waiting restart to go on.
             // Meanwhile `stopping` keeps the restart from committing its handover, and a restart
             // already holding the fence gives it up when that commit is refused.
-            var lease = await gate.PrepareStopAsync(timeout);
+            var lease = await gate.PrepareStopAsync(wait ?? timeout, cancellation);
             if (lease is not null)
             {
                 interrupt.Cancel();

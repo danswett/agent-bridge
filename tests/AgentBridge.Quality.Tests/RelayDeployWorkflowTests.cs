@@ -128,6 +128,68 @@ public sealed class RelayDeployWorkflowTests
             Assert.Contains("url=https://relay.example", output, StringComparison.Ordinal);
     }
 
+    // Owner ruling Dec 12: each production rollout drops every connected host, so production follows
+    // the 4-hour train or a dispatch, never a push, and only when a relay path changed.
+    [Fact]
+    public void Production_follows_the_train_or_a_dispatch_never_a_push()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "relay.yml"))));
+        var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
+        Assert.Equal("23 */4 * * *", ((YamlMappingNode)((YamlSequenceNode)on["schedule"]).Children.Single())["cron"].ToString());
+        var production = Job("production");
+        Assert.Contains("gate", ((YamlSequenceNode)production["needs"]).Children.Select(n => n.ToString()));
+        Assert.EndsWith(" && needs.gate.outputs.deploy == 'true'", production["if"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("gate", ((YamlSequenceNode)Job("build")["needs"]).Children.Select(n => n.ToString()));
+        Assert.Contains("(github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' || needs.gate.outputs.deploy == 'true')",
+            Job("build")["if"].ToString(), StringComparison.Ordinal);
+        Assert.False(Job("gate").Children.ContainsKey("environment"));
+        Assert.Equal("max", ((YamlMappingNode)Job("staging")["concurrency"])["queue"].ToString());
+        var concurrency = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["concurrency"];
+        Assert.Equal("${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.rollback_to == '') && 'relay-train' || format('relay-{0}', github.run_id) }}",
+            concurrency["group"].ToString());
+        Assert.Equal("false", concurrency["cancel-in-progress"].ToString());
+    }
+
+    [Theory]
+    [InlineData("push", true, 0, 0, "false", false)]
+    [InlineData("pull_request", true, 0, 0, "false", false)]
+    [InlineData("schedule", true, 0, 0, "false", true)]
+    [InlineData("schedule", true, 0, 1, "true", true)]
+    [InlineData("workflow_dispatch", true, 0, 1, "true", true)]
+    [InlineData("schedule", false, 0, 0, "true", false)]
+    [InlineData("schedule", true, 1, 0, "true", false)]
+    [Trait("Category", "Process")]
+    public void The_gate_deploys_only_a_relay_change_since_productions_commit_on_the_train(
+        string trigger, bool healthy, int unknown, int changed, string deploy, bool diffed)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"relay-gate-{Guid.NewGuid():N}")).FullName;
+        try
+        {
+            var running = new string('a', 40);
+            var script = """
+                curl() { [ "$HEALTHY" = True ] || return 22; printf '{"ok":true,"version":"%s","sockets":[]}\n' "$RUNNING"; }
+                git() { echo "git $*" >> "$LOG"; case "$1" in cat-file) return "$UNKNOWN" ;; diff) return "$CHANGED" ;; esac; return 99; }
+                """ + "\n" + Step(Steps(Job("gate")), "gate")["run"];
+            var start = new ProcessStartInfo(OperatingSystem.IsWindows()
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "/bin/bash", ["-c", script])
+            { RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var (key, value) in new[] { ("EVENT", trigger), ("HEALTHY", healthy.ToString()), ("RUNNING", running),
+                ("UNKNOWN", unknown.ToString()), ("CHANGED", changed.ToString()), ("GITHUB_SHA", new string('b', 40)),
+                ("HEALTHZ", "https://relay.example/healthz"), ("GITHUB_OUTPUT", Path.Combine(dir, "out")), ("LOG", Path.Combine(dir, "log")) })
+                start.Environment[key] = value;
+            using var process = Process.Start(start)!;
+            var output = process.StandardOutput.ReadToEnd() + process.StandardError.ReadToEnd();
+            process.WaitForExit();
+            Assert.True(process.ExitCode == 0, output);
+            Assert.Equal($"deploy={deploy}", File.ReadAllText(Path.Combine(dir, "out")).Trim());
+            var log = File.Exists(Path.Combine(dir, "log")) ? File.ReadAllText(Path.Combine(dir, "log")) : "";
+            Assert.Equal(diffed, log.Contains($"git diff --quiet {running} {new string('b', 40)} -- src/AgentBridge.Relay src/AgentBridge.Transport", StringComparison.Ordinal));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     private static (int Code, string Output, string Log) RunStep(string id, string image, bool updateFails = false,
         string? readyImage = null, string readyRevision = "rev-ready")
     {

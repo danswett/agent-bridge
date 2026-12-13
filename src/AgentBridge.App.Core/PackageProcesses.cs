@@ -57,6 +57,27 @@ public static partial class PackageProcesses
         return null;
     }
 
+    // #7004: the profiles of this installation's other running apps, by their own command line;
+    // null for one that cannot be looked at or is a demo, which no update may ask to quit.
+    public static IReadOnlyList<string?> Apps(string appFolder, int ownApp) => Apps(appFolder, ownApp, Running());
+
+    internal static IReadOnlyList<string?> Apps(string appFolder, int ownApp, IEnumerable<Observed> running)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        // An app started from the installation's stable root entry (#6636, D2) is one of them too.
+        var stable = StableImages(appFolder);
+        var apps = new List<string?>();
+        foreach (var p in running)
+        {
+            if (p.Pid == ownApp || p.Name != "AgentBridge") { continue; }
+            if (p.Image is not null && !p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
+            var profile = Profile(p.CommandLine, "app", out var demo);
+            apps.Add(p.Image is null || p.StartedAt is null || demo ? null : profile);
+        }
+        return apps;
+    }
+
     static string[] StableImages(string appFolder)
     {
         string? installation;
