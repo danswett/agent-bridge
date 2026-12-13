@@ -24,6 +24,8 @@ public sealed record AgentPolicy
     public bool LaunchEnabled { get; init; }
     // The fleet launch route (launch:fleet script credentials). Off until the owner sets agents.fleetLaunch.enabled in config.json; never read from a wire request (#2770).
     public bool FleetLaunchEnabled { get; init; }
+    // agents.endWhenIdle.enabled (#5650): the host ends a session launched with --end-when-idle once it is idle (EndWhenIdleService). Off by default.
+    public bool EndWhenIdleEnabled { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -82,6 +84,14 @@ public sealed record AgentPolicy
                     {
                         if (f.Name == "enabled") { policy = policy with { FleetLaunchEnabled = Bool(f.Value, "agents.fleetLaunch.enabled", problems) }; }
                         else { Unknown($"agents.fleetLaunch.{f.Name}", problems); }
+                    }
+                    break;
+                case "endWhenIdle":
+                    if (!Object(p.Value, "agents.endWhenIdle", problems, out var endWhenIdle)) { return Denied(problems); }
+                    foreach (var e in endWhenIdle.EnumerateObject())
+                    {
+                        if (e.Name == "enabled") { policy = policy with { EndWhenIdleEnabled = Bool(e.Value, "agents.endWhenIdle.enabled", problems) }; }
+                        else { Unknown($"agents.endWhenIdle.{e.Name}", problems); }
                     }
                     break;
                 case "launch":

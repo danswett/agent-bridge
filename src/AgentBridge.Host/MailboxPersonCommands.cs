@@ -27,6 +27,10 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
     {
         if (r.Verb is not ("show" or "spill" or "purge" or "ring")) { return new(Refused: "verb"); }
         if (r.Session is not { } session || !MailboxStore.ValidSession(session)) { return new(Refused: "session-id"); }
+        // A short id names the one session with mail it prefixes; two such sessions refuse rather than guess.
+        if (FleetSessionId.IsShort(session) && journal.Mailbox().Select(e => e.Accepted.Session).Where(s => FleetSessionId.Names(session, s))
+            .Distinct(StringComparer.Ordinal).Take(2).ToArray() is { Length: > 0 } named)
+        { if (named.Length > 1) { return new(Refused: "session-ambiguous"); } session = named[0]; }
         var (through, text) = (long.MaxValue, 0L);
         if (r.Through is not null && !Seq(r.Through, out through)) { return new(Refused: "through"); }
         if (r.Text is not null && (r.Verb != "show" || !Seq(r.Text, out text))) { return new(Refused: "text"); }

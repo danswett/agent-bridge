@@ -46,7 +46,7 @@ internal sealed class RelayMessageOutbox : IDisposable
     // Inert sender custody, not admission or a relay acceptance receipt. Resolve supplies a
     // trusted-roster key only for a new request; retries must survive unavailable/changed keys.
     internal RelayOutboxMessage Prepare(DurableMessageBinding binding, ReadOnlySpan<byte> message,
-        Func<(byte[] PublicKey, long Version)> resolve)
+        Func<(byte[] PublicKey, long Version)> resolve, Func<byte[], byte[]>? wrap = null)
     {
         lock (gate)
         {
@@ -66,7 +66,12 @@ internal sealed class RelayMessageOutbox : IDisposable
                 }
                 var key = resolve();
                 if (key.Version < 1) { throw new CapsuleException("key-unavailable"); }
-                var capsule = DurableMessageCapsule.Seal(body, binding, key.PublicKey);
+                // O1: the capsule plaintext may wrap the text with its sender evidence; the digest stays over the text alone,
+                // so a retry of the same text matches whatever evidence the first attempt sealed.
+                var sealedText = wrap is null ? body : wrap(body);
+                byte[] capsule;
+                try { capsule = DurableMessageCapsule.Seal(sealedText, binding, key.PublicKey); }
+                finally { if (!ReferenceEquals(sealedText, body)) { CryptographicOperations.ZeroMemory(sealedText); } }
                 var saved = new Saved(1, binding, key.Version, digest, capsule);
                 var plain = JsonSerializer.SerializeToUtf8Bytes(saved, Json);
                 try

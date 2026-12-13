@@ -164,4 +164,100 @@ public sealed class WriterIntentTests : IDisposable
         thief.Join();
         Assert.Equal("package-lock-abandoned", Assert.IsType<InvalidOperationException>(stolen).Message);
     }
-}
+
+    static readonly Func<int, long, bool> Gone = (_, _) => false, Running = (_, _) => true;
+
+    void Abandon(WriterIntent intent)
+    {
+        var dead = new Thread(() => intent.Lock(TimeSpan.FromSeconds(5)));
+        dead.Start();
+        dead.Join();
+    }
+
+    [Fact]
+    public void An_intent_is_cleared_only_once_its_helper_is_gone_and_no_handoff_began()
+    {
+        var intent = new WriterIntent(root, time);
+        var record = Register(intent);
+        var stale = intent.Lock(TimeSpan.FromSeconds(5))!;
+        stale.Dispose();
+        Assert.Equal("package-lock-not-held", Assert.Throws<InvalidOperationException>(() => intent.Clear(stale, record, Gone)).Message);
+        Assert.Equal(record, intent.Read());
+        using (var held = intent.Lock(TimeSpan.FromSeconds(5))!)
+        {
+            Assert.Equal("helper-still-running", intent.Clear(held, record, Running));
+            Assert.Equal("writer-intent-changed", intent.Clear(held, record with { Generation = 4 }, Gone));
+            foreach (var custody in new[] { "update-txn.json", "baseline-handoff.json" })
+            {
+                File.WriteAllText(Path.Combine(root, custody), "{}");
+                Assert.Equal("custody-pending", intent.Clear(held, record, Gone));
+                File.Delete(Path.Combine(root, custody));
+            }
+            Assert.Equal(record, intent.Read());
+
+            Assert.Null(intent.Clear(held, record, Gone));
+            Assert.False(File.Exists(IntentFile));
+            Assert.False(intent.StagerMustYield(held));
+            Assert.Equal("no-writer-intent", intent.Clear(held, record, Gone));
+        }
+        Assert.Equal("no-writer-intent", intent.AdmitLock(10, 20, Txn, 3));
+        Assert.Equal(4, Register(intent, generation: 4).Generation);
+    }
+
+    [Fact]
+    public void A_damaged_intent_is_never_cleared()
+    {
+        var intent = new WriterIntent(root, time);
+        var record = Register(intent);
+        File.WriteAllText(IntentFile, "{");
+        using var held = intent.Lock(TimeSpan.FromSeconds(5))!;
+        Assert.Equal("writer-intent-unreadable", intent.Clear(held, record, Gone));
+        Assert.True(File.Exists(IntentFile));
+    }
+
+    [Fact]
+    public void Recovery_takes_an_abandoned_lock_once_the_registered_helper_has_exited()
+    {
+        var intent = new WriterIntent(root, time);
+        var record = Register(intent);
+        Abandon(intent);
+        int? askedPid = null;
+        using var recovered = intent.Recover(TimeSpan.FromSeconds(5), (pid, started) => { askedPid = pid; return false; });
+        Assert.NotNull(recovered);
+        Assert.Equal(record.Pid, askedPid);
+        Assert.Null(intent.Clear(recovered, record, Gone));
+    }
+
+    [Fact]
+    public void Recovery_leaves_an_abandoned_lock_quarantined_while_the_helper_may_run_or_no_intent_names_it()
+    {
+        var withHelper = new WriterIntent(root, time);
+        Register(withHelper);
+        Abandon(withHelper);
+        Assert.Equal("package-lock-abandoned", Assert.Throws<InvalidOperationException>(() => withHelper.Recover(TimeSpan.FromSeconds(5), Running)).Message);
+        Assert.Equal("package-lock-abandoned", Assert.Throws<InvalidOperationException>(() => withHelper.Recover(TimeSpan.Zero, Gone)).Message);
+        Assert.Equal("package-lock-abandoned", Assert.Throws<InvalidOperationException>(() => withHelper.Lock(TimeSpan.Zero)).Message);
+
+        var bare = new WriterIntent(Directory.CreateDirectory(Path.Combine(root, "bare")).FullName, time);
+        Abandon(bare);
+        Assert.Equal("package-lock-abandoned", Assert.Throws<InvalidOperationException>(() => bare.Recover(TimeSpan.FromSeconds(5), Gone)).Message);
+    }
+
+    [Fact]
+    public void Recovery_of_a_lock_nobody_abandoned_is_an_ordinary_lock()
+    {
+        var intent = new WriterIntent(root, time);
+        using (var recovered = intent.Recover(TimeSpan.FromSeconds(5), Running)) { Assert.NotNull(recovered); }
+        using var again = intent.Lock(TimeSpan.Zero);
+        Assert.NotNull(again);
+    }
+
+    [Fact]
+    public void A_process_is_alive_until_its_exit_is_proven()
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        var started = self.StartTime.ToUniversalTime().Ticks;
+        Assert.True(WriterIntent.Alive(self.Id, started));
+        Assert.False(WriterIntent.Alive(self.Id, started - 1), "a pid now belonging to a later process");
+        Assert.False(WriterIntent.Alive(int.MaxValue, started));
+    }}
