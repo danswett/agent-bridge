@@ -8,26 +8,29 @@ namespace AgentBridge.Host;
 internal sealed record DoorbellPointer(int Tag, int N, long First, long Last, string Session);
 
 // The typed pointer (docs/design/doorbell-mailbox-delivery.md, section 1): ids only, never a sender, body, path or token.
+// It names no first sequence (P0, Dec 13): `--through` and `n` are what a reader acts on, and the shorter text fits a 128-column
+// composer row with its cursor margin, which the old seq=m<first>-m<last> form (125 characters) did not.
 internal static class Doorbell
 {
     internal const int MaxLength = 150;
-    static readonly Regex Shape = new(@"\A\[ab:inbox r=(0|[1-9][0-9]?) n=([1-9][0-9]{0,2}) seq=m([1-9][0-9]{0,7})-m([1-9][0-9]{0,7}) " +
-        @"run: agent-bridge-host inbox read --session-id ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) --through m\4\]\z",
+    static readonly Regex Shape = new(@"\A\[ab:inbox r=(0|[1-9][0-9]?) n=([1-9][0-9]{0,2}) " +
+        @"run: agent-bridge-host inbox read --session-id ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}) --through m([1-9][0-9]{0,7})\]\z",
         RegexOptions.CultureInvariant);
 
-    // Null refuses and nothing is typed: the text must parse back to exactly this pointer and stay within 150 characters.
+    // Null refuses and nothing is typed: the text must parse back to exactly this pointer's tag, count, session and last
+    // sequence, its first must be in range, and it must stay within 150 characters.
     internal static string? Format(DoorbellPointer p)
     {
         var text = string.Create(CultureInfo.InvariantCulture,
-            $"[ab:inbox r={p.Tag} n={p.N} seq=m{p.First}-m{p.Last} run: agent-bridge-host inbox read --session-id {p.Session} --through m{p.Last}]");
-        return text.Length <= MaxLength && Parse(text) == p ? text : null;
+            $"[ab:inbox r={p.Tag} n={p.N} run: agent-bridge-host inbox read --session-id {p.Session} --through m{p.Last}]");
+        return text.Length <= MaxLength && p.First >= 1 && p.First <= p.Last && Parse(text) == (p.Tag, p.N, p.Last, p.Session) ? text : null;
     }
 
-    internal static DoorbellPointer? Parse(string text)
+    internal static (int Tag, int N, long Last, string Session)? Parse(string text)
     {
         if (Shape.Match(text) is not { Success: true } m) { return null; }
-        long N(int g) => long.Parse(m.Groups[g].ValueSpan, CultureInfo.InvariantCulture);
-        return N(3) <= N(4) ? new((int)N(1), (int)N(2), N(3), N(4), m.Groups[5].Value) : null;
+        return (int.Parse(m.Groups[1].ValueSpan, CultureInfo.InvariantCulture), int.Parse(m.Groups[2].ValueSpan, CultureInfo.InvariantCulture),
+            long.Parse(m.Groups[4].ValueSpan, CultureInfo.InvariantCulture), m.Groups[3].Value);
     }
 
     // Mailbox-default PR2: the probe asks an unproven session for one read. It names no message, so it never parses as a pointer.

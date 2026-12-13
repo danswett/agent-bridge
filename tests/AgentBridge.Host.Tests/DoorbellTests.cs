@@ -79,18 +79,21 @@ public sealed class DoorbellTests : IDisposable
         Assert.Single(journal.Rings(S)); Assert.Single(composer.Typed);
     }
 
+    // P0 Dec 13: no seq range, so the pointer plus the composer's 5-column cursor margin (CopilotDoorbellComposer) fits a 128-column
+    // row for any tag and count with sequences up to 6 digits; the old seq form was 125 characters for small ones and never fit.
     [Fact]
-    public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
+    public void The_formatter_types_ids_only_fits_a_128_column_row_and_refuses_anything_it_cannot_parse_back()
     {
-        Assert.Equal("[ab:inbox r=1 n=3 seq=m120-m122 run: agent-bridge-host inbox read --session-id " + S + " --through m122]",
+        Assert.Equal("[ab:inbox r=1 n=3 run: agent-bridge-host inbox read --session-id " + S + " --through m122]",
             Doorbell.Format(new(1, 3, 120, 122, S)));
-        var worst = Doorbell.Format(new(99, 999, 99_999_999, 99_999_999, S))!;
-        Assert.Equal(149, worst.Length);
+        Assert.True(Doorbell.Format(new(99, 999, 1, 999_999, S))!.Length + 5 <= 128);
+        var worst = Doorbell.Format(new(99, 999, 1, 99_999_999, S))!;
+        Assert.Equal(125, worst.Length);
         Assert.All(worst, c => Assert.InRange(c, ' ', '~'));
-        Assert.Equal(new DoorbellPointer(99, 999, 99_999_999, 99_999_999, S), Doorbell.Parse(worst));
+        Assert.Equal((99, 999, 99_999_999L, S), Doorbell.Parse(worst));
         Assert.All(new DoorbellPointer[] { new(1, 3, 1, 100_000_000, S), new(100, 3, 1, 2, S), new(1, 1000, 1, 2, S), new(1, 3, 5, 2, S),
-            new(1, 3, 1, 2, S.ToUpperInvariant()), new(1, 3, 1, 2, "s1 --through m9") }, p => Assert.Null(Doorbell.Format(p)));
-        Assert.Null(Doorbell.Parse(worst.Replace("--through m99999999", "--through m1")));
+            new(1, 3, 0, 2, S), new(1, 3, 1, 2, S.ToUpperInvariant()), new(1, 3, 1, 2, "s1 --through m9") }, p => Assert.Null(Doorbell.Format(p)));
+        Assert.Null(Doorbell.Parse(worst.Replace(" n=999 ", " n=999 seq=m1-m99999999 ")));
         Assert.Null(Doorbell.Parse(worst + " "));
     }
 

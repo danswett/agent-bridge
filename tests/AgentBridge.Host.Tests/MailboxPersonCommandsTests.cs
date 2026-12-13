@@ -131,9 +131,9 @@ public sealed class MailboxPersonCommandsTests : IDisposable
     {
         Offer("agent", "stale", priority: "fyi"); served.Add(Offer("agent", "served", priority: "fyi").Request); time.Advance(TimeSpan.FromMinutes(61)); Offer("agent", "fresh");
         Assert.Equal("rung\n", Run("ring").Text); Assert.Equal("dropped:ttl,mailboxed:,mailboxed:", States());
-        Assert.Contains(" n=2 seq=m2-m3 ", composer.Typed[^1]);
+        Assert.Contains(" n=2 run: ", composer.Typed[^1]); Assert.EndsWith(" --through m3]", composer.Typed[^1]);
         Assert.True(ringer.Sighted(new(S, 42, 1234), composer.Typed[^1], 8)); served.Clear(); Assert.Equal("expiry-deferred", Run("ring").Refused);
-        time.Advance(TimeSpan.FromMilliseconds(1)); Assert.Equal("rung\n", Run("ring").Text); Assert.Contains(" n=1 seq=m3-m3 ", composer.Typed[^1]);
+        time.Advance(TimeSpan.FromMilliseconds(1)); Assert.Equal("rung\n", Run("ring").Text); Assert.Contains(" n=1 run: ", composer.Typed[^1]); Assert.EndsWith(" --through m3]", composer.Typed[^1]);
     }
 
     [Fact]
