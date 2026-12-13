@@ -506,10 +506,18 @@ public class RelayMessageIngressTests
             return JsonSerializer.SerializeToElement(put);
         }
 
+        // A holder with no roleId or epoch is a half role put: refused, never queued as an ordinary one.
+        JsonElement HolderOnly()
+        {
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), NodeOf(Holder)).GetRawText())!.AsObject();
+            put["holder"] = Holder;
+            return JsonSerializer.SerializeToElement(put);
+        }
+
         // The holder's session at the right epoch, but on another approved host than the binding's: never admitted.
         foreach (var (put, code) in new[] { (RolePut(Holder, 2), "stale"), (RolePut("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"), "stale"),
             (RolePut(Holder, host: World.Id("H")), "stale"), (RolePut(Holder, null), "bad-request"),
-            (RolePut(Holder, node: NodeOf("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")), "bad-request") })
+            (RolePut(Holder, node: NodeOf("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")), "bad-request"), (HolderOnly(), "bad-request") })
         {
             var (refused, record) = await Admit(ingress, evidence, put);
             Refused(refused, code);

@@ -44,7 +44,7 @@ public sealed class RelayMessageIngress(IRosterStore? store, DeviceRoster roster
             { throw new RelayQueueException("bad-request"); }
             if (!await roster.HostsApprovedAsync(account, device, host, ct)) { throw new RelayQueueException("not-approved"); }
             RelayMessageQueue.Offer offer = new(request, device, principal, session, capsule);
-            if (message.TryGetProperty("roleId", out _) || message.TryGetProperty("epoch", out _))
+            if (message.TryGetProperty("roleId", out _) || message.TryGetProperty("epoch", out _) || message.TryGetProperty("holder", out _))
             {
                 if (seats?.Store is not { } seatStore) { throw new RelayQueueException("unsupported"); }
                 // The seat binding is admitted by the holder's full session id (holder), which must be the put's routed node.
