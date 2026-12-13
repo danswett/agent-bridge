@@ -94,6 +94,8 @@ into it, and a person retries or ends it. It never falls back to legacy input.
 - `holder-present`: more than one process holds the id, or one appeared before the load.
 - `person-holder`: a person's own terminal still holds the session; the person exits it, then adopts.
 - `already-owned`: the session is already inbox-owned, or another adoption or launch holds it.
+- `headless-off`: `agents.headless.copilot` is off on this host; the refusal names the setting (section 4). An adoption already
+  in progress still completes.
 - `discovery-held`, `kill-switch`, `read-only`: as for launch and end.
 - `scope`: the caller may not adopt this session (section 3, "Who may adopt").
 
@@ -125,7 +127,7 @@ all-legacy, never mixed. Machine by machine is fine.
 
 The 7-day gate clock (section 9) covers the whole Copilot fleet, so it completes after step 4.
 
-**Activation as a per-session choice** (agreed with MESSAGING, Dec 13 14:42; Eng, 14:41). `inputOwner` is the per-session flag
+**Activation as a per-session choice** (agreed with MESSAGING, Dec 13 14:42; accepted by Eng, 14:43). `inputOwner` is the per-session flag
 that allows this order, and the legacy and inbox routes never both deliver to one session. r-t activates Copilot's headless
 capability, meaning launch plus every inbox route together (inbox-contract §6), but it does not flip every new launch. Each
 launch or adoption chooses its launch mode, and `inputOwner` is persisted from that choice before the session is published:
@@ -135,9 +137,12 @@ launch or adoption chooses its launch mode, and `inputOwner` is persisted from t
 - adoption always produces an inbox-owned session (steps 4 and 5).
 
 A launch that names no mode stays legacy until the owner rules that new Copilot launches default to headless. A host setting
-`agents.headless.copilot` (person-only, default off until the pilot) admits the headless mode on that host, and turning it
-off refuses new headless launches without touching sessions that are already inbox-owned. Claude and Codex have no headless mode
-until their adapters qualify (section 9).
+`agents.headless.copilot` (person-only, default off until the pilot) admits **new** headless launches and **new** adoptions on that
+host (Eng, accepted 14:43). Turning it off refuses only those; it never strands an existing session. Keeper reattach, restart
+recovery and an adoption already in progress still complete, and sessions already inbox-owned are untouched. The refusal names
+the setting (`agents.headless.copilot is off on this host`), so the owner is not left guessing which key to set. When the pilot
+starts, LANE-NATIVE tells the Chief in one message which hosts need the person's edit, so the owner edits once. Claude and Codex
+have no headless mode until their adapters qualify (section 9).
 
 MESSAGING's delivery seams need no fleet switch: each keys off `IInputOwnership.InboxOwns(session)`, namely person replies
 (`ReplyOptions.InboxReply`), stop (`StopOptions.InboxEnd`), adapter answers and runtime state. Per headless session:
