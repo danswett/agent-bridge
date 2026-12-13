@@ -213,6 +213,8 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
             transactions.Advance(held, record, next);
             record = next;
         }
+        // The last journal write can itself cross the deadline: this pass then ends terminal, not recovered.
+        if (accounted && time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
         return "recovered";
     }
 }
