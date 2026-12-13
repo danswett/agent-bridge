@@ -162,4 +162,33 @@ public sealed partial class SlotPreparationTests
         Assert.Equal("transaction-changed", Assert.IsType<InvalidOperationException>(both.InnerExceptions[1]).Message);
         Assert.Equal(1, new SlotPointer(Root).Generation());
     }
+
+    [Fact]
+    public async Task A_writer_budget_spent_waiting_for_the_lock_publishes_nothing()
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var request = Admitted(PointerTarget("new"), 7, 1);
+        var locked = new ManualResetEventSlim();
+        var release = new ManualResetEventSlim();
+        // Another writer holds the lock past the helper's writer deadline, then lets go.
+        var other = new Thread(() =>
+        {
+            using var held = new WriterIntent(Root, commitTime).Lock(TimeSpan.FromSeconds(5))!;
+            locked.Set();
+            release.Wait();
+            commitTime.Advance(WriterIntent.WriterBudget);
+        });
+        other.Start();
+        Assert.True(locked.Wait(TimeSpan.FromSeconds(5)));
+        var acknowledged = false;
+
+        var committing = Task.Run(() => new UpdateCommitter(Root, commitTime).Commit(request, _ => { acknowledged = true; return Acknowledger; }, Running));
+        await Task.Delay(200);
+        release.Set();
+        other.Join();
+
+        Assert.Equal("writer-deadline-passed", await committing.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.False(acknowledged);
+        Assert.Null(Transaction);
+    }
 }

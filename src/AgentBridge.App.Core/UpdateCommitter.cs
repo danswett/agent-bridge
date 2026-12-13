@@ -64,6 +64,8 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         var record = new UpdateTransaction.Record(request.Transaction, request.Generation, UpdateTransaction.Phase.PendingHealth,
             request.Next.Slot.Version, request.Next, previous, handoff.OldPair, intent.UpdateDeadline);
         if (transactions.Read() is not null) { return "transaction-pending"; }
+        // Waiting for the lock and verifying the old slot spend the helper's budget too: an expired handoff publishes nothing.
+        if (time.GetUtcNow() >= intent.WriterDeadline) { return "writer-deadline-passed"; }
         transactions.Publish(held, intent, record);
 
         string? Abort(string why)
