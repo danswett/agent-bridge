@@ -21,14 +21,12 @@ public sealed class RoleSeatLaunchHookTests
         public Task<LaunchResult> LaunchAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 
-    sealed class Seats : IRoleSeatClient
+    sealed class Seats
     {
-        public readonly List<(string Role, string Class, string Session, Guid Activation)> Claims = [];
-        public Func<SeatClaim> Answer = () => new(null, Guid.NewGuid(), 1);
-        public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, Guid activationId, CancellationToken ct)
+        public readonly List<(string Role, string Class, string Session, string Activation)> Claims = [];
+        public Func<(string? Error, int Epoch)> Answer = () => (null, 1);
+        public Task<(string? Error, int Epoch)> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct)
         { lock (Claims) { Claims.Add((roleName, roleClass, sessionId, activationId)); } return Task.FromResult(Answer()); }
-        public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct) => throw new NotSupportedException();
-        public Task EndAsync(string roleName, string sessionId, CancellationToken ct) => throw new NotSupportedException();
     }
 
     const string Session = "77777777-7777-4777-8777-777777777777";
@@ -44,10 +42,10 @@ public sealed class RoleSeatLaunchHookTests
     {
         var (launcher, seats, log) = (new Launcher(), new Seats(), new List<string>());
         if (mode == "unavailable") { seats.Answer = () => throw new IOException("relay down"); }
-        if (mode == "unseated") { seats.Answer = () => new("held", Guid.NewGuid(), 0); }
+        if (mode == "unseated") { seats.Answer = () => ("held", 0); }
         var key = Guid.NewGuid();
         var request = new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", FleetName = "w", SeatRole = "lane-native", SeatClass = "builder" };
-        var hook = new RoleSeatLaunchHook(launcher, seats, l => { lock (log) { log.Add(l); } });
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, l => { lock (log) { log.Add(l); } });
         var result = await hook.Wrap((_, _, start) => start())(request, "agent:x", () => Task.FromResult(mode switch
         {
             "late" or "follow-ended" => new LaunchResult(LaunchOutcome.Unconfirmed) { Session = Session },
@@ -60,7 +58,10 @@ public sealed class RoleSeatLaunchHookTests
         if (mode == "follow-ended") { launcher.EndFollowing(key); }
         launcher.Register(key, Session);   // a second (or late) registration claims nothing more
         if (mode is "failed" or "follow-ended") { Assert.Empty(seats.Claims); return; }
-        Assert.Equal([("lane-native", "builder", Session, key)], seats.Claims);
+        var only = Assert.Single(seats.Claims);
+        Assert.Equal(("lane-native", "builder", Session), (only.Role, only.Class, only.Session));
+        // A canonical v4 activation id of its own, never the (possibly derived) launch key.
+        Assert.True(Guid.TryParseExact(only.Activation, "D", out var activation) && activation.Version == 4 && activation != key);
         lock (log)
         {
             Assert.Single(log, l => l.StartsWith("role seat: role=lane-native session=77777777", StringComparison.Ordinal)
@@ -73,7 +74,7 @@ public sealed class RoleSeatLaunchHookTests
     {
         var (launcher, seats) = (new Launcher(), new Seats());
         var key = Guid.NewGuid();
-        var hook = new RoleSeatLaunchHook(launcher, seats, _ => { });
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, _ => { });
         await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = key.ToString("D"), FleetName = "w" }, "agent:x",
             () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
         launcher.Register(key, Session);

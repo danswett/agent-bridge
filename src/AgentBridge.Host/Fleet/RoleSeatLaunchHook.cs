@@ -8,16 +8,20 @@ namespace AgentBridge.Host.Fleet;
 // never waits on or fails for the seat: a refused or unavailable claim is logged, and the session runs unseated.
 public sealed class RoleSeatLaunchHook
 {
+    // The host seat client's claim (ROSTER's RoleSeatClient.ClaimAsync): role name, catalog kind, session id and a canonical v4
+    // activation id, answered with the store's error code (null when claimed) and the seat epoch.
+    public delegate Task<(string? Error, int Epoch)> Claim(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct);
+
     // Launches still waiting to register; bounded, so launches that never register cannot grow it.
     const int MaxPending = 64;
-    readonly IRoleSeatClient seats;
+    readonly Claim claim;
     readonly Action<string> log;
     readonly object gate = new();
-    readonly OrderedDictionary<Guid, (string Role, string Class)> pending = [];
+    readonly OrderedDictionary<Guid, (string Role, string Class, string Activation)> pending = [];
 
-    public RoleSeatLaunchHook(ISessionLauncher launcher, IRoleSeatClient seats, Action<string> log)
+    public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log)
     {
-        this.seats = seats;
+        this.claim = claim;
         this.log = log;
         launcher.RequestRegistered += Registered;
         launcher.RequestFailed += Forget;
@@ -36,7 +40,8 @@ public sealed class RoleSeatLaunchHook
         {
             pending.Remove(key);
             if (pending.Count >= MaxPending) { pending.RemoveAt(0); }   // the oldest
-            pending.Add(key, (role, kind));
+            // The seat store wants a canonical v4 activation id; a launch key may be derived, so each launch gets its own.
+            pending.Add(key, (role, kind, Guid.NewGuid().ToString("D")));
         }
         var result = await inner(request, peer, start);
         if (result is { Outcome: LaunchOutcome.Started, Session: { } session }) { Registered(key, session); }
@@ -49,19 +54,19 @@ public sealed class RoleSeatLaunchHook
     // Once per launch: the first registration takes the pending role.
     void Registered(Guid key, string session)
     {
-        (string Role, string Class) seat;
+        (string Role, string Class, string Activation) seat;
         lock (gate) { if (!pending.Remove(key, out seat)) { return; } }
-        _ = ClaimAsync(seat.Role, seat.Class, session, key);
+        _ = ClaimAsync(seat.Role, seat.Class, session, seat.Activation);
     }
 
-    async Task ClaimAsync(string role, string kind, string session, Guid activation)
+    async Task ClaimAsync(string role, string kind, string session, string activation)
     {
         var who = session.Length > 8 ? session[..8] : session;
         try
         {
-            var claim = await seats.ClaimAsync(role, kind, session, activation, CancellationToken.None);
-            log(claim.Error is null ? $"role seat: role={role} session={who} claimed epoch={claim.Epoch}"
-                : $"role seat: role={role} session={who} not claimed ({claim.Error}); the session runs unseated");
+            var (error, epoch) = await claim(role, kind, session, activation, CancellationToken.None);
+            log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
+                : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         { log($"role seat: role={role} session={who} not claimed (unavailable: {e.GetType().Name}); the session runs unseated"); }

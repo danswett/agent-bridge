@@ -1161,10 +1161,6 @@ async Task<int> ServeAsync(HostHandover handover)
     var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteMode, () => identity.Account?.AccountId, samePcPin.AccountGate,
         recentFleetActivity, displayRoster: liteRegistry);
     launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
-    // Owner 13:4x (Dec 12): a fleet launch naming a catalog seat role claims that seat once its session registers. Dark until the
-    // host seat client (ROSTER step 4, #6866) is wired here; with no client a seatRole is carried but nothing is claimed.
-    AgentBridge.Host.Fleet.IRoleSeatClient? roleSeats = null;
-    if (roleSeats is not null) { launcher.NamedLaunch = new AgentBridge.Host.Fleet.RoleSeatLaunchHook(launcher, roleSeats, Log).Wrap(launcher.NamedLaunch); }
     AgentPipeLaunch? grantPipe = null;
     FleetStopCommands? fleetStop = null;
     FleetResumeCommands? fleetResume = null;
