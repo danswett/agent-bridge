@@ -29,6 +29,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         public readonly (Guid Id, string Fingerprint) Key = (id, fingerprint);
         public ReadOnlyMemory<byte>? Payload = payload;
+        // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
+        public CancellationTokenRegistration Withdrawal;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
@@ -80,7 +82,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload));
         }
-        if (ct.CanBeCanceled) { ct.Register(() => Withdraw(op, "withdrawn-before-prompt")); }
+        if (ct.CanBeCanceled)
+        {
+            var withdrawal = ct.Register(() => Withdraw(op, "withdrawn-before-prompt"));
+            lock (gate) { if (held.Contains(op)) { op.Withdrawal = withdrawal; } else { withdrawal.Unregister(); } }
+        }
         _ = PumpAsync();
         return op.Admission.Task;
     }
@@ -93,6 +99,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
             (writing, early) = (turn = new($"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
+            held[0].Withdrawal.Unregister();
             held.RemoveAt(0);
             (turn.Op.Now.Turn, prompt, turn.Op.Payload) = (turn.Id, new(sessionId!, [new("text", Encoding.UTF8.GetString(turn.Op.Payload!.Value.Span))]), null);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
@@ -184,7 +191,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     void Withdraw(Op op, string reason)
     {
-        lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
+        lock (gate) { if (!held.Remove(op)) { return; } op.Withdrawal.Unregister(); ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
     void Emit(string kind, Turn? t, ReceiptState? state)
