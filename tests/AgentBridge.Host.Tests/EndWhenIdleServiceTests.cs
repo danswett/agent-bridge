@@ -14,6 +14,7 @@ public sealed class EndWhenIdleServiceTests
         public readonly FakeTimeProvider Time = new(DateTimeOffset.Parse("2026-12-12T20:00:00Z"));
         public Session Row = Make(SessionStatus.Working);
         public bool EndsWhenIdle = true, Enabled = true, Reviewer;
+        public bool? ReviewersOn;
         public string? Veto;
         // What StopService's dispatch callback sees when it differs from the snapshot.
         public Session? AtDispatch;
@@ -27,7 +28,7 @@ public sealed class EndWhenIdleServiceTests
             BeforeDispatch?.Invoke();
             Stops.Add((request, dispatch(1, Time.GetUtcNow())));
             return Task.FromResult(new StopResult(Answer, Answer == StopOutcome.Confirm ? "person-required" : null));
-        }, null, Time, _ => { }, _ => Reviewer);
+        }, null, Time, _ => { }, _ => Reviewer, () => ReviewersOn ?? Enabled);
 
         public async Task After(TimeSpan by) { Time.Advance(by); await Service.PassAsync(); }
     }
@@ -85,6 +86,21 @@ public sealed class EndWhenIdleServiceTests
         Assert.Empty(rig.Stops);
         await rig.After(TimeSpan.FromSeconds(1));
         Assert.Equal(on ? 1 : 0, rig.Stops.Count(s => s.Dispatched));
+    }
+
+    // Chief S53 ruling (Dec 13): the reviewer end needs no owner press; only the person stating it off stops it.
+    [Theory]
+    [InlineData(true, true, 1)]
+    [InlineData(true, false, 0)]
+    [InlineData(false, true, 0)]
+    public async Task The_reviewer_end_runs_by_default_and_the_end_when_idle_opt_in_still_does_not(bool reviewer, bool reviewersOn, int ended)
+    {
+        var rig = new Rig { Enabled = false, EndsWhenIdle = !reviewer, Reviewer = reviewer, ReviewersOn = reviewersOn };
+        await rig.After(TimeSpan.Zero);
+        rig.Row = Make(SessionStatus.Idle);
+        await rig.After(TimeSpan.Zero);
+        await rig.After(EndWhenIdleService.ReviewerGrace);
+        Assert.Equal(ended, rig.Stops.Count(s => s.Dispatched));
     }
 
     [Fact]

@@ -1238,7 +1238,8 @@ async Task<int> ServeAsync(HostHandover handover)
                             && service.LaunchedBy(request, session) && launcher.LaunchRole(session) is null && launcher.DisplayRoleOf(session, source.ProcessOf(session)) == "reviewer";
                     }
                     catch (InvalidOperationException) { return false; }
-                });
+                },
+                reviewersOn: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy: var agents } && !(agents.EndWhenIdleSet && !agents.EndWhenIdleEnabled));
             _ = endWhenIdle.RunAsync(stop.Token);
         }
         // Resume in place for a coordinator (#4318): the launch record decides who is a coordinator and what the session was.

@@ -15,10 +15,11 @@ namespace AgentBridge.Host;
 // Audited under the host's own principal. Not yet here: the expects-reply marker and the reaper effect adapter (#4887).
 // idleReviewer: a session whose current process an agent launched with displayRole reviewer (never a resume or a lead) ends the same way, held
 // ReviewerGrace instead, so one-off readers stop piling up without --end-when-idle and a reader paired with another keeps its pause.
-// Off unless the person sets agents.endWhenIdle.enabled.
+// The --end-when-idle end is off unless the person sets agents.endWhenIdle.enabled; the reviewer end (reviewersOn) is on unless the person
+// sets it false, so no owner press is needed for it (Chief S53 ruling, Dec 13).
 internal sealed class EndWhenIdleService(ISessionSource source, Func<string, bool> eligible, Func<Session, string?> veto, Func<bool> enabled,
     Func<StopRequest, Func<int, DateTimeOffset, bool>, Task<StopResult>> stop, AgentAuditLog? audit, TimeProvider time, Action<string> log,
-    Func<string, bool>? idleReviewer = null)
+    Func<string, bool>? idleReviewer = null, Func<bool>? reviewersOn = null)
 {
     public const string Principal = "host:end-when-idle";
     public static readonly TimeSpan Grace = TimeSpan.FromSeconds(30);
@@ -50,7 +51,7 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
 
     internal async Task PassAsync()
     {
-        if (!enabled()) { watched.Clear(); return; }
+        if (!enabled() && reviewersOn?.Invoke() != true) { watched.Clear(); return; }
         var now = time.GetTimestamp();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var session in source.Snapshot())
@@ -74,7 +75,8 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
         foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
     }
 
-    TimeSpan? GraceOf(string session) => eligible(session) ? Grace : idleReviewer?.Invoke(session) == true ? ReviewerGrace : null;
+    TimeSpan? GraceOf(string session) => enabled() && eligible(session) ? Grace
+        : (reviewersOn ?? enabled)() && idleReviewer?.Invoke(session) == true ? ReviewerGrace : null;
 
     static bool Quiet(Session s) => s.Status == SessionStatus.Idle && s.Question is null && s.Attention is null
         && s.Activity.Background is null && s.QueueDeferral is null;
@@ -90,7 +92,7 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
         // recorded, so its outcome is written even when a later check refuses.
         bool Dispatch(int pid, DateTimeOffset at)
         {
-            if (!enabled() || source.GetForStop(session) is not { } current || !Quiet(current)
+            if (source.GetForStop(session) is not { } current || !Quiet(current)
                 || (current.Activity.TurnCount, current.StatusSince) != watch.Seen || GraceOf(session) is not { } grace || veto(current) is not null) { return false; }
             // Which grace applies can change while StopService waits (a launch record ages out): the one it has now must have passed.
             if (watch.QuietFrom is not { } from || time.GetElapsedTime(from) < grace) { early = true; return false; }
