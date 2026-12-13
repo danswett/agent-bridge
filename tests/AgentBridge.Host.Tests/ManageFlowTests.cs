@@ -666,6 +666,57 @@ public sealed class ManageFlowTests : IAsyncLifetime
         Assert.Empty(notices);
     }
 
+    const string Catalog = """{"chief":{"kind":"lead","agent":"copilot","models":[{"model":"claude-opus-5.5","effort":"medium"}]}}""";
+
+    static string Sha(string text) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
+    static async Task<ManageResult> SendWithRolesAsync(SecureChannel ch, SignedCommand command, string? roles)
+    {
+        var response = await ch.RequestAsync(ManageProtocol.AgentsSet, roles is null ? new { command } : new { command, roles });
+        Assert.True(response.GetProperty("ok").GetBoolean(), response.GetRawText());
+        return response.GetProperty("result").Deserialize<ManageResult>(ProtocolJson.Options)!;
+    }
+
+    [Fact]
+    public async Task The_role_catalog_goes_beside_the_press_bound_by_its_signed_hash()
+    {
+        var (phone, ch) = await OpenAsync();
+
+        var result = await SendWithRolesAsync(ch, Sign(phone.Key, ManageProtocol.AgentsSet, new { chiefRole = "chief", rolesSha256 = Sha(Catalog) }), Catalog);
+
+        Assert.Equal(ManageOutcome.Done, result.Outcome);
+        Assert.Contains("role catalog of 1 role", result.Detail);
+        var (roles, problem) = FleetRoleCatalog.Current(folder);
+        Assert.Null(problem);
+        Assert.Equal("chief", Assert.Single(roles).Name);
+        var (settings, _) = HostSettings.Load(folder);
+        Assert.Equal("chief", settings.Agents.ChiefRole);
+    }
+
+    [Theory]
+    [InlineData("other", true, ManageReason.BadArgs)]
+    [InlineData("none", true, ManageReason.BadArgs)]
+    [InlineData("signed", false, ManageReason.BadArgs)]
+    [InlineData("bad-kind", true, ManageReason.InvalidValue)]
+    public async Task A_catalog_not_bound_to_the_press_or_that_would_not_load_writes_nothing(string hash, bool send, string reason)
+    {
+        WriteConfig(new { enabled = false });
+        var before = File.ReadAllText(Config);
+        var (phone, ch) = await OpenAsync();
+        var catalog = hash == "bad-kind" ? Catalog.Replace("\"lead\"", "\"boss\"") : Catalog;
+        object args = hash switch
+        {
+            "other" => new { enabled = true, rolesSha256 = Sha(Catalog + " ") },
+            "none" => new { enabled = true },
+            _ => new { enabled = true, rolesSha256 = Sha(catalog) },
+        };
+
+        var result = await SendWithRolesAsync(ch, Sign(phone.Key, ManageProtocol.AgentsSet, args), send ? catalog : null);
+
+        Assert.Equal((ManageOutcome.Refused, reason), (result.Outcome, result.Reason));
+        Assert.Equal(before, File.ReadAllText(Config));
+    }
+
     [Fact]
     public async Task A_config_file_with_a_repeated_key_is_refused_and_left_as_it_is()
     {

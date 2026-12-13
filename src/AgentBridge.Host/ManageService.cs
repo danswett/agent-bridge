@@ -375,6 +375,7 @@ public sealed class ManageService
         try
         {
             var (change, code, words) = v.Body.ContentSha256 is null ? ManageAgents.Parse(v.Body.Args) : (null, ManageReason.BadArgs, ManageAgents.Usage);
+            if (change is { } parsed) { (change, code, words) = ManageAgents.Bind(parsed, data); }
             if (change is null) { return Refused(v, "agents", code!, words!); }
             if (!Enabled()) { return Refused(v, "agents", ManageReason.Disabled, "managing this machine from other devices was turned off here (permissions.remoteManage); nothing was changed"); }
             if (ReadOnly() is { } nowReadOnly) { return Refused(v, "agents", ManageReason.ReadOnly, $"this machine became read-only for other devices: {nowReadOnly}; nothing was changed"); }
