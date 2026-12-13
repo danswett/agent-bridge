@@ -1837,7 +1837,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
             CancellationToken.None)).ToArray();
         await Retrying(clock, sending);
         Assert.All(sending, x => Assert.Equal(LaunchOutcome.Unconfirmed, x.Result.Result.Outcome)); // the fixture's started launch, never a refusal
-        Assert.Equal((4, 16), (launcher.Launches, s.Link.Calls));
+        Assert.Equal(4, launcher.Launches);
+        // At most the sender's own schedule (a send at 0, 60, 120 and 180 s) per launch; one whose wait registered after the shared clock moved
+        // can land a retry after the warm-up and need fewer. Only the upper bound keeps the peer under its refusal cap (#7071 ubuntu 1/4 flake).
+        Assert.InRange(s.Link.Calls, 4, 4 * (1 + (int)(FleetRemoteLaunchSender.WarmUpRetryBudget / FleetRemoteLaunchSender.WarmUpRetryEvery)));
     }
     [Fact]
     public async Task A_peer_still_warming_up_when_the_retry_budget_runs_out_reaches_the_caller_as_warming_up_not_policy()
