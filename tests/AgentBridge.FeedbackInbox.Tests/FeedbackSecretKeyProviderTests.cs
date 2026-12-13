@@ -27,6 +27,7 @@ public sealed class FeedbackSecretKeyProviderTests
         Base64Url.EncodeToString(new byte[33]),                               // too long
         Base64Url.EncodeToString(new byte[32])[..42] + "B",                   // non-canonical trailing bits
         Convert.ToHexString(new byte[32]),                                    // hex
+        Base64Url.EncodeToString(new byte[32]) + "\n",                       // a trailing newline (store the value without one)
         "",
     };
 

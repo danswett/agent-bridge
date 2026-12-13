@@ -30,6 +30,11 @@ public sealed class FeedbackSenderFactory(Func<AppPreferences> preferences, Func
     public const string ProductionKeyId = "fb-prod-2026-12";
     public const string ProductionPublicKey = "gxsI2BCS9jpFbI86RY-SUR8J5k1ZJXd0vqjmGajrWVc";
 
+    // The custody gate (docs/feedback-custody.md and docs/feedback-privacy.md): unverified production custody keeps sending unavailable.
+    // True only in the reviewed sender head that Quality's matching-key proof, the worker binding and the negative and output proof are
+    // bound to; until then the compiled key opens nothing and only a staging override can.
+    public const bool ProductionCustodyVerified = false;
+
     public FeedbackAvailability Availability => Evaluate().Availability;
 
     public bool IsAvailable => Availability == FeedbackAvailability.Available;
@@ -37,10 +42,11 @@ public sealed class FeedbackSenderFactory(Func<AppPreferences> preferences, Func
     // The sender for the relay as it is now, or null when Availability is not Available.
     public FeedbackSender? TryCreate() => Evaluate().Sender;
 
-    // The settings are a staging override: used only when both are set, otherwise the compiled-in key.
+    // The settings are a staging override: used only when both are set, otherwise the compiled-in key once its custody is verified.
     static bool Overridden(AppPreferences p) => !string.IsNullOrWhiteSpace(p.FeedbackKeyId) && !string.IsNullOrWhiteSpace(p.FeedbackPublicKey);
-    static string? KeyId(AppPreferences p) => Overridden(p) ? p.FeedbackKeyId : ProductionKeyId;
-    static string? PublicKey(AppPreferences p) => Overridden(p) ? p.FeedbackPublicKey : ProductionPublicKey;
+    static string? KeyId(AppPreferences p) => Overridden(p) ? p.FeedbackKeyId : Compiled(ProductionKeyId);
+    static string? PublicKey(AppPreferences p) => Overridden(p) ? p.FeedbackPublicKey : Compiled(ProductionPublicKey);
+    static string? Compiled(string value) => ProductionCustodyVerified ? value : null;
 
     (FeedbackAvailability Availability, FeedbackSender? Sender) Evaluate()
     {
