@@ -16,9 +16,18 @@ public sealed class CodexAppServerAdapterTests
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
         public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
         public bool FailWrites; // the stream stays open but writes fail
+        // While turn/start is written: the turn completes, turn/start is answered and the stream closes; the write completes only once Hold does.
+        public (string Turn, Task Hold)? EndDuringStart;
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             if (FailWrites) { throw new IOException("write failed"); }
+            if (EndDuringStart is { } e && line.Contains("\"turn/start\"", StringComparison.Ordinal))
+            {
+                EndDuringStart = null;
+                Completed(e.Turn, "completed");
+                Say("""{"id":ID,"result":{"turn":{"id":"TURN"}}}""".Replace("ID", JsonDocument.Parse(line).RootElement.GetProperty("id").GetInt64().ToString()).Replace("TURN", e.Turn));
+                Close(); await e.Hold;
+            }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); }
             await fromClient.Writer.WriteAsync(line, ct);
         }
@@ -104,6 +113,20 @@ public sealed class CodexAppServerAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:failed", "turn-start", "turn-end:completed"], await Events(6));
         // A failed turn started from the input but does not prove it processed.
         Assert.Equal((Outcome.Evidence, S.RuntimeIngested), await adapter.QueryOutcomeAsync(firstEnv.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+    }
+    [Fact]
+    public async Task A_turn_end_and_a_close_read_during_turn_start_still_settle_the_turn_processed()
+    {
+        await Ready();
+        var release = new TaskCompletionSource();
+        server.EndDuringStart = ("turn_1", release.Task);
+        var env = Env("last");
+        var send = adapter.SendAsync(env, default);
+        Assert.Equal<string>(["negotiated", "unknown"], await Events(2)); // the close is handled before turn/start's answer is taken
+        release.SetResult();
+        Assert.Equal(Outcome.Admitted, (await send.WaitAsync(TimeSpan.FromSeconds(5))).Outcome);
+        Assert.Equal<string>(["negotiated", "unknown", "turn-start", "turn-end:completed"], await Events(4));
+        Assert.Equal((Outcome.Evidence, S.Processed), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
     }
     [Fact]
     public async Task Cancel_interrupts_the_named_turn_and_an_interrupted_end_stays_cancel_unknown_and_replays()

@@ -126,8 +126,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (current?.Id != id) { return; }
             (t, current) = (current, null);
-            // Only "completed" proves the input processed; an interrupted or failed turn still started from it.
-            t.Op.Now = t.Op.Now with { State = status == "completed" ? Processed : RuntimeIngested, Settled = true };
+            // Only "completed" proves the input processed; an interrupted or failed turn still started from it. Either settles the
+            // outcome, even if the stream closed after turn/completed was read.
+            t.Op.Now = t.Op.Now with { State = status == "completed" ? Processed : RuntimeIngested, Settled = true, Reconciling = false };
             ended[id] = status; endedOrder.Enqueue(id);
             if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
             Emit("turn-end:" + status, t.Op, status == "completed" ? Processed : null);
