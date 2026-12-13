@@ -92,10 +92,10 @@ public sealed class NativeInputSetupTests
             hostedArm64, foregroundMatches, DateTimeOffset.Parse(now, System.Globalization.CultureInfo.InvariantCulture)));
 
     [Theory]
-    [InlineData(true, true, "2027-01-13T07:59:59Z", true)]
-    [InlineData(true, false, "2027-01-13T07:59:59Z", false)]
-    [InlineData(false, true, "2027-01-13T07:59:59Z", false)]
-    [InlineData(true, true, "2027-01-13T08:00:00Z", false)]
+    [InlineData(true, true, "2026-12-16T07:59:59Z", true)]
+    [InlineData(true, false, "2026-12-16T07:59:59Z", false)]
+    [InlineData(false, true, "2026-12-16T07:59:59Z", false)]
+    [InlineData(true, true, "2026-12-16T08:00:00Z", false)]
     public void Bottom_bounce_is_inconclusive_only_for_a_hosted_arm64_blank_burst_before_expiry(
         bool hostedArm64, bool blankOnly, string now, bool inconclusive) =>
         Assert.Equal(inconclusive, NativeInputSetup.CanQuarantineBlankBurst(

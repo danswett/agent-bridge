@@ -21,8 +21,9 @@ static class NativeInputSetup
     // #4301: on a hosted ARM64 runner the drawn surface can go blank during the bottom-bounce rapid wheel burst, so its reach,
     // settle and bounce checks measure nothing. Only when every invalid sample was that blank surface (its shape intact: viewport,
     // extent floors, offset and rows), and only until the expiry, are they inconclusive; any other invalid sample, x64, or a run
-    // off GitHub's runners stays strict (#1756's bounce itself is never waived).
-    public static readonly DateTimeOffset BlankBurstQuarantineExpiry = new(2027, 1, 13, 8, 0, 0, TimeSpan.Zero);
+    // off GitHub's runners stays strict (#1756's bounce itself is never waived). The fleet register's ARM quarantine limit is three
+    // days with a passes-on-rerun check (each failing run here passed on re-run): Dec 13 to Dec 16.
+    public static readonly DateTimeOffset BlankBurstQuarantineExpiry = new(2026, 12, 16, 8, 0, 0, TimeSpan.Zero);
 
     public static bool CanQuarantineBlankBurst(bool hostedArm64, bool blankOnly, DateTimeOffset now) =>
         hostedArm64 && blankOnly && now < BlankBurstQuarantineExpiry;
