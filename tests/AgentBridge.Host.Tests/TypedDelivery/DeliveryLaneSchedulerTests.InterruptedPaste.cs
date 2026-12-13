@@ -124,7 +124,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     // A park that lets its proof go on a box read empty while a turn runs, not emptied by us, says so once: if a redraw then
-    // shows ours again, only composerNotEmpty is left, and this line is what tells that apart (VM5, Dec 13, 00:49).
+    // shows ours again, only composerNotEmpty is left, and this line is what tells that apart (live, Dec 13, 00:49).
     [Fact]
     public async Task A_park_released_by_a_box_read_empty_under_a_turn_logs_why_once()
     {
