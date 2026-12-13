@@ -232,7 +232,7 @@ public sealed class RelayMessageRecoveryFenceTests
             draft = false;
             await reopened.Screens.RefreshAsync(Target);
             Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
-            Assert.Contains("--session-id " + Target, Assert.Single(replier.Bells), StringComparison.Ordinal);
+            Assert.Contains("--session-id " + FleetSessionId.Short(Target), Assert.Single(replier.Bells), StringComparison.Ordinal);
             Assert.Empty(replier.Typed);
             Assert.Equal(Body, new DeliveryQueueStore(root).TryLoad(message.Request)!.Body);
             Assert.False(reopened.HasPending(Target));
