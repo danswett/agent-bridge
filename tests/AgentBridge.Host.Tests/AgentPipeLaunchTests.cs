@@ -924,7 +924,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         }
     }
 
-    // Chief S52, Dec 12: VM1 had agents.enabled and agents.launch.enabled and nothing else, and every grantless fleet launch was refused "policy"
+    // Chief S52, Dec 12: a host had agents.enabled and agents.launch.enabled and nothing else, and every grantless fleet launch was refused "policy"
     // because the launch limits were missing. With restrictions off a missing limit is its default; allowAll stays the owner's opt-in.
     [Fact]
     public async Task Phase1_a_grantless_launch_needs_no_limits_or_inbound_block_and_allowAll_stays_opt_in()
