@@ -63,6 +63,38 @@ public sealed class PackageProcessesTests
         Assert.NotNull(PackageProcesses.Others(Root, "default", 10, null, [Process(35082, "agent-bridge-hostw", "serve --profile else")], proven));
     }
 
+    [Fact]
+    public void An_app_started_from_the_stable_root_entry_is_one_of_the_installations_apps()
+    {
+        var install = Path.Combine(Path.GetTempPath(), "abp-" + Guid.NewGuid().ToString("N")[..8]);
+        var current = Path.Combine(install, "current");
+        Directory.CreateDirectory(current);
+        File.WriteAllText(Path.Combine(install, "Update.exe"), "");
+        try
+        {
+            var image = Path.Combine(install, "AgentBridge.exe");
+            PackageProcesses.Observed app = new(703, "AgentBridge", image, $"\"{image}\" --profile work") { StartedAt = DateTimeOffset.UnixEpoch };
+
+            Assert.Equal(["work"], PackageProcesses.Apps(current, 10, [app]));
+        }
+        finally { Directory.Delete(install, recursive: true); }
+    }
+    [Fact]
+    public void The_installations_other_apps_are_read_by_profile_and_one_that_cannot_be_asked_is_null()
+    {
+        var outside = Path.Combine(Path.GetTempPath(), "elsewhere", "AgentBridge.exe");
+        PackageProcesses.Observed[] running =
+        [
+            Process(10, "AgentBridge", "--profile mine"),
+            Process(11, "AgentBridge", "--profile Work"),
+            Process(12, "AgentBridge", "--profile work --demo"),
+            Process(13, "AgentBridge", "--profile hidden") with { Image = null },
+            Process(14, "AgentBridge", "--profile far") with { Image = outside },
+            Process(15, "agent-bridge-host", "serve --profile work"),
+        ];
+
+        Assert.Equal(["Work", null, null], PackageProcesses.Apps(Root, 10, running));
+    }
     [Theory]
     [InlineData(true, "serve --profile work")]
     [InlineData(false, "serve --profile default")]

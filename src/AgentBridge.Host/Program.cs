@@ -584,6 +584,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
+    Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation) => plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
     async Task StopOnCancelAsync()
     {
         try { if (await PrepareStop() is not null) { stop.Cancel(); } }
@@ -770,7 +771,11 @@ async Task<int> ServeAsync(HostHandover handover)
         OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens(), () => identity.Account?.AccountId,
         proof => proof.Current(trustedPeers, identity.Account?.AccountId), ServeReadOnly, launcher.HeldForReply, Log);
     // Nor /exit, whose Enter would answer it the same way: such a session is terminated untyped (#855).
-    if (stops is StopService stopper) { stopper.LaunchHeld = launcher.HeldForReply; }
+    if (stops is StopService stopper)
+    {
+        stopper.LaunchHeld = launcher.HeldForReply;
+        stopper.AgentLaunched = id => launcher.IsAgentLaunched(id, source.ProcessOf(id));
+    }
     // A Copilot session whose host stopped taking messages (#687) is ended and resumed when that
     // costs nothing (docs/host-launch.md); never when anything is running or typed.
     if (OperatingSystem.IsWindows() && replies is ReplyService deafReplies)
@@ -802,7 +807,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: PrepareStop));
+            prepareStop: () => PrepareUpdateStop(default)));
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
@@ -1132,6 +1137,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Stop = () => stop.Cancel(),
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
         PrepareStop = PrepareStop,
+        PrepareUpdateStop = PrepareUpdateStop,
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),

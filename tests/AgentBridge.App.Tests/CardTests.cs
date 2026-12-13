@@ -1486,6 +1486,21 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Null(UpdateQuit.Refusal(cards, deliveries));
     }
     [Fact]
+    public async Task A_reply_on_its_way_to_another_machine_keeps_an_update_from_quitting_the_app()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var other = new Deliveries(connection, new LockedDispatcher(), clock) { RetryDelay = TimeSpan.FromMilliseconds(50) };
+        var r = new ReplyViewModel(Make.Session(), attach: false, other, connection, machineName: "Build server") { Text = "Done" };
+        r.Send();
+        await Wait.UntilAsync(() => other.AnyOnItsWay, "the reply on its way");
+
+        Assert.Null(UpdateQuit.Refusal([], deliveries));
+        Assert.Equal("an answer or reply in it is still on its way", UpdateQuit.Refusal([], [deliveries, other]));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        await Wait.UntilAsync(() => !other.AnyOnItsWay, "delivered");
+    }
+    [Fact]
     public async Task A_failed_reply_keeps_an_update_from_quitting_the_app_after_its_box_is_cleared()
     {
         host.On(Ops.SessionReply, _ => throw new InvalidOperationException("the host failed after reading it"));
@@ -2346,6 +2361,15 @@ public sealed class CardTests : IAsyncLifetime
         card.Update(idle with { Status = SessionStatus.Working, StatusSince = began, Activity = idle.Activity with { UserMessage = "Check the relay.", TurnCount = 4 } });
         Assert.Equal("Scheduled prompt · #4", card.PromptLabel);
         Assert.Equal("Check the relay.", card.PromptPreview);
+    }
+
+    // Owner P1 (Dec 12): the bubble shows the person's words, not the delivery header the host typed before them.
+    [Fact]
+    public void A_delivered_message_shows_its_words_without_the_delivery_header()
+    {
+        var typed = DeliveryEnvelope.Format(new DeliveryHeader("owner:me", "r-1", "u1", DateTimeOffset.UnixEpoch, "urgent", 0), "Ship it now");
+        var card = new SessionCardViewModel(Make.Session() with { Activity = new Activity { UserMessage = typed, TurnCount = 1 } }, Context());
+        Assert.Equal((true, "Ship it now"), (card.HasUserMessage, card.UserMessage));
     }
 
     [Fact]

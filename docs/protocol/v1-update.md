@@ -542,9 +542,10 @@ host's own text (#826). "Bridge", never "host".
   `updateNowWhy`: `disabled` "Update now is off on this machine"; `read-only` "View only" (the
   row's own word); `old-app` "Update now needs a newer app there. Install still works.";
   `unavailable` "The app there can't install updates now"; `sign-in` "An agent sign-in is under
-  way there"; `busy` "Another update or restart is under way there"; `restart-cap` "Update now
-  is available again at *time*" (`updateNowAt`, in the viewer's
-  local time). A read-only machine already says "View only", and offers neither. Install keeps
+  way there"; `busy` "Another update or restart is under way there". At `restart-cap` the
+  button stays (owner, Dec 11: the cap is never a hidden button): the machine takes the press as
+  an ordinary Install, at once and without a busy confirmation, and counts toward Update all
+  machines. A read-only machine already says "View only", and offers neither. Install keeps
   its words and its wait.
 * **Update all machines** (#6365). Where two or more listed machines could take Update now, the
   machine list has one primary **Update all machines** instead of each row's Update now: it
@@ -776,7 +777,7 @@ own restart. The Windows button, dialog and send loop remain a separate slice.
   today; slice 0 binds it to its sender), and one whose
   prompt was claimed with no outcome recorded is told `unconfirmed`, never typed again; the
   host's own stop is fenced too (new deliveries refused, up to 15 s for admitted typing and
-  its confirmation, the host staying up on a timeout). What still crosses the restart less well
+  its confirmation, 90 s when the stop is an update's, the host staying up on a timeout). What still crosses the restart less well
   is the rest of the **outcome**: the record that gives the same answer under a new request
   from the same sender its first outcome (#1093, #1100), with its owner (sender, session,
   question), and the re-read of an `unconfirmed` answer, are the host's memory only (#1108

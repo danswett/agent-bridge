@@ -45,6 +45,8 @@ public partial class App : Application
         UnhandledException += (_, e) =>
         {
             CrashLog.Write(e.Exception);
+            // A layout cycle is raised by the XAML layout pass with no managed frames, so record where the UI was instead.
+            if (LayoutReset.IsLayoutCycle(e.Exception)) { LogLayoutCycleState(); }
             if (options.SelfTest is not null) { ExitCode = 2; }
             else if (uiGuard.Allow())
             {
@@ -54,6 +56,17 @@ public partial class App : Application
             }
         };
         InitializeComponent();
+    }
+
+    void LogLayoutCycleState()
+    {
+        try
+        {
+            var size = window?.AppWindow.Size;
+            AppLog.Write($"layout cycle at window {size?.Width}x{size?.Height}, scale {window?.Content?.XamlRoot?.RasterizationScale:R}: "
+                + UiStateReader.Read(window?.Content?.XamlRoot));
+        }
+        catch (Exception error) { AppLog.Write($"layout cycle state not read: {error.GetType().Name}"); }
     }
 
     internal static HostManager ManagerFor(string profile, string? dataRoot = null, ILogonTasks? tasks = null, IProcesses? processes = null) =>

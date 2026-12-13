@@ -23,6 +23,8 @@ public sealed class RunMarker : IDisposable
     bool completed, disposed;
 
     public PreviousRun Previous { get; }
+    // The version of a previous run an update ended (see the constructor); null otherwise.
+    public string? EndedForUpdate { get; }
     public RecoveryReportStore Reports { get; }
     public IReadOnlyList<string> RecoveryWarnings { get; } = [];
 
@@ -39,10 +41,19 @@ public sealed class RunMarker : IDisposable
         try
         {
             Previous = ReadPrevious(dir, recoveredLeases, out var recovered);
+            // A run that stopped with no crash or hang recorded, under an older version than this one, was ended by an update:
+            // Update.exe ends every process of the installation. That is not a crash to offer or report (owner P0, Dec 12).
+            // Its record is still consumed below, so the next start does not read it again.
+            if (Previous is { Unclean: true, Crash: null, Hang: null, Version: { } was } && IsOlder(was, current.Version))
+            {
+                EndedForUpdate = was;
+                Previous = new(false);
+            }
             List<string> warnings = [];
             Reports.Report = outcome => warnings.Add($"Recovery report: {outcome}");
             RecoveryWarnings = warnings.AsReadOnly();
-            var retained = recovered is null || Reports.Capture(Previous, recovered) != RecoveryCustodyOutcome.Unavailable;
+            var retained = recovered is null || EndedForUpdate is not null
+                || Reports.Capture(Previous, recovered) != RecoveryCustodyOutcome.Unavailable;
             Save();
             if (recovered is not null && retained)
             {
@@ -63,6 +74,12 @@ public sealed class RunMarker : IDisposable
             if (!saved) { ownership.Dispose(); }
         }
     }
+
+    static bool IsOlder(string was, string? now) =>
+        Release(was) is { } before && Release(now) is { } after && before < after;
+
+    static Version? Release(string? version) =>
+        Version.TryParse(version?.Split('-', '+')[0], out var parsed) ? parsed : null;
 
     public static RunMarker Start(string dir, string version, TimeProvider? clock = null) =>
         new(dir, version, clock ?? TimeProvider.System);

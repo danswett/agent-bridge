@@ -189,7 +189,7 @@ public sealed class LaunchOnceTests : IDisposable
             Assert.Equal((2L, 0L), ((long)Sql(check, "PRAGMA user_version")!, (long)Sql(check, "SELECT count(*) FROM sqlite_schema WHERE name = 'launches'")!));
         }
         using var migrated = Open();
-        Assert.Equal((object)4L, migrated.Pragma("user_version"));
+        Assert.Equal((object)5L, migrated.Pragma("user_version"));
     }
 
     sealed class Spawner : IKeeperSpawner
