@@ -1725,6 +1725,7 @@ it for either. The design record, with the open and answered questions, is draft
 | `manage.subscribe` | `{}` | `ManageState`, then a `manage.state` event with the `ManageState` whenever it changes |
 | `manage.restart` | `ManageCommand` | `ManageResult` |
 | `manage.hooks.repair` | `ManageCommand`; its body's `args` is `{ "agent": "copilot" \| "claude" \| "codex" \| "agency" }` | `ManageResult` |
+| `manage.agents.set` | `ManageCommand`; its body's `args` names one or more of `enabled`, `launch`, `endWhenIdle`, `allowAllLaunch` (each `true` or `false`) and `chiefRole` (a role name, or `null` to remove it) | `ManageResult` |
 | `manage.stop`, `manage.config.get`, `manage.config.set` | `ManageCommand` | `ManageResult`, always refused `needs-roster` until #55 |
 | `manage.haToken.set` | `ManageHaTokenRequest`: `{ "command", "secret" }` | The same; the request is refused before it is read, so the secret is never parsed |
 
@@ -1749,6 +1750,22 @@ bounds below are what hold until then. A machine with `permissions.remoteManage`
 ([host-config.md](../host-config.md)), or read-only, offers none of it and refuses all of it,
 reads included; the switch and read-only are looked at again just before a repair runs and
 before a restart commits.
+
+**Agent switches (Phase 1, [#6382](https://github.com/danswett/agent-bridge/issues/6382)).** So the
+person sets every host in one tap instead of editing each `config.json`, a client sends
+`manage.agents.set` to each machine, which writes only the keys named into its own file:
+`enabled` to `agents.enabled`, `launch` to `agents.launch.enabled`, `endWhenIdle` to
+`agents.endWhenIdle.enabled`, `allowAllLaunch` to `agents.inbound.local.launch.allowAllLaunch` (an absent
+launch grant is made as `{ "workspaces": "approved", "permissions": "ask", "allowAllLaunch": true }`;
+`false` with no grant writes nothing), and `chiefRole` to `agents.chiefRole` (`null` removes it). A
+host offers `manage.agents` only while its agents section reads cleanly and `agents.restrictions` is
+off; under its config lock it checks both again and refuses `unavailable` or `needs-roster`, writing
+nothing. Unknown, repeated or missing arguments are `bad-args`, a wrong value `invalid-value`, and a
+change that would add a problem to the file is `invalid-value` with that problem. Nothing to change
+is `unchanged`. Done is told to the owner's other devices (Q-O3). It is a press like a repair:
+the same signer, kind, `remoteManage`, read-only and rate rules, and the same Until-#55 bound
+(Phase 1 already lets any device of the account launch, reply and stop). With restrictions on
+(Phase 2, #6381) these settings stay at the machine.
 
 **A restart** leaves only through #805's quiet lease ([host-lifecycle.md](../host-lifecycle.md)):
 `TryAcquireQuiet`, then `AnnouncePlanned`, then `CommitDeparture`; refused at once
