@@ -22,7 +22,7 @@ partition). Rows:
 
 | RowKey | Holds |
 |---|---|
-| `F` | The account **fence**: `generation` (n64, only rises), `killed` (bool) and `killEpoch` (n64, the highest kill applied; only rises). |
+| `F` | The account **fence**: `generation` (n64, only rises), `killed` (bool) and `killEpochs` (per host device, the highest kill epoch applied from that host; each only rises). |
 | `S~<roleId>` | One seat: `roleClass`, `state`, `holderEpoch`, and the binding (`holderSessionId`, `activationId`, `hostDevice`, `expiresAt`) or none. |
 | `C~<roleClass>~<subject key>` | One custody record: `subject`, `roleId`, `state`, `revision`, `expiresAt`. |
 
@@ -63,13 +63,30 @@ loses its `If-Match` and must re-decide against the new state.
 | Holder releases | Seat: epoch + 1, no holder | Ordered by `F`; later old-epoch requests are `stale`. |
 | Holder's session ends | The host sends `seat-end` with the exact holder session, activation and epoch; seat: epoch + 1, no holder | Only an exact match commits; an old report never ends a newer holder. |
 | Host revoked (relay roster revocation, `RelayHub.cs` revocation path) | After the roster revocation is persisted: `generation` + 1, and every seat bound to that host device: epoch + 1, no holder | A claim that captured `F` before this transaction fails its `If-Match`; one that captures `F` after it sees the persisted revocation in its admission check and is refused. Either way the revoked host cannot claim. |
-| Account kill (`seat-kill` with kill epoch `k`) | Only if `k` > `killEpoch`: `generation` + 1, `killed = true`, `killEpoch = k`, every held seat: epoch + 1, no holder | One transaction, committed before the kill is acknowledged. A claim racing it, **including on an empty seat**, fails on `F`; while `killed`, every claim and renew is refused (`killed`). Clearing `killed` is a person action (`seat-unkill`), which keeps `killEpoch`, so a delayed or retried `seat-kill` of an already-applied epoch is a no-op and cannot undo the unkill. |
+| Account kill (`seat-kill` with kill epoch `k` from host device `h`) | Only if `k` > `killEpochs[h]`: `generation` + 1, `killed = true`, `killEpochs[h] = k`, every held seat: epoch + 1, no holder | One transaction, committed before the kill is acknowledged. A claim racing it, **including on an empty seat**, fails on `F`; while `killed`, every claim and renew is refused (`killed`). Clearing `killed` is a person action (`seat-unkill`), which keeps `killEpochs`, so a delayed or retried `seat-kill` of an epoch already recorded for that host is a no-op and cannot undo the unkill (a kill not yet recorded still applies; see below). |
 | Lease lapses | Durable expiry, as above | First observation commits the epoch advance. |
 
 The fleet kill switch is host-side today (`src/AgentBridge.Host/Lite/LiteKill.cs`, whose kill epochs
-already make equal or older kills no-ops): a host that applies a kill also sends `seat-kill` with
-that kill's epoch, and the relay commits the row above. A lost `seat-kill` is retried by every host
-that holds the kill; equal or older epochs are no-ops, so the account converges without re-killing.
+already make equal or older kills no-ops on that host): the host that issues a kill (`agents lite
+kill` there) also sends `seat-kill` with that kill's epoch, and the relay commits the row above. A
+host that only receives the kill from a peer (`RaiseEpoch`; received kills are not forwarded) does
+not send it, so a kill is keyed to the one host that issued it. **Kill epochs are only
+ordered per host.** LiteKill allocates a new kill as the larger of that host's clock (Unix seconds)
+and its last epoch + 1, never above other hosts' epochs, so epochs from two hosts are not
+comparable: with one account-wide watermark, a host whose clock is behind could send a genuinely
+new kill after an unkill and have it taken for an old retry. The relay therefore keeps the last
+applied epoch per host device (`killEpochs`, one entry per host that has ever sent a kill, kept
+when a host is revoked so a re-approved host's old retries stay no-ops) and compares each `seat-kill` only with its own host's entry. A
+retried or delayed `seat-kill` of an epoch the relay already recorded for that host is equal or
+older and a no-op; a new kill from any host is newer than that host's entry and applies, whatever
+other hosts' clocks say. A lost `seat-kill` is retried by the host that issued it until
+acknowledged. A kill issued before an unkill but not yet recorded when the unkill commits (delayed
+in flight) still applies when it arrives: the account ends up killed again, the safe direction for
+a kill switch, and a person unkills again.
+
+*Implementation note:* `TableRoleSeatStore.KillAsync` on main still compares with one account-wide
+`killEpoch`. No host sends `seat-kill` yet; the store moves to the per-host rule (the relay passes
+the sending host's device id) before any host does.
 
 **Sends.** A role-addressed send (issue 6866) is admitted on the relay, and **a send is already
 started once its admission commits**. End and kill do not recall it; stopping sessions stays with
