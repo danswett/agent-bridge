@@ -1,0 +1,136 @@
+using System.Text.Json;
+using AgentBridge.App.Core;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+public sealed class UpdateReconcilerTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("update-reconciler-").FullName;
+    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 13, 12, 0, 0, TimeSpan.Zero));
+    const string Txn = "0123456789abcdef0123456789abcdef";
+    static readonly UpdateTransaction.Pair OldPair = new(100, 200, 101, 201);
+    static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
+        new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
+    bool helperRunning = true;
+
+    public void Dispose() => Directory.Delete(root, recursive: true);
+
+    T Locked<T>(Func<WriterIntent.PackageLock, T> action)
+    {
+        using var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)) ?? throw new TimeoutException();
+        return action(held);
+    }
+
+    string Reconcile() => Locked(held => new UpdateReconciler(root, time, (pid, started) => pid == 10 && started == 20 && helperRunning).Reconcile(held));
+
+    WriterIntent.Record Intent()
+    {
+        var now = time.GetUtcNow();
+        var intent = new WriterIntent.Record(10, 20, Txn, 3, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
+        File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(intent));
+        return intent;
+    }
+
+    BaselineHandoff.Record Handoff(WriterIntent.Record intent) => Locked(held => new BaselineHandoff(root, time).Persist(held, intent, 10, 20, OldPair));
+
+    UpdateTransaction.Record Pending(WriterIntent.Record intent)
+    {
+        var record = new UpdateTransaction.Record(Txn, 3, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null, OldPair, intent.UpdateDeadline);
+        Locked(held => { new UpdateTransaction(root, time).Publish(held, intent, record); return 0; });
+        return record;
+    }
+
+    void PointerAt(long generation) => File.WriteAllText(Path.Combine(root, "active-slot.json"),
+        $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":{{generation}}}""");
+
+    BaselineHandoff.Record? HandoffNow => new BaselineHandoff(root, time).Read();
+    UpdateTransaction.Record? TransactionNow => new UpdateTransaction(root, time).Read();
+
+    [Fact]
+    public void Nothing_pending_is_idle() => Assert.Equal("idle", Reconcile());
+
+    [Fact]
+    public void A_live_unexpired_handoff_stays_with_its_owner_even_with_its_record_unpublished()
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+
+        Assert.Equal("owner-live", Reconcile());
+
+        Assert.Equal((handoff, pending), (HandoffNow, TransactionNow));
+    }
+
+    [Theory]
+    [InlineData("owner-died")]
+    [InlineData("writer-deadline")]
+    [InlineData("update-deadline")]
+    public void An_unpublished_switch_whose_owner_died_or_expired_becomes_abort_intent(string why)
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+        switch (why)
+        {
+            case "owner-died": helperRunning = false; break;
+            case "writer-deadline": time.Advance(WriterIntent.WriterBudget); break;
+            case "update-deadline": time.Advance(WriterIntent.UpdateBudget); break;
+        }
+
+        Assert.Equal("aborted", Reconcile());
+
+        Assert.Equal(pending with { Phase = UpdateTransaction.Phase.Aborting }, TransactionNow);
+        Assert.Equal(handoff with { Phase = BaselineHandoff.Phase.Aborting }, HandoffNow);
+        Assert.Equal("aborted", Reconcile());
+    }
+
+    [Fact]
+    public void A_handoff_whose_owner_died_before_any_record_becomes_abort_intent()
+    {
+        var handoff = Handoff(Intent());
+        helperRunning = false;
+
+        Assert.Equal("aborted", Reconcile());
+
+        Assert.Equal(handoff with { Phase = BaselineHandoff.Phase.Aborting }, HandoffNow);
+        Assert.Null(TransactionNow);
+    }
+
+    [Fact]
+    public void A_published_switch_is_recoverys_never_an_abort()
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+        PointerAt(3);
+        helperRunning = false;
+
+        Assert.Equal("published", Reconcile());
+
+        Assert.Equal((handoff, pending), (HandoffNow, TransactionNow));
+    }
+
+    [Fact]
+    public void A_pointer_moved_under_a_handoff_is_left_for_recovery()
+    {
+        var handoff = Handoff(Intent());
+        PointerAt(2);
+        helperRunning = false;
+
+        Assert.Equal("pointer-changed", Reconcile());
+
+        Assert.Equal(handoff, HandoffNow);
+    }
+
+    [Fact]
+    public void Unreadable_custody_changes_nothing()
+    {
+        var handoff = Handoff(Intent());
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), "{}");
+        helperRunning = false;
+
+        Assert.Equal("unreadable", Reconcile());
+
+        Assert.Equal(handoff, HandoffNow);
+    }
+}
