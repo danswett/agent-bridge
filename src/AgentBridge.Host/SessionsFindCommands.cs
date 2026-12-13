@@ -34,7 +34,7 @@ public static class SessionsFindCommands
             await using var channel = await (connect is null ? LocalClient.ConnectAsync(endpoint) : connect(endpoint));
             return await ExecuteAsync(rest, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"),
                 async (op, data) => op == Ops.Hello ? JsonSerializer.SerializeToElement(await channel.HelloAsync())
-                    : await channel.CallAsync(op, data));
+                    : await channel.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null));
         }
         catch (Exception e) when (Failure(e))
         { return Report("connect", e, parsed.Json, output, error); }
@@ -81,7 +81,9 @@ public static class SessionsFindCommands
             }
             stage = FleetList.FindOp;
             // By role the host reads the seat holder and finds it as by its ID (#6866, R2); the row's published ID is the one matched.
-            var reply = await request(FleetList.FindOp, role is null ? new { sessionId, machine } : new { role, machine });
+            // Either way the lookup waits out a relay or host outage of up to 30 s (#6877) rather than failing after the short backoff.
+            var reply = await request(FleetList.FindOp, role is null ? new { sessionId, machine, waitMs = FleetList.ClientFindWaitMs }
+                : new { role, machine, waitMs = FleetList.ClientFindWaitMs });
             if (role is not null && Text(reply, "result") is "found" or "ambiguous")
             {
                 // One holder: every row (or candidate) found for it names the same published ID, which each is then matched against.
