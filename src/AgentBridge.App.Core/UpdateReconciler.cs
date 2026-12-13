@@ -18,6 +18,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // durable) or unreadable. Everything but aborted changes nothing; the caller holds and re-probes.
     public string Reconcile(WriterIntent.PackageLock held)
     {
+        Held(held);
         var handoffs = new BaselineHandoff(root, time);
         var transactions = new UpdateTransaction(root, time);
         BaselineHandoff.Record? handoff;
@@ -61,6 +62,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // why nothing was cleared.
     public string CompleteAbort(WriterIntent.PackageLock held, AbortAcknowledgment acknowledgment, Func<int, long, bool>? alive = null)
     {
+        Held(held);
         var handoffs = new BaselineHandoff(root, time);
         var transactions = new UpdateTransaction(root, time);
         BaselineHandoff.Record? handoff;
@@ -110,6 +112,7 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
     // another transaction or generation) or why nothing changed.
     public string BeginRecovery(WriterIntent.PackageLock held, TimeSpan rollbackReserve, CandidateFailure? failed = null)
     {
+        Held(held);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(rollbackReserve, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(rollbackReserve, WriterIntent.UpdateBudget);
         var transactions = new UpdateTransaction(root, time);
@@ -134,5 +137,97 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         transactions.Advance(held, transaction,
             transaction with { Phase = UpdateTransaction.Phase.Recovering, RecoveryGeneration = transaction.Generation + 1 });
         return "recovering";
+    }
+
+    // What recovery's steps need from the hosts: each is idempotent and true only once its effect is proven (both
+    // failed processes ended; the previous pair serves). Account records this failed generation once (keyed by it).
+    public sealed record RecoveryActions(Func<UpdateTransaction.Record, bool> StopFailedPair,
+        Func<UpdateTransaction.Record, bool> StartPreviousPair, Action<UpdateTransaction.Record> Account);
+
+    // Recovery's steps, resumed from the journal under the lock (section 5 step 7): stop the failed pair, publish the
+    // previous slot at the rollback generation, start the previous pair, account the failure once. Each completed step is
+    // journaled before the next; a step not yet proven stops here and is retried. Past the inherited update deadline the
+    // record becomes terminal failed recovery. recovered (every step done), step-pending, legacy-rollback-pending (no
+    // previous slot: restoring legacy comes with its own slice), failed-recovery, or why nothing changed.
+    public string ContinueRecovery(WriterIntent.PackageLock held, RecoveryActions actions)
+    {
+        // Before reading or acting on anything: a step's effect (a stop, a publication) cannot be undone by a lock
+        // error found afterwards.
+        Held(held);
+        var transactions = new UpdateTransaction(root, time);
+        var pointers = new SlotPointer(root);
+        UpdateTransaction.Record? record;
+        try { record = transactions.Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "unreadable"; }
+        if (record is null) { return "idle"; }
+        if (record.Phase == UpdateTransaction.Phase.FailedRecovery) { return "failed-recovery"; }
+        if (record.Phase != UpdateTransaction.Phase.Recovering) { return "not-recovering"; }
+        var accounted = false;
+        string Fail()
+        {
+            // Account once (keyed by generation, so a replay is a no-op), then persist terminal failure.
+            if (!accounted) { actions.Account(record); }
+            transactions.Advance(held, record, record with { Phase = UpdateTransaction.Phase.FailedRecovery, Reason = "recovery-deadline-passed" });
+            return "failed-recovery";
+        }
+        while (record.RecoverySteps < (int)UpdateTransaction.RecoveryStep.FailureAccounted)
+        {
+            // A newer generation wins: before any step, the pointer must still be this transaction's (its failed
+            // generation until the rollback is published, the rollback generation after).
+            long? generation;
+            try { generation = pointers.Generation(); }
+            catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+            { return "unreadable"; }
+            var published = UpdateTransaction.Done(record, UpdateTransaction.RecoveryStep.RollbackPublished);
+            if (generation != record.RecoveryGeneration && (published || generation != record.Generation))
+            { return generation > record.RecoveryGeneration ? "superseded" : "pointer-changed"; }
+            if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
+            var step = (UpdateTransaction.RecoveryStep)(record.RecoverySteps + 1);
+            bool done;
+            var pending = "step-pending";
+            try
+            {
+                switch (step)
+                {
+                    case UpdateTransaction.RecoveryStep.FailedPairStopped: done = actions.StopFailedPair(record); break;
+                    case UpdateTransaction.RecoveryStep.RollbackPublished:
+                        if (record.Previous is null) { return "legacy-rollback-pending"; }
+                        // Already at the rollback generation: it was published before a crash.
+                        if (generation != record.RecoveryGeneration)
+                        {
+                            try { pointers.Publish(record.Previous, generation: record.RecoveryGeneration); done = true; }
+                            catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+                            { done = false; pending = "rollback-publication-failed"; }
+                        }
+                        else { done = true; }
+                        break;
+                    case UpdateTransaction.RecoveryStep.PreviousPairStarted: done = actions.StartPreviousPair(record); break;
+                    default: actions.Account(record); accounted = done = true; break;
+                }
+            }
+            catch when (time.GetUtcNow() >= record.UpdateDeadline)
+            {
+                // A step that failed after spending the budget still ends in the durable terminal state.
+                Fail();
+                throw;
+            }
+            // A step that spent the budget, done or not, ends in the terminal state rather than being journaled.
+            if (time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
+            if (!done) { return pending; }
+            var next = record with { RecoverySteps = (int)step };
+            transactions.Advance(held, record, next);
+            record = next;
+        }
+        // The last journal write can itself cross the deadline: this pass then ends terminal, not recovered.
+        if (accounted && time.GetUtcNow() >= record.UpdateDeadline) { return Fail(); }
+        return "recovered";
+    }
+
+    // The package lock, held now by this thread for this root: the same invariant as the other package-locked records.
+    void Held(WriterIntent.PackageLock held)
+    {
+        if (held.Owner != Thread.CurrentThread || !string.Equals(held.Root, root, StringComparison.OrdinalIgnoreCase))
+        { throw new InvalidOperationException("package-lock-not-held"); }
     }
 }
