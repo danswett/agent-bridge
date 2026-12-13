@@ -294,6 +294,12 @@ public sealed class DoorbellTests : IDisposable
         time.Advance(TimeSpan.FromMinutes(7));
         Assert.Equal("park-timeout", ringer.Check(target, Unknown()));
         Assert.Equal(2, composer.Typed.Count);
+        Assert.Equal("rung", ringer.Ring(target, ++position)); // a clear window restarted late is lane-clear's, never cut short
+        time.Advance(TimeSpan.FromMinutes(29));
+        var restarted = time.GetUtcNow(); time.Advance(TimeSpan.FromMinutes(1) + TimeSpan.FromSeconds(1));
+        Assert.Equal("doorbell-parked", ringer.Check(target, Clear(restarted)));
+        time.Advance(TimeSpan.FromSeconds(59));
+        Assert.Equal("lane-clear", ringer.Check(target, Clear(restarted)));
     }
 
     [Fact]

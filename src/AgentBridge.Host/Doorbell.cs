@@ -162,7 +162,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             // Owner P0 (Dec 12): a ring parked at a typable prompt is bounded, so the mailbox wakes its session again. Past 3, 10, then
             // 30 minutes from its record or last key (backing off since the last read) it retires, recorded as lane-clear so an
             // older host still replays it; the doorbell then rings afresh. A repeated pointer is harmless; a stranded mailbox is not.
-            if (lane is { Ended: false, Idle: true, ComposerEmpty: true } && lastKey.GetValueOrDefault(ring.Id) is var last && last != DateTimeOffset.MaxValue &&
+            // Positive unconsumed evidence is lane-clear's alone, so a restarted 120 s window is never cut short here.
+            if (lane is { Ended: false, Idle: true, ComposerEmpty: true, Unconsumed: not true } && lastKey.GetValueOrDefault(ring.Id) is var last && last != DateTimeOffset.MaxValue &&
                 time.GetUtcNow() - (last > ring.At ? last : ring.At) >= ParkLimit(target.Session))
             { journal.CloseRing(target.Session, ring, "ring-retired", "lane-clear"); return "park-timeout"; }
             // Spent and fenced before the call: a landed Enter is never pressed again; only a refusal (no key) returns it.
