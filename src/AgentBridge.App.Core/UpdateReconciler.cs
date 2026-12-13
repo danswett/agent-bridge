@@ -50,4 +50,51 @@ public sealed class UpdateReconciler(string root, TimeProvider? time = null, Fun
         if (handoff.Phase == BaselineHandoff.Phase.Handoff) { handoffs.Abort(held, handoff); }
         return "aborted";
     }
+
+    // The old host's acknowledgment that it restored normal registry writes and safe effect admission for exactly this
+    // transaction and generation (section 5, "Abort handoff").
+    public sealed record AbortAcknowledgment(string Transaction, long Generation);
+
+    // After that acknowledgment, under the lock: revalidate the aborting records, their identity and the unchanged old
+    // pointer, then clear the transaction record, the handoff and, once its helper has provably exited, the writer
+    // intent. cleared, cleared-intent-held (helper not yet proven gone; no-handoff reconciliation clears it later) or
+    // why nothing was cleared.
+    public string CompleteAbort(WriterIntent.PackageLock held, AbortAcknowledgment acknowledgment, Func<int, long, bool>? alive = null)
+    {
+        var handoffs = new BaselineHandoff(root, time);
+        var transactions = new UpdateTransaction(root, time);
+        BaselineHandoff.Record? handoff;
+        UpdateTransaction.Record? transaction;
+        long? pointer;
+        try
+        {
+            handoff = handoffs.Read();
+            transaction = transactions.Read();
+            pointer = new SlotPointer(root).Generation();
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "unreadable"; }
+        if (handoff is null) { return "no-handoff"; }
+        if (handoff.Transaction != acknowledgment.Transaction || handoff.Generation != acknowledgment.Generation) { return "mismatch"; }
+        if (handoff.Phase != BaselineHandoff.Phase.Aborting) { return "not-aborting"; }
+        if (transaction is not null)
+        {
+            if (transaction.Transaction != handoff.Transaction || transaction.Generation != handoff.Generation
+                || transaction.OldPair != handoff.OldPair || transaction.UpdateDeadline != handoff.UpdateDeadline)
+            { return "mismatch"; }
+            if (transaction.Phase != UpdateTransaction.Phase.Aborting) { return "not-aborting"; }
+        }
+        if (pointer != handoff.OldPointerGeneration) { return "pointer-changed"; }
+
+        if (transaction is not null && transactions.Clear(held, transaction) is { } kept) { return kept; }
+        if (handoffs.Clear(held, handoff, abortAcknowledged: true) is { } stays) { return stays; }
+        var intents = new WriterIntent(root, time);
+        WriterIntent.Record? intent;
+        try { intent = intents.Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+        { return "cleared-intent-held"; }
+        if (intent is null || intent.Transaction != acknowledgment.Transaction || intent.Generation != acknowledgment.Generation)
+        { return "cleared"; }
+        return intents.Clear(held, intent, alive) is null ? "cleared" : "cleared-intent-held";
+    }
 }

@@ -197,4 +197,118 @@ public sealed class UpdateReconcilerTests : IDisposable
         Assert.Equal("aborted", Reconcile());
         Assert.Equal((handoff with { Phase = BaselineHandoff.Phase.Aborting }, aborting), (HandoffNow, TransactionNow));
     }
+
+    string IntentFile => Path.Combine(root, "writer-intent.json");
+
+    string CompleteAbort(string transaction = Txn, long generation = 3, bool helperGone = true) => Locked(held =>
+        new UpdateReconciler(root, time, (_, _) => false).CompleteAbort(held, new(transaction, generation), (_, _) => !helperGone));
+
+    (BaselineHandoff.Record Handoff, UpdateTransaction.Record Transaction) Aborted()
+    {
+        var intent = Intent();
+        Handoff(intent);
+        Pending(intent);
+        helperRunning = false;
+        Assert.Equal("aborted", Reconcile());
+        return (HandoffNow!, TransactionNow!);
+    }
+
+    [Fact]
+    public void An_acknowledged_abort_clears_the_record_the_handoff_and_the_exited_helpers_intent()
+    {
+        Aborted();
+
+        Assert.Equal("cleared", CompleteAbort());
+
+        Assert.Equal((null, null), (HandoffNow, TransactionNow));
+        Assert.False(File.Exists(IntentFile));
+        Assert.Equal("idle", Reconcile());
+    }
+
+    [Fact]
+    public void A_helper_not_proven_gone_keeps_its_intent()
+    {
+        Aborted();
+
+        Assert.Equal("cleared-intent-held", CompleteAbort(helperGone: false));
+
+        Assert.Equal((null, null), (HandoffNow, TransactionNow));
+        Assert.True(File.Exists(IntentFile));
+    }
+
+    [Theory]
+    [InlineData("fedcba9876543210fedcba9876543210", 3)]
+    [InlineData(Txn, 4)]
+    public void An_acknowledgment_for_another_transaction_or_generation_clears_nothing(string transaction, long generation)
+    {
+        var (handoff, record) = Aborted();
+
+        Assert.Equal("mismatch", CompleteAbort(transaction, generation));
+
+        Assert.Equal((handoff, record), (HandoffNow, TransactionNow));
+        Assert.True(File.Exists(IntentFile));
+    }
+
+    [Fact]
+    public void A_switch_that_is_not_aborting_is_not_cleared_by_an_acknowledgment()
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+
+        Assert.Equal("not-aborting", CompleteAbort());
+
+        Assert.Equal((handoff, pending), (HandoffNow, TransactionNow));
+    }
+
+    [Fact]
+    public void A_pointer_moved_after_the_abort_keeps_everything_for_recovery()
+    {
+        var (handoff, record) = Aborted();
+        PointerAt(4);
+
+        Assert.Equal("pointer-changed", CompleteAbort());
+
+        Assert.Equal((handoff, record), (HandoffNow, TransactionNow));
+    }
+
+    [Fact]
+    public void A_completion_interrupted_after_the_record_finishes_on_retry()
+    {
+        var (handoff, record) = Aborted();
+        Assert.Null(Locked(held => new UpdateTransaction(root, time).Clear(held, record)));
+
+        Assert.Equal("cleared", CompleteAbort());
+
+        Assert.Null(HandoffNow);
+        Assert.False(File.Exists(IntentFile));
+        Assert.Equal("no-handoff", CompleteAbort());
+    }
+
+    [Fact]
+    public void A_record_aborting_with_its_handoff_not_yet_aborting_is_not_cleared()
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+        var aborting = pending with { Phase = UpdateTransaction.Phase.Aborting };
+        Locked(held => { new UpdateTransaction(root, time).Advance(held, pending, aborting); return 0; });
+
+        Assert.Equal("not-aborting", CompleteAbort());
+
+        Assert.Equal((handoff, aborting), (HandoffNow, TransactionNow));
+    }
+
+    [Fact]
+    public void A_pending_record_under_an_aborting_handoff_is_not_cleared()
+    {
+        var intent = Intent();
+        var handoff = Handoff(intent);
+        var pending = Pending(intent);
+        var aborting = Locked(held => new BaselineHandoff(root, time).Abort(held, handoff));
+
+        Assert.Equal("not-aborting", CompleteAbort());
+
+        Assert.Equal((aborting, pending), (HandoffNow, TransactionNow));
+    }
 }
